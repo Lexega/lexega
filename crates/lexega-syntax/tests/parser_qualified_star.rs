@@ -274,9 +274,9 @@ fn test_qualified_star_in_subquery() {
 
     // Check the subquery has qualified star
     if let Some(table_ref) = select.from.first() {
-        if let Some(ref subquery) = table_ref.subquery {
+        if let Some(subquery) = table_ref.source.subquery() {
             // Pattern-match to extract AstSelect from the AstStmt enum
-            if let ast::AstStmt::Select(subquery_select) = subquery.as_ref() {
+            if let ast::AstStmt::Select(subquery_select) = subquery {
                 // In subquery, single qualified star is parsed as Star projection
                 match &subquery_select.projection.kind {
                     ast::AstProjectionKind::Star(star) => {

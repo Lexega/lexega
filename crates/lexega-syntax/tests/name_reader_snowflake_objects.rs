@@ -3,8 +3,7 @@
 
 //! The shapes other Snowflake objects are written in, each read whole as the name it is.
 
-mod name_shapes;
-
+use crate::name_shapes::reads_whole;
 use lexega_syntax::ast::{
     AlterCatalogActionKind, AstAccountPolicyKind, AstAlterAccountActionKind,
     AstAlterAggregationPolicyActionKind, AstAlterApiIntegrationActionKind,
@@ -17,16 +16,16 @@ use lexega_syntax::ast::{
     AstAlterSchemaActionKind, AstAlterSessionPolicyActionKind, AstAlterShareActionKind,
     AstAlterStageActionKind, AstAlterStorageIntegrationActionKind, AstAlterStreamActionKind,
     AstAlterTableActionKind, AstAlterTaskActionKind, AstAlterViewActionKind,
-    AstAlterWarehouseActionKind, AstColumnPolicyUnset, AstCreateTable, AstCreateView,
-    AstDescribeKind, AstObjectRef, AstShareObjectKind, AstSnowflakeUserOptions, AstStageRef,
-    AstTableNameKind, AstTagRef, FromItemKind,
+    AstAlterWarehouseActionKind, AstColumnPolicyUnset, AstCreateFlow, AstCreateTable,
+    AstCreateView, AstDescribeKind, AstFlowChanges, AstFlowMode, AstFlowSource, AstObjectRef,
+    AstShareObjectKind, AstSnowflakeUserOptions, AstStageRef, AstTableNameKind, AstTagRef,
+    FromItemKind,
 };
 use lexega_syntax::dialect;
 use lexega_syntax::{
     format_sql_with_config, parse_sql_with_dialect, verify_formatting_safe_with_dialect, AstStmt,
     DialectRef, FormatterConfig, Span,
 };
-use name_shapes::reads_whole;
 
 #[test]
 fn snowflake_alter_dynamic_table_add_row_access_policy_name() {
@@ -1014,6 +1013,22 @@ fn one_statement(sql: &str, dialect: &DialectRef) -> AstStmt {
 
 fn at(sql: &str, span: Span) -> &str {
     &sql[span.start as usize..span.end as usize]
+}
+
+/// The target, source and options of a change flow.
+fn changes(flow: &AstCreateFlow) -> &AstFlowChanges {
+    match &flow.mode {
+        AstFlowMode::AutoCdc { changes, .. } | AstFlowMode::ApplyChanges(changes) => changes,
+        AstFlowMode::Insert(insert) => panic!("an insert flow: {insert:?}"),
+    }
+}
+
+/// The name of the relation a change flow reads.
+fn flow_source(flow: &AstCreateFlow) -> Option<&AstObjectRef> {
+    match &changes(flow).source {
+        AstFlowSource::Relation(name) => name.as_ref(),
+        AstFlowSource::StreamCall(_) | AstFlowSource::Snapshot { .. } => None,
+    }
 }
 
 fn texts<'a>(sql: &'a str, spans: &[Span]) -> Vec<&'a str> {
@@ -2130,9 +2145,9 @@ fn snowflake_from_stage_name() {
             let FromItemKind::TableRef(table) = &select.from[0].kind else {
                 panic!("{sql}: not a table");
             };
-            assert_stage(&sql, table.stage.as_deref(), name, path);
+            assert_stage(&sql, stage_of(table).map(|s| &s.stage), name, path);
             assert_eq!(
-                at(&sql, table.name.span),
+                at(&sql, table.source.span()),
                 format!("@{name}{written}"),
                 "{sql}"
             );
@@ -2146,8 +2161,13 @@ fn snowflake_from_stage_name() {
     let FromItemKind::TableRef(table) = &select.from[0].kind else {
         panic!("{sql}: not a table");
     };
-    assert_stage(sql, table.stage.as_deref(), "stg_raw", Some("/f.csv"));
-    assert!(table.stage_options.is_some());
+    assert_stage(
+        sql,
+        stage_of(table).map(|s| &s.stage),
+        "stg_raw",
+        Some("/f.csv"),
+    );
+    assert!(stage_of(table).is_some_and(|s| s.options.is_some()));
     let sql = "SELECT * FROM orders o;";
     let AstStmt::Select(select) = one_statement(sql, &sf) else {
         panic!("{sql}: not a SELECT");
@@ -2155,7 +2175,18 @@ fn snowflake_from_stage_name() {
     let FromItemKind::TableRef(table) = &select.from[0].kind else {
         panic!("{sql}: not a table");
     };
-    assert!(table.stage.is_none());
+    assert!(stage_of(table).is_none());
+}
+
+/// The stage `table` reads, where it reads one.
+fn stage_of(
+    table: &lexega_syntax::ast::AstTableRef,
+) -> Option<&lexega_syntax::ast::AstStageSource> {
+    if let lexega_syntax::ast::AstTableSource::Stage(stage) = &table.source {
+        Some(stage)
+    } else {
+        None
+    }
 }
 
 #[test]
@@ -2407,16 +2438,46 @@ const OBJECT_NAMES: [&str; 6] = [
 fn snowflake_describe_keeps_the_object_and_its_kind() {
     let sf = dialect::snowflake();
     for (words, kind) in [
-        ("TABLE", AstDescribeKind::Table),
-        ("VIEW", AstDescribeKind::View),
-        ("MATERIALIZED VIEW", AstDescribeKind::MaterializedView),
-        ("DYNAMIC TABLE", AstDescribeKind::DynamicTable),
-        ("MASKING POLICY", AstDescribeKind::MaskingPolicy),
-        ("ROW ACCESS POLICY", AstDescribeKind::RowAccessPolicy),
-        ("NETWORK POLICY", AstDescribeKind::NetworkPolicy),
-        ("STORAGE INTEGRATION", AstDescribeKind::Integration),
-        ("STAGE", AstDescribeKind::Stage),
-        ("WAREHOUSE", AstDescribeKind::Warehouse),
+        (
+            "TABLE",
+            AstDescribeKind::Object(lexega_syntax::ast::AstObjectKind::Table),
+        ),
+        (
+            "VIEW",
+            AstDescribeKind::Object(lexega_syntax::ast::AstObjectKind::View),
+        ),
+        (
+            "MATERIALIZED VIEW",
+            AstDescribeKind::Object(lexega_syntax::ast::AstObjectKind::MaterializedView),
+        ),
+        (
+            "DYNAMIC TABLE",
+            AstDescribeKind::Object(lexega_syntax::ast::AstObjectKind::DynamicTable),
+        ),
+        (
+            "MASKING POLICY",
+            AstDescribeKind::Object(lexega_syntax::ast::AstObjectKind::MaskingPolicy),
+        ),
+        (
+            "ROW ACCESS POLICY",
+            AstDescribeKind::Object(lexega_syntax::ast::AstObjectKind::RowAccessPolicy),
+        ),
+        (
+            "NETWORK POLICY",
+            AstDescribeKind::Object(lexega_syntax::ast::AstObjectKind::NetworkPolicy),
+        ),
+        (
+            "STORAGE INTEGRATION",
+            AstDescribeKind::Object(lexega_syntax::ast::AstObjectKind::Integration),
+        ),
+        (
+            "STAGE",
+            AstDescribeKind::Object(lexega_syntax::ast::AstObjectKind::Stage),
+        ),
+        (
+            "WAREHOUSE",
+            AstDescribeKind::Object(lexega_syntax::ast::AstObjectKind::Warehouse),
+        ),
         (
             "SEARCH OPTIMIZATION ON",
             AstDescribeKind::SearchOptimization,
@@ -2613,14 +2674,18 @@ fn databricks_create_flow_keeps_the_name_target_and_source() {
             let AstStmt::CreateFlow(flow) = one_statement(&sql, &dbx) else {
                 panic!("{sql}: not CREATE FLOW");
             };
-            assert_eq!(at(&sql, flow.name.expect("name").span), name, "{sql}");
             assert_eq!(
-                at(&sql, flow.target.expect("target").span),
+                at(&sql, flow.name.as_ref().expect("name").span),
+                name,
+                "{sql}"
+            );
+            assert_eq!(
+                at(&sql, changes(&flow).target.as_ref().expect("target").span),
                 "tgt.t",
                 "{sql}"
             );
             assert_eq!(
-                at(&sql, flow.source.expect("source").span),
+                at(&sql, flow_source(&flow).expect("source").span),
                 "src.s",
                 "{sql}"
             );
@@ -2643,7 +2708,11 @@ fn databricks_flow_stream_source_keeps_the_name_inside() {
             let AstStmt::CreateFlow(flow) = one_statement(&sql, &dbx) else {
                 panic!("{sql}: not a flow");
             };
-            assert_eq!(at(&sql, flow.source.expect("source").span), source, "{sql}");
+            assert_eq!(
+                at(&sql, flow_source(&flow).expect("source").span),
+                source,
+                "{sql}"
+            );
             formats_without_loss(&sql, &dbx);
         }
     }
@@ -2660,21 +2729,37 @@ fn databricks_apply_changes_keeps_the_target_and_has_no_flow_name() {
             panic!("{sql}: not a flow");
         };
         assert!(flow.name.is_none(), "{sql}");
-        assert_eq!(at(&sql, flow.target.expect("target").span), target, "{sql}");
-        assert_eq!(at(&sql, flow.source.expect("source").span), "src", "{sql}");
+        assert_eq!(
+            at(&sql, changes(&flow).target.as_ref().expect("target").span),
+            target,
+            "{sql}"
+        );
+        assert_eq!(
+            at(&sql, flow_source(&flow).expect("source").span),
+            "src",
+            "{sql}"
+        );
         formats_without_loss(&sql, &dbx);
     }
 }
 
 #[test]
-fn databricks_flow_source_that_is_not_a_name_keeps_none_and_still_parses() {
+fn databricks_flow_stream_of_a_call_keeps_the_call_and_still_parses() {
     let dbx = dialect::databricks();
     let sql = "CREATE FLOW f AS AUTO CDC INTO t FROM STREAM(read_files('/x')) KEYS (id);";
     let AstStmt::CreateFlow(flow) = one_statement(sql, &dbx) else {
         panic!("{sql}: not a flow");
     };
-    assert!(flow.source.is_none(), "{sql}");
-    assert_eq!(at(sql, flow.target.expect("target").span), "t", "{sql}");
+    let AstFlowSource::StreamCall(call) = &changes(&flow).source else {
+        panic!("{sql}: a stream of a call: {:?}", changes(&flow).source);
+    };
+    assert_eq!(at(sql, call.span()), "read_files('/x')", "{sql}");
+    assert!(changes(&flow).unread.is_empty(), "{sql}");
+    assert_eq!(
+        at(sql, changes(&flow).target.as_ref().expect("target").span),
+        "t",
+        "{sql}"
+    );
     formats_without_loss(sql, &dbx);
 }
 
@@ -2739,4 +2824,85 @@ fn alter_share_accounts_and_unknown_actions_stay_what_they_were() {
             share.action.kind
         );
     }
+}
+
+#[test]
+fn snowflake_create_stage_bare_file_format_name() {
+    let sf = dialect::snowflake();
+    for name in FORMAT_NAMES {
+        for sql in [
+            format!("CREATE TEMPORARY STAGE my_int_stage FILE_FORMAT = {name};"),
+            format!("CREATE STAGE mystage DIRECTORY = (ENABLE = TRUE) FILE_FORMAT = {name};"),
+        ] {
+            let AstStmt::CreateStage(stage) = one_statement(&sql, &sf) else {
+                panic!("{sql}: not CREATE STAGE");
+            };
+            let clause = stage.file_format_clause.expect("a file format clause");
+            assert!(matches!(
+                clause.format_spec,
+                lexega_syntax::ast::AstStageFileFormatSpec::FormatName
+            ));
+            let format = clause.file_format_name.expect("a file format name");
+            assert_eq!(at(&sql, format.span), name, "{sql}");
+            formats_without_loss(&sql, &sf);
+        }
+    }
+}
+
+// With no FROM, a COPY INTO <table> loads the table's own stage: the table
+// is its name with an optional column list, and the options follow it.
+#[test]
+fn snowflake_copy_into_table_from_its_own_stage() {
+    let sf = dialect::snowflake();
+    for (sql, table, rest) in [
+        (
+            "COPY INTO mytable FILE_FORMAT = (TYPE = CSV);",
+            "mytable",
+            Some("FILE_FORMAT = (TYPE = CSV)"),
+        ),
+        (
+            "COPY INTO mytable FILE_FORMAT = (TYPE = 'CSV') PATTERN='.*/.*/.*[.]csv[.]gz';",
+            "mytable",
+            Some("FILE_FORMAT = (TYPE = 'CSV') PATTERN='.*/.*/.*[.]csv[.]gz'"),
+        ),
+        ("COPY INTO mytable;", "mytable", None),
+        (
+            "COPY INTO db.s.mytable PURGE = TRUE;",
+            "db.s.mytable",
+            Some("PURGE = TRUE"),
+        ),
+        (
+            "COPY INTO mytable (a, b) FILE_FORMAT = (FORMAT_NAME = myformat) PATTERN='x';",
+            "mytable",
+            Some("FILE_FORMAT = (FORMAT_NAME = myformat) PATTERN='x'"),
+        ),
+    ] {
+        let AstStmt::CopyIntoTable {
+            table_name,
+            from_keyword,
+            from_span,
+            ..
+        } = one_statement(sql, &sf)
+        else {
+            panic!("{sql}: not COPY INTO <table>");
+        };
+        assert_eq!(at(sql, table_name.span), table, "{sql}");
+        assert!(from_keyword.is_none(), "{sql}");
+        assert_eq!(from_span.map(|span| at(sql, span)), rest, "{sql}");
+        formats_without_loss(sql, &sf);
+    }
+    let sql = "COPY INTO mytable FROM @mystage FILE_FORMAT = (TYPE = CSV);";
+    let AstStmt::CopyIntoTable {
+        from_keyword,
+        from_span,
+        ..
+    } = one_statement(sql, &sf)
+    else {
+        panic!("{sql}: not COPY INTO <table>");
+    };
+    assert_eq!(from_keyword.map(|span| at(sql, span)), Some("FROM"));
+    assert_eq!(
+        from_span.map(|span| at(sql, span)),
+        Some("FROM @mystage FILE_FORMAT = (TYPE = CSV)")
+    );
 }

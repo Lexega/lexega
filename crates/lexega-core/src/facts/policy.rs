@@ -17,7 +17,7 @@ use schemars::JsonSchema;
 use super::catalog::CatalogTag;
 use super::ddl::DdlAction;
 use super::expr::Expr;
-use super::identity::{IdentName, ObjectRef};
+use super::identity::{IdentName, ObjectRef, WrittenText};
 use super::literal::DataType;
 use super::query::PredicateEvent;
 
@@ -180,7 +180,7 @@ impl Default for MaskingPolicyFacts {
         Self {
             arguments: Vec::new(),
             return_type: DataType {
-                kind: super::literal::DataTypeKind::Other(IdentName::new("")),
+                kind: super::literal::DataTypeKind::Other(IdentName::plain("")),
                 precision: None,
                 scale: None,
                 length: None,
@@ -249,7 +249,7 @@ impl Default for RowAccessPolicyFacts {
         Self {
             arguments: Vec::new(),
             return_type: DataType {
-                kind: super::literal::DataTypeKind::Other(IdentName::new("")),
+                kind: super::literal::DataTypeKind::Other(IdentName::plain("")),
                 precision: None,
                 scale: None,
                 length: None,
@@ -380,7 +380,7 @@ pub enum NetworkPolicyPropertyKind {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct IpListEntry {
-    pub raw: String,
+    pub raw: WrittenText,
     pub cidr_prefix: Option<u32>,
     pub is_private_range: Option<bool>,
     /// `0.0.0.0/0` — accepts all traffic.
@@ -393,6 +393,27 @@ pub struct IpListEntry {
 pub struct SessionPolicyFacts {
     pub session_idle_timeout_mins: Option<u32>,
     pub session_ui_idle_timeout_mins: Option<u32>,
+    /// `SESSION_MAX_LIFESPAN_MINS`: how long a session may last, idle or
+    /// not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_max_lifespan_mins: Option<u32>,
+    /// `SESSION_UI_MAX_LIFESPAN_MINS`: the same for Snowsight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ui_max_lifespan_mins: Option<u32>,
+    /// The roles `ALLOWED_SECONDARY_ROLES = ( … )` lists: `ALL`, role
+    /// names, or none for an empty list. Absent where the statement does
+    /// not set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_secondary_roles: Option<Vec<IdentName>>,
+    /// The roles `BLOCKED_SECONDARY_ROLES = ( … )` lists, as
+    /// `allowed_secondary_roles`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_secondary_roles: Option<Vec<IdentName>>,
+    /// `AGENT_RESTRICTED_SESSION_SCOPE`: the most an agent in the session
+    /// may do, a predefined scope such as `SNOWFLAKE$DATA_READ`, a scope
+    /// object's name, or a YAML document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_restricted_session_scope: Option<WrittenText>,
     /// Fields that the ALTER statement explicitly `UNSET`s (vs simply
     /// not modifying). Empty for CREATE and DROP.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -405,6 +426,11 @@ pub struct SessionPolicyFacts {
 pub enum SessionPolicyField {
     SessionIdleTimeoutMins,
     SessionUiIdleTimeoutMins,
+    SessionMaxLifespanMins,
+    SessionUiMaxLifespanMins,
+    AllowedSecondaryRoles,
+    BlockedSecondaryRoles,
+    AgentRestrictedSessionScope,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

@@ -1,7 +1,7 @@
 [package]
 name = "lexega-syntax"
 # Released in lockstep with the Lexega engine; the two version numbers match.
-version = "3.1.0"
+version = "3.2.0"
 edition = "2021"
 rust-version = "1.99"
 description = "SQL lexer, parser, AST/CST and byte-exact formatter for Snowflake, T-SQL, BigQuery, PostgreSQL, Redshift, Databricks and MySQL"
@@ -13,6 +13,8 @@ keywords = ["sql", "parser", "formatter", "snowflake", "tsql"]
 categories = ["parser-implementations", "development-tools"]
 # Published from the public mirror, never from this tree.
 publish = false
+# The integration tests are one binary, the `[[test]]` below.
+autotests = false
 
 [features]
 schema = ["schemars"]
@@ -26,6 +28,10 @@ schemars = { version = "0.8", features = ["chrono"], optional = true }
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
 tempfile = "3.8"
+
+[[test]]
+name = "syntax_suite"
+path = "tests/syntax_suite/main.rs"
 
 [[bench]]
 name = "formatter_bench"

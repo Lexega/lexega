@@ -3,8 +3,10 @@
 
 // DDL (Data Definition Language) statement tests
 // Tests for CREATE TABLE, DROP TABLE, and other DDL operations
+use lexega_syntax::ast::{AstAlterTaskActionKind, AstAlterWarehouseActionKind};
 use lexega_syntax::parse_sql;
 use lexega_syntax::parse_stmt_from_str;
+use lexega_syntax::{dialect, parse_sql_with_dialect, AstStmt, Span};
 
 // CREATE TABLE with table type modifiers
 
@@ -859,11 +861,86 @@ fn a_parameter_type_of_several_words_is_read_whole() {
         let defined = if let AstStmt::CreateProcedure(p) = &stmt {
             &p.params
         } else if let AstStmt::CreateFunction(f) = &stmt {
-            &f.params
+            f.params()
         } else {
             panic!("{src}: {stmt:?}");
         };
         assert_eq!(read_params(src, defined), params, "{src}");
+    }
+}
+
+/// A comment before, between, inside or after a routine's parameters is
+/// no part of any: each parameter keeps its mode, name, type and default.
+#[test]
+fn a_comment_among_parameters_is_no_part_of_any() {
+    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::ast::ProcedureParamMode::{In, InOut, Out};
+    use lexega_syntax::dialect::{mssql, mysql, postgres, snowflake};
+    for (src, dialect, params, defaults) in [
+        (
+            "CREATE PROCEDURE p @x INT, -- c\n@y INT AS SELECT 1",
+            mssql(),
+            vec![(In, Some("@x"), Some("INT")), (In, Some("@y"), Some("INT"))],
+            vec![None, None],
+        ),
+        (
+            "CREATE PROCEDURE dbo.p\n    -- the key\n    @x INT, /* the name, a text */\n    \
+             @y NVARCHAR(10) = N'a, b' OUTPUT, -- last\n    @z DECIMAL(10, 2) /* none */ = 1.5\n    \
+             -- no more\nAS SELECT 1",
+            mssql(),
+            vec![
+                (In, Some("@x"), Some("INT")),
+                (Out, Some("@y"), Some("NVARCHAR(10)")),
+                (In, Some("@z"), Some("DECIMAL(10, 2)")),
+            ],
+            vec![None, Some("N'a, b'"), Some("1.5")],
+        ),
+        (
+            "CREATE PROCEDURE dbo.p (/* first */ @x INT, -- c\n @y INT /* last */) AS SELECT 1",
+            mssql(),
+            vec![(In, Some("@x"), Some("INT")), (In, Some("@y"), Some("INT"))],
+            vec![None, None],
+        ),
+        (
+            "CREATE FUNCTION f(a int, -- c\n /* d */ INOUT b text DEFAULT 'x' /* e */) RETURNS int \
+             LANGUAGE sql AS $$ SELECT 1 $$",
+            postgres(),
+            vec![(In, Some("a"), Some("int")), (InOut, Some("b"), Some("text"))],
+            vec![None, Some("'x'")],
+        ),
+        (
+            "CREATE PROCEDURE p(x NUMBER, -- c\n y VARCHAR /* d */ DEFAULT 'a') RETURNS INT \
+             LANGUAGE SQL AS $$ SELECT 1 $$",
+            snowflake(),
+            vec![(In, Some("x"), Some("NUMBER")), (In, Some("y"), Some("VARCHAR"))],
+            vec![None, Some("'a'")],
+        ),
+        (
+            "CREATE PROCEDURE p(IN a INT, /* c */ OUT b INT) BEGIN SELECT 1; END",
+            mysql(),
+            vec![(In, Some("a"), Some("INT")), (Out, Some("b"), Some("INT"))],
+            vec![None, None],
+        ),
+    ] {
+        let stmt = lexega_syntax::parse_sql_with_dialect(src, &*dialect)
+            .unwrap_or_else(|e| panic!("{src}: {e:?}"))
+            .stmts
+            .into_iter()
+            .next()
+            .expect("one statement");
+        let defined = if let AstStmt::CreateProcedure(p) = &stmt {
+            &p.params
+        } else if let AstStmt::CreateFunction(f) = &stmt {
+            f.params()
+        } else {
+            panic!("{src}: {stmt:?}");
+        };
+        assert_eq!(read_params(src, defined), params, "{src}");
+        let written: Vec<Option<&str>> = defined
+            .iter()
+            .map(|p| p.default_span.map(|s| &src[s.start as usize..s.end as usize]))
+            .collect();
+        assert_eq!(written, defaults, "{src}");
     }
 }
 
@@ -1719,9 +1796,10 @@ fn set_var_assigns_the_variables_after_its_keyword_in_every_dialect() {
         (mysql(), "SET VAR x = 1;", vec!["x"], 1),
         (postgres(), "SET VARIABLE x = 1;", vec!["x"], 1),
         (mssql(), "SET VAR x = 1", vec!["x"], 1),
-        // The word before `=` is the name.
-        (databricks(), "SET var = 1;", vec!["var"], 1),
-        (databricks(), "SET VAR = 1;", vec!["VAR"], 1),
+        // The word before `=` is the name. Databricks writes no `VAR` inside
+        // a compound statement.
+        (databricks(), "BEGIN SET var = 1; END;", vec!["var"], 1),
+        (databricks(), "BEGIN SET VAR = 1; END;", vec!["VAR"], 1),
         (snowflake(), "SET var = 1;", vec!["var"], 1),
         (bigquery(), "SET variable = 1;", vec!["variable"], 1),
         (snowflake(), "SET (var, x) = (1, 2);", vec!["var", "x"], 2),
@@ -1746,6 +1824,17 @@ fn set_var_assigns_the_variables_after_its_keyword_in_every_dialect() {
             .collect();
         assert_eq!(read, names, "{src}");
         assert_eq!(values.len(), values_read, "{src}");
+    }
+    // Outside a compound statement Databricks' `SET name = …` sets a
+    // configuration parameter.
+    for src in ["SET var = 1;", "SET VAR = 1;"] {
+        let script =
+            lexega_syntax::parse_sql_with_dialect(src, databricks().as_ref()).expect("parses");
+        assert!(
+            matches!(script.stmts.as_slice(), [AstStmt::PgSet(_)]),
+            "{src}: {:?}",
+            script.stmts
+        );
     }
     // A dialect's own SET is read as before.
     let script =
@@ -3054,10 +3143,14 @@ fn a_tsql_procedure_body_without_a_block_holds_its_statements() {
         let Some(AstStmt::CreateProcedure(procedure)) = script.stmts.first() else {
             panic!("{src}: {:?}", script.stmts);
         };
+        let written = procedure.code.body().expect("a written body");
         (
-            procedure.body_stmt.is_some(),
-            procedure.body_statements.len(),
-            src[procedure.body_span.start as usize..procedure.body_span.end as usize].to_string(),
+            written.stmt.is_some(),
+            procedure.code.statements().len(),
+            written
+                .span
+                .map(|text| src[text.start as usize..text.end as usize].to_string())
+                .expect("a body with text"),
         )
     };
     for (procedure, count) in TSQL_PROCEDURES_WITHOUT_A_BLOCK {
@@ -3072,14 +3165,15 @@ fn a_tsql_procedure_body_without_a_block_holds_its_statements() {
     let block = "CREATE PROCEDURE dbo.zz_p AS\nBEGIN\n  SELECT id FROM dbo.zz_src\nEND";
     let (has_block, statements, _) = body(block);
     assert!(has_block && statements == 0, "{block}");
-    // Elsewhere a body runs to its terminator, as before.
+    // Elsewhere a quoted body is its string, read as the same body between
+    // `$$` is: here its one statement. The next statement is the script's.
     let snowflake = lexega_syntax::dialect::snowflake();
     let src = "CREATE PROCEDURE zz_p() RETURNS INT LANGUAGE SQL AS 'SELECT 1';\nDELETE FROM zz_t;";
     let script = lexega_syntax::parse_sql_with_dialect(src, &*snowflake).expect("parses");
     let Some(AstStmt::CreateProcedure(procedure)) = script.stmts.first() else {
         panic!("{src}: {:?}", script.stmts);
     };
-    assert!(procedure.body_statements.is_empty());
+    assert_eq!(procedure.code.statements().len(), 1);
     assert_eq!(script.stmts.len(), 2);
 }
 
@@ -3363,11 +3457,8 @@ fn a_function_body_block_without_as_ends_with_its_end() {
         let Some(AstStmt::CreateFunction(created)) = script.stmts.first() else {
             panic!("{src}: {:?}", script.stmts);
         };
-        assert!(
-            matches!(created.body_stmt.as_deref(), Some(AstStmt::Block(_))),
-            "{src}: {:?}",
-            created.body_stmt
-        );
+        let body = created.body().and_then(|body| body.stmt.as_deref());
+        assert!(matches!(body, Some(AstStmt::Block(_))), "{src}: {body:?}");
     }
 }
 
@@ -3401,10 +3492,10 @@ fn a_tsql_function_with_options_ends_where_its_body_does() {
         let Some(AstStmt::CreateFunction(created)) = script.stmts.first() else {
             panic!("{function}: {:?}", script.stmts);
         };
+        let body = created.body().and_then(|body| body.stmt.as_deref());
         assert!(
-            matches!(created.body_stmt.as_deref(), Some(AstStmt::Block(_))),
-            "{function}: {:?}",
-            created.body_stmt
+            matches!(body, Some(AstStmt::Block(_))),
+            "{function}: {body:?}"
         );
     }
 }
@@ -3426,7 +3517,10 @@ fn a_procedure_executing_as_restricted_caller_reads_its_body() {
         created.execute_as_mode,
         Some(ExecuteAsMode::RestrictedCaller)
     );
-    assert!(created.body_stmt.is_some(), "{src}");
+    assert!(
+        created.code.body().is_some_and(|body| body.stmt.is_some()),
+        "{src}"
+    );
 }
 
 #[test]
@@ -3529,8 +3623,9 @@ fn a_tsql_exec_reads_its_with_options() {
         let Some(AstStmt::CreateProcedure(created)) = script.stmts.first() else {
             panic!("{procedure}: {:?}", script.stmts);
         };
-        let Some(AstStmt::Block(block)) = created.body_stmt.as_deref() else {
-            panic!("{procedure}: {:?}", created.body_stmt);
+        let body = created.code.body().and_then(|body| body.stmt.as_deref());
+        let Some(AstStmt::Block(block)) = body else {
+            panic!("{procedure}: {body:?}");
         };
         assert_eq!(block.body.len(), 2, "{procedure}: {:?}", block.body);
         assert!(matches!(block.body[0], AstStmt::Insert(_)), "{procedure}");
@@ -3726,34 +3821,34 @@ fn a_tsql_procedure_executing_as_a_named_user_ends_at_the_batch_separator() {
     for (procedure, mode) in [
         (
             "CREATE PROCEDURE dbo.zz_p WITH EXECUTE AS 'zz_u' AS\nUPDATE dbo.zz_src SET c = 1",
-            None,
+            Some("'zz_u'"),
         ),
         (
             "ALTER PROCEDURE dbo.zz_p WITH EXECUTE AS 'zz_u' AS\nUPDATE dbo.zz_src SET c = 1",
-            None,
+            Some("'zz_u'"),
         ),
         (
             "CREATE PROCEDURE dbo.zz_p @x INT WITH RECOMPILE, EXECUTE AS N'zz_u' AS\n\
              UPDATE dbo.zz_src SET c = @x",
-            None,
+            Some("N'zz_u'"),
         ),
         (
             "CREATE OR ALTER PROC dbo.zz_p WITH EXEC AS 'zz_u' AS\nBEGIN\n  \
              UPDATE dbo.zz_src SET c = 1\nEND",
-            None,
+            Some("'zz_u'"),
         ),
         (
             "CREATE PROCEDURE dbo.zz_p WITH EXECUTE AS SELF AS\nUPDATE dbo.zz_src SET c = 1",
-            None,
+            Some("SELF"),
         ),
         (
             "CREATE PROCEDURE dbo.zz_p WITH EXECUTE AS OWNER AS\nUPDATE dbo.zz_src SET c = 1",
-            Some(ExecuteAsMode::Owner),
+            Some("OWNER"),
         ),
         (
             "CREATE PROCEDURE dbo.zz_p @x INT WITH RECOMPILE, EXEC AS CALLER AS\n\
              UPDATE dbo.zz_src SET c = @x",
-            Some(ExecuteAsMode::Caller),
+            Some("CALLER"),
         ),
     ] {
         let src = format!("{procedure}\nGO\nDELETE FROM dbo.zz_t\nGO");
@@ -3768,8 +3863,23 @@ fn a_tsql_procedure_executing_as_a_named_user_ends_at_the_batch_separator() {
         let Some(AstStmt::CreateProcedure(created)) = script.stmts.first() else {
             panic!("{src}: {:?}", script.stmts);
         };
-        assert_eq!(created.execute_as_mode, mode, "{src}");
-        let body = &src[created.body_span.start as usize..created.body_span.end as usize];
+        // The mode, as the clause writes it.
+        let written_mode = created.execute_as_mode.map(|written| match written {
+            ExecuteAsMode::User { name_span } => {
+                src[name_span.start as usize..name_span.end as usize].to_string()
+            }
+            ExecuteAsMode::Creator => "SELF".to_string(),
+            ExecuteAsMode::Owner => "OWNER".to_string(),
+            ExecuteAsMode::Caller => "CALLER".to_string(),
+            ExecuteAsMode::RestrictedCaller => "RESTRICTED CALLER".to_string(),
+        });
+        assert_eq!(written_mode.as_deref(), mode, "{src}");
+        let written = created
+            .code
+            .body()
+            .and_then(|body| body.span)
+            .expect("a body with text");
+        let body = &src[written.start as usize..written.end as usize];
         assert!(
             body.starts_with("UPDATE") || body.starts_with("BEGIN"),
             "{src}: {body}"
@@ -3853,11 +3963,7 @@ fn created_table(
             .map(|p| p.as_ref().map_or(String::new(), |part| text(part.span())))
             .collect()
     });
-    let argument = table
-        .name
-        .identifier_arg
-        .as_ref()
-        .map(|arg| text(arg.span()));
+    let argument = table.name.identifier_arg().map(|arg| text(arg.span()));
     let query = matches!(
         table.ctas_query.as_ref(),
         Some(Ok(q)) if matches!(**q, AstStmt::Select(_) | AstStmt::SetSelect(_))
@@ -3991,7 +4097,9 @@ fn a_replace_table_records_that_it_replaces_and_formats_its_keyword_once() {
             continue;
         };
         let read = table
-            .or_replace_span
+            .or_clause
+            .filter(|c| c.word == lexega_syntax::ast::AstOrWord::Replace)
+            .map(|c| c.span)
             .map(|s| &src[s.start as usize..s.end as usize]);
         if read != replaces {
             wrong.push(format!("{src}: or_replace_span {read:?}"));
@@ -4156,15 +4264,15 @@ fn a_foreign_or_snapshot_table_is_named_by_the_parts_it_was_written_with() {
 }
 
 #[test]
-fn an_alerts_condition_is_read_as_an_expression() {
+fn an_alerts_condition_is_the_statement_its_exists_holds() {
     use lexega_syntax::ast::AstAlterAlertActionKind;
     use lexega_syntax::AstStmt;
-    // (statement, its condition's text where it parses, the condition's
-    // span as written)
+    // (statement, the text of the statement its condition's EXISTS holds
+    // where it reads, the condition's span as written)
     let create = [
         (
             "CREATE ALERT a SCHEDULE = '1 MINUTE' IF (EXISTS (SELECT f('x') FROM t)) THEN CALL p();",
-            Some("EXISTS (SELECT f('x') FROM t)"),
+            Some("SELECT f('x') FROM t"),
             "(EXISTS (SELECT f('x') FROM t))",
         ),
         (
@@ -4180,7 +4288,11 @@ fn an_alerts_condition_is_read_as_an_expression() {
         };
         let text = |s: lexega_syntax::lexer::Span| &sql[s.start as usize..s.end as usize];
         assert_eq!(
-            alert.condition.as_ref().map(|c| text(c.span())),
+            alert
+                .condition
+                .as_ref()
+                .and_then(|c| c.as_ref().ok())
+                .map(|c| text(c.span())),
             condition,
             "{sql}"
         );
@@ -4216,9 +4328,14 @@ fn an_alerts_condition_is_read_as_an_expression() {
             text,
             "{sql}"
         );
-        assert_eq!(condition.is_some(), parsed, "{sql}");
-        if let Some(condition) = condition {
-            assert_eq!(condition.span(), *condition_span, "{sql}");
+        assert_eq!(condition.is_ok(), parsed, "{sql}");
+        if let Ok(condition) = condition {
+            let inner = &text["EXISTS (".len()..text.len() - 1];
+            assert_eq!(
+                &sql[condition.span().start as usize..condition.span().end as usize],
+                inner,
+                "{sql}"
+            );
         }
     }
 }
@@ -4297,7 +4414,10 @@ fn a_create_function_states_what_a_call_returns() {
             panic!("{sql}: {:?}", script.stmts);
         };
         assert_eq!(
-            function.returns.map(|clause| clause.kind),
+            function
+                .routine()
+                .and_then(|r| r.returns)
+                .map(|clause| clause.kind),
             Some(returns),
             "{sql}"
         );
@@ -4341,9 +4461,12 @@ fn a_create_function_without_returns_ends_where_it_ends() {
         };
         let text = |span: lexega_syntax::lexer::Span| &sql[span.start as usize..span.end as usize];
         assert_eq!(text(function.span), function_sql, "{sql}");
-        assert_eq!(function.returns, None, "{sql}");
+        assert_eq!(function.routine().and_then(|r| r.returns), None, "{sql}");
         assert_eq!(text(delete.span), delete_sql, "{sql}");
-        let returns = later_function.returns.expect("RETURNS is written");
+        let returns = later_function
+            .routine()
+            .and_then(|r| r.returns)
+            .expect("RETURNS is written");
         assert_eq!(text(returns.span), "RETURNS INT64", "{sql}");
         assert_eq!(
             returns.kind,
@@ -4586,7 +4709,7 @@ fn a_definitions_expressions_are_read_as_expressions() {
         panic!("{sql}");
     };
     let defaults: Vec<Option<&str>> = function
-        .params
+        .params()
         .iter()
         .map(|param| param.default_expr.as_ref().map(|e| written(sql, e.span())))
         .collect();
@@ -4747,4 +4870,2017 @@ fn a_template_block_that_holds_or_passes_on_its_text_is_read() {
         ],
         "{sql}"
     );
+}
+
+#[test]
+fn undrop_names_a_table_or_a_materialized_view_by_name_or_by_id() {
+    use lexega_syntax::ast::{AstStmt, AstUndropObject, AstUndropTarget};
+    let databricks = lexega_syntax::dialect::databricks();
+    for (sql, object, named, target) in [
+        (
+            "UNDROP TABLE my_catalog.my_schema.my_table;",
+            AstUndropObject::Table,
+            true,
+            "my_catalog.my_schema.my_table",
+        ),
+        (
+            "UNDROP TABLE WITH ID '6ca7be55-8f58-47a7-85ee-7a59082fd17a';",
+            AstUndropObject::Table,
+            false,
+            "'6ca7be55-8f58-47a7-85ee-7a59082fd17a'",
+        ),
+        (
+            "UNDROP MATERIALIZED VIEW main.s.mv1;",
+            AstUndropObject::MaterializedView,
+            true,
+            "main.s.mv1",
+        ),
+        (
+            "UNDROP MATERIALIZED VIEW WITH ID '6ca7be55-8f58-47a7-85ee-7a59082fd17a';",
+            AstUndropObject::MaterializedView,
+            false,
+            "'6ca7be55-8f58-47a7-85ee-7a59082fd17a'",
+        ),
+        (
+            "UNDROP VOLUME main.s.v1;",
+            AstUndropObject::Volume,
+            true,
+            "main.s.v1",
+        ),
+        (
+            "UNDROP VOLUME WITH ID '6ca7be55-8f58-47a7-85ee-7a59082fd17a';",
+            AstUndropObject::Volume,
+            false,
+            "'6ca7be55-8f58-47a7-85ee-7a59082fd17a'",
+        ),
+    ] {
+        let script = lexega_syntax::parse_sql_with_dialect(sql, &*databricks).expect("parses");
+        let [AstStmt::UndropTable(undrop)] = script.stmts.as_slice() else {
+            panic!("{sql}: {:?}", script.stmts);
+        };
+        assert_eq!(undrop.object, object, "{sql}");
+        let span = match undrop.target {
+            AstUndropTarget::Name(span) => {
+                assert!(named, "{sql}");
+                span
+            }
+            AstUndropTarget::Id(span) => {
+                assert!(!named, "{sql}");
+                span
+            }
+        };
+        assert_eq!(written(sql, span), target, "{sql}");
+        assert_eq!(
+            written(sql, undrop.span),
+            sql.trim_end_matches(';'),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn databricks_show_describe_history_and_explain_forms_are_read() {
+    use lexega_syntax::ast::AstStmt;
+    let databricks = lexega_syntax::dialect::databricks();
+    let config = lexega_syntax::FormatterConfig {
+        dialect: databricks.clone(),
+        ..Default::default()
+    };
+    let one = |sql: &str| -> AstStmt {
+        let script = lexega_syntax::parse_sql_with_dialect(sql, &*databricks).expect("parses");
+        let formatted = lexega_syntax::format_sql_with_config(sql, &config).expect("formats");
+        lexega_syntax::verify_formatting_safe_with_dialect(sql, &formatted, &*databricks)
+            .unwrap_or_else(|e| panic!("{sql}: {e}\n{formatted}"));
+        let [stmt] = <[AstStmt; 1]>::try_from(script.stmts)
+            .unwrap_or_else(|stmts| panic!("{sql}: {stmts:?}"));
+        stmt
+    };
+    // The pattern after the scope, with `LIKE` or without it.
+    for (sql, like, pattern) in [
+        ("SHOW TABLES IN prod.sales LIKE 'ord*'", true, "'ord*'"),
+        (
+            "SHOW TABLE EXTENDED IN prod.sales LIKE 'ord*'",
+            true,
+            "'ord*'",
+        ),
+        ("SHOW TABLES IN usersc 'sam*'", false, "'sam*'"),
+        ("SHOW TABLES LIKE 'sam*|suj'", true, "'sam*|suj'"),
+    ] {
+        let AstStmt::Show(show) = one(sql) else {
+            panic!("{sql}: not read as SHOW");
+        };
+        assert_eq!(show.like_span.is_some(), like, "{sql}");
+        assert_eq!(
+            show.like_pattern_span.map(|span| written(sql, span)),
+            Some(pattern),
+            "{sql}"
+        );
+        assert_eq!(written(sql, show.span), sql, "{sql}");
+    }
+    // A table's schema written after it, and a partition after the pattern.
+    for (sql, table_schema, partition) in [
+        (
+            "SHOW COLUMNS IN customer IN salessc",
+            Some("IN salessc"),
+            None,
+        ),
+        (
+            "SHOW COLUMNS IN customer FROM salessc",
+            Some("FROM salessc"),
+            None,
+        ),
+        (
+            "SHOW TABLE EXTENDED IN default LIKE 'employee' PARTITION (grade = 1)",
+            None,
+            Some("PARTITION (grade = 1)"),
+        ),
+    ] {
+        let AstStmt::Show(show) = one(sql) else {
+            panic!("{sql}: not read as SHOW");
+        };
+        assert_eq!(
+            show.table_schema_span.map(|span| written(sql, span)),
+            table_schema,
+            "{sql}"
+        );
+        assert_eq!(
+            show.partition_span.map(|span| written(sql, span)),
+            partition,
+            "{sql}"
+        );
+        assert_eq!(written(sql, show.span), sql, "{sql}");
+    }
+    let sql = "DESCRIBE HISTORY prod.sales.orders LIMIT 5";
+    let AstStmt::DescribeHistory(history) = one(sql) else {
+        panic!("{sql}: not read as DESCRIBE HISTORY");
+    };
+    assert_eq!(history.limit_span.map(|span| written(sql, span)), Some("5"));
+    assert_eq!(written(sql, history.span), sql);
+    for sql in [
+        "EXPLAIN FORMATTED SELECT id FROM prod.sales.orders",
+        "EXPLAIN EXTENDED SELECT k FROM t",
+        "EXPLAIN CODEGEN SELECT 1",
+        "EXPLAIN COST SELECT 1",
+    ] {
+        let AstStmt::Explain(explain) = one(sql) else {
+            panic!("{sql}: not read as EXPLAIN");
+        };
+        assert!(explain.options_span.is_some(), "{sql}");
+        assert!(matches!(*explain.inner_stmt, AstStmt::Select(_)), "{sql}");
+    }
+}
+
+#[test]
+fn create_or_alter_and_secure_routines_format_as_written() {
+    use lexega_syntax::{format_sql_with_config, verify_formatting_safe_with_dialect};
+    let dialect = lexega_syntax::dialect_from_name("snowflake").expect("known dialect");
+    let config = lexega_syntax::FormatterConfig {
+        dialect: dialect.clone(),
+        ..Default::default()
+    };
+    for sql in [
+        "create or /* keep */ alter masking policy mp as (v string) returns string -> v;",
+        "create or /* keep */ alter row access policy rap as (r string) returns boolean -> true;",
+        "create or /* keep */ alter network policy np allowed_ip_list = ('1.1.1.1');",
+        "create or /* keep */ alter password policy pp password_min_length = 12;",
+        "create or /* keep */ alter session policy sp session_idle_timeout_mins = 30;",
+        "create or /* keep */ alter external access integration eai allowed_network_rules = (nr) enabled = true;",
+        "create or /* keep */ alter stage st1 comment = 'x';",
+        "create or alter schema s1 with managed access data_retention_time_in_days = 5;",
+        "create or alter warehouse w1 warehouse_size = xsmall;",
+        "create or alter role r1 comment = 'x';",
+        "create or alter tag t1 comment = 'x';",
+        "create or alter table t (a int);",
+        "create or replace temporary secure function g() returns int as '1';",
+        "create or alter secure function f(a number) returns number as 'a';",
+        "create temporary secure procedure p() returns int language sql as 'begin return 1; end';",
+    ] {
+        let formatted = format_sql_with_config(sql, &config).expect("formats");
+        verify_formatting_safe_with_dialect(sql, &formatted, dialect.as_ref())
+            .unwrap_or_else(|e| panic!("{sql}\n{formatted}\n{e}"));
+        if sql.contains("/* keep */") {
+            assert!(formatted.contains("OR /* keep */ ALTER"), "{formatted}");
+        }
+        if sql.contains("secure") {
+            assert!(formatted.contains("SECURE"), "{formatted}");
+        }
+    }
+}
+
+#[test]
+fn a_pipeline_view_defined_again_formats_as_written() {
+    use lexega_syntax::{format_sql_with_config, verify_formatting_safe_with_dialect, AstStmt};
+    let sql = "create or /* keep */ refresh materialized view mv as select 1 as a;";
+    let dialect = lexega_syntax::dialect_from_name("databricks").expect("known dialect");
+    let config = lexega_syntax::FormatterConfig {
+        dialect: dialect.clone(),
+        ..Default::default()
+    };
+    let formatted = format_sql_with_config(sql, &config).expect("formats");
+    verify_formatting_safe_with_dialect(sql, &formatted, dialect.as_ref())
+        .unwrap_or_else(|e| panic!("{sql}\n{formatted}\n{e}"));
+    assert!(formatted.contains("OR /* keep */ REFRESH"), "{formatted}");
+    let AstStmt::CreateView(view) = only_statement("databricks", sql) else {
+        panic!("{sql}");
+    };
+    assert!(view
+        .or_clause
+        .is_some_and(|c| c.word == lexega_syntax::ast::AstOrWord::Refresh));
+    assert!(view
+        .or_clause
+        .is_none_or(|c| c.word != lexega_syntax::ast::AstOrWord::Replace));
+}
+
+#[test]
+fn a_snowflake_role_grant_reads_its_whole_tail() {
+    use lexega_syntax::ast::{AstGrantExpiration, AstGrantShape};
+    use lexega_syntax::{format_sql_with_config, verify_formatting_safe_with_dialect, AstStmt};
+    let dialect = lexega_syntax::dialect_from_name("snowflake").expect("known dialect");
+    let config = lexega_syntax::FormatterConfig {
+        dialect: dialect.clone(),
+        ..Default::default()
+    };
+    for sql in [
+        "GRANT ROLE analyst TO ROLE data_steward WITH GRANT OPTION",
+        "GRANT ROLE oncall TO USER alice FOR INTERVAL '24 HOURS'",
+        "GRANT ROLE analyst TO USER alice UNTIL '2027-08-01T17:00:00-07:00'",
+        "GRANT ROLE analyst TO USER alice FOR INTERVAL '48 HOURS' RESET EXPIRATION",
+    ] {
+        let AstStmt::Grant(grant) = only_statement("snowflake", sql) else {
+            panic!("{sql}");
+        };
+        let AstGrantShape::Role(body) = &grant.shape else {
+            panic!("{sql}: {:?}", grant.shape);
+        };
+        assert_eq!(
+            &sql[grant.span.start as usize..grant.span.end as usize],
+            sql
+        );
+        let written =
+            |span: lexega_syntax::lexer::Span| &sql[span.start as usize..span.end as usize];
+        match body.expiration {
+            Some(AstGrantExpiration::ForInterval { interval }) => {
+                assert!(written(interval).starts_with('\''), "{sql}")
+            }
+            Some(AstGrantExpiration::Until { timestamp }) => {
+                assert_eq!(written(timestamp), "'2027-08-01T17:00:00-07:00'")
+            }
+            None => assert_eq!(body.grant_option.map(written), Some("WITH GRANT OPTION")),
+        }
+        assert_eq!(
+            body.reset_expiration.map(written),
+            sql.ends_with("RESET EXPIRATION")
+                .then_some("RESET EXPIRATION"),
+            "{sql}"
+        );
+        let formatted = format_sql_with_config(sql, &config).expect("formats");
+        verify_formatting_safe_with_dialect(sql, &formatted, dialect.as_ref())
+            .unwrap_or_else(|e| panic!("{sql}\n{formatted}\n{e}"));
+    }
+}
+
+// `API_USER_AUTHENTICATION = ( … )` is a list of properties: each is read,
+// the statement runs to its end, and an OAuth client secret is masked.
+#[test]
+fn an_api_integrations_user_authentication_is_a_property_list() {
+    use lexega_syntax::ast::AstStmt;
+    let sf = lexega_syntax::dialect::snowflake();
+    let secret = "s3cr3t_value";
+    for (src, names) in [
+        (
+            "CREATE API INTEGRATION jira API_PROVIDER = external_mcp \
+             API_ALLOWED_PREFIXES = ('https://mcp.jira.atlassian.com') \
+             API_USER_AUTHENTICATION = ( TYPE = OAUTH_DYNAMIC_CLIENT \
+             OAUTH_RESOURCE_URL = 'https://mcp.atlassian.com/v1/mcp' ) ENABLED = TRUE;"
+                .to_string(),
+            vec!["TYPE", "OAUTH_RESOURCE_URL"],
+        ),
+        (
+            format!(
+                "CREATE API INTEGRATION custom API_PROVIDER = external_mcp \
+                 API_ALLOWED_PREFIXES = ('https://internal.mycompany.com/mcp') \
+                 API_USER_AUTHENTICATION = ( TYPE = OAUTH2 OAUTH_CLIENT_ID = 'id' \
+                 OAUTH_CLIENT_SECRET = '{secret}' \
+                 OAUTH_TOKEN_ENDPOINT = 'https://internal.mycompany.com/oauth/token' \
+                 OAUTH_CLIENT_AUTH_METHOD = CLIENT_SECRET_BASIC \
+                 OAUTH_AUTHORIZATION_ENDPOINT = 'https://internal.mycompany.com/oauth/authorize' \
+                 OAUTH_REFRESH_TOKEN_VALIDITY = 86400 ) ENABLED = TRUE;"
+            ),
+            vec![
+                "TYPE",
+                "OAUTH_CLIENT_ID",
+                "OAUTH_CLIENT_SECRET",
+                "OAUTH_TOKEN_ENDPOINT",
+                "OAUTH_CLIENT_AUTH_METHOD",
+                "OAUTH_AUTHORIZATION_ENDPOINT",
+                "OAUTH_REFRESH_TOKEN_VALIDITY",
+            ],
+        ),
+        (
+            "CREATE API INTEGRATION git API_PROVIDER = git_https_api \
+             API_ALLOWED_PREFIXES = ('https://github.com') \
+             API_USER_AUTHENTICATION = (TYPE = snowflake_github_app) ENABLED = TRUE;"
+                .to_string(),
+            vec!["TYPE"],
+        ),
+    ] {
+        let script = lexega_syntax::parse_sql_with_dialect(&src, &*sf).expect("parses");
+        let [AstStmt::CreateApiIntegration(stmt)] = script.stmts.as_slice() else {
+            panic!("{src}: {:?}", script.stmts);
+        };
+        let read: Vec<&str> = stmt
+            .api_user_authentication
+            .iter()
+            .map(|p| &src[p.name_span.start as usize..p.name_span.end as usize])
+            .collect();
+        assert_eq!(read, names, "{src}");
+        assert!(stmt.enabled_span.is_some(), "{src}");
+        assert!(
+            src[stmt.span.start as usize..stmt.span.end as usize].ends_with("ENABLED = TRUE"),
+            "{src}"
+        );
+        if src.contains(secret) {
+            assert!(
+                script
+                    .redaction_spans
+                    .iter()
+                    .any(|s| src[s.start as usize..s.end as usize].contains(secret)),
+                "{src}: {:?}",
+                script.redaction_spans
+            );
+        }
+        let formatted = lexega_syntax::format_sql_with_config(
+            &src,
+            &lexega_syntax::FormatterConfig {
+                dialect: sf.clone(),
+                ..Default::default()
+            },
+        )
+        .expect("formats");
+        lexega_syntax::verify_formatting_safe_with_dialect(&src, &formatted, &*sf)
+            .expect("formats without loss");
+    }
+}
+
+// A generic DROP reads its object words as the kind they name, from the
+// table GRANT reads them from: the longest phrase written, `TEMPORARY`
+// apart, and any other word as `Other` with its words.
+#[test]
+fn a_drop_reads_the_kind_its_object_words_name() {
+    use lexega_syntax::ast::{AstObjectKind as K, AstStmt};
+    let other = |words: &[&str]| K::Other {
+        lexemes: words.iter().map(|w| w.to_string()).collect(),
+    };
+    let sf = lexega_syntax::dialect::snowflake;
+    let cases: Vec<(lexega_syntax::DialectRef, &str, K, bool, &str)> = vec![
+        (sf(), "DROP TABLE t", K::Table, false, "TABLE"),
+        (
+            lexega_syntax::dialect::mysql(),
+            "DROP TEMPORARY TABLE t",
+            K::Table,
+            true,
+            "TEMPORARY TABLE",
+        ),
+        (
+            sf(),
+            "DROP DYNAMIC TABLE dt",
+            K::DynamicTable,
+            false,
+            "DYNAMIC TABLE",
+        ),
+        (
+            sf(),
+            "DROP ICEBERG TABLE it",
+            K::IcebergTable,
+            false,
+            "ICEBERG TABLE",
+        ),
+        (
+            sf(),
+            "DROP MATERIALIZED VIEW mv",
+            K::MaterializedView,
+            false,
+            "MATERIALIZED VIEW",
+        ),
+        (
+            sf(),
+            "DROP SEMANTIC VIEW sv",
+            K::SemanticView,
+            false,
+            "SEMANTIC VIEW",
+        ),
+        (
+            sf(),
+            "DROP CORTEX SEARCH SERVICE c",
+            K::CortexSearchService,
+            false,
+            "CORTEX SEARCH SERVICE",
+        ),
+        (sf(), "DROP SERVICE s", K::Service, false, "SERVICE"),
+        (
+            sf(),
+            "DROP APPLICATION PACKAGE p",
+            K::ApplicationPackage,
+            false,
+            "APPLICATION PACKAGE",
+        ),
+        (
+            sf(),
+            "DROP APPLICATION a",
+            K::Application,
+            false,
+            "APPLICATION",
+        ),
+        (
+            sf(),
+            "DROP MANAGED ACCOUNT m",
+            K::ManagedAccount,
+            false,
+            "MANAGED ACCOUNT",
+        ),
+        (
+            sf(),
+            "DROP DATA METRIC FUNCTION d(TABLE(NUMBER))",
+            K::DataMetricFunction,
+            false,
+            "DATA METRIC FUNCTION",
+        ),
+        (
+            sf(),
+            "DROP FAILOVER GROUP g",
+            K::FailoverGroup,
+            false,
+            "FAILOVER GROUP",
+        ),
+        (
+            sf(),
+            "DROP DBT PROJECT p",
+            K::DbtProject,
+            false,
+            "DBT PROJECT",
+        ),
+        (
+            sf(),
+            "DROP SNAPSHOT POLICY sp",
+            K::SnapshotPolicy,
+            false,
+            "SNAPSHOT POLICY",
+        ),
+        (
+            lexega_syntax::dialect::bigquery(),
+            "DROP TABLE FUNCTION ds.f",
+            K::TableFunction,
+            false,
+            "TABLE FUNCTION",
+        ),
+        (
+            lexega_syntax::dialect::databricks(),
+            "DROP TEMPORARY VARIABLE v",
+            K::Variable,
+            true,
+            "TEMPORARY VARIABLE",
+        ),
+        (
+            lexega_syntax::dialect::mssql(),
+            "DROP XML SCHEMA COLLECTION x",
+            other(&["XML", "SCHEMA", "COLLECTION"]),
+            false,
+            "XML SCHEMA COLLECTION",
+        ),
+        (
+            lexega_syntax::dialect::mssql(),
+            "DROP SYNONYM dbo.s",
+            other(&["SYNONYM"]),
+            false,
+            "SYNONYM",
+        ),
+    ];
+    for (dialect, src, kind, temporary, words) in cases {
+        let script = lexega_syntax::parse_sql_with_dialect(src, &*dialect).expect("parses");
+        let [AstStmt::Drop(drop)] = script.stmts.as_slice() else {
+            panic!("{src}: {:?}", script.stmts);
+        };
+        assert_eq!(drop.object_kind, kind, "{src}");
+        assert_eq!(drop.temporary, temporary, "{src}");
+        let span = drop.object_type_span.expect("object words");
+        assert_eq!(&src[span.start as usize..span.end as usize], words, "{src}");
+    }
+    // GRANT reads the same words as the same kind: TYPE is the kind
+    // PostgreSQL's DROP TYPE drops.
+    let script = lexega_syntax::parse_sql_with_dialect(
+        "GRANT USAGE ON TYPE mood TO app",
+        &*lexega_syntax::dialect::postgres(),
+    )
+    .expect("parses");
+    let [AstStmt::Grant(grant)] = script.stmts.as_slice() else {
+        panic!("{:?}", script.stmts);
+    };
+    let lexega_syntax::ast::AstGrantShape::Privilege(body) = &grant.shape else {
+        panic!("{:?}", grant.shape);
+    };
+    assert!(
+        matches!(
+            body.objects.as_slice(),
+            [lexega_syntax::ast::AstGrantObject::Single {
+                object_kind: K::Type,
+                ..
+            }]
+        ),
+        "{:?}",
+        body.objects
+    );
+}
+
+// CREATE / ALTER CATALOG INTEGRATION read every property, a nested list as
+// its own properties, and format without loss; the Databricks CREATE
+// CATALOG is still a catalog.
+#[test]
+fn a_catalog_integration_reads_its_nested_property_lists() {
+    use lexega_syntax::ast::AstStmt;
+    let sf = lexega_syntax::dialect::snowflake();
+    let name = |src: &str, p: &lexega_syntax::ast::AstObjectProperty| {
+        src[p.name_span.start as usize..p.name_span.end as usize].to_string()
+    };
+    let src = "CREATE OR REPLACE CATALOG INTEGRATION glueCatalogInt CATALOG_SOURCE = GLUE \
+               TABLE_FORMAT = ICEBERG CATALOG_NAMESPACE = 'myNamespace' \
+               REST_CONFIG = ( CATALOG_API_TYPE = AWS_GLUE CATALOG_NAME = '123456789012' ) \
+               REST_AUTHENTICATION = ( TYPE = SIGV4 \
+               SIGV4_IAM_ROLE = 'arn:aws:iam::123456789012:role/myGlueRole' \
+               SIGV4_SIGNING_REGION = 'us-east-2' ) ENABLED = TRUE;";
+    let script = lexega_syntax::parse_sql_with_dialect(src, &*sf).expect("parses");
+    let [AstStmt::CreateCatalogIntegration(stmt)] = script.stmts.as_slice() else {
+        panic!("{:?}", script.stmts);
+    };
+    let top: Vec<String> = stmt.properties.iter().map(|p| name(src, p)).collect();
+    assert_eq!(
+        top,
+        [
+            "CATALOG_SOURCE",
+            "TABLE_FORMAT",
+            "CATALOG_NAMESPACE",
+            "REST_CONFIG",
+            "REST_AUTHENTICATION",
+            "ENABLED"
+        ]
+    );
+    let nested: Vec<String> = stmt.properties[4]
+        .properties
+        .iter()
+        .map(|p| name(src, p))
+        .collect();
+    assert_eq!(nested, ["TYPE", "SIGV4_IAM_ROLE", "SIGV4_SIGNING_REGION"]);
+    assert!(src[stmt.span.start as usize..stmt.span.end as usize].ends_with("ENABLED = TRUE"));
+
+    let src = "ALTER CATALOG INTEGRATION horizon_catalog_int \
+               SET DEFAULT_STORAGE_CONFIG = (USE_PRIVATELINK_ENDPOINT = TRUE);";
+    let script = lexega_syntax::parse_sql_with_dialect(src, &*sf).expect("parses");
+    let [AstStmt::AlterCatalogIntegration(stmt)] = script.stmts.as_slice() else {
+        panic!("{:?}", script.stmts);
+    };
+    assert_eq!(stmt.properties.len(), 1);
+    assert_eq!(
+        name(src, &stmt.properties[0].properties[0]),
+        "USE_PRIVATELINK_ENDPOINT"
+    );
+
+    for src in [
+        "CREATE CATALOG INTEGRATION c CATALOG_SOURCE = OBJECT_STORE TABLE_FORMAT = ICEBERG ENABLED = TRUE;",
+        "ALTER CATALOG INTEGRATION myCatalogIntegration SET REFRESH_INTERVAL_SECONDS = 30;",
+        "DROP CATALOG INTEGRATION IF EXISTS c;",
+    ] {
+        let formatted = lexega_syntax::format_sql_with_config(
+            src,
+            &lexega_syntax::FormatterConfig {
+                dialect: sf.clone(),
+                ..Default::default()
+            },
+        )
+        .expect("formats");
+        lexega_syntax::verify_formatting_safe_with_dialect(src, &formatted, &*sf)
+            .expect("formats without loss");
+    }
+    let dbx = lexega_syntax::dialect::databricks();
+    let script = lexega_syntax::parse_sql_with_dialect("CREATE CATALOG c;", &*dbx).expect("parses");
+    assert!(
+        matches!(script.stmts.as_slice(), [AstStmt::CreateCatalog(_)]),
+        "{:?}",
+        script.stmts
+    );
+}
+
+// Parentheses the property walker meets between properties, such as a
+// vector index's `(model = '…')`, group them; the walk runs on to `AS`.
+#[test]
+fn a_cortex_search_service_with_index_lists_reads_to_its_query() {
+    use lexega_syntax::ast::AstStmt;
+    let sf = lexega_syntax::dialect::snowflake();
+    let src = "CREATE OR REPLACE CORTEX SEARCH SERVICE business_search_service \
+               TEXT INDEXES name, address \
+               VECTOR INDEXES description (model='snowflake-arctic-embed-m-v1.5') \
+               WAREHOUSE = mywh TARGET_LAG = '1 hour' AS ( SELECT * FROM business_directory );";
+    let script = lexega_syntax::parse_sql_with_dialect(src, &*sf).expect("parses");
+    let [AstStmt::CreateCortexSearchService(stmt)] = script.stmts.as_slice() else {
+        panic!("{:?}", script.stmts);
+    };
+    assert!(src[stmt.span.start as usize..stmt.span.end as usize].ends_with(')'));
+}
+
+// CREATE MCP SERVER keeps its specification's text; CREATE EXTERNAL MCP
+// SERVER its properties; DESCRIBE, DROP and GRANT read EXTERNAL MCP SERVER
+// as one kind, not EXTERNAL naming an object.
+#[test]
+fn mcp_servers_hosted_and_external_are_read_whole() {
+    use lexega_syntax::ast::{AstDescribeKind, AstObjectKind, AstStmt};
+    let sf = lexega_syntax::dialect::snowflake();
+    let parse = |src: &str| {
+        lexega_syntax::parse_sql_with_dialect(src, &*sf)
+            .expect("parses")
+            .stmts
+    };
+    let src =
+        "CREATE OR REPLACE MCP SERVER IF NOT EXISTS sql_exec_server FROM SPECIFICATION $$\n  \
+               tools:\n    - name: \"sql_exec_tool\"\n      type: \"SYSTEM_EXECUTE_SQL\"\n$$;";
+    let stmts = parse(src);
+    let [AstStmt::CreateMcpServer(server)] = stmts.as_slice() else {
+        panic!("{stmts:?}");
+    };
+    assert!(
+        server
+            .or_clause
+            .is_some_and(|c| c.word == lexega_syntax::ast::AstOrWord::Replace)
+            && server.if_not_exists_span.is_some()
+    );
+    assert_eq!(
+        &src[server.name_span.start as usize..server.name_span.end as usize],
+        "sql_exec_server"
+    );
+    let spec = server
+        .specification
+        .as_deref()
+        .expect("decoded specification");
+    assert!(
+        spec.contains("type: \"SYSTEM_EXECUTE_SQL\"") && !spec.contains("$$"),
+        "{spec}"
+    );
+    assert!(src[server.span.start as usize..server.span.end as usize].ends_with("$$"));
+
+    let src = "CREATE EXTERNAL MCP SERVER atlassian_mcp_server \
+               WITH DISPLAY_NAME = 'Atlassian (Jira & Confluence)' \
+               URL = 'https://mcp.atlassian.com/v1/mcp' API_INTEGRATION = jira_mcp_api_integration;";
+    let stmts = parse(src);
+    let [AstStmt::CreateExternalMcpServer(server)] = stmts.as_slice() else {
+        panic!("{stmts:?}");
+    };
+    let names: Vec<&str> = server
+        .properties
+        .iter()
+        .map(|p| &src[p.name_span.start as usize..p.name_span.end as usize])
+        .collect();
+    assert_eq!(names, ["DISPLAY_NAME", "URL", "API_INTEGRATION"]);
+
+    let stmts = parse("DROP EXTERNAL MCP SERVER IF EXISTS s; DROP MCP SERVER m;");
+    let kinds: Vec<AstObjectKind> = stmts
+        .iter()
+        .map(|stmt| match stmt {
+            AstStmt::Drop(drop) => drop.object_kind.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [AstObjectKind::ExternalMcpServer, AstObjectKind::McpServer]
+    );
+
+    let stmts = parse("DESCRIBE EXTERNAL MCP SERVER s; DESCRIBE MCP SERVER m;");
+    let kinds: Vec<AstDescribeKind> = stmts
+        .iter()
+        .map(|stmt| match stmt {
+            AstStmt::Describe(describe) => describe.kind.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            AstDescribeKind::Object(lexega_syntax::ast::AstObjectKind::ExternalMcpServer),
+            AstDescribeKind::Object(lexega_syntax::ast::AstObjectKind::McpServer)
+        ]
+    );
+
+    let stmts = parse("GRANT USAGE ON EXTERNAL MCP SERVER s TO ROLE r;");
+    let [AstStmt::Grant(grant)] = stmts.as_slice() else {
+        panic!("{stmts:?}");
+    };
+    let lexega_syntax::ast::AstGrantShape::Privilege(body) = &grant.shape else {
+        panic!("{grant:?}");
+    };
+    let [lexega_syntax::ast::AstGrantObject::Single { object_kind, .. }] = body.objects.as_slice()
+    else {
+        panic!("{grant:?}");
+    };
+    assert_eq!(*object_kind, AstObjectKind::ExternalMcpServer);
+
+    for src in [
+        "CREATE MCP SERVER m FROM SPECIFICATION $$\n  tools: []\n$$;",
+        "CREATE EXTERNAL MCP SERVER e WITH DISPLAY_NAME = 'E' URL = 'https://e.example.com/mcp' API_INTEGRATION = i;",
+        "DROP EXTERNAL MCP SERVER e;",
+    ] {
+        let formatted = lexega_syntax::format_sql_with_config(
+            src,
+            &lexega_syntax::FormatterConfig {
+                dialect: sf.clone(),
+                ..Default::default()
+            },
+        )
+        .expect("formats");
+        lexega_syntax::verify_formatting_safe_with_dialect(src, &formatted, &*sf)
+            .expect("formats without loss");
+    }
+}
+
+// A session policy's lifespans and agent scope are read in CREATE and
+// ALTER, an UNSET list names each setting, and actions written with commas
+// between them format without loss.
+#[test]
+fn a_session_policy_reads_its_lifespans_and_agent_scope() {
+    use lexega_syntax::ast::{
+        AstAlterSessionPolicyActionKind as A, AstSessionPolicyMinutes as M,
+        AstSessionPolicySetting as S, AstStmt,
+    };
+    let sf = lexega_syntax::dialect::snowflake();
+    let parse = |src: &str| {
+        lexega_syntax::parse_sql_with_dialect(src, &*sf)
+            .expect("parses")
+            .stmts
+    };
+    let src = "CREATE SESSION POLICY p SESSION_IDLE_TIMEOUT_MINS = 30 \
+               SESSION_MAX_LIFESPAN_MINS = 480 SESSION_UI_MAX_LIFESPAN_MINS = 480 \
+               BLOCKED_SECONDARY_ROLES = (analyst, 'SYSADMIN') \
+               AGENT_RESTRICTED_SESSION_SCOPE = 'SNOWFLAKE$DATA_READ' COMMENT = 'c';";
+    let stmts = parse(src);
+    let [AstStmt::CreateSessionPolicy(policy)] = stmts.as_slice() else {
+        panic!("{stmts:?}");
+    };
+    assert!(policy.extras.is_empty(), "{:?}", policy.extras);
+    assert_eq!(policy.properties.len(), 6);
+    assert_eq!(
+        policy.blocked_secondary_roles.as_ref().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        policy.agent_restricted_session_scope.as_deref(),
+        Some("SNOWFLAKE$DATA_READ")
+    );
+
+    let stmts = parse(
+        "ALTER SESSION POLICY p SET SESSION_MAX_LIFESPAN_MINS = 480 \
+         AGENT_RESTRICTED_SESSION_SCOPE = $$ privileges: [] $$;",
+    );
+    let [AstStmt::AlterSessionPolicy(policy)] = stmts.as_slice() else {
+        panic!("{stmts:?}");
+    };
+    assert!(matches!(
+        policy.actions[0].kind,
+        A::SetMinutes {
+            minutes: M::MaxLifespan,
+            ..
+        }
+    ));
+    let A::SetAgentRestrictedSessionScope { value, .. } = &policy.actions[1].kind else {
+        panic!("{:?}", policy.actions[1]);
+    };
+    assert_eq!(value.as_deref().map(str::trim), Some("privileges: []"));
+
+    let stmts = parse(
+        "ALTER SESSION POLICY p UNSET SESSION_UI_MAX_LIFESPAN_MINS, \
+         AGENT_RESTRICTED_SESSION_SCOPE, ALLOWED_SECONDARY_ROLES;",
+    );
+    let [AstStmt::AlterSessionPolicy(policy)] = stmts.as_slice() else {
+        panic!("{stmts:?}");
+    };
+    let settings: Vec<S> = policy
+        .actions
+        .iter()
+        .map(|action| match &action.kind {
+            A::UnsetSetting { setting, .. } => *setting,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        settings,
+        [
+            S::Minutes(M::UiMaxLifespan),
+            S::AgentRestrictedSessionScope,
+            S::AllowedSecondaryRoles
+        ]
+    );
+
+    for src in [
+        "ALTER SESSION POLICY p UNSET SESSION_IDLE_TIMEOUT_MINS, SESSION_UI_IDLE_TIMEOUT_MINS;",
+        "ALTER SESSION POLICY p SET SESSION_IDLE_TIMEOUT_MINS = 5, SESSION_UI_IDLE_TIMEOUT_MINS = 6;",
+        "ALTER SESSION POLICY p SET SESSION_MAX_LIFESPAN_MINS = 480 SESSION_UI_MAX_LIFESPAN_MINS = 480;",
+        "ALTER SESSION POLICY p SET AGENT_RESTRICTED_SESSION_SCOPE = 'SNOWFLAKE$DATA_READ';",
+    ] {
+        let formatted = lexega_syntax::format_sql_with_config(
+            src,
+            &lexega_syntax::FormatterConfig {
+                dialect: sf.clone(),
+                ..Default::default()
+            },
+        )
+        .expect("formats");
+        lexega_syntax::verify_formatting_safe_with_dialect(src, &formatted, &*sf)
+            .unwrap_or_else(|e| panic!("{src}: {e}"));
+    }
+}
+
+// An organization administrator's ALTER ACCOUNT names the account it
+// alters; RENAME TO and DROP OLD URL are its actions.
+#[test]
+fn an_organization_alter_account_names_its_account() {
+    use lexega_syntax::ast::{AstAlterAccountActionKind as A, AstStmt};
+    let sf = lexega_syntax::dialect::snowflake();
+    for (src, name) in [
+        (
+            "ALTER ACCOUNT acct_1 SET EDITION = 'ENTERPRISE';",
+            Some("acct_1"),
+        ),
+        (
+            "ALTER ACCOUNT acct_1 SET DOMAIN_NAMES = ('domain1.com','domain2.org');",
+            Some("acct_1"),
+        ),
+        ("ALTER ACCOUNT acct_1 UNSET DOMAIN_NAMES;", Some("acct_1")),
+        (
+            "ALTER ACCOUNT acct_1 RENAME TO acct_2 SAVE_OLD_URL = FALSE;",
+            Some("acct_1"),
+        ),
+        (
+            "ALTER ACCOUNT acct_1 DROP OLD ORGANIZATION URL;",
+            Some("acct_1"),
+        ),
+        ("ALTER ACCOUNT SET NETWORK_POLICY = mypolicy;", None),
+    ] {
+        let script = lexega_syntax::parse_sql_with_dialect(src, &*sf).expect("parses");
+        let [AstStmt::AlterAccount(alter)] = script.stmts.as_slice() else {
+            panic!("{src}: {:?}", script.stmts);
+        };
+        assert_eq!(
+            alter
+                .account_name
+                .as_ref()
+                .map(|n| &src[n.span.start as usize..n.span.end as usize]),
+            name,
+            "{src}"
+        );
+        assert_eq!(&src[alter.span.end as usize..], ";", "{src}");
+        if let A::RenameTo {
+            new_name,
+            save_old_url,
+            ..
+        } = &alter.action.kind
+        {
+            assert_eq!(
+                &src[new_name.span.start as usize..new_name.span.end as usize],
+                "acct_2"
+            );
+            assert!(save_old_url.is_some());
+        }
+        if let A::DropOldUrl {
+            organization_span, ..
+        } = &alter.action.kind
+        {
+            assert!(organization_span.is_some());
+        }
+        let formatted = lexega_syntax::format_sql_with_config(
+            src,
+            &lexega_syntax::FormatterConfig {
+                dialect: sf.clone(),
+                ..Default::default()
+            },
+        )
+        .expect("formats");
+        lexega_syntax::verify_formatting_safe_with_dialect(src, &formatted, &*sf)
+            .unwrap_or_else(|e| panic!("{src}: {e}"));
+    }
+}
+
+// A SHOW's IN scope ends where its STARTS WITH begins: a one-part name
+// followed by STARTS is the scope, not a kind word.
+#[test]
+fn a_show_scope_ends_at_its_starts_with() {
+    use lexega_syntax::ast::AstStmt;
+    let sf = lexega_syntax::dialect::snowflake();
+    for (src, scope, starts) in [
+        (
+            "SHOW TERSE TABLES IN tpch_sf1 STARTS WITH 'LINE';",
+            "tpch_sf1",
+            "STARTS WITH 'LINE'",
+        ),
+        (
+            "SHOW TABLES IN SCHEMA mydb.myschema STARTS WITH 'A' LIMIT 10 FROM 'B';",
+            "SCHEMA mydb.myschema",
+            "STARTS WITH 'A'",
+        ),
+    ] {
+        let script = lexega_syntax::parse_sql_with_dialect(src, &*sf).expect("parses");
+        let [AstStmt::Show(show)] = script.stmts.as_slice() else {
+            panic!("{src}: {:?}", script.stmts);
+        };
+        let at = |span: lexega_syntax::lexer::Span| &src[span.start as usize..span.end as usize];
+        assert_eq!(show.in_scope_span.map(at), Some(scope), "{src}");
+        assert_eq!(show.starts_with_span.map(at), Some(starts), "{src}");
+    }
+}
+
+// INTERACTIVE is read before MATERIALIZED VIEW, and a dynamic table may be
+// a CLONE with a point in time and no query.
+#[test]
+fn interactive_views_and_dynamic_table_clones_are_read() {
+    use lexega_syntax::ast::AstStmt;
+    let sf = lexega_syntax::dialect::snowflake();
+    let parse = |src: &str| {
+        lexega_syntax::parse_sql_with_dialect(src, &*sf)
+            .expect("parses")
+            .stmts
+    };
+    let src = "CREATE SECURE INTERACTIVE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT 1 AS a;";
+    let stmts = parse(src);
+    let [AstStmt::CreateView(view)] = stmts.as_slice() else {
+        panic!("{stmts:?}");
+    };
+    assert!(view.secure_span.is_some() && view.interactive_span.is_some());
+    assert!(view.materialized_span.is_some());
+
+    let src = "CREATE DYNAMIC TABLE c CLONE src AT (TIMESTAMP => TO_TIMESTAMP_TZ('04/05/2013 01:02:03', 'mm/dd/yyyy hh24:mi:ss')) TARGET_LAG = '1 hour';";
+    let stmts = parse(src);
+    let [AstStmt::CreateDynamicTable(dt)] = stmts.as_slice() else {
+        panic!("{stmts:?}");
+    };
+    let source = dt.clone_source.as_ref().expect("clone source");
+    assert_eq!(
+        &src[source.span.start as usize..source.span.end as usize],
+        "src"
+    );
+    assert!(dt.clone_time_travel.is_some() && dt.query.is_none());
+    assert!(dt.target_lag_span.is_some());
+
+    for src in [
+        "CREATE INTERACTIVE MATERIALIZED VIEW mv AS SELECT 1 AS a;",
+        "CREATE DYNAMIC TABLE c CLONE src AT (OFFSET => -60);",
+        "CREATE DYNAMIC TABLE c CLONE src;",
+    ] {
+        let formatted = lexega_syntax::format_sql_with_config(
+            src,
+            &lexega_syntax::FormatterConfig {
+                dialect: sf.clone(),
+                ..Default::default()
+            },
+        )
+        .expect("formats");
+        lexega_syntax::verify_formatting_safe_with_dialect(src, &formatted, &*sf)
+            .unwrap_or_else(|e| panic!("{src}: {e}"));
+    }
+}
+
+// Each statement that takes only some kinds of object reads them from the
+// shared table: every kind it takes comes back from the kind its words
+// name, and a statement reads the longest phrase written.
+#[test]
+fn a_narrow_kind_is_read_through_the_shared_kind() {
+    use lexega_syntax::ast::{
+        AstAbacSecurableKind as A, AstObjectKind as K, AstRefreshObject as R, AstTagSecurable as T,
+    };
+    for tag in [
+        T::Catalog,
+        T::Schema,
+        T::Table,
+        T::View,
+        T::Column,
+        T::Function,
+        T::Volume,
+        T::Secret,
+        T::ExternalMetadata,
+    ] {
+        // A kind added to the enum stops this compiling until it is listed.
+        match tag {
+            T::Catalog
+            | T::Schema
+            | T::Table
+            | T::View
+            | T::Column
+            | T::Function
+            | T::Volume
+            | T::Secret
+            | T::ExternalMetadata => {}
+        }
+        assert_eq!(T::try_from(&K::from(tag)), Ok(tag));
+    }
+    assert_eq!(T::try_from(&K::Database), Ok(T::Schema));
+    assert_eq!(T::try_from(&K::Procedure), Ok(T::Function));
+    assert!(T::try_from(&K::Warehouse).is_err());
+    for securable in [
+        A::Metastore,
+        A::Catalog,
+        A::Schema,
+        A::Table,
+        A::ModelService,
+        A::ModelProviderService,
+        A::McpService,
+        A::AgentService,
+        A::Skill,
+    ] {
+        match securable {
+            A::Metastore
+            | A::Catalog
+            | A::Schema
+            | A::Table
+            | A::ModelService
+            | A::ModelProviderService
+            | A::McpService
+            | A::AgentService
+            | A::Skill => {}
+        }
+        assert_eq!(A::try_from(&K::from(securable)), Ok(securable));
+    }
+    for object in [
+        R::MaterializedView,
+        R::StreamingTable,
+        R::ForeignCatalog,
+        R::ForeignSchema,
+        R::ForeignTable,
+        R::Table,
+        R::Function,
+        R::Path,
+    ] {
+        match object.object_kind() {
+            Some(kind) => assert_eq!(R::try_from(&kind), Ok(object)),
+            None => assert_eq!(object, R::Path),
+        }
+    }
+
+    let dbx = lexega_syntax::dialect::databricks();
+    let parse = |src: &str| {
+        lexega_syntax::parse_sql_with_dialect(src, &*dbx)
+            .expect("parses")
+            .stmts
+    };
+    let describe = parse("DESCRIBE SECURITY INTEGRATION si");
+    let [lexega_syntax::ast::AstStmt::Describe(d)] = describe.as_slice() else {
+        panic!("{describe:?}");
+    };
+    assert_eq!(
+        d.kind,
+        lexega_syntax::ast::AstDescribeKind::Object(K::SecurityIntegration)
+    );
+    let detail = parse("DESCRIBE DETAIL t");
+    let [lexega_syntax::ast::AstStmt::Describe(d)] = detail.as_slice() else {
+        panic!("{detail:?}");
+    };
+    assert_eq!(d.kind, lexega_syntax::ast::AstDescribeKind::Detail);
+}
+
+// CREATE and ALTER route by the kind the object words name, read from the
+// table every statement reads: a word that begins another kind's phrase
+// no longer routes as the shorter kind (`CREATE SNAPSHOT POLICY` is no
+// snapshot named `POLICY`), and the shorter kind still routes.
+#[test]
+fn create_and_alter_route_by_the_kind_their_words_name() {
+    use lexega_syntax::ast::AstStmt;
+    let sf = lexega_syntax::dialect::snowflake();
+    let first = |src: &str| {
+        lexega_syntax::parse_sql_with_dialect(src, &*sf)
+            .expect("parses")
+            .stmts
+            .into_iter()
+            .next()
+            .expect("a statement")
+    };
+    for src in [
+        "CREATE SNAPSHOT POLICY sp SCHEDULE = 60",
+        "ALTER SNAPSHOT POLICY sp SET SCHEDULE = 60",
+    ] {
+        let stmt = first(src);
+        assert!(
+            !matches!(stmt, AstStmt::CreateSnapshot(_) | AstStmt::AlterSnapshot(_)),
+            "{src}: {stmt:?}"
+        );
+    }
+    for src in [
+        "CREATE APPLICATION SERVICE s",
+        "ALTER APPLICATION SERVICE s SET x = 1",
+    ] {
+        let stmt = first(src);
+        assert!(
+            !matches!(
+                stmt,
+                AstStmt::CreateApplication(_) | AstStmt::AlterApplication(_)
+            ),
+            "{src}: {stmt:?}"
+        );
+    }
+    let stmt = first("CREATE MODEL MONITOR m");
+    assert!(!matches!(stmt, AstStmt::BqCreateModel(_)), "{stmt:?}");
+    assert!(matches!(
+        first("CREATE SNAPSHOT s FROM SERVICE svc VOLUME \"v\" INSTANCE 0"),
+        AstStmt::CreateSnapshot(_)
+    ));
+    assert!(matches!(
+        first("ALTER CONTACT c SET EMAIL_DISTRIBUTION_LIST = 'a@b.c'"),
+        AstStmt::AlterContact(_)
+    ));
+}
+
+/// The target, source and clauses of the change flow `stmt`.
+fn flow_changes(stmt: &lexega_syntax::AstStmt) -> &lexega_syntax::ast::AstFlowChanges {
+    use lexega_syntax::ast::AstFlowMode;
+    let lexega_syntax::AstStmt::CreateFlow(flow) = stmt else {
+        panic!("a flow: {stmt:?}");
+    };
+    match &flow.mode {
+        AstFlowMode::AutoCdc { changes, .. } | AstFlowMode::ApplyChanges(changes) => changes,
+        AstFlowMode::Insert(insert) => panic!("an insert flow: {insert:?}"),
+    }
+}
+
+/// The names `columns` lists, as written in `sql`.
+fn listed<'s>(sql: &'s str, columns: &[lexega_syntax::ast::AstIdentifier]) -> Vec<&'s str> {
+    columns.iter().map(|c| written(sql, c.span)).collect()
+}
+
+// Every clause of a change flow is read: keys and columns as names,
+// conditions and orderings as expressions.
+#[test]
+fn a_change_flow_reads_each_of_its_clauses() {
+    use lexega_syntax::ast::{AstFlowColumns, AstFlowMode, AstFlowSource, AstFlowStorage};
+    let sql = "CREATE FLOW f COMMENT 'cdc' AS AUTO CDC ONCE INTO tgt FROM STREAM(src) \
+               KEYS (a, `b c`) IGNORE NULL UPDATES ON * EXCEPT (z) \
+               APPLY AS DELETE WHEN op = 'D' APPLY AS TRUNCATE WHEN op = 'T' \
+               SEQUENCE BY struct(ts, seq) SYSTEM SEQUENCE BY sys_ts COLUMNS a, x \
+               STORED AS SCD TYPE 2 TRACK HISTORY ON * EXCEPT (ts) COLUMNS TO UPDATE upd";
+    let stmt = only_statement("databricks", sql);
+    let lexega_syntax::AstStmt::CreateFlow(flow) = &stmt else {
+        panic!("{sql}");
+    };
+    assert_eq!(flow.comment.map(|c| written(sql, c)), Some("'cdc'"));
+    assert!(matches!(flow.mode, AstFlowMode::AutoCdc { once: true, .. }));
+    assert_eq!(written(sql, flow.span), sql);
+    let changes = flow_changes(&stmt);
+    assert_eq!(
+        written(sql, changes.target.as_ref().expect("target").span),
+        "tgt"
+    );
+    let AstFlowSource::Relation(Some(source)) = &changes.source else {
+        panic!("{:?}", changes.source);
+    };
+    assert_eq!(written(sql, source.span), "src");
+    assert_eq!(listed(sql, &changes.keys), ["a", "`b c`"]);
+    let options = &changes.options;
+    let ignore = options
+        .ignore_null_updates
+        .as_ref()
+        .expect("IGNORE NULL UPDATES");
+    let Some(AstFlowColumns::All {
+        except: Some(except),
+    }) = &ignore.on
+    else {
+        panic!("{:?}", ignore.on);
+    };
+    assert_eq!(listed(sql, except), ["z"]);
+    let text = |expr: &Option<Box<lexega_syntax::AstExpr>>| {
+        written(sql, expr.as_ref().expect("an expression").span())
+    };
+    assert_eq!(text(&options.apply_as_delete), "op = 'D'");
+    assert_eq!(text(&options.apply_as_truncate), "op = 'T'");
+    assert_eq!(text(&options.sequence_by), "struct(ts, seq)");
+    assert_eq!(text(&options.system_sequence_by), "sys_ts");
+    let Some(AstFlowColumns::Listed(columns)) = &options.columns else {
+        panic!("{:?}", options.columns);
+    };
+    assert_eq!(listed(sql, columns), ["a", "x"]);
+    let Some(AstFlowStorage::ScdType(number)) = options.stored_as else {
+        panic!("{:?}", options.stored_as);
+    };
+    assert_eq!(written(sql, number), "2");
+    let Some(AstFlowColumns::All {
+        except: Some(except),
+    }) = &options.track_history
+    else {
+        panic!("{:?}", options.track_history);
+    };
+    assert_eq!(listed(sql, except), ["ts"]);
+    let update = options
+        .columns_to_update
+        .as_ref()
+        .expect("COLUMNS TO UPDATE");
+    assert_eq!(written(sql, update.span), "upd");
+    assert!(
+        changes.unread.is_empty() && stmt.unread().is_empty(),
+        "{:?}",
+        changes.unread
+    );
+}
+
+// The other column forms: a parenthesized list, `*` alone, and a bitemporal
+// target; `APPLY CHANGES INTO` is a change flow with no name.
+#[test]
+fn a_change_flow_reads_its_other_column_forms() {
+    use lexega_syntax::ast::{AstFlowColumns, AstFlowMode, AstFlowStorage};
+    let sql = "APPLY CHANGES INTO LIVE.t FROM s KEYS (id) IGNORE NULL UPDATES ON (a, b) \
+               SEQUENCE BY ts COLUMNS * STORED AS BITEMPORAL TRACK HISTORY ON a, b";
+    let stmt = only_statement("databricks", sql);
+    let lexega_syntax::AstStmt::CreateFlow(flow) = &stmt else {
+        panic!("{sql}");
+    };
+    assert!(flow.name.is_none() && matches!(flow.mode, AstFlowMode::ApplyChanges(_)));
+    let options = &flow_changes(&stmt).options;
+    let ignore = options
+        .ignore_null_updates
+        .as_ref()
+        .expect("IGNORE NULL UPDATES");
+    let Some(AstFlowColumns::Listed(on)) = &ignore.on else {
+        panic!("{:?}", ignore.on);
+    };
+    assert_eq!(listed(sql, on), ["a", "b"]);
+    assert!(matches!(
+        options.columns,
+        Some(AstFlowColumns::All { except: None })
+    ));
+    assert!(matches!(
+        options.stored_as,
+        Some(AstFlowStorage::Bitemporal)
+    ));
+    let Some(AstFlowColumns::Listed(tracked)) = &options.track_history else {
+        panic!("{:?}", options.track_history);
+    };
+    assert_eq!(listed(sql, tracked), ["a", "b"]);
+    assert!(stmt.unread().is_empty());
+    let bare = "CREATE FLOW f AS AUTO CDC INTO t FROM s KEYS (id) IGNORE NULL UPDATES";
+    let stmt = only_statement("databricks", bare);
+    let ignore = flow_changes(&stmt).options.ignore_null_updates.as_ref();
+    assert!(ignore.is_some_and(|ignore| ignore.on.is_none()));
+}
+
+// A snapshot flow's query and its version query are read as queries; a
+// query that does not parse is kept unread, and the flow is read in part.
+#[test]
+fn a_snapshot_flow_reads_its_queries() {
+    use lexega_syntax::ast::AstFlowSource;
+    let sql = "CREATE FLOW f AS AUTO CDC INTO snap FROM SNAPSHOT (SELECT * FROM s.t) \
+               WITH VERSION (SELECT max(v) FROM s.versions) KEYS (k) STORED AS SCD TYPE 2";
+    let stmt = only_statement("databricks", sql);
+    let AstFlowSource::Snapshot { query, version } = &flow_changes(&stmt).source else {
+        panic!("{sql}");
+    };
+    assert!(matches!(
+        query.as_deref(),
+        Ok(lexega_syntax::AstStmt::Select(_))
+    ));
+    assert!(matches!(
+        version.as_ref().map(|v| v.as_deref()),
+        Some(Ok(lexega_syntax::AstStmt::Select(_)))
+    ));
+    assert!(stmt.unread().is_empty());
+    let sql = "CREATE FLOW f AS AUTO CDC INTO snap FROM SNAPSHOT (SELECT FROM WHERE) KEYS (k)";
+    let stmt = only_statement("databricks", sql);
+    let AstFlowSource::Snapshot { query, version } = &flow_changes(&stmt).source else {
+        panic!("{sql}");
+    };
+    let Err(unread) = query else {
+        panic!("{query:?}");
+    };
+    assert_eq!(written(sql, unread.span), "SELECT FROM WHERE");
+    assert!(version.is_none());
+    assert_eq!(stmt.unread(), [unread.span]);
+}
+
+// Text among a change flow's clauses that is no clause, a clause written a
+// second time and keys that are not names are kept unread.
+#[test]
+fn a_change_flow_keeps_what_it_does_not_read() {
+    for (sql, unread) in [
+        (
+            "CREATE FLOW f AS AUTO CDC INTO t FROM s KEYS (id) SEQUENCE BY ts \
+             FROBNICATE wibble (x) STORED AS SCD TYPE 2",
+            &["FROBNICATE wibble (x)"][..],
+        ),
+        (
+            "CREATE FLOW f AS AUTO CDC INTO t FROM s KEYS (id) SEQUENCE BY x SEQUENCE BY y",
+            &["SEQUENCE BY y"][..],
+        ),
+        (
+            "CREATE FLOW f AS AUTO CDC INTO t FROM s KEYS (s.a) SEQUENCE BY s.ts",
+            &["s.a"][..],
+        ),
+        (
+            "CREATE FLOW f AS AUTO CDC INTO t FROM s KEYS (id) STORED AS SCD TYPE x",
+            &["STORED AS SCD TYPE x"][..],
+        ),
+    ] {
+        let stmt = only_statement("databricks", sql);
+        let texts: Vec<&str> = stmt
+            .unread()
+            .iter()
+            .map(|&span| written(sql, span))
+            .collect();
+        assert_eq!(texts, unread, "{sql}");
+        assert_eq!(written(sql, stmt.span()), sql, "{sql}");
+    }
+    let sql = "CREATE FLOW f AS AUTO CDC INTO t FROM s KEYS (id) SEQUENCE BY x SEQUENCE BY y";
+    let stmt = only_statement("databricks", sql);
+    let first = flow_changes(&stmt)
+        .options
+        .sequence_by
+        .as_ref()
+        .expect("SEQUENCE BY");
+    assert_eq!(written(sql, first.span()), "x");
+}
+
+// A streaming read of a table function's rows keeps the call.
+#[test]
+fn a_change_flow_reads_a_stream_of_a_call() {
+    use lexega_syntax::ast::AstFlowSource;
+    let sql = "CREATE FLOW f AS AUTO CDC INTO t FROM STREAM(read_files('/x', format => 'csv')) \
+               KEYS (id) SEQUENCE BY ts";
+    let stmt = only_statement("databricks", sql);
+    let AstFlowSource::StreamCall(call) = &flow_changes(&stmt).source else {
+        panic!("{sql}");
+    };
+    assert_eq!(
+        written(sql, call.span()),
+        "read_files('/x', format => 'csv')"
+    );
+    assert!(stmt.unread().is_empty());
+}
+
+// An insert flow holds its INSERT, the flow's body statement.
+#[test]
+fn an_insert_flow_holds_its_insert() {
+    use lexega_syntax::ast::{AstFlowMode, AstInsertReplace};
+    let sql = "CREATE FLOW f COMMENT 'once' AS INSERT ONCE INTO t BY NAME \
+               REPLACE USING (k) SEQUENCE BY s.ts SELECT k, ts FROM s";
+    let stmt = only_statement("databricks", sql);
+    let lexega_syntax::AstStmt::CreateFlow(flow) = &stmt else {
+        panic!("{sql}");
+    };
+    assert_eq!(flow.comment.map(|c| written(sql, c)), Some("'once'"));
+    let AstFlowMode::Insert(insert) = &flow.mode else {
+        panic!("{:?}", flow.mode);
+    };
+    let lexega_syntax::AstStmt::Insert(insert) = &**insert else {
+        panic!("{insert:?}");
+    };
+    assert!(insert.once_span.is_some());
+    let Some(AstInsertReplace::Using { sequence_by, .. }) = &insert.replace else {
+        panic!("{:?}", insert.replace);
+    };
+    let sequence_by = sequence_by.as_ref().expect("SEQUENCE BY");
+    assert_eq!(written(sql, sequence_by.span()), "s.ts");
+    assert_eq!(written(sql, stmt.span()), sql);
+    assert!(stmt.unread().is_empty());
+}
+
+/// Each column `sql`'s one ALTER TABLE places, in order, as `column
+/// placement`: `FIRST`, `AFTER other`, or `-` where it says none.
+fn column_placements(name: &str, sql: &str) -> Vec<String> {
+    use lexega_syntax::ast::{AstAlterTableActionKind as K, AstColumnPlacement};
+    let lexega_syntax::AstStmt::AlterTable(alter) = only_statement(name, sql) else {
+        panic!("{sql}");
+    };
+    let placed = |column: lexega_syntax::Span, placement: Option<AstColumnPlacement>| {
+        let placement = match placement {
+            Some(AstColumnPlacement::First { span }) => written(sql, span).to_string(),
+            Some(AstColumnPlacement::After { span, column_span }) => {
+                format!("{} {}", written(sql, span), written(sql, column_span))
+            }
+            None => "-".to_string(),
+        };
+        format!("{} {placement}", written(sql, column))
+    };
+    let mut out = Vec::new();
+    for action in &alter.actions {
+        if let K::AddColumn { columns, .. } = &action.kind {
+            for def in columns {
+                out.push(placed(def.name_span.expect("named"), def.placement));
+            }
+        } else if let K::AlterColumn {
+            column_name_span,
+            placement,
+            ..
+        } = &action.kind
+        {
+            out.push(placed(*column_name_span, *placement));
+        } else if let K::ChangeColumn {
+            new_name_span,
+            placement,
+            ..
+        } = &action.kind
+        {
+            out.push(placed(*new_name_span, *placement));
+        } else if let K::AlterColumnList { columns, .. } = &action.kind {
+            for item in columns {
+                out.push(placed(item.name_span, item.placement));
+            }
+        } else {
+            panic!("{sql}: {:?}", action.kind);
+        }
+    }
+    out
+}
+
+// A column added, redefined or altered is placed where its last `FIRST`, or
+// `AFTER` and a name, outside parentheses says.
+#[test]
+fn a_column_definition_or_alteration_reads_where_it_places_the_column() {
+    for (dialect, sql, expected) in [
+        (
+            "mysql",
+            "ALTER TABLE t ADD COLUMN c INT FIRST;",
+            &["c FIRST"][..],
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t ADD COLUMN c INT AFTER b;",
+            &["c AFTER b"],
+        ),
+        (
+            "mysql",
+            "alter table t add c int not null default 0 after b;",
+            &["c after b"],
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t ADD COLUMN c INT FIRST, ADD COLUMN d INT AFTER c;",
+            &["c FIRST", "d AFTER c"],
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t ADD COLUMN c ENUM('FIRST', 'AFTER') AFTER b;",
+            &["c AFTER b"],
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t ADD COLUMN c INT COMMENT 'goes first' FIRST;",
+            &["c FIRST"],
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t ADD COLUMN `c` INT AFTER `b`;",
+            &["`c` AFTER `b`"],
+        ),
+        ("mysql", "ALTER TABLE t ADD COLUMN c INT;", &["c -"]),
+        (
+            "mysql",
+            "ALTER TABLE t ADD COLUMN c ENUM('FIRST');",
+            &["c -"],
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t MODIFY COLUMN c BIGINT FIRST;",
+            &["c FIRST"],
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t MODIFY c BIGINT AFTER b;",
+            &["c AFTER b"],
+        ),
+        ("mysql", "ALTER TABLE t MODIFY c BIGINT;", &["c -"]),
+        (
+            "mysql",
+            "ALTER TABLE t CHANGE COLUMN c d BIGINT FIRST;",
+            &["d FIRST"],
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t CHANGE c d BIGINT NOT NULL AFTER b;",
+            &["d AFTER b"],
+        ),
+        ("mysql", "ALTER TABLE t CHANGE c d BIGINT;", &["d -"]),
+        (
+            "mysql",
+            "ALTER TABLE t\n  ADD COLUMN c INT /* placed */ FIRST,\n  MODIFY d INT AFTER c;",
+            &["c FIRST", "d AFTER c"],
+        ),
+        (
+            "databricks",
+            "ALTER TABLE t ADD COLUMN c INT FIRST;",
+            &["c FIRST"],
+        ),
+        (
+            "databricks",
+            "ALTER TABLE t ADD COLUMNS (c INT FIRST, d STRING AFTER b);",
+            &["c FIRST", "d AFTER b"],
+        ),
+        (
+            "databricks",
+            "ALTER TABLE t ALTER COLUMN c FIRST;",
+            &["c FIRST"],
+        ),
+        (
+            "databricks",
+            "ALTER TABLE t ALTER COLUMN c AFTER b;",
+            &["c AFTER b"],
+        ),
+        (
+            "databricks",
+            "ALTER TABLE t CHANGE COLUMN c FIRST;",
+            &["c FIRST"],
+        ),
+        (
+            "databricks",
+            "ALTER TABLE t CHANGE c AFTER b;",
+            &["c AFTER b"],
+        ),
+        (
+            "databricks",
+            "ALTER TABLE t ALTER COLUMN c FIRST, COLUMN d AFTER b;",
+            &["c FIRST", "d AFTER b"],
+        ),
+        (
+            "databricks",
+            "ALTER TABLE t ALTER COLUMN c TYPE BIGINT;",
+            &["c -"],
+        ),
+        (
+            "snowflake",
+            "ALTER TABLE t ALTER (c FIRST, d AFTER b);",
+            &["c FIRST", "d AFTER b"],
+        ),
+        (
+            "snowflake",
+            "ALTER TABLE t MODIFY (c SET DATA TYPE INT, d DROP DEFAULT);",
+            &["c -", "d -"],
+        ),
+    ] {
+        assert_eq!(
+            column_placements(dialect, sql),
+            expected,
+            "{dialect}: {sql}"
+        );
+    }
+}
+
+// A column placement is formatted as it is written, and formats the same
+// twice.
+#[test]
+fn a_column_placement_formats_as_written() {
+    for (dialect, sql, expected) in [
+        (
+            "mysql",
+            "ALTER TABLE t ADD COLUMN c INT FIRST;",
+            "ALTER TABLE t\n    ADD COLUMN c INT FIRST;",
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t ADD COLUMN c INT AFTER b;",
+            "ALTER TABLE t\n    ADD COLUMN c INT AFTER b;",
+        ),
+        (
+            "mysql",
+            "alter table t add c int not null default 0 after b;",
+            "ALTER TABLE t\n    ADD c int not null default 0 after b;",
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t ADD COLUMN c INT FIRST, ADD COLUMN d INT AFTER c;",
+            "ALTER TABLE t\n    ADD COLUMN c INT FIRST,\n    ADD COLUMN d INT AFTER c;",
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t ADD COLUMN c ENUM('FIRST', 'AFTER') AFTER b;",
+            "ALTER TABLE t\n    ADD COLUMN c ENUM('FIRST', 'AFTER') AFTER b;",
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t ADD COLUMN c INT COMMENT 'goes first' FIRST;",
+            "ALTER TABLE t\n    ADD COLUMN c INT COMMENT 'goes first' FIRST;",
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t ADD COLUMN `c` INT AFTER `b`;",
+            "ALTER TABLE t\n    ADD COLUMN `c` INT AFTER `b`;",
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t MODIFY COLUMN c BIGINT FIRST;",
+            "ALTER TABLE t\n    MODIFY COLUMN c BIGINT FIRST;",
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t MODIFY c BIGINT AFTER b;",
+            "ALTER TABLE t\n    MODIFY c BIGINT AFTER b;",
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t CHANGE COLUMN c d BIGINT FIRST;",
+            "ALTER TABLE t\n    CHANGE COLUMN c d BIGINT FIRST;",
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t CHANGE c d BIGINT NOT NULL AFTER b;",
+            "ALTER TABLE t\n    CHANGE c d BIGINT NOT NULL AFTER b;",
+        ),
+        (
+            "mysql",
+            "ALTER TABLE t\n  ADD COLUMN c INT /* placed */ FIRST,\n  MODIFY d INT AFTER c;",
+            "ALTER TABLE t\n    ADD COLUMN c INT /* placed */ FIRST,\n    MODIFY d INT AFTER c;",
+        ),
+        (
+            "databricks",
+            "ALTER TABLE t ADD COLUMN c INT FIRST;",
+            "ALTER TABLE t\n    ADD COLUMN c INT FIRST;",
+        ),
+        (
+            "databricks",
+            "ALTER TABLE t ADD COLUMNS (c INT FIRST, d STRING AFTER b);",
+            "ALTER TABLE t\n    ADD COLUMNS (c INT FIRST, d STRING AFTER b);",
+        ),
+        (
+            "databricks",
+            "ALTER TABLE t ALTER COLUMN c FIRST;",
+            "ALTER TABLE t\n    ALTER COLUMN c FIRST;",
+        ),
+        (
+            "databricks",
+            "ALTER TABLE t ALTER COLUMN c AFTER b;",
+            "ALTER TABLE t\n    ALTER COLUMN c AFTER b;",
+        ),
+        (
+            "databricks",
+            "ALTER TABLE t CHANGE COLUMN c FIRST;",
+            "ALTER TABLE t\n    CHANGE COLUMN c FIRST;",
+        ),
+        (
+            "databricks",
+            "ALTER TABLE t CHANGE c AFTER b;",
+            "ALTER TABLE t\n    CHANGE c AFTER b;",
+        ),
+        (
+            "databricks",
+            "ALTER TABLE t ALTER COLUMN c FIRST, COLUMN d AFTER b;",
+            "ALTER TABLE t\n    ALTER COLUMN c FIRST,\n    COLUMN d AFTER b;",
+        ),
+        (
+            "snowflake",
+            "ALTER TABLE t ALTER (c FIRST, d AFTER b);",
+            "ALTER TABLE t\n    ALTER (c FIRST, d AFTER b);",
+        ),
+    ] {
+        let config = lexega_syntax::FormatterConfig {
+            dialect: lexega_syntax::dialect_from_name(dialect).expect("known dialect"),
+            ..Default::default()
+        };
+        let once = lexega_syntax::format_sql_with_config(sql, &config).expect("formats");
+        assert_eq!(once, expected, "{dialect}: {sql}");
+        lexega_syntax::verify_formatting_safe_with_dialect(sql, &once, config.dialect.as_ref())
+            .unwrap_or_else(|e| panic!("{dialect}: {sql}: {e}"));
+        let twice = lexega_syntax::format_sql_with_config(&once, &config).expect("formats");
+        assert_eq!(once, twice, "{dialect}: {sql}");
+    }
+}
+
+// Text a statement reader does not read runs to the statement's end: its
+// `;` outside parentheses that close, or the end of the input. A `(` that
+// never closes does not carry the statement past its `;`.
+
+fn statements(sql: &str) -> Vec<AstStmt> {
+    parse_sql_with_dialect(sql, &*dialect::snowflake())
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+        .stmts
+}
+
+fn text(sql: &str, span: Span) -> &str {
+    &sql[span.start as usize..span.end as usize]
+}
+
+fn unknown_task_action<'a>(sql: &'a str, stmt: &AstStmt) -> &'a str {
+    let AstStmt::AlterTask(task) = stmt else {
+        panic!("{sql}: not read as ALTER TASK: {stmt:?}");
+    };
+    let AstAlterTaskActionKind::Unknown { text: unread } = &task.action.kind else {
+        panic!("{sql}: not an unknown action: {:?}", task.action.kind);
+    };
+    text(sql, unread.span)
+}
+
+#[test]
+fn a_semicolon_inside_parentheses_does_not_end_the_statement() {
+    let sql = "ALTER TASK t FROBNICATE (a; b); SELECT 1;";
+    let stmts = statements(sql);
+    assert_eq!(stmts.len(), 2, "{sql}: {stmts:?}");
+    assert_eq!(unknown_task_action(sql, &stmts[0]), "FROBNICATE (a; b)");
+    assert!(matches!(stmts[1], AstStmt::Select(_)), "{sql}: {stmts:?}");
+}
+
+#[test]
+fn a_parenthesis_that_never_closes_ends_at_the_semicolon() {
+    let sql = "ALTER TASK t FROBNICATE (a; SELECT 1;";
+    let stmts = statements(sql);
+    assert_eq!(stmts.len(), 2, "{sql}: {stmts:?}");
+    assert_eq!(unknown_task_action(sql, &stmts[0]), "FROBNICATE (a");
+    assert!(matches!(stmts[1], AstStmt::Select(_)), "{sql}: {stmts:?}");
+}
+
+#[test]
+fn unread_properties_run_to_the_statement_end() {
+    let sql = "ALTER WAREHOUSE w SET WAREHOUSE_SIZE = 'X-SMALL' COMMENT = 'c'; SELECT 1;";
+    let stmts = statements(sql);
+    assert_eq!(stmts.len(), 2, "{sql}: {stmts:?}");
+    let AstStmt::AlterWarehouse(warehouse) = &stmts[0] else {
+        panic!("{sql}: not read as ALTER WAREHOUSE: {:?}", stmts[0]);
+    };
+    let AstAlterWarehouseActionKind::Set {
+        properties_span, ..
+    } = warehouse.action.kind
+    else {
+        panic!("{sql}: not a SET: {:?}", warehouse.action.kind);
+    };
+    assert_eq!(
+        text(sql, properties_span),
+        "WAREHOUSE_SIZE = 'X-SMALL' COMMENT = 'c'"
+    );
+}
+
+/// The one statement `sql` parses to, with no text left unread, formatted
+/// back to its tokens.
+fn read_whole(sql: &str) -> AstStmt {
+    let mut stmts = statements(sql);
+    assert_eq!(stmts.len(), 1, "{sql}: {stmts:?}");
+    let stmt = stmts.remove(0);
+    assert_eq!(stmt.unread(), Vec::<Span>::new(), "{sql}");
+    let formatted = lexega_syntax::format_sql_with_config(sql, &Default::default())
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    lexega_syntax::verify_formatting_safe(sql, &formatted)
+        .unwrap_or_else(|e| panic!("{sql}: {e}\n{formatted}"));
+    stmt
+}
+
+#[test]
+fn a_replication_or_failover_group_state_change_is_read_whole() {
+    use lexega_syntax::ast::AstReplicationFailoverGroupActionKind as K;
+    for (sql, expected) in [
+        ("ALTER REPLICATION GROUP rg REFRESH;", "refresh"),
+        ("ALTER FAILOVER GROUP IF EXISTS fg REFRESH;", "refresh"),
+        ("ALTER REPLICATION GROUP rg SUSPEND;", "suspend"),
+        (
+            "ALTER FAILOVER GROUP fg SUSPEND IMMEDIATE;",
+            "suspend immediate",
+        ),
+        ("ALTER REPLICATION GROUP rg RESUME;", "resume"),
+        ("ALTER FAILOVER GROUP prod_fg PRIMARY;", "primary"),
+        (
+            "ALTER REPLICATION GROUP rg RENAME TO db1.rg2;",
+            "rename to db1.rg2",
+        ),
+    ] {
+        let stmt = read_whole(sql);
+        let action = if let AstStmt::AlterReplicationGroup(group) = &stmt {
+            &group.action
+        } else if let AstStmt::AlterFailoverGroup(group) = &stmt {
+            &group.action
+        } else {
+            panic!("{sql}: not read as a group: {stmt:?}");
+        };
+        let read = match &action.kind {
+            K::Refresh { .. } => "refresh".to_string(),
+            K::Suspend { immediate_span, .. } => match immediate_span {
+                Some(_) => "suspend immediate".to_string(),
+                None => "suspend".to_string(),
+            },
+            K::Resume { .. } => "resume".to_string(),
+            K::Primary { .. } => "primary".to_string(),
+            K::RenameTo { new_name_span, .. } => format!("rename to {}", text(sql, *new_name_span)),
+            K::Set { .. }
+            | K::Unset { .. }
+            | K::AddTo { .. }
+            | K::RemoveFrom { .. }
+            | K::Move { .. }
+            | K::Unknown(_) => format!("{:?}", action.kind),
+        };
+        assert_eq!(read, expected, "{sql}");
+    }
+    // A word the grammar does not have after the verb leaves the action unread.
+    let stmts = statements("ALTER FAILOVER GROUP fg REFRESH NOW;");
+    assert_eq!(stmts.len(), 1);
+    assert_eq!(stmts[0].unread().len(), 1);
+}
+
+#[test]
+fn a_notification_integrations_properties_are_read_whole() {
+    let sql = "CREATE NOTIFICATION INTEGRATION email_int TYPE = EMAIL ENABLED = TRUE \
+               ALLOWED_RECIPIENTS = ('ops@example.com', 'data@example.com') COMMENT = 'alerts';";
+    let AstStmt::CreateNotificationIntegration(integration) = read_whole(sql) else {
+        panic!("{sql}: not read as a notification integration");
+    };
+    let names: Vec<&str> = integration
+        .properties
+        .iter()
+        .map(|property| text(sql, property.name_span))
+        .collect();
+    assert_eq!(names, ["TYPE", "ENABLED", "ALLOWED_RECIPIENTS", "COMMENT"]);
+    let slot = |span: Option<Span>| span.map(|span| text(sql, span));
+    assert_eq!(slot(integration.type_span), Some("TYPE = EMAIL"));
+    assert_eq!(slot(integration.enabled_span), Some("ENABLED = TRUE"));
+    assert_eq!(slot(integration.comment_span), Some("COMMENT = 'alerts'"));
+    // A qualified name and a list of header pairs as values.
+    let sql = "CREATE OR REPLACE NOTIFICATION INTEGRATION hook_int TYPE = WEBHOOK ENABLED = TRUE \
+               WEBHOOK_URL = 'https://hooks.example.com/x' WEBHOOK_SECRET = db1.s1.hook_secret \
+               WEBHOOK_HEADERS = ('Content-Type'='application/json');";
+    let AstStmt::CreateNotificationIntegration(integration) = read_whole(sql) else {
+        panic!("{sql}: not read as a notification integration");
+    };
+    let values: Vec<&str> = integration
+        .properties
+        .iter()
+        .filter_map(|property| property.value_span.map(|value| text(sql, value)))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            "WEBHOOK",
+            "TRUE",
+            "'https://hooks.example.com/x'",
+            "db1.s1.hook_secret",
+            "('Content-Type'='application/json')"
+        ]
+    );
+}
+
+#[test]
+fn an_alter_storage_integration_reads_every_property_it_sets_or_unsets() {
+    for (sql, actions) in [
+        (
+            "ALTER STORAGE INTEGRATION s3_landing SET COMMENT = 'Landing bucket for raw loads';",
+            1,
+        ),
+        (
+            "ALTER STORAGE INTEGRATION s3_int SET ENABLED = FALSE \
+             STORAGE_BLOCKED_LOCATIONS = ('s3://b/x/') COMMENT = 'c';",
+            3,
+        ),
+        (
+            "ALTER STORAGE INTEGRATION s3_int SET ENABLED = FALSE, COMMENT = 'c';",
+            2,
+        ),
+        ("ALTER STORAGE INTEGRATION s3_int UNSET COMMENT;", 1),
+        (
+            "ALTER STORAGE INTEGRATION s3_int UNSET ENABLED, STORAGE_BLOCKED_LOCATIONS, COMMENT;",
+            3,
+        ),
+    ] {
+        let AstStmt::AlterStorageIntegration(integration) = read_whole(sql) else {
+            panic!("{sql}: not read as a storage integration");
+        };
+        assert_eq!(integration.actions.len(), actions, "{sql}");
+    }
+    // A property written with no value is not read.
+    for sql in [
+        "ALTER STORAGE INTEGRATION s3_int SET COMMENT = ;",
+        "ALTER STORAGE INTEGRATION s3_int SET COMMENT =",
+    ] {
+        let stmts = statements(sql);
+        assert!(
+            matches!(stmts.as_slice(), [AstStmt::OpaqueContent { .. }]),
+            "{sql}: {stmts:?}"
+        );
+    }
+}
+
+#[test]
+fn a_cortex_search_services_suspend_or_resume_reads_its_scope() {
+    use lexega_syntax::ast::{AstCortexSearchScope as S, AstCortexSearchServiceAction as A};
+    for (sql, expected) in [
+        (
+            "ALTER CORTEX SEARCH SERVICE db.s.docs SUSPEND INDEXING;",
+            A::Suspend {
+                scope: Some(S::Indexing),
+            },
+        ),
+        (
+            "ALTER CORTEX SEARCH SERVICE docs RESUME SERVING;",
+            A::Resume {
+                scope: Some(S::Serving),
+            },
+        ),
+        (
+            "ALTER CORTEX SEARCH SERVICE IF EXISTS docs SUSPEND;",
+            A::Suspend { scope: None },
+        ),
+        (
+            "ALTER CORTEX SEARCH SERVICE docs RESUME;",
+            A::Resume { scope: None },
+        ),
+    ] {
+        let AstStmt::AlterCortexSearchService(service) = read_whole(sql) else {
+            panic!("{sql}: not read as a cortex search service");
+        };
+        assert_eq!(service.action, expected, "{sql}");
+    }
+}
+
+/// The text of `span` in `sql`.
+fn text_at(sql: &str, span: Span) -> &str {
+    &sql[span.start as usize..span.end as usize]
+}
+
+#[test]
+fn sql_server_dynamic_data_masking_is_read_where_it_is_written() {
+    use lexega_syntax::ast::AstAlterTableActionKind;
+    let mssql = dialect::mssql();
+    let one = |sql: &str| {
+        let script = parse_sql_with_dialect(sql, mssql.as_ref()).expect("parses");
+        assert_eq!(script.stmts.len(), 1, "{sql}");
+        script.stmts.into_iter().next().expect("one statement")
+    };
+
+    let sql = "ALTER TABLE dbo.c ALTER COLUMN email ADD MASKED WITH (FUNCTION = 'email()')";
+    let AstStmt::AlterTable(alter) = one(sql) else {
+        panic!("expected ALTER TABLE");
+    };
+    let AstAlterTableActionKind::AddColumnMasked {
+        column_name_span,
+        mask,
+        ..
+    } = &alter.actions[0].kind
+    else {
+        panic!("expected ADD MASKED, got {:?}", alter.actions[0].kind);
+    };
+    assert_eq!(text_at(sql, *column_name_span), "email");
+    assert_eq!(text_at(sql, mask.with_span), "WITH (FUNCTION = 'email()')");
+    assert_eq!(mask.function.map(|f| text_at(sql, f)), Some("'email()'"));
+
+    // In a column's definition the mask ends its type.
+    let sql = "CREATE TABLE dbo.c (id int, phone varchar(20) MASKED WITH (FUNCTION = 'partial(0,\"XXX-\",4)') NULL)";
+    let AstStmt::CreateTable(table) = one(sql) else {
+        panic!("expected CREATE TABLE");
+    };
+    let phone = &table.columns[1];
+    assert_eq!(
+        phone.data_type_span.map(|t| text_at(sql, t)),
+        Some("varchar(20)")
+    );
+    let mask = phone.dynamic_mask.expect("the column's mask");
+    assert_eq!(
+        mask.function.map(|f| text_at(sql, f)),
+        Some("'partial(0,\"XXX-\",4)'")
+    );
+    assert!(table.columns[0].dynamic_mask.is_none());
+}
+
+/// `sql`, read in the databricks dialect, formats back to its tokens.
+fn formats_back_in_databricks(sql: &str) {
+    let config = lexega_syntax::FormatterConfig {
+        dialect: lexega_syntax::dialect::databricks(),
+        ..Default::default()
+    };
+    let formatted = lexega_syntax::format_sql_with_config(sql, &config).expect("formats");
+    lexega_syntax::verify_formatting_safe_with_dialect(sql, &formatted, &*config.dialect)
+        .unwrap_or_else(|e| panic!("{sql} -> {formatted}: {e}"));
+}
+
+// A streaming table's FLOW clause is read: a change flow whole, its target
+// the table; an insert flow's head, its query the table's.
+#[test]
+fn a_streaming_tables_flow_clause_is_read() {
+    use lexega_syntax::ast::{AstFlowSource, AstTableFlowKind};
+    let cdc =
+        "CREATE OR REFRESH STREAMING TABLE s.customers FLOW AUTO CDC ONCE FROM STREAM(s.cdc) \
+               KEYS (id) SEQUENCE BY ts STORED AS SCD TYPE 2";
+    let lexega_syntax::AstStmt::CreateTable(table) = only_statement("databricks", cdc) else {
+        panic!("{cdc}");
+    };
+    let flow = table.flow.as_ref().expect("a flow");
+    let AstTableFlowKind::AutoCdc { once, changes } = &flow.kind else {
+        panic!("{:?}", flow.kind);
+    };
+    assert!(*once);
+    assert!(changes.target.is_none());
+    let AstFlowSource::Relation(Some(source)) = &changes.source else {
+        panic!("{:?}", changes.source);
+    };
+    assert_eq!(written(cdc, source.span), "s.cdc");
+    assert_eq!(written(cdc, table.span), cdc);
+    for (sql, head) in [
+        (
+            "CREATE OR REFRESH STREAMING TABLE s.events FLOW INSERT BY NAME SELECT * FROM STREAM(s.raw)",
+            "FLOW INSERT BY NAME",
+        ),
+        (
+            "CREATE OR REFRESH STREAMING TABLE s.daily FLOW REPLACE WHERE day >= '2026-01-01' BY NAME SELECT day FROM s.raw",
+            "FLOW REPLACE WHERE day >= '2026-01-01' BY NAME",
+        ),
+        (
+            "CREATE OR REFRESH STREAMING TABLE s.latest FLOW REPLACE USING (id) SEQUENCE BY ts BY NAME SELECT id, ts FROM STREAM(s.raw)",
+            "FLOW REPLACE USING (id) SEQUENCE BY ts BY NAME",
+        ),
+    ] {
+        let lexega_syntax::AstStmt::CreateTable(table) = only_statement("databricks", sql) else {
+            panic!("{sql}");
+        };
+        let flow = table.flow.as_ref().expect("a flow");
+        assert!(matches!(flow.kind, AstTableFlowKind::Insert { .. }), "{sql}");
+        assert_eq!(written(sql, flow.span), head);
+        assert!(matches!(table.ctas_query, Some(Ok(_))), "{sql}");
+        formats_back_in_databricks(sql);
+    }
+    formats_back_in_databricks(cdc);
 }

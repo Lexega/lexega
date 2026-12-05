@@ -29,6 +29,39 @@ struct LateralViewClause {
     end: u32,
 }
 
+/// The function a table-function reference reads, as read before what
+/// follows it ([`Parser::finish_table_function_parse`]).
+enum FunctionRead {
+    /// A call written as `form`; `None` where what `TABLE( … )` holds is
+    /// not read as an expression.
+    Call {
+        form: AstTableFunctionForm,
+        call: Option<AstExpr>,
+    },
+    /// The functions of a `ROWS FROM ( … )`.
+    RowsFrom(Vec<crate::ast::AstRowsFromFunction>),
+}
+
+/// What the parentheses of a parenthesised table factor hold, as read
+/// before its `)`.
+enum ParenBody {
+    /// A statement: a query, a set operation, a pipe query.
+    Query(AstStmt),
+    /// `VALUES` rows.
+    Values(AstValues),
+    /// Nothing read as either.
+    Unread,
+}
+
+/// What a join chain is read onto: its joins, the inline fragments written
+/// after them, and where the chain ends.
+struct JoinChain<'t> {
+    #[allow(clippy::vec_box)] // the AST holds its joins boxed
+    joins: &'t mut Vec<Box<AstJoin>>,
+    fragments: &'t mut Vec<JinjaInlineFragment>,
+    end: &'t mut u32,
+}
+
 /// A declared-column list read through its `)` ([`Parser::read_column_list`]).
 pub(crate) enum ColumnList {
     /// Every column, a nested list's in its place.
@@ -178,6 +211,16 @@ fn hint_written_without_with(kind: &crate::ast::AstTableHintKind) -> bool {
     }
 }
 
+/// An alias's column list as [`Parser::alias_column_list`] read it.
+pub(crate) struct AliasColumnList {
+    /// The names, in order; empty for `()`.
+    pub(crate) columns: Vec<AstIdentifier>,
+    pub(crate) lparen: TokenId,
+    pub(crate) rparen: TokenId,
+    /// Where the closing parenthesis ends.
+    pub(crate) end: u32,
+}
+
 /// How a T-SQL table hint list may be introduced where it is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HintIntroducer {
@@ -261,22 +304,13 @@ impl<'a> Parser<'a> {
         let unpivot = None;
         let match_recognize = None;
 
-        let name = AstObjectRef {
-            name_kind: crate::ast::AstTableNameKind::Catalog,
-            node_id: self.id_gen.next(),
-            span: Span {
-                start: lateral_start,
-                end: table_func.span().end,
-            },
-            // LATERAL VIEW <function>: not a dotted identifier; the
-            // span covers `LATERAL <call>(...)`. Consumers must treat
-            // this as opaque.
-            parts: None,
-            identifier_arg: None,
+        let source_span = Span {
+            start: lateral_start,
+            end: table_func.span().end,
         };
 
         let complete_span = crate::parser::sql_stmt::calculate_table_ref_span(
-            name.span,
+            source_span,
             &alias,
             &None,
             &time_travel,
@@ -305,28 +339,27 @@ impl<'a> Parser<'a> {
             None
         };
 
+        let source = AstTableSource::TableFunction(Box::new(AstTableFunctionSource {
+            form: AstTableFunctionForm::LateralView,
+            call: Some(table_func),
+            span: source_span,
+            tail: AstTableFunctionTail::default(),
+        }));
         Ok(Some(Box::new(crate::parser::sql_stmt::build_table_ref(
             self.id_gen.next(),
             Span {
                 start: complete_span.start,
                 end: complete_span.end.max(name_end),
             },
-            name,
+            source,
             alias,
             None, // alias_columns
             result_alias,
             result_alias_columns,
-            None, // subquery
-            None, // subquery_lparen_span
-            None, // subquery_rparen_span
-            None, // values
-            None, // lateral keyword span (already part of name span)
+            None, // lateral keyword span (part of the source's span)
             time_travel,
             sample,
             changes,
-            None, // stage_options
-            Some(Box::new(table_func)),
-            None, // with_offset
             pivot,
             unpivot,
             match_recognize,
@@ -340,36 +373,27 @@ impl<'a> Parser<'a> {
     /// the call's columns.
     fn lateral_view_table_ref(&mut self, clause: LateralViewClause) -> Box<AstTableRef> {
         let call_span = clause.call.span();
-        let name = AstObjectRef {
-            name_kind: crate::ast::AstTableNameKind::Catalog,
-            node_id: self.id_gen.next(),
+        let source = AstTableSource::TableFunction(Box::new(AstTableFunctionSource {
+            form: AstTableFunctionForm::Call,
+            call: Some(clause.call),
             span: call_span,
-            // A generator call: not a dotted identifier.
-            parts: None,
-            identifier_arg: None,
-        };
+            tail: AstTableFunctionTail::default(),
+        }));
         Box::new(crate::parser::sql_stmt::build_table_ref(
             self.id_gen.next(),
             Span {
                 start: call_span.start,
                 end: clause.end,
             },
-            name,
+            source,
             clause.alias,
             clause.columns,
             None, // result_alias
             None, // result_alias_columns
-            None, // subquery
-            None, // subquery_lparen_span
-            None, // subquery_rparen_span
-            None, // values
             None, // lateral keyword span
             None, // time_travel
             None, // sample
             None, // changes
-            None, // stage_options
-            Some(Box::new(clause.call)),
-            None, // with_offset
             None, // pivot
             None, // unpivot
             None, // match_recognize
@@ -498,50 +522,11 @@ impl<'a> Parser<'a> {
                     templated: None,
                 });
 
-                // Parse optional column list after alias: (col1, col2, ...)
-                // This is used for PIVOT ... AS p (col1, col2, col3, ...)
-                if let Some(lparen) = self.peek() {
-                    if matches!(
-                        lparen.kind,
-                        TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                    ) {
-                        columns_lparen = Some(self.current_token_id());
-                        self.advance(); // consume '('
-                        let mut columns = Vec::new();
-
-                        while let Some(col_tok) = self.peek() {
-                            if matches!(
-                                col_tok.kind,
-                                TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-                            ) {
-                                columns_rparen = Some(self.current_token_id());
-                                self.advance(); // consume ')' - end of list
-                                break;
-                            }
-                            if matches!(
-                                col_tok.kind,
-                                TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
-                            ) {
-                                self.advance(); // consume ','
-                                continue;
-                            }
-                            if self.can_be_identifier_token(col_tok) {
-                                let col_tok = self.advance().expect_invariant("column token");
-                                columns.push(AstIdentifier {
-                                    node_id: self.id_gen.next(),
-                                    span: col_tok.span,
-                                    kind: crate::ast::AstIdentifierKind::Name,
-                                    templated: None,
-                                });
-                            } else {
-                                break; // unexpected token
-                            }
-                        }
-
-                        if !columns.is_empty() {
-                            alias_columns = Some(columns);
-                        }
-                    }
+                // Optional column list after the alias: PIVOT ... AS p (col1, col2, ...)
+                if let Some(list) = self.alias_column_list() {
+                    columns_lparen = Some(list.lparen);
+                    columns_rparen = Some(list.rparen);
+                    alias_columns = (!list.columns.is_empty()).then_some(list.columns);
                 }
             }
         }
@@ -584,49 +569,11 @@ impl<'a> Parser<'a> {
                 templated: None,
             });
 
-            // Parse optional column list: (col1, col2, ...)
-            if let Some(lparen) = self.peek() {
-                if matches!(
-                    lparen.kind,
-                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                ) {
-                    self.advance(); // consume '('
-                    lparen_id = Some(self.last_token_id());
-                    let mut col_list = Vec::new();
-
-                    while let Some(col_tok) = self.peek() {
-                        if matches!(
-                            col_tok.kind,
-                            TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-                        ) {
-                            self.advance(); // consume ')'
-                            rparen_id = Some(self.last_token_id());
-                            break;
-                        }
-                        if matches!(
-                            col_tok.kind,
-                            TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
-                        ) {
-                            self.advance(); // consume ','
-                            continue;
-                        }
-                        if self.can_be_identifier_token(col_tok) {
-                            let col_tok = self.advance().expect_invariant("column token");
-                            col_list.push(AstIdentifier {
-                                node_id: self.id_gen.next(),
-                                span: col_tok.span,
-                                kind: crate::ast::AstIdentifierKind::Name,
-                                templated: None,
-                            });
-                        } else {
-                            break; // unexpected token
-                        }
-                    }
-
-                    if !col_list.is_empty() {
-                        columns = Some(col_list);
-                    }
-                }
+            // Optional column list: (col1, col2, ...)
+            if let Some(list) = self.alias_column_list() {
+                lparen_id = Some(list.lparen);
+                rparen_id = Some(list.rparen);
+                columns = (!list.columns.is_empty()).then_some(list.columns);
             }
         }
 
@@ -913,25 +860,16 @@ impl<'a> Parser<'a> {
         let func_expr = self.parse_expr_with_recovery().ok()?;
         let func_end = func_expr.span().end;
 
-        // Name span covers the call expression itself.
-        let name = AstObjectRef {
-            name_kind: crate::ast::AstTableNameKind::Catalog,
-            node_id: self.id_gen.next(),
-            span: Span {
+        self.finish_table_function_parse(
+            start_pos,
+            FunctionRead::Call {
+                form: AstTableFunctionForm::Call,
+                call: Some(func_expr),
+            },
+            Span {
                 start: start_pos,
                 end: func_end,
             },
-            // Table-valued function call (UNNEST/FLATTEN/ML.PREDICT/
-            // GENERATE_SERIES/...): the name is the call expression,
-            // not a dotted identifier.
-            parts: None,
-            identifier_arg: None,
-        };
-
-        self.finish_table_function_parse(
-            start_pos,
-            name,
-            Some(Box::new(func_expr)),
             lateral_keyword_span,
         )
         .ok()
@@ -939,10 +877,10 @@ impl<'a> Parser<'a> {
     }
 
     /// Finish parsing a table-valued function reference once the
-    /// inner call expression and the canonical `name` span have been
-    /// determined. Handles every trailing construct shared by the
-    /// two TVF entry points — `LATERAL fn(...)` and `TABLE(fn(...))`
-    /// — namely:
+    /// function and its span as written, `source_span`, have been
+    /// read. Handles every trailing construct shared by the
+    /// TVF entry points — `LATERAL fn(...)`, `TABLE(fn(...))`, a call
+    /// after its name and `ROWS FROM (…)` — namely:
     ///
     /// - optional T-SQL TVF schema clause (`OPENJSON(...) WITH (...)`)
     /// - optional alias and alias-with-columns (BigQuery
@@ -953,28 +891,30 @@ impl<'a> Parser<'a> {
     /// - optional `MATCH_RECOGNIZE`
     /// - composite span calculation
     /// - `SyntaxTableRef` allocation when an alias is present
-    /// - final `AstTableRef` construction with `tvf_schema_span`
+    /// - final `AstTableRef` construction with the function's tail
     ///
-    /// Both entry points must funnel through here so the wrapper
-    /// grammar stays in lockstep — see commit history for the
-    /// regression that bit `FROM TABLE(f()) PIVOT(...)`.
+    /// Every entry point must funnel through here so the wrapper
+    /// grammar stays in lockstep (`FROM TABLE(f()) PIVOT(...)`).
     fn finish_table_function_parse(
         &mut self,
         start_pos: u32,
-        name: AstObjectRef,
-        func_expr_opt: Option<Box<AstExpr>>,
+        function: FunctionRead,
+        source_span: Span,
         lateral_keyword_span: Option<Span>,
     ) -> ParseResult<Option<Box<AstTableRef>>> {
-        let name_span_end = name.span.end;
+        let source_end = source_span.end;
+        let call = match &function {
+            FunctionRead::Call { call, .. } => call.as_ref(),
+            FunctionRead::RowsFrom(_) => None,
+        };
 
         // Parse optional TVF schema clause: OPENJSON(...) WITH (colName type [path], ...)
         let tvf_schema = self.try_parse_tvf_with_clause();
         let tvf_schema_span = tvf_schema.as_ref().map(|(span, _)| *span);
         let mut table_function_columns = match tvf_schema {
             Some((_, columns)) => columns.declared(),
-            None => self.columns_read_with_call(func_expr_opt.as_deref()),
-        }
-        .map(Box::new);
+            None => self.columns_read_with_call(call),
+        };
         // PostgreSQL `WITH ORDINALITY`.
         let with_ordinality_span = self.parse_with_ordinality();
         let mut column_definitions_span = None;
@@ -985,79 +925,22 @@ impl<'a> Parser<'a> {
             .map(|(alias, as_tok)| (Some(alias), as_tok))
             .unwrap_or((None, None));
 
-        // Parse optional column list after alias: AS u(col1, col2, ...)
-        // Used in BigQuery: UNNEST(arr) AS u(val)
+        // Optional column list after the alias: `AS u(col1, col2, …)`
+        // (BigQuery `UNNEST(arr) AS u(val)`), or PostgreSQL's column
+        // definition list (`AS t(a int, b text)`).
         let mut alias_columns: Option<Vec<AstIdentifier>> = None;
         let mut alias_columns_lparen: Option<TokenId> = None;
         let mut alias_columns_rparen: Option<TokenId> = None;
         let mut alias_columns_end: Option<u32> = None;
         if alias.is_some() {
-            if let Some(lparen) = self.peek() {
-                if matches!(
-                    lparen.kind,
-                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                ) {
-                    let lparen_idx = self.idx;
-                    alias_columns_lparen = Some(self.current_token_id());
-                    self.advance(); // consume '('
-                    let mut columns = Vec::new();
-
-                    while let Some(col_tok) = self.peek() {
-                        if matches!(
-                            col_tok.kind,
-                            TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-                        ) {
-                            alias_columns_rparen = Some(self.current_token_id());
-                            let rparen_tok = self.advance().expect_invariant("RParen after peek"); // consume ')'
-                            alias_columns_end = Some(rparen_tok.span.end);
-                            break;
-                        }
-                        if matches!(
-                            col_tok.kind,
-                            TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
-                        ) {
-                            self.advance(); // consume ','
-                            continue;
-                        }
-                        if self.can_be_identifier_token(col_tok) {
-                            // An item that is more than a name (`a int`, PostgreSQL's
-                            // column definition list) is no alias column: the list is
-                            // left unread from its `(`.
-                            let item_ends = self.peek_ahead(1).is_some_and(|next| {
-                                matches!(
-                                    next.kind,
-                                    TokenKind::Punctuation(
-                                        crate::lexer::Punctuation::Comma
-                                            | crate::lexer::Punctuation::RParen
-                                    )
-                                )
-                            });
-                            if !item_ends {
-                                self.idx = lparen_idx;
-                                alias_columns_lparen = None;
-                                columns.clear();
-                                if let Some((defined, span)) = self.parse_column_definition_list() {
-                                    table_function_columns = Some(Box::new(defined));
-                                    column_definitions_span = Some(span);
-                                }
-                                break;
-                            }
-                            let col_tok = self.advance().expect_invariant("column token");
-                            columns.push(AstIdentifier {
-                                node_id: self.id_gen.next(),
-                                span: col_tok.span,
-                                kind: crate::ast::AstIdentifierKind::Name,
-                                templated: None,
-                            });
-                        } else {
-                            break; // unexpected token
-                        }
-                    }
-
-                    if !columns.is_empty() {
-                        alias_columns = Some(columns);
-                    }
-                }
+            if let Some(list) = self.alias_column_list() {
+                alias_columns_lparen = Some(list.lparen);
+                alias_columns_rparen = Some(list.rparen);
+                alias_columns_end = Some(list.end);
+                alias_columns = (!list.columns.is_empty()).then_some(list.columns);
+            } else if let Some((defined, span)) = self.parse_column_definition_list() {
+                table_function_columns = Some(defined);
+                column_definitions_span = Some(span);
             }
         }
 
@@ -1083,13 +966,20 @@ impl<'a> Parser<'a> {
         // table-ref path. Without these the outer parse-script
         // dispatcher sees `PIVOT` / `UNPIVOT` / `MATCH_RECOGNIZE` as
         // the start of a new statement and falls back to OpaqueContent.
-        let pivot = self.parse_pivot_clause()?;
-        let unpivot = if pivot.is_none() {
-            self.parse_unpivot_clause()?
-        } else {
-            None
+        // A join's right side may leave its wrapper to the join.
+        let takes_wrapper = !self.factor_leaves_wrapper;
+        let pivot = match takes_wrapper {
+            true => self.parse_pivot_clause()?,
+            false => None,
         };
-        let match_recognize = self.parse_match_recognize().ok().flatten();
+        let unpivot = match (takes_wrapper, pivot.is_none()) {
+            (true, true) => self.parse_unpivot_clause()?,
+            (true, false) | (false, _) => None,
+        };
+        let match_recognize = match takes_wrapper {
+            true => self.parse_match_recognize().ok().flatten(),
+            false => None,
+        };
 
         // Calculate complete span including function, alias, columns,
         // WITH OFFSET, TVF schema, changes, time_travel, sample, pivot/unpivot, MATCH_RECOGNIZE.
@@ -1113,7 +1003,7 @@ impl<'a> Parser<'a> {
             .or_else(|| alias.as_ref().map(|a| a.span.end))
             .or_else(|| with_ordinality_span.map(|s| s.end))
             .or_else(|| tvf_schema_span.map(|s| s.end))
-            .unwrap_or(name_span_end);
+            .unwrap_or(source_end);
         let complete_span = Span {
             start: start_pos,
             end: complete_end,
@@ -1137,35 +1027,52 @@ impl<'a> Parser<'a> {
             None
         };
 
-        let mut table_ref = crate::parser::sql_stmt::build_table_ref(
-            self.id_gen.next(),
+        let node_id = self.id_gen.next();
+        let tail = AstTableFunctionTail {
+            schema_span: tvf_schema_span,
+            columns: table_function_columns,
+            column_definitions_span,
+            with_ordinality_span,
+            with_offset,
+        };
+        let source = match function {
+            FunctionRead::Call { form, call } => {
+                AstTableSource::TableFunction(Box::new(AstTableFunctionSource {
+                    form,
+                    call,
+                    span: source_span,
+                    tail,
+                }))
+            }
+            FunctionRead::RowsFrom(functions) => {
+                AstTableSource::RowsFrom(Box::new(AstRowsFromSource {
+                    rows_from: crate::ast::AstRowsFrom {
+                        node_id: self.id_gen.next(),
+                        span: source_span,
+                        functions,
+                    },
+                    tail,
+                }))
+            }
+        };
+        let table_ref = crate::parser::sql_stmt::build_table_ref(
+            node_id,
             complete_span,
-            name,
+            source,
             alias,
             alias_columns,
             None, // result_alias
             None, // result_alias_columns
-            None, // subquery
-            None, // subquery_lparen_span
-            None, // subquery_rparen_span
-            None, // values
             lateral_keyword_span,
             time_travel,
             sample.map(Box::new),
             changes,
-            None, // stage_options
-            func_expr_opt,
-            with_offset.map(Box::new),
             pivot.map(Box::new),
             unpivot.map(Box::new),
             match_recognize.map(Box::new),
             None, // table_hints
             syntax_id,
         );
-        table_ref.tvf_schema_span = tvf_schema_span;
-        table_ref.table_function_columns = table_function_columns;
-        table_ref.column_definitions_span = column_definitions_span;
-        table_ref.with_ordinality_span = with_ordinality_span;
         Ok(Some(Box::new(table_ref)))
     }
 
@@ -1184,6 +1091,68 @@ impl<'a> Parser<'a> {
             start: with.span.start,
             end: ordinality.span.end,
         })
+    }
+
+    /// `ROWS FROM ( f(…) [AS ( name type [, …] )] [, …] )` at the current
+    /// token, then what follows any table function: `WITH ORDINALITY`, an
+    /// alias and its column list.
+    fn parse_rows_from(
+        &mut self,
+        lateral_keyword_span: Option<Span>,
+    ) -> ParseResult<Option<Box<AstTableRef>>> {
+        use crate::lexer::Punctuation;
+        let rows = self.advance().expect_invariant("ROWS confirmed by peek");
+        self.advance(); // FROM
+        self.advance(); // (
+        let mut functions = Vec::new();
+        loop {
+            let call = self.parse_expr()?;
+            let declares = self
+                .peek()
+                .is_some_and(|t| t.kind == TokenKind::Keyword(Keyword::As))
+                && self
+                    .peek_ahead(1)
+                    .is_some_and(|t| t.kind == TokenKind::Punctuation(Punctuation::LParen));
+            let columns = match declares {
+                true => {
+                    self.advance(); // AS
+                    self.parse_column_definition_list()
+                        .map(|(columns, _)| columns)
+                }
+                false => None,
+            };
+            functions.push(crate::ast::AstRowsFromFunction {
+                call: Box::new(call),
+                columns,
+            });
+            if !self.take_comma() {
+                break;
+            }
+        }
+        let close = self
+            .peek()
+            .ok_or_eof(self.current_span(), vec![")".to_string()])?;
+        if close.kind != TokenKind::Punctuation(Punctuation::RParen) {
+            return Err(ParseError::unexpected_token(
+                close.span,
+                vec![")".to_string()],
+                close.lexeme(self.source).to_string(),
+            ));
+        }
+        self.advance();
+        let span = Span {
+            start: lateral_keyword_span.map_or(rows.span.start, |lateral| lateral.start),
+            end: close.span.end,
+        };
+        self.finish_table_function_parse(
+            span.start,
+            FunctionRead::RowsFrom(functions),
+            Span {
+                start: rows.span.start,
+                end: close.span.end,
+            },
+            lateral_keyword_span,
+        )
     }
 
     /// A column-definition list `( name type [, …] )` from the `(` at the
@@ -1424,14 +1393,14 @@ impl<'a> Parser<'a> {
         into: &mut Vec<crate::ast::AstTableFunctionColumn>,
     ) -> Option<bool> {
         use crate::ast::AstTableFunctionColumnKind as Kind;
-        use crate::lexer::{LiteralKind, Punctuation};
+        use crate::lexer::Punctuation;
         let first = self.peek()?;
         if self.is_word(Some(first), "NESTED") {
             self.advance();
             if self.is_word(self.peek(), "PATH") {
                 self.advance();
             }
-            if !matches!(self.peek()?.kind, TokenKind::Literal(LiteralKind::String)) {
+            if !self.peek()?.kind.is_string_literal() {
                 return Some(false);
             }
             self.advance();
@@ -1499,7 +1468,7 @@ impl<'a> Parser<'a> {
                 end = self.advance()?.span.end;
             }
             let mut path = None;
-            if matches!(self.peek()?.kind, TokenKind::Literal(LiteralKind::String)) {
+            if self.peek()?.kind.is_string_literal() {
                 let written = self.advance()?.span;
                 end = written.end;
                 path = Some(written);
@@ -1599,8 +1568,34 @@ impl<'a> Parser<'a> {
         &mut self,
         select_span: Span,
     ) -> ParseResult<Option<Box<AstTableRef>>> {
+        self.parse_table_factor_for(select_span, crate::dialect::WrapperTarget::Table)
+    }
+
+    /// A join's right side: a wrapper written after it applies to what the
+    /// dialect says ([`crate::dialect::Dialect::wrapper_after_right_table`]).
+    fn parse_join_right_factor(
+        &mut self,
+        select_span: Span,
+    ) -> ParseResult<Option<Box<AstTableRef>>> {
+        let wrapper = self.dialect.wrapper_after_right_table();
+        self.parse_table_factor_for(select_span, wrapper)
+    }
+
+    /// A table factor whose written-after wrapper applies to `wrapper`; a
+    /// table read inside it reads its own.
+    fn parse_table_factor_for(
+        &mut self,
+        select_span: Span,
+        wrapper: crate::dialect::WrapperTarget,
+    ) -> ParseResult<Option<Box<AstTableRef>>> {
         // Guard against excessive recursion (prevents stack overflow)
         let _depth = self.track_depth("table reference")?;
+
+        let leaves = match wrapper {
+            crate::dialect::WrapperTarget::Table => false,
+            crate::dialect::WrapperTarget::Join => true,
+        };
+        let around = std::mem::replace(&mut self.factor_leaves_wrapper, leaves);
 
         // Check for optional ONLY keyword (PostgreSQL: exclude child tables in inheritance)
         // We check it here so we can set it on whatever table ref is returned.
@@ -1613,6 +1608,7 @@ impl<'a> Parser<'a> {
             });
 
         let result = self.parse_table_factor_impl(select_span);
+        self.factor_leaves_wrapper = around;
 
         let mut result = result?;
 
@@ -1650,7 +1646,7 @@ impl<'a> Parser<'a> {
         oj_span: Span,
     ) -> ParseResult<Option<Box<AstTableRef>>> {
         let inner_factor = self.parse_table_factor(lcurly_span)?;
-        let Some(mut inner) = inner_factor else {
+        let Some(inner) = inner_factor else {
             return Err(ParseError::new(
                 lcurly_span,
                 ParseErrorKind::InvalidSyntax {
@@ -1658,19 +1654,173 @@ impl<'a> Parser<'a> {
                 },
             ));
         };
-        self.parse_join_chain(&mut inner)?;
-        let inner_join_count = inner.joins.len() as u16;
+        let inner = self.parse_wrapped_join_chain(inner)?;
         let rcurly_span = self.expect_odbc_rcurly()?;
-        inner.paren_group = Some(Box::new(crate::ast::ParenGroupInfo {
-            lparen_span: lcurly_span,
-            rparen_span: rcurly_span,
-            inner_join_count,
-            odbc_oj_span: Some(oj_span),
-            alias_span: None,
-        }));
-        inner.span.start = lcurly_span.start;
-        inner.span.end = rcurly_span.end;
-        Ok(Some(inner))
+        let delimiters = crate::ast::AstJoinedDelimiters::OdbcEscape {
+            braces: AstParens {
+                lparen: lcurly_span,
+                rparen: rcurly_span,
+            },
+            oj: oj_span,
+        };
+        self.joined_table_ref(inner, delimiters, None).map(Some)
+    }
+
+    /// `base`, a table factor, with the joins written after it: where a
+    /// `PIVOT`, `UNPIVOT` or `MATCH_RECOGNIZE` follows its joins, the
+    /// reference that reads it with its joins as one source, which the
+    /// wrapper applies to, with the joins written after the wrapper; again
+    /// while another follows.
+    pub(crate) fn parse_wrapped_join_chain(
+        &mut self,
+        mut base: Box<AstTableRef>,
+    ) -> ParseResult<Box<AstTableRef>> {
+        self.parse_join_chain(&mut base)?;
+        while !base.joins.is_empty() && self.at_table_wrapper() {
+            base = self.joined_table_ref(base, crate::ast::AstJoinedDelimiters::Unwritten, None)?;
+            self.parse_join_chain(&mut base)?;
+        }
+        Ok(base)
+    }
+
+    /// Whether a `PIVOT`, `UNPIVOT` or `MATCH_RECOGNIZE` clause starts at
+    /// the current token.
+    fn at_table_wrapper(&self) -> bool {
+        let Some(tok) = self.peek() else {
+            return false;
+        };
+        let opens = |at: usize| {
+            self.peek_ahead(at).is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+                )
+            })
+        };
+        if matches!(tok.kind, TokenKind::Keyword(Keyword::MatchRecognize)) {
+            return true;
+        }
+        let word = tok.lexeme(self.source);
+        if word.eq_ignore_ascii_case("PIVOT") {
+            return opens(1);
+        }
+        word.eq_ignore_ascii_case("UNPIVOT")
+            && (opens(1)
+                || self.peek_ahead(1).is_some_and(|t| {
+                    let next = t.lexeme(self.source);
+                    next.eq_ignore_ascii_case("INCLUDE") || next.eq_ignore_ascii_case("EXCLUDE")
+                }))
+    }
+
+    /// The reference whose source is `table` read with its joins as one
+    /// source, delimited by `delimiters`, with what is written after it: for
+    /// a group in delimiters, a sample clause and an alias with its column
+    /// list where the group takes them; then a `PIVOT` or `UNPIVOT` and a
+    /// `MATCH_RECOGNIZE`, unless the group is a join's right side that
+    /// leaves them to the join, with the wrapper's result alias.
+    /// `lateral_keyword_span` is a `LATERAL` written before the group.
+    fn joined_table_ref(
+        &mut self,
+        table: Box<AstTableRef>,
+        delimiters: crate::ast::AstJoinedDelimiters,
+        lateral_keyword_span: Option<Span>,
+    ) -> ParseResult<Box<AstTableRef>> {
+        let delimited = match delimiters {
+            crate::ast::AstJoinedDelimiters::Parens(_)
+            | crate::ast::AstJoinedDelimiters::OdbcEscape { .. } => true,
+            crate::ast::AstJoinedDelimiters::Unwritten => false,
+        };
+        // A group that is one table is that table: a sample or an alias
+        // written after it is the table's, where it has none of its own. A
+        // group of several tables takes an alias, which names the group.
+        let one_table = table.joins.is_empty();
+        let takes_sample = delimited && one_table && table.sample.is_none();
+        let takes_alias =
+            delimited && !(one_table && (table.alias.is_some() || table.alias_columns.is_some()));
+        let joined = crate::ast::AstJoinedSource { table, delimiters };
+        let group_span = joined.span();
+        let sample = match takes_sample {
+            true => self.parse_sample_clause()?.map(Box::new),
+            false => None,
+        };
+        let (alias, as_token, alias_columns, alias_columns_lparen, alias_columns_rparen) =
+            match takes_alias {
+                true => self.parse_derived_table_alias(),
+                false => (None, None, None, None, None),
+            };
+        // A chain's wrapper is what this reference is read for.
+        let takes_wrapper = !delimited || !self.factor_leaves_wrapper;
+        let pivot = match takes_wrapper {
+            true => self.parse_pivot_clause()?.map(Box::new),
+            false => None,
+        };
+        let unpivot = match (takes_wrapper, pivot.is_none()) {
+            (true, true) => self.parse_unpivot_clause()?.map(Box::new),
+            (true, false) | (false, _) => None,
+        };
+        let match_recognize = match takes_wrapper {
+            true => self.parse_match_recognize()?.map(Box::new),
+            false => None,
+        };
+        let wrapped = pivot.is_some() || unpivot.is_some() || match_recognize.is_some();
+        let (
+            result_alias,
+            result_as_token,
+            result_alias_columns,
+            result_alias_columns_lparen,
+            result_alias_columns_rparen,
+        ) = match wrapped {
+            true => self.parse_optional_second_alias_with_columns(),
+            false => (None, None, None, None, None),
+        };
+        let start = lateral_keyword_span.map_or(group_span.start, |lateral| lateral.start);
+        let span = crate::parser::sql_stmt::calculate_table_ref_span(
+            Span {
+                start,
+                end: group_span.end,
+            },
+            &alias,
+            &alias_columns,
+            &None,
+            &sample,
+            &None,
+            &pivot,
+            &unpivot,
+            &match_recognize,
+            &None,
+        );
+        let syntax_id = Some(
+            self.syntax_arena
+                .alloc_table_ref(crate::syntax::SyntaxTableRef {
+                    as_keyword: as_token,
+                    result_alias_as_keyword: result_as_token,
+                    subquery_lparen: None,
+                    subquery_rparen: None,
+                    alias_columns_lparen,
+                    alias_columns_rparen,
+                    result_alias_columns_lparen,
+                    result_alias_columns_rparen,
+                    span,
+                }),
+        );
+        Ok(Box::new(crate::parser::sql_stmt::build_table_ref(
+            self.id_gen.next(),
+            span,
+            AstTableSource::Joined(Box::new(joined)),
+            alias,
+            alias_columns,
+            result_alias,
+            result_alias_columns,
+            lateral_keyword_span,
+            None, // time_travel
+            sample,
+            None, // changes
+            pivot,
+            unpivot,
+            match_recognize,
+            None, // table_hints
+            syntax_id,
+        )))
     }
 
     /// The table whose name the keyword `TABLE`, written without a call,
@@ -1699,22 +1849,15 @@ impl<'a> Parser<'a> {
         Some(Box::new(crate::parser::sql_stmt::build_table_ref(
             self.id_gen.next(),
             name.span,
-            name,
+            AstTableSource::Named(Box::new(name)),
             alias,
             None, // alias_columns
             None, // result_alias
             None, // result_alias_columns
-            None, // subquery
-            None, // subquery_lparen_span
-            None, // subquery_rparen_span
-            None, // values
             lateral_keyword_span,
             time_travel,
             sample.map(Box::new),
             None, // changes
-            None, // stage_options
-            None, // table_function
-            None, // with_offset
             None, // pivot
             None, // unpivot
             None, // match_recognize
@@ -1803,11 +1946,22 @@ impl<'a> Parser<'a> {
             Some(t) => t,
             None => return Ok(None),
         };
+        // PostgreSQL `ROWS FROM (…)`.
+        if tok.kind == TokenKind::Keyword(Keyword::Rows)
+            && self
+                .peek_ahead(1)
+                .is_some_and(|t| t.kind == TokenKind::Keyword(Keyword::From))
+            && self.peek_ahead(2).is_some_and(|t| {
+                t.kind == TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+            })
+        {
+            return self.parse_rows_from(lateral_keyword_span);
+        }
         match &tok.kind {
             // ODBC outer-join escape: `{oj t1 LEFT OUTER JOIN t2 ON …}` — the
             // standard parenthesised joined-table with braces + introducer.
-            // Parsed permissively (any join chain); recorded on ParenGroupInfo
-            // for verbatim brace re-emission.
+            // Parsed permissively (any join chain), read as a joined source
+            // its braces delimit.
             TokenKind::Punctuation(crate::lexer::Punctuation::LCurly) if self.is_odbc_oj_at() => {
                 let lcurly_tok = self.advance().expect_invariant("LCurly confirmed by peek");
                 let lcurly_span = lcurly_tok.span;
@@ -1855,7 +2009,10 @@ impl<'a> Parser<'a> {
                         Parser::token_description(lp, self.source),
                     ));
                 }
-                self.advance(); // consume '('
+                // The call closes before its statement or batch ends.
+                let open = self.idx;
+                self.closing_paren_or_err(open)?;
+                self.idx = open + 1;
 
                 // Save the position to try parsing as expression
                 let saved_idx = self.idx;
@@ -1880,7 +2037,7 @@ impl<'a> Parser<'a> {
                 // If parsing failed, restore position and fall back to span collection
                 let (end_span, func_expr_opt) = if parsed_ok {
                     let rp_tok = self.advance().expect_invariant("just checked RParen");
-                    (rp_tok.span.end, func_expr.map(Box::new))
+                    (rp_tok.span.end, func_expr)
                 } else {
                     // Restore position and collect as span
                     self.idx = saved_idx;
@@ -1902,30 +2059,56 @@ impl<'a> Parser<'a> {
                     (end, None)
                 };
 
-                let name = AstObjectRef {
-                    name_kind: crate::ast::AstTableNameKind::Catalog,
-                    node_id: self.id_gen.next(),
-                    span: Span {
+                // `TABLE(…)` over a string, a variable or a parameter marker
+                // names a table, as `IDENTIFIER(…)` does (Snowflake: "a
+                // synonym for IDENTIFIER(...)" in a FROM clause).
+                if let Some(argument) = func_expr_opt.as_ref().filter(|call| {
+                    matches!(
+                        call,
+                        AstExpr::Literal {
+                            literal: crate::ast::AstLiteral::String { .. },
+                            ..
+                        } | AstExpr::SessionVarRef { .. }
+                            | AstExpr::ScriptingVarRef { .. }
+                            | AstExpr::Placeholder { .. }
+                    )
+                }) {
+                    let span = Span {
                         start: start_span,
                         end: end_span,
-                    },
-                    // Span covers a parenthesized region (subquery /
-                    // function-call shape captured by the surrounding
-                    // paren scan above), not a dotted identifier.
-                    parts: None,
-                    identifier_arg: None,
-                };
-
+                    };
+                    let name = AstObjectRef {
+                        node_id: self.id_gen.next(),
+                        span,
+                        parts: None,
+                        identifier: Some(Box::new(crate::ast::AstIdentifierName {
+                            parts: vec![crate::ast::AstWrittenPart::Identifier {
+                                span,
+                                argument: Some(argument.clone()),
+                            }],
+                        })),
+                        name_kind: crate::ast::AstTableNameKind::Catalog,
+                    };
+                    return self.finish_table_ref(
+                        AstTableSource::Named(Box::new(name)),
+                        lateral_keyword_span,
+                    );
+                }
                 // Delegate trailing-construct parsing (alias, alias
                 // columns, TVF schema, WITH OFFSET, SAMPLE, PIVOT,
                 // UNPIVOT, MATCH_RECOGNIZE, span calculation, AST
                 // build) to the shared helper used by the LATERAL
-                // form. Keeping a single funnel prevents the two
-                // entry points from drifting apart again.
+                // form, so the entry points read the same grammar.
                 self.finish_table_function_parse(
                     start_span,
-                    name,
-                    func_expr_opt,
+                    FunctionRead::Call {
+                        form: AstTableFunctionForm::Table,
+                        call: func_expr_opt,
+                    },
+                    Span {
+                        start: start_span,
+                        end: end_span,
+                    },
                     lateral_keyword_span,
                 )
             }
@@ -1961,16 +2144,6 @@ impl<'a> Parser<'a> {
                         .unwrap_or(end_span),
                 };
 
-                let name = AstObjectRef {
-                    name_kind: crate::ast::AstTableNameKind::Catalog,
-                    node_id: self.id_gen.next(),
-                    span: name_span,
-                    // VALUES alias: span covers the alias region, not
-                    // a dotted identifier name.
-                    parts: None,
-                    identifier_arg: None,
-                };
-
                 // Create SyntaxTableRef for VALUES with alias tracking
                 let syntax_id = if alias.is_some() || alias_columns.is_some() {
                     let syntax_ref = crate::syntax::SyntaxTableRef {
@@ -1989,30 +2162,27 @@ impl<'a> Parser<'a> {
                     None
                 };
 
+                let source = AstTableSource::Values(Box::new(AstValuesSource {
+                    values,
+                    parens: None,
+                }));
                 Ok(Some(Box::new(crate::parser::sql_stmt::build_table_ref(
                     self.id_gen.next(),
                     name_span,
-                    name,
+                    source,
                     alias,
                     alias_columns,
-                    None,                   // result_alias
-                    None,                   // result_alias_columns
-                    None,                   // subquery
-                    None,                   // subquery_lparen_span
-                    None,                   // subquery_rparen_span
-                    Some(Box::new(values)), // values
-                    lateral_keyword_span,   // lateral keyword span
-                    None,                   // time_travel
-                    None,                   // sample
-                    None,                   // changes
-                    None,                   // stage_options
-                    None,                   // table_function
-                    None,                   // with_offset
-                    None,                   // pivot
-                    None,                   // unpivot
-                    None,                   // match_recognize
-                    None,                   // table_hints
-                    syntax_id,              // syntax_id
+                    None,                 // result_alias
+                    None,                 // result_alias_columns
+                    lateral_keyword_span, // lateral keyword span
+                    None,                 // time_travel
+                    None,                 // sample
+                    None,                 // changes
+                    None,                 // pivot
+                    None,                 // unpivot
+                    None,                 // match_recognize
+                    None,                 // table_hints
+                    syntax_id,            // syntax_id
                 ))))
             }
             TokenKind::Punctuation(crate::lexer::Punctuation::LParen) => {
@@ -2041,8 +2211,11 @@ impl<'a> Parser<'a> {
                     self.idx = next;
                     name
                 });
-                let name_end = match stage_name.as_ref() {
-                    Some(name) => name.span.end,
+                let (stage_name, name_end) = match stage_name {
+                    Some(name) => {
+                        let end = name.span.end;
+                        (name, end)
+                    }
                     None => {
                         let first_part = self
                             .peek()
@@ -2106,15 +2279,15 @@ impl<'a> Parser<'a> {
                     // dotted identifier, so no parts; consumers read the
                     // stage reference from the span.
                     parts: None,
-                    identifier_arg: None,
+                    identifier: None,
                 };
-                let stage = stage_name.map(|name| crate::ast::AstStageRef {
+                let stage = crate::ast::AstStageRef {
                     path: (end_span > name_end).then_some(Span {
                         start: name_end,
                         end: end_span,
                     }),
-                    name,
-                });
+                    name: stage_name,
+                };
 
                 // Parse optional stage options: ( FILE_FORMAT => 'format', PATTERN => 'regex' )
                 let stage_options = if let Some(lparen) = self.peek() {
@@ -2123,26 +2296,11 @@ impl<'a> Parser<'a> {
                         TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
                     ) {
                         let lparen_start = lparen.span.start;
-                        self.advance(); // consume '('
-
-                        // Consume everything until we find the matching ')'
-                        let mut depth = 1;
-                        let mut end_pos = lparen_start;
-                        while let Some(t) = self.advance() {
-                            match t.kind {
-                                TokenKind::Punctuation(crate::lexer::Punctuation::LParen) => {
-                                    depth += 1;
-                                }
-                                TokenKind::Punctuation(crate::lexer::Punctuation::RParen) => {
-                                    depth -= 1;
-                                    end_pos = t.span.end;
-                                    if depth == 0 {
-                                        break;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
+                        // The options close before their statement or batch
+                        // ends.
+                        let close = self.closing_paren_or_err(self.idx)?;
+                        let end_pos = self.tokens[close].span.end;
+                        self.idx = close + 1;
 
                         Some(crate::ast::AstStageOptions {
                             node_id: self.id_gen.next(),
@@ -2160,11 +2318,12 @@ impl<'a> Parser<'a> {
 
                 // The alias and the clauses a table reference may carry
                 // follow a stage as they follow a table.
-                let mut table = self.finish_table_ref(name, stage_options, lateral_keyword_span)?;
-                if let Some(table) = table.as_mut() {
-                    table.stage = stage.map(Box::new);
-                }
-                Ok(table)
+                let source = AstTableSource::Stage(Box::new(AstStageSource {
+                    name,
+                    stage,
+                    options: stage_options,
+                }));
+                self.finish_table_ref(source, lateral_keyword_span)
             }
             // Allow positional pipe input references like FROM $1 to be
             // modeled as a regular table reference whose object name span
@@ -2187,27 +2346,20 @@ impl<'a> Parser<'a> {
                     // Snowflake positional pipe input (`$1`): single
                     // token, not a dotted identifier.
                     parts: None,
-                    identifier_arg: None,
+                    identifier: None,
                 };
                 Ok(Some(Box::new(crate::parser::sql_stmt::build_table_ref(
                     self.id_gen.next(),
                     name.span,
-                    name,
+                    AstTableSource::Named(Box::new(name)),
                     None, // alias
                     None, // alias_columns
                     None, // result_alias
                     None, // result_alias_columns
-                    None, // subquery
-                    None, // subquery_lparen_span
-                    None, // subquery_rparen_span
-                    None, // values
                     lateral_keyword_span,
                     None, // time_travel
                     None, // sample
                     None, // changes
-                    None, // stage_options
-                    None, // table_function
-                    None, // with_offset
                     None, // pivot
                     None, // unpivot
                     None, // match_recognize
@@ -2253,7 +2405,7 @@ impl<'a> Parser<'a> {
         // Parse the subquery/VALUES body using natural descent
         // No token slicing - just parse from current position
         let mut subquery_error = None;
-        let (subquery, values) = if is_values {
+        let body = if is_values {
             // Parse VALUES clause
             let errors = self.recovery_errors.len();
             let values_result = self.parse_values();
@@ -2265,9 +2417,12 @@ impl<'a> Parser<'a> {
             {
                 self.idx = saved_inner_idx;
                 self.recovery_errors.truncate(errors);
-                (Some(Box::new(self.try_parse_set_or_select_stmt()?)), None)
+                ParenBody::Query(self.try_parse_set_or_select_stmt()?)
             } else {
-                (None, values_result)
+                match values_result {
+                    Some(values) => ParenBody::Values(values),
+                    None => ParenBody::Unread,
+                }
             }
         } else {
             // Parse SELECT/WITH subquery directly - skip full statement dispatch
@@ -2283,33 +2438,27 @@ impl<'a> Parser<'a> {
                         )
                     }) =>
                 {
-                    (None, None)
+                    ParenBody::Unread
                 }
-                Ok(stmt) => {
-                    // Accept SELECT or SetSelect (UNION/INTERSECT/EXCEPT) as subquery
-                    match &stmt {
-                        AstStmt::Select(_) | AstStmt::SetSelect(_) => (Some(Box::new(stmt)), None),
-                        // A pipe chain is not accepted as a subquery.
-                        AstStmt::PipeChain { .. } => (None, None),
-                        _ => (None, None),
-                    }
-                }
+                // The statement the parentheses hold: a query, a set
+                // operation or a pipe query, else what the reader read.
+                Ok(stmt) => ParenBody::Query(stmt),
                 Err(e) => {
                     // Check if this is a fatal error (like recursion limit)
                     if e.kind.is_resource_exhaustion() {
                         return Err(e); // Propagate fatal error
                     }
-                    // Parse failed - return None to continue with fallback logic
+                    // Parse failed - continue with fallback logic
                     subquery_error = Some(e);
-                    (None, None)
+                    ParenBody::Unread
                 }
             }
         };
 
-        // Paren-group fall-through: if the inner wasn't a SELECT/SetSelect/VALUES
+        // Paren-group fall-through: if the inner wasn't a query or VALUES
         // and we're not staring at `)`, re-interpret as a parenthesised joined-table
         // (standard SQL `joined_table` production: `(t1 a JOIN t2 b ON …)`).
-        if subquery.is_none() && values.is_none() {
+        if matches!(body, ParenBody::Unread) {
             let next_is_rparen = self.peek().is_some_and(|t| {
                 matches!(
                     t.kind,
@@ -2369,19 +2518,29 @@ impl<'a> Parser<'a> {
             ));
         };
 
-        // Calculate name_span to include the closing paren
-        let name_span = Span {
-            start: lparen_span.start,
-            end: rparen_span.end,
+        let parens = AstParens {
+            lparen: lparen_span,
+            rparen: rparen_span,
         };
-        let name = AstObjectRef {
-            name_kind: crate::ast::AstTableNameKind::Catalog,
-            node_id: self.id_gen.next(),
-            span: name_span,
-            // Subquery name span: covers `(SELECT ...)` parens, not a
-            // dotted identifier.
-            parts: None,
-            identifier_arg: None,
+        let source = match body {
+            ParenBody::Query(query) => AstTableSource::Subquery(Box::new(AstSubquerySource {
+                query,
+                parens: Some(parens),
+            })),
+            ParenBody::Values(values) => AstTableSource::Values(Box::new(AstValuesSource {
+                values,
+                parens: Some(parens),
+            })),
+            // Parentheses that hold nothing a table is read from:
+            // `(VALUES)`.
+            ParenBody::Unread => {
+                return Err(ParseError::new(
+                    parens.span(),
+                    ParseErrorKind::InvalidSyntax {
+                        message: "Expected a query or VALUES inside the parentheses".to_string(),
+                    },
+                ));
+            }
         };
 
         // Parse optional CHANGES clause or time travel clause (mutually exclusive)
@@ -2401,15 +2560,22 @@ impl<'a> Parser<'a> {
             self.parse_derived_table_alias();
 
         // Parse optional PIVOT or UNPIVOT clause (mutually exclusive)
-        let pivot = self.parse_pivot_clause()?;
-        let unpivot = if pivot.is_none() {
-            self.parse_unpivot_clause()?
-        } else {
-            None
+        // A join's right side may leave its wrapper to the join.
+        let takes_wrapper = !self.factor_leaves_wrapper;
+        let pivot = match takes_wrapper {
+            true => self.parse_pivot_clause()?,
+            false => None,
+        };
+        let unpivot = match (takes_wrapper, pivot.is_none()) {
+            (true, true) => self.parse_unpivot_clause()?,
+            (true, false) | (false, _) => None,
         };
 
         // Parse optional MATCH_RECOGNIZE clause
-        let match_recognize = self.parse_match_recognize()?;
+        let match_recognize = match takes_wrapper {
+            true => self.parse_match_recognize()?,
+            false => None,
+        };
 
         // Parse second optional alias (after PIVOT/UNPIVOT/MATCH_RECOGNIZE) - with optional column list
         let (
@@ -2418,7 +2584,10 @@ impl<'a> Parser<'a> {
             second_alias_columns,
             result_alias_columns_lparen,
             result_alias_columns_rparen,
-        ) = self.parse_optional_second_alias_with_columns();
+        ) = match takes_wrapper {
+            true => self.parse_optional_second_alias_with_columns(),
+            false => (None, None, None, None, None),
+        };
 
         // If PIVOT/UNPIVOT is present, use second alias (after PIVOT/UNPIVOT) as the result alias
         // For MATCH_RECOGNIZE: keep both aliases if both present (table alias + result alias)
@@ -2442,7 +2611,7 @@ impl<'a> Parser<'a> {
         let unpivot = unpivot.map(Box::new);
 
         let complete_span = crate::parser::sql_stmt::calculate_table_ref_span(
-            name.span,
+            parens.span(),
             &alias,
             &alias_columns,
             &time_travel,
@@ -2453,71 +2622,33 @@ impl<'a> Parser<'a> {
             &match_recognize,
             &None, // table_hints (not applicable for subquery table ref)
         );
-        // For subquery and VALUES cases, pass the lparen/rparen SPANS for build_table_ref
-        let subquery_lparen_span = if subquery.is_some() || values.is_some() {
-            Some(lparen_span)
-        } else {
-            None
-        };
-        let subquery_rparen_span = if subquery.is_some() || values.is_some() {
-            Some(rparen_span)
-        } else {
-            None
-        };
 
-        // Also capture token IDs for CST
-        let subquery_lparen_id = if subquery.is_some() || values.is_some() {
-            Some(lparen_tok_id)
-        } else {
-            None
+        // The wrapper parens' tokens for the CST.
+        let syntax_ref = crate::syntax::SyntaxTableRef {
+            as_keyword: as_token,
+            result_alias_as_keyword: second_as_token,
+            subquery_lparen: Some(lparen_tok_id),
+            subquery_rparen: Some(rparen_tok_id),
+            alias_columns_lparen: alias_columns_lparen_id,
+            alias_columns_rparen: alias_columns_rparen_id,
+            result_alias_columns_lparen,
+            result_alias_columns_rparen,
+            span: complete_span,
         };
-        let subquery_rparen_id = if subquery.is_some() || values.is_some() {
-            Some(rparen_tok_id)
-        } else {
-            None
-        };
-
-        // Create SyntaxTableRef for subquery/VALUES with wrapper parens
-        let syntax_id = if subquery.is_some()
-            || values.is_some()
-            || alias.is_some()
-            || result_alias.is_some()
-        {
-            let syntax_ref = crate::syntax::SyntaxTableRef {
-                as_keyword: as_token,
-                result_alias_as_keyword: second_as_token,
-                subquery_lparen: subquery_lparen_id,
-                subquery_rparen: subquery_rparen_id,
-                alias_columns_lparen: alias_columns_lparen_id,
-                alias_columns_rparen: alias_columns_rparen_id,
-                result_alias_columns_lparen,
-                result_alias_columns_rparen,
-                span: complete_span,
-            };
-            Some(self.syntax_arena.alloc_table_ref(syntax_ref))
-        } else {
-            None
-        };
+        let syntax_id = Some(self.syntax_arena.alloc_table_ref(syntax_ref));
 
         let table_ref = Box::new(crate::parser::sql_stmt::build_table_ref(
             self.id_gen.next(),
             complete_span,
-            name,
+            source,
             alias,
             alias_columns,
             result_alias,
             result_alias_columns,
-            subquery,
-            subquery_lparen_span,
-            subquery_rparen_span,
-            values.map(Box::new),
             lateral_keyword_span,
             time_travel,
             sample,
             changes,
-            None, // stage_options
-            None, // table_function
-            None, // with_offset
             pivot,
             unpivot,
             match_recognize,
@@ -2535,11 +2666,10 @@ impl<'a> Parser<'a> {
         lparen_span: Span,
         lateral_keyword_span: Option<Span>,
     ) -> ParseResult<Option<Box<AstTableRef>>> {
-        let Some(mut inner) = self.parse_table_factor(lparen_span)? else {
+        let Some(inner) = self.parse_table_factor(lparen_span)? else {
             return Ok(None);
         };
-        self.parse_join_chain(&mut inner)?;
-        let inner_join_count = inner.joins.len() as u16;
+        let inner = self.parse_wrapped_join_chain(inner)?;
         // Expect closing `)` for the paren group
         let rparen_tok = match self.peek() {
             Some(t)
@@ -2567,199 +2697,12 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-        let rparen_span = rparen_tok.span;
-        // An alias after a group that joins tables names the group, the
-        // derived table `(SELECT * FROM <group>) AS j (c1, …)`.
-        if inner_join_count > 0 {
-            let from = self.idx;
-            let (alias, _as_token, columns, _lparen, _rparen) = self.parse_derived_table_alias();
-            let start = self.tokens.get(from).map(|t| t.span.start);
-            if let (Some(alias), Some(start), Some(end)) = (alias, start, self.consumed_end()) {
-                let group = crate::ast::ParenGroupInfo {
-                    lparen_span,
-                    rparen_span,
-                    inner_join_count: 0,
-                    odbc_oj_span: None,
-                    alias_span: Some(Span { start, end }),
-                };
-                return Ok(Some(self.aliased_join_group(
-                    inner,
-                    group,
-                    alias,
-                    columns,
-                    lateral_keyword_span,
-                )));
-            }
-        }
-        inner.paren_group = Some(Box::new(crate::ast::ParenGroupInfo {
-            lparen_span,
-            rparen_span,
-            inner_join_count,
-            odbc_oj_span: None,
-            alias_span: None,
-        }));
-        inner.span.start = lparen_span.start;
-        inner.span.end = rparen_span.end;
-        if let Some(lat_span) = lateral_keyword_span {
-            inner.lateral_keyword_span = Some(lat_span);
-            inner.span.start = lat_span.start;
-        }
-        // A sample clause and an alias written after the `)` of a group
-        // that is one table are that table's (`(users) TABLESAMPLE (…) u`),
-        // where it has none of its own.
-        if inner_join_count == 0 && inner.sample.is_none() {
-            if let Some(sample) = self.parse_sample_clause()? {
-                inner.span.end = inner.span.end.max(sample.span.end);
-                inner.sample = Some(Box::new(sample));
-            }
-        }
-        if inner_join_count == 0 && inner.alias.is_none() && inner.alias_columns.is_none() {
-            let (alias, as_token, columns, columns_lparen, columns_rparen) =
-                self.parse_derived_table_alias();
-            if let Some(alias) = alias {
-                // As a table's span ends ([`calculate_table_ref_span`]).
-                let columns_end = columns
-                    .as_ref()
-                    .and_then(|columns| columns.last())
-                    .map(|column| column.span.end);
-                inner.span.end = [Some(alias.span.end), columns_end]
-                    .into_iter()
-                    .flatten()
-                    .fold(inner.span.end, u32::max);
-                let syntax = match inner.syntax_id {
-                    Some(id) => *self.syntax_arena.get_table_ref(id),
-                    None => crate::syntax::SyntaxTableRef {
-                        as_keyword: None,
-                        result_alias_as_keyword: None,
-                        subquery_lparen: None,
-                        subquery_rparen: None,
-                        alias_columns_lparen: None,
-                        alias_columns_rparen: None,
-                        result_alias_columns_lparen: None,
-                        result_alias_columns_rparen: None,
-                        span: inner.span,
-                    },
-                };
-                inner.syntax_id = Some(self.syntax_arena.alloc_table_ref(
-                    crate::syntax::SyntaxTableRef {
-                        as_keyword: as_token,
-                        alias_columns_lparen: columns_lparen,
-                        alias_columns_rparen: columns_rparen,
-                        span: inner.span,
-                        ..syntax
-                    },
-                ));
-                inner.alias = Some(Box::new(alias));
-                inner.alias_columns = columns.map(Box::new);
-            }
-        }
-        Ok(Some(inner))
-    }
-
-    /// The derived table an aliased join group is (`(a JOIN b ON …) AS j
-    /// (c1, …)`): its subquery the `SELECT *` over `group_table`, the
-    /// group's tables and joins, which is not written; its alias and column
-    /// list the written ones; `group` the parentheses and the alias as
-    /// written, which the formatter writes.
-    fn aliased_join_group(
-        &mut self,
-        group_table: Box<AstTableRef>,
-        group: crate::ast::ParenGroupInfo,
-        alias: AstIdentifier,
-        alias_columns: Option<Vec<AstIdentifier>>,
-        lateral_keyword_span: Option<Span>,
-    ) -> Box<AstTableRef> {
-        use crate::ast::{
-            AstProjection, AstProjectionKind, AstStarProjection, FromItem, FromItemKind,
-        };
-        let body_span = group_table.span;
-        let star = AstProjection {
-            node_id: self.id_gen.next(),
-            kind: AstProjectionKind::Star(Box::new(AstStarProjection {
-                node_id: self.id_gen.next(),
-                star_span: body_span,
-                qualifier: None,
-                ilike: None,
-                exclude: None,
-                replace: None,
-                rename: None,
-            })),
-            exclude: None,
-            span: body_span,
-        };
-        let from = vec![FromItem {
-            node_id: self.id_gen.next(),
-            kind: FromItemKind::TableRef(group_table),
-        }];
-        let select = crate::parser::sql_stmt::build_select(
-            self.id_gen.next(),
-            body_span,
-            body_span, // select_span
-            None,      // select_as_qualifier
-            None,      // set_quantifier
-            None,      // set_quantifier_span
-            None,      // top
-            star,
-            from,
-            Vec::new(), // statement_fragments
-            None,       // where_clause
-            None,       // group_by
-            None,       // having
-            None,       // connect_by
-            None,       // order_by
-            None,       // qualify
-            None,       // into_target
-            None,       // limit
-            None,       // offset
-            None,       // limit_keyword_span
-            None,       // fetch_clause_span
-            None,       // offset_keyword_span
-            None,       // for_update
-            None,       // semicolon_token
-            None,       // window_clause
-        );
-        let parens = Span {
-            start: group.lparen_span.start,
-            end: group.rparen_span.end,
-        };
-        let name = AstObjectRef {
-            name_kind: crate::ast::AstTableNameKind::Catalog,
-            node_id: self.id_gen.next(),
-            span: parens,
-            parts: None,
-            identifier_arg: None,
-        };
-        let span = Span {
-            start: lateral_keyword_span.map_or(parens.start, |lateral| lateral.start),
-            end: group.alias_span.map_or(parens.end, |alias| alias.end),
-        };
-        let mut table = crate::parser::sql_stmt::build_table_ref(
-            self.id_gen.next(),
-            span,
-            name,
-            Some(alias),
-            alias_columns,
-            None, // result_alias
-            None, // result_alias_columns
-            Some(Box::new(AstStmt::Select(Box::new(select)))),
-            Some(group.lparen_span),
-            Some(group.rparen_span),
-            None, // values
-            lateral_keyword_span,
-            None, // time_travel
-            None, // sample
-            None, // changes
-            None, // stage_options
-            None, // table_function
-            None, // with_offset
-            None, // pivot
-            None, // unpivot
-            None, // match_recognize
-            None, // table_hints
-            None, // syntax_id
-        );
-        table.paren_group = Some(Box::new(group));
-        Box::new(table)
+        let delimiters = crate::ast::AstJoinedDelimiters::Parens(AstParens {
+            lparen: lparen_span,
+            rparen: rparen_tok.span,
+        });
+        self.joined_table_ref(inner, delimiters, lateral_keyword_span)
+            .map(Some)
     }
 
     /// The alias written after a derived table's `)`, or a parenthesised
@@ -2790,67 +2733,11 @@ impl<'a> Parser<'a> {
                 {
                     alias = self.take_alias();
 
-                    // Parse optional column list after alias: (col1, col2, ...)
-                    if let Some(lparen) = self.peek() {
-                        if matches!(
-                            lparen.kind,
-                            TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                        ) {
-                            self.advance(); // consume '('
-                            alias_columns_lparen_id = Some(self.last_token_id());
-                            let mut columns = Vec::new();
-
-                            loop {
-                                if let Some(col_tok) = self.peek() {
-                                    if self.can_be_identifier_token(col_tok) {
-                                        let col_tok =
-                                            self.advance().expect_invariant("just peeked column");
-                                        columns.push(AstIdentifier {
-                                            node_id: self.id_gen.next(),
-                                            span: col_tok.span,
-                                            kind: crate::ast::AstIdentifierKind::Name,
-                                            templated: None,
-                                        });
-
-                                        // Check for comma or closing paren
-                                        if let Some(next) = self.peek() {
-                                            if matches!(
-                                                next.kind,
-                                                TokenKind::Punctuation(
-                                                    crate::lexer::Punctuation::Comma
-                                                )
-                                            ) {
-                                                self.advance(); // consume ','
-                                                continue;
-                                            } else if matches!(
-                                                next.kind,
-                                                TokenKind::Punctuation(
-                                                    crate::lexer::Punctuation::RParen
-                                                )
-                                            ) {
-                                                self.advance(); // consume ')'
-                                                alias_columns_rparen_id =
-                                                    Some(self.last_token_id());
-                                                break;
-                                            }
-                                        }
-                                        break;
-                                    } else if matches!(
-                                        col_tok.kind,
-                                        TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-                                    ) {
-                                        self.advance(); // consume ')' - empty list
-                                        alias_columns_rparen_id = Some(self.last_token_id());
-                                        break;
-                                    }
-                                }
-                                break;
-                            }
-
-                            if !columns.is_empty() {
-                                alias_columns = Some(columns);
-                            }
-                        }
+                    // Optional column list after the alias: (col1, col2, ...)
+                    if let Some(list) = self.alias_column_list() {
+                        alias_columns_lparen_id = Some(list.lparen);
+                        alias_columns_rparen_id = Some(list.rparen);
+                        alias_columns = (!list.columns.is_empty()).then_some(list.columns);
                     }
                 }
             }
@@ -2880,7 +2767,7 @@ impl<'a> Parser<'a> {
                 if parenthesized {
                     self.advance(); // consume '('
                 }
-                Some((stream_tok.span.start, parenthesized))
+                Some((stream_tok.span, parenthesized))
             }
             None => None,
         };
@@ -2917,17 +2804,20 @@ impl<'a> Parser<'a> {
         };
 
         match stream {
-            Some((start, parenthesized)) => {
-                self.finish_stream_table_factor(start, parenthesized, name, lateral_keyword_span)
+            Some((keyword, parenthesized)) => {
+                self.finish_stream_table_factor(keyword, parenthesized, name, lateral_keyword_span)
             }
             None => self.finish_named_table_factor(name, lateral_keyword_span),
         }
     }
 
     /// Whether the tokens at the current one are a streaming read of a
-    /// table where the dialect has one: `STREAM name` or `STREAM ( name )`,
-    /// `name` an object name not called; `Some(true)` for the parenthesized
-    /// form.
+    /// table where the dialect has one: `STREAM name`, `STREAM ( name )` or
+    /// the read of a table function, `STREAM read_files(…)`; `Some(true)`
+    /// for the parenthesized form. A name followed by `(` is a table
+    /// function, also where the list could be an alias's columns (`FROM
+    /// stream s(a, b)`): the streaming forms come first in the grammar, so a
+    /// table named `stream` is written quoted.
     fn stream_prefix_at(&self) -> Option<bool> {
         use crate::lexer::Punctuation;
         if !self.dialect.stream_reads_a_table() {
@@ -2957,22 +2847,23 @@ impl<'a> Parser<'a> {
         }
         let after = self.object_name_end(self.idx + k)? - self.idx;
         if parenthesized {
-            is(after, Punctuation::RParen).then_some(true)
-        } else {
-            (!is(after, Punctuation::LParen) && !is(after, Punctuation::Dot)).then_some(false)
+            return is(after, Punctuation::RParen).then_some(true);
         }
+        (!is(after, Punctuation::Dot)).then_some(false)
     }
 
-    /// The streaming read of the table `name` whose `STREAM` starts at
-    /// `start` ([`Self::stream_prefix_at`]): the `)` of the parenthesized
-    /// form, then what follows a table ([`Self::finish_table_ref`]).
+    /// The streaming read of the table `name` whose `STREAM` keyword is at
+    /// `keyword` ([`Self::stream_prefix_at`]): the `)` of the parenthesized
+    /// form, then what follows a table ([`Self::finish_table_ref`]); a table
+    /// function's call where `(` follows the name.
     fn finish_stream_table_factor(
         &mut self,
-        start: u32,
+        keyword: Span,
         parenthesized: bool,
         name: AstObjectRef,
         lateral_keyword_span: Option<Span>,
     ) -> ParseResult<Option<Box<AstTableRef>>> {
+        let start = keyword.start;
         let mut end = name.span.end;
         if parenthesized {
             let rparen = self.advance().ok_or_else(|| {
@@ -2985,9 +2876,22 @@ impl<'a> Parser<'a> {
             })?;
             end = rparen.span.end;
         }
-        let mut table = self.finish_table_ref(name, None, lateral_keyword_span)?;
+        let mut table = if parenthesized {
+            self.finish_table_ref(AstTableSource::Named(Box::new(name)), lateral_keyword_span)?
+        } else {
+            self.finish_named_table_factor(name, lateral_keyword_span)?
+        };
         if let Some(table) = table.as_mut() {
-            table.stream_span = Some(Span { start, end });
+            // A table function's call is its source; the read is the keyword.
+            table.stream_span = Some(match table.source {
+                AstTableSource::TableFunction(_) => keyword,
+                AstTableSource::Named(_)
+                | AstTableSource::Subquery(_)
+                | AstTableSource::Values(_)
+                | AstTableSource::Stage(_)
+                | AstTableSource::RowsFrom(_)
+                | AstTableSource::Joined(_) => Span { start, end },
+            });
             table.span.start = table.span.start.min(start);
             table.span.end = table.span.end.max(end);
         }
@@ -2996,8 +2900,7 @@ impl<'a> Parser<'a> {
 
     /// The table factor whose name was just read: a table-valued function
     /// call where `(` follows the name (`ML.PREDICT(…)`, `schema.my_tvf(…)`,
-    /// `{{ schema }}.fn(…)`), read by the function-call reader into
-    /// `table_function` and named by the parts of its name, its span the
+    /// `{{ schema }}.fn(…)`), read by the function-call reader, its span the
     /// call's ([`Self::finish_table_function_parse`]); else the table and
     /// what follows it ([`Self::finish_table_ref`]), T-SQL hints in
     /// parentheses included (`t (NOLOCK)`).
@@ -3013,7 +2916,8 @@ impl<'a> Parser<'a> {
             ) && !self.should_stop_scan_at_statement_start(lp)
         }) || self.at_hint_list_without_with()
         {
-            return self.finish_table_ref(name, None, lateral_keyword_span);
+            return self
+                .finish_table_ref(AstTableSource::Named(Box::new(name)), lateral_keyword_span);
         }
         let start = name.span.start;
         let call = self.parse_function_call_from_lparen(
@@ -3021,28 +2925,74 @@ impl<'a> Parser<'a> {
             None,
             crate::parser::expr_functions::CallSite::TableFunction,
         )?;
-        let call_name = AstObjectRef {
-            name_kind: name.name_kind,
-            node_id: self.id_gen.next(),
-            span: Span {
-                start,
-                end: call.span().end,
-            },
-            // The span covers the call; the parts are the function's name.
-            parts: name.parts,
-            identifier_arg: None,
+        let span = Span {
+            start,
+            end: call.span().end,
         };
         self.finish_table_function_parse(
             start,
-            call_name,
-            Some(Box::new(call)),
+            FunctionRead::Call {
+                form: AstTableFunctionForm::Named(Box::new(name)),
+                call: Some(call),
+            },
+            span,
             lateral_keyword_span,
         )
     }
 
     /// The table alias at the current token, consumed: a name a template
     /// writes some of ([`Self::parse_templated_identifier`]), or the token.
-    fn take_alias(&mut self) -> Option<AstIdentifier> {
+    /// An alias's column list at the current token, `( name [, name]… )`
+    /// or `()`, consumed: the names, the parentheses' tokens and where the
+    /// list ends. `None`, with nothing consumed, where the parentheses hold
+    /// anything but names separated by commas.
+    pub(crate) fn alias_column_list(&mut self) -> Option<AliasColumnList> {
+        use crate::lexer::Punctuation;
+        let open = self.idx;
+        self.tokens
+            .get(open)
+            .filter(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)))?;
+        let close = self.closing_paren_index(open)?;
+        let inside = &self.tokens[open + 1..close];
+        let names_only = inside.len() % 2 == 1 || inside.is_empty();
+        let names_only = names_only
+            && inside.iter().enumerate().all(|(at, t)| {
+                if at % 2 == 0 {
+                    self.can_be_identifier_token(t)
+                } else {
+                    matches!(t.kind, TokenKind::Punctuation(Punctuation::Comma))
+                }
+            });
+        if !names_only {
+            return None;
+        }
+        self.advance(); // (
+        let lparen = self.last_token_id();
+        let mut columns = Vec::new();
+        while self.idx < close {
+            let tok = self.advance().expect_invariant("a token inside the list");
+            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Comma)) {
+                continue;
+            }
+            columns.push(AstIdentifier {
+                node_id: self.id_gen.next(),
+                span: tok.span,
+                kind: crate::ast::AstIdentifierKind::Name,
+                templated: None,
+            });
+        }
+        let rparen_tok = self
+            .advance()
+            .expect_invariant("the list's closing parenthesis");
+        Some(AliasColumnList {
+            columns,
+            lparen,
+            rparen: self.last_token_id(),
+            end: rparen_tok.span.end,
+        })
+    }
+
+    pub(crate) fn take_alias(&mut self) -> Option<AstIdentifier> {
         if let Some(alias) = self.parse_templated_identifier() {
             return Some(alias);
         }
@@ -3056,20 +3006,35 @@ impl<'a> Parser<'a> {
     }
 
     /// What follows the name of a table reference, parsed the same way
-    /// for a table and for a stage: partition selection, alias, hints,
-    /// `CHANGES` or time travel, `SAMPLE`, `PIVOT` or `UNPIVOT`,
-    /// `MATCH_RECOGNIZE` and the alias after them. `stage_options` is the
-    /// parenthesized option list a stage reference carries before these.
-    /// The reference's span runs from the name to the last of them.
+    /// for a table and for a stage, `source`: partition selection, alias,
+    /// hints, `CHANGES` or time travel, `SAMPLE`, `PIVOT` or `UNPIVOT`,
+    /// `MATCH_RECOGNIZE` and the alias after them. The reference's span
+    /// runs from the source, a stage's options included, to the last of
+    /// them.
     fn finish_table_ref(
         &mut self,
-        name: AstObjectRef,
-        stage_options: Option<AstStageOptions>,
+        source: AstTableSource,
         lateral_keyword_span: Option<Span>,
     ) -> ParseResult<Option<Box<AstTableRef>>> {
         // MySQL partition selection: `tbl PARTITION (p0, p1)` — between the
         // table name and the alias (dialect-gated inside).
         let partition_selection = self.try_parse_partition_selection()?;
+        // SQL Server's `FOR PATH`, before the alias: a node or edge table
+        // read along a path of any length.
+        let for_path = self
+            .dialect
+            .supports_graph_match()
+            .then(|| self.words_end(self.idx, &["FOR", "PATH"]))
+            .flatten()
+            .and_then(|end| {
+                let span = self.tokens_span(self.idx, end);
+                self.idx = end;
+                span
+            });
+        // Databricks options, straight after the name: `WITH (CREDENTIAL c)`,
+        // `WITH (fetchSize = 0)`. Read before the alias, which `WITH` could
+        // otherwise be taken for.
+        let options = self.try_parse_table_options();
 
         // Optional alias (AS identifier or just identifier) - try to parse EARLY to handle "FROM table alias AT (...)"
         // but we'll try again after clauses to handle "FROM table AT (...) alias"
@@ -3092,13 +3057,19 @@ impl<'a> Parser<'a> {
                 // is not consumed here.
                 TokenKind::Identifier { .. } | TokenKind::Keyword(_)
                     if self
-                        .can_be_label(self.idx, LabelPosition::TableAlias { after_as: false }) =>
+                        .can_be_label(self.idx, LabelPosition::TableAlias { after_as: false })
+                        && !self.watermark_at(self.idx) =>
                 {
                     alias = self.take_alias();
                 }
                 _ => {}
             }
         }
+        // The alias's column list: `FROM t AS s(a, b)`.
+        let mut alias_list = alias
+            .as_ref()
+            .filter(|_| self.dialect.table_alias_lists_columns())
+            .and_then(|_| self.alias_column_list());
 
         // T-SQL table hints: WITH (NOLOCK), WITH (UPDLOCK, HOLDLOCK), (NOLOCK).
         // Must come after alias resolution (FROM t alias WITH (NOLOCK))
@@ -3118,17 +3089,25 @@ impl<'a> Parser<'a> {
         };
         // Parse optional SAMPLE clause
         let sample = self.parse_sample_clause()?;
+        let watermark = self.parse_watermark_clause()?;
 
         // Parse optional PIVOT or UNPIVOT clause (mutually exclusive)
-        let pivot = self.parse_pivot_clause()?;
-        let unpivot = if pivot.is_none() {
-            self.parse_unpivot_clause()?
-        } else {
-            None
+        // A join's right side may leave its wrapper to the join.
+        let takes_wrapper = !self.factor_leaves_wrapper;
+        let pivot = match takes_wrapper {
+            true => self.parse_pivot_clause()?,
+            false => None,
+        };
+        let unpivot = match (takes_wrapper, pivot.is_none()) {
+            (true, true) => self.parse_unpivot_clause()?,
+            (true, false) | (false, _) => None,
         };
 
         // Parse optional MATCH_RECOGNIZE clause
-        let match_recognize = self.parse_match_recognize()?;
+        let match_recognize = match takes_wrapper {
+            true => self.parse_match_recognize()?,
+            false => None,
+        };
 
         // Parse second optional alias (after PIVOT/UNPIVOT/MATCH_RECOGNIZE) - with column list for PIVOT
         let (
@@ -3181,6 +3160,13 @@ impl<'a> Parser<'a> {
                     _ => {}
                 }
             }
+            if alias.is_some() && self.dialect.table_alias_lists_columns() {
+                alias_list = self.alias_column_list();
+            }
+        }
+        // A wrapper's result alias replaces the table's: its list goes too.
+        if alias.is_none() {
+            alias_list = None;
         }
 
         let sample = sample.map(Box::new);
@@ -3190,7 +3176,7 @@ impl<'a> Parser<'a> {
         let unpivot = unpivot.map(Box::new);
 
         let mut complete_span = crate::parser::sql_stmt::calculate_table_ref_span(
-            name.span,
+            source.span(),
             &alias,
             &None,
             &time_travel,
@@ -3210,8 +3196,29 @@ impl<'a> Parser<'a> {
             complete_span.end = complete_span.end.max(ps.span.end);
         }
         // So do a stage's options.
-        if let Some(options) = stage_options.as_ref() {
+        let stage_options = match &source {
+            AstTableSource::Stage(stage) => stage.options.as_ref(),
+            AstTableSource::Named(_)
+            | AstTableSource::Subquery(_)
+            | AstTableSource::Values(_)
+            | AstTableSource::TableFunction(_)
+            | AstTableSource::RowsFrom(_)
+            | AstTableSource::Joined(_) => None,
+        };
+        if let Some(options) = stage_options {
             complete_span.end = complete_span.end.max(options.span.end);
+        }
+        // And a watermark.
+        if let Some(watermark) = watermark.as_ref() {
+            complete_span.end = complete_span.end.max(watermark.span.end);
+        }
+        // And the table's options.
+        if let Some(options) = options.as_ref() {
+            complete_span.end = complete_span.end.max(options.span.end);
+        }
+        // And the alias's column list.
+        if let Some(list) = alias_list.as_ref() {
+            complete_span.end = complete_span.end.max(list.end);
         }
 
         // Create SyntaxTableRef if we have an alias or result_alias (simple table case)
@@ -3221,8 +3228,8 @@ impl<'a> Parser<'a> {
                 result_alias_as_keyword: second_as_token,
                 subquery_lparen: None,
                 subquery_rparen: None,
-                alias_columns_lparen: None,
-                alias_columns_rparen: None,
+                alias_columns_lparen: alias_list.as_ref().map(|list| list.lparen),
+                alias_columns_rparen: alias_list.as_ref().map(|list| list.rparen),
                 result_alias_columns_lparen,
                 result_alias_columns_rparen,
                 span: complete_span,
@@ -3235,22 +3242,17 @@ impl<'a> Parser<'a> {
         let mut table_ref = crate::parser::sql_stmt::build_table_ref(
             self.id_gen.next(),
             complete_span,
-            name,
+            source,
             alias,
-            None,                 // alias_columns
+            alias_list
+                .map(|list| list.columns)
+                .filter(|columns| !columns.is_empty()),
             result_alias,         // result_alias
             result_alias_columns, // result_alias_columns
-            None,                 // subquery
-            None,                 // subquery_lparen_span
-            None,                 // subquery_rparen_span
-            None,                 // values
             lateral_keyword_span,
             time_travel,
             sample,
             changes,
-            stage_options,
-            None, // table_function
-            None, // with_offset
             pivot,
             unpivot,
             match_recognize,
@@ -3259,7 +3261,116 @@ impl<'a> Parser<'a> {
         );
         table_ref.index_hints = index_hints;
         table_ref.partition_selection = partition_selection;
+        table_ref.for_path = for_path;
+        table_ref.watermark = watermark.map(Box::new);
+        table_ref.options = options.map(Box::new);
         Ok(Some(Box::new(table_ref)))
+    }
+
+    /// A Databricks table reference's `WITH ( <key> [=] <value> [, …] )` at
+    /// the cursor, where the dialect takes one, its entries read as a
+    /// property list's ([`Parser::property_list_entries`]). `None`,
+    /// consuming nothing, where none is written.
+    fn try_parse_table_options(&mut self) -> Option<crate::ast::AstTableOptions> {
+        use crate::lexer::{Keyword, Punctuation, TokenKind};
+        if !self.dialect.supports_table_options() {
+            return None;
+        }
+        let with = self
+            .tokens
+            .get(self.idx)
+            .filter(|tok| tok.kind == TokenKind::Keyword(Keyword::With))?
+            .span;
+        let open = self.idx + 1;
+        if self.tokens.get(open).map(|tok| &tok.kind)
+            != Some(&TokenKind::Punctuation(Punctuation::LParen))
+        {
+            return None;
+        }
+        let past = self.parens_end(open)?;
+        let entries = self.property_list_entries(open);
+        let close = self.tokens[past - 1].span;
+        self.idx = past;
+        Some(crate::ast::AstTableOptions {
+            span: Span {
+                start: with.start,
+                end: close.end,
+            },
+            entries,
+        })
+    }
+
+    /// Whether a Databricks `WATERMARK … DELAY OF …` clause starts at `i`:
+    /// the word, then `DELAY OF` before the statement or the parentheses
+    /// around it end.
+    fn watermark_at(&self, i: usize) -> bool {
+        if !self.word_at(i, "WATERMARK") {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut at = i + 1;
+        while let Some(tok) = self.tokens.get(at) {
+            use crate::lexer::Punctuation;
+            let kind = &tok.kind;
+            if matches!(
+                kind,
+                TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
+            ) {
+                return false;
+            }
+            if matches!(kind, TokenKind::Punctuation(Punctuation::LParen)) {
+                depth += 1;
+            } else if matches!(kind, TokenKind::Punctuation(Punctuation::RParen)) {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            } else if depth == 0 && self.words_end(at, &["DELAY", "OF"]).is_some() {
+                return true;
+            }
+            at += 1;
+        }
+        false
+    }
+
+    /// A Databricks `WATERMARK <expr> [AS name] DELAY OF <interval>` clause,
+    /// where one starts here.
+    pub(crate) fn parse_watermark_clause(
+        &mut self,
+    ) -> ParseResult<Option<crate::ast::AstWatermark>> {
+        if !self.watermark_at(self.idx) {
+            return Ok(None);
+        }
+        let start = self.tokens[self.idx].span.start;
+        self.idx += 1; // WATERMARK
+        let expr = self.parse_expr()?;
+        let alias = match self.peek() {
+            Some(tok) if matches!(tok.kind, TokenKind::Keyword(Keyword::As)) => {
+                self.advance(); // AS
+                self.take_alias()
+            }
+            Some(_) if self.words_end(self.idx, &["DELAY", "OF"]).is_none() => self.take_alias(),
+            Some(_) | None => None,
+        };
+        let Some(after_delay) = self.words_end(self.idx, &["DELAY", "OF"]) else {
+            return Err(ParseError::new(
+                self.current_span(),
+                ParseErrorKind::InvalidStatement {
+                    message: "expected DELAY OF after the watermark".to_string(),
+                },
+            ));
+        };
+        self.idx = after_delay;
+        let delay = self.parse_expr()?;
+        Ok(Some(crate::ast::AstWatermark {
+            span: Span {
+                start,
+                end: delay.span().end,
+            },
+            expr,
+            alias,
+            delay,
+        }))
     }
 
     fn parse_join_modifiers(&mut self) -> crate::error::ParseResult<Option<JoinModifiers>> {
@@ -3632,6 +3743,31 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_join_chain(&mut self, base: &mut AstTableRef) -> ParseResult<()> {
+        self.parse_joins_onto(JoinChain {
+            joins: &mut base.joins,
+            fragments: &mut base.suffix_inline_fragments,
+            end: &mut base.span.end,
+        })
+    }
+
+    /// The joins written at the current token, with no table before them
+    /// to read them onto: a pipe's `|> JOIN`, the joins a template block
+    /// writes. The inline fragments after them are not kept.
+    #[allow(clippy::vec_box)] // the AST holds its joins boxed
+    pub(crate) fn parse_joins(&mut self) -> ParseResult<Vec<Box<AstJoin>>> {
+        let mut joins = Vec::new();
+        let mut fragments = Vec::new();
+        let mut end = self.current_span().start;
+        self.parse_joins_onto(JoinChain {
+            joins: &mut joins,
+            fragments: &mut fragments,
+            end: &mut end,
+        })?;
+        Ok(joins)
+    }
+
+    /// The joins written at the current token, read onto `chain`.
+    fn parse_joins_onto(&mut self, chain: JoinChain<'_>) -> ParseResult<()> {
         loop {
             let InlineFragmentCollection {
                 fragments: mut prefix_inline_fragments,
@@ -3641,9 +3777,9 @@ impl<'a> Parser<'a> {
                 Some(t) => t,
                 None => {
                     // No more tokens; attach any collected inline fragments to the base table
-                    base.suffix_inline_fragments.extend(prefix_inline_fragments);
-                    if let Some(last) = base.suffix_inline_fragments.last() {
-                        base.span.end = base.span.end.max(last.span.end);
+                    chain.fragments.extend(prefix_inline_fragments);
+                    if let Some(last) = chain.fragments.last() {
+                        *chain.end = (*chain.end).max(last.span.end);
                     }
                     break;
                 }
@@ -3661,7 +3797,14 @@ impl<'a> Parser<'a> {
                     .advance()
                     .expect_invariant("LATERAL confirmed by peek")
                     .span;
+                let view_start = self.peek().map_or(lateral_span.end, |t| t.span.start);
                 let clause = self.parse_lateral_view_clause()?;
+                // `VIEW [OUTER]`: from the word after LATERAL to the call.
+                let view_end = self.tokens[..self.idx]
+                    .iter()
+                    .rev()
+                    .find(|t| t.span.end <= clause.call.span().start)
+                    .map_or(view_start, |t| t.span.end);
                 let kind = match clause.outer {
                     true => crate::ast::AstJoinKind::LeftOuter,
                     false => crate::ast::AstJoinKind::Cross,
@@ -3674,12 +3817,16 @@ impl<'a> Parser<'a> {
                 if let Some(last) = suffix_inline_fragments.last() {
                     span_end = span_end.max(last.span.end);
                 }
-                base.joins.push(Box::new(crate::ast::AstJoin {
+                chain.joins.push(Box::new(crate::ast::AstJoin {
                     node_id: self.id_gen.next(),
                     kind,
                     apply_keyword_span: None,
                     directed_keyword_span: None,
                     lateral_keyword_span: Some(lateral_span),
+                    lateral_view_span: Some(Span {
+                        start: view_start,
+                        end: view_end,
+                    }),
                     asof_keyword_span: None,
                     straight_join_span: None,
                     join_hint: None,
@@ -3693,7 +3840,7 @@ impl<'a> Parser<'a> {
                         end: span_end,
                     },
                 }));
-                base.span.end = base.span.end.max(span_end);
+                *chain.end = (*chain.end).max(span_end);
                 continue;
             }
 
@@ -3713,6 +3860,13 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
+            }
+
+            // A set operation's mode (`FULL UNION ALL BY NAME`) ends the
+            // FROM clause.
+            if self.set_mode_at(self.idx).is_some() {
+                chain.fragments.extend(prefix_inline_fragments);
+                break;
             }
 
             // Check for bare JOIN keyword (without modifiers)
@@ -3741,9 +3895,9 @@ impl<'a> Parser<'a> {
                     Ok(Some(v)) => v,
                     Ok(None) => {
                         // Not a JOIN; stash any inline fragments onto the base and stop
-                        base.suffix_inline_fragments.extend(prefix_inline_fragments);
-                        if let Some(last) = base.suffix_inline_fragments.last() {
-                            base.span.end = base.span.end.max(last.span.end);
+                        chain.fragments.extend(prefix_inline_fragments);
+                        if let Some(last) = chain.fragments.last() {
+                            *chain.end = (*chain.end).max(last.span.end);
                         }
                         break;
                     }
@@ -3768,9 +3922,9 @@ impl<'a> Parser<'a> {
             let join_kw = match self.peek() {
                 Some(t) => t,
                 None => {
-                    base.suffix_inline_fragments.extend(prefix_inline_fragments);
-                    if let Some(last) = base.suffix_inline_fragments.last() {
-                        base.span.end = base.span.end.max(last.span.end);
+                    chain.fragments.extend(prefix_inline_fragments);
+                    if let Some(last) = chain.fragments.last() {
+                        *chain.end = (*chain.end).max(last.span.end);
                     }
                     break;
                 }
@@ -3784,9 +3938,9 @@ impl<'a> Parser<'a> {
 
             if (!expect_apply && !is_join_keyword) || (expect_apply && !is_apply_ident) {
                 // Not actually a JOIN, rewind not supported so just stop.
-                base.suffix_inline_fragments.extend(prefix_inline_fragments);
-                if let Some(last) = base.suffix_inline_fragments.last() {
-                    base.span.end = base.span.end.max(last.span.end);
+                chain.fragments.extend(prefix_inline_fragments);
+                if let Some(last) = chain.fragments.last() {
+                    *chain.end = (*chain.end).max(last.span.end);
                 }
                 break;
             }
@@ -3802,7 +3956,7 @@ impl<'a> Parser<'a> {
             }
             // Right-hand table: reuse table-factor parser so joins can target
             // subqueries or aliased tables in future extensions.
-            let mut right = match self.parse_table_factor(Span {
+            let mut right = match self.parse_join_right_factor(Span {
                 start: modifier_span_start,
                 end: join_kw.span.end,
             }) {
@@ -3833,10 +3987,22 @@ impl<'a> Parser<'a> {
                 None
             };
 
-            let mut span_end = right
-                .alias
-                .as_ref()
-                .map_or(right.name.span.end, |a| a.span.end);
+            // The right table as written: its clauses and wrapper, which its
+            // span covers, and the wrapper's result alias.
+            let mut span_end = [
+                Some(right.source.span().end),
+                Some(right.span.end),
+                right.alias.as_ref().map(|alias| alias.span.end),
+                right.result_alias.as_ref().map(|alias| alias.span.end),
+                right
+                    .result_alias_columns
+                    .as_ref()
+                    .and_then(|columns| columns.last())
+                    .map(|column| column.span.end),
+            ]
+            .into_iter()
+            .flatten()
+            .fold(0, u32::max);
 
             // Consume inline fragments between table factor and join condition keywords
             let InlineFragmentCollection {
@@ -3943,7 +4109,7 @@ impl<'a> Parser<'a> {
 
                             let mut cols = Vec::new();
 
-                            loop {
+                            let rparen_span = loop {
                                 let tok = match self.peek() {
                                     Some(t) => t,
                                     None => {
@@ -3974,8 +4140,7 @@ impl<'a> Parser<'a> {
                                         let rparen_tok = self
                                             .advance()
                                             .expect_invariant("')' should be available after peek");
-                                        span_end = rparen_tok.span.end;
-                                        break;
+                                        break rparen_tok.span;
                                     }
                                     _ => {
                                         return Err(ParseError::unexpected_token(
@@ -3989,9 +4154,8 @@ impl<'a> Parser<'a> {
                                         ));
                                     }
                                 }
-                            }
-
-                            // found_rparen is always true here — errors return Err directly
+                            };
+                            span_end = rparen_span.end;
 
                             if cols.is_empty() {
                                 return Err(ParseError::new(
@@ -4006,7 +4170,13 @@ impl<'a> Parser<'a> {
                                 ));
                             }
 
-                            constraint = crate::ast::AstJoinConstraint::Using(cols);
+                            constraint =
+                                crate::ast::AstJoinConstraint::Using(crate::ast::AstJoinUsing {
+                                    using_span: using_tok.span,
+                                    lparen_span: lp.span,
+                                    columns: cols,
+                                    rparen_span,
+                                });
                         }
                         _ => {}
                     }
@@ -4035,6 +4205,7 @@ impl<'a> Parser<'a> {
                 },
                 directed_keyword_span,
                 lateral_keyword_span,
+                lateral_view_span: None,
                 asof_keyword_span,
                 straight_join_span: straight_join.then_some(join_op_tok.span),
                 join_hint,
@@ -4045,16 +4216,16 @@ impl<'a> Parser<'a> {
                 suffix_inline_fragments,
                 span,
             };
-            base.span.end = base.span.end.max(span_end);
-            base.joins.push(Box::new(join));
+            *chain.end = (*chain.end).max(span_end);
+            chain.joins.push(Box::new(join));
             if let Some(last) = joins_after.last() {
-                base.span.end = base.span.end.max(last.span.end);
+                *chain.end = (*chain.end).max(last.span.end);
             }
-            base.joins.extend(joins_after);
+            chain.joins.extend(joins_after);
             if let Some(last) = fragments_after.last() {
-                base.span.end = base.span.end.max(last.span.end);
+                *chain.end = (*chain.end).max(last.span.end);
             }
-            base.suffix_inline_fragments.extend(fragments_after);
+            chain.fragments.extend(fragments_after);
         }
         Ok(())
     }

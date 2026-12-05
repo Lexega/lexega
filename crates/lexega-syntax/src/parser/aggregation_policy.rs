@@ -14,6 +14,7 @@
 //! - -> is Operator(RightArrow), => is Operator(EqGt)
 //! - Must use lexeme matching with eq_ignore_ascii_case() for AGGREGATION
 
+use crate::ast::AstOrWord;
 use crate::ast::AstStmt;
 use crate::ast::{
     AstAlterAggregationPolicy, AstAlterAggregationPolicyAction,
@@ -46,40 +47,8 @@ impl<'a> Parser<'a> {
         let create_token_id = self.last_token_id();
 
         // Optional OR REPLACE
-        let (or_replace_span, or_token_id, replace_token_id) =
-            if let Some(tok) = self.peek_non_trivia() {
-                if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                    let or_tok = self.advance().expect_invariant("OR keyword after peek");
-                    let or_token_id = self.last_token_id();
-
-                    let replace_tok = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["REPLACE".to_string()])?;
-                    if !matches!(replace_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                        return Err(ParseError::new(
-                            replace_tok.span,
-                            ParseErrorKind::InvalidStatement {
-                                message: "Expected REPLACE after OR".to_string(),
-                            },
-                        ));
-                    }
-                    let replace_token_id = self.last_token_id();
-
-                    let or_replace_span = Span {
-                        start: or_tok.span.start,
-                        end: replace_tok.span.end,
-                    };
-                    (
-                        Some(or_replace_span),
-                        Some(or_token_id),
-                        Some(replace_token_id),
-                    )
-                } else {
-                    (None, None, None)
-                }
-            } else {
-                (None, None, None)
-            };
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
+        let (or_token_id, replace_token_id) = or_clause.replace_tokens();
 
         // AGGREGATION (Identifier, NOT Keyword!)
         let aggregation_tok = self
@@ -358,7 +327,7 @@ impl<'a> Parser<'a> {
             span: stmt_span,
             syntax_id: Some(syntax_id),
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             aggregation_span,
             policy_span,

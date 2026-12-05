@@ -15,10 +15,9 @@
 use crate::ast::AstStmt;
 use crate::ast::{
     AstAlterNetworkPolicy, AstAlterNetworkPolicyAction, AstAlterNetworkPolicyActionKind,
-    AstUnknownClause, UnknownKind,
 };
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
-use crate::lexer::{Keyword, Punctuation, Span, TokenKind};
+use crate::lexer::{Keyword, Span, TokenKind};
 use crate::parser::core::Parser;
 use crate::parser::tag::TagListShape;
 use crate::syntax::{SyntaxAlterNetworkPolicy, SyntaxAlterNetworkPolicyAction};
@@ -204,69 +203,10 @@ impl<'a> Parser<'a> {
                         })
                     } else {
                         // SET properties (not TAG)
-                        let mut properties = Vec::new();
-                        let mut extras = Vec::new();
-
-                        while let Some(tok) = self.peek_non_trivia() {
-                            // Check for end of statement
-                            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-                                break;
-                            }
-
-                            // Try to parse a property
-                            match self.try_parse_network_policy_property() {
-                                Ok(prop) => properties.push(prop),
-                                Err(_) => {
-                                    // Unknown property - defensive design
-                                    let start_pos = self.current_span().start;
-                                    let unknown_tok = self.advance().expect_invariant(
-                                        "unknown property token after peek in SET properties",
-                                    );
-
-                                    // Consume until next known property or end
-                                    while let Some(tok) = self.peek_non_trivia() {
-                                        if matches!(
-                                            tok.kind,
-                                            TokenKind::Punctuation(Punctuation::Semi)
-                                        ) {
-                                            break;
-                                        }
-                                        if matches!(tok.kind, TokenKind::Identifier { .. }) {
-                                            let lexeme_upper =
-                                                tok.lexeme(self.source).to_uppercase();
-                                            if lexeme_upper == "ALLOWED_IP_LIST"
-                                                || lexeme_upper == "BLOCKED_IP_LIST"
-                                                || lexeme_upper == "ALLOWED_NETWORK_RULE_LIST"
-                                                || lexeme_upper == "BLOCKED_NETWORK_RULE_LIST"
-                                                || lexeme_upper == "COMMENT"
-                                            {
-                                                break;
-                                            }
-                                        }
-                                        self.advance();
-                                    }
-
-                                    let end_pos = self.current_span().start;
-                                    extras.push(AstUnknownClause {
-                                        introducer: Some(unknown_tok.span),
-                                        span: Span {
-                                            start: start_pos,
-                                            end: end_pos,
-                                        },
-                                        kind: UnknownKind::Property,
-                                        node_id: self.id_gen.next(),
-                                    });
-                                }
-                            }
-                        }
-
-                        let action_end = if let Some(last_prop) = properties.last() {
-                            last_prop.span.end
-                        } else if let Some(last_extra) = extras.last() {
-                            last_extra.span.end
-                        } else {
-                            set_span.end
-                        };
+                        let (properties, extras) = self.network_policy_properties();
+                        let action_end = self
+                            .last_consumed_span()
+                            .map_or(set_span.end, |last| last.end);
 
                         let kind = AstAlterNetworkPolicyActionKind::Set {
                             set_span,

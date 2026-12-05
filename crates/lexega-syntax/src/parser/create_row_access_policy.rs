@@ -31,6 +31,7 @@
 //! ```
 
 use crate::ast::{AstCreateRowAccessPolicy, AstPolicyParameter, AstStmt};
+use crate::ast::{AstOrClause, AstOrWord};
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Operator, Punctuation, Span, TokenKind};
 use crate::parser::core::Parser;
@@ -61,32 +62,11 @@ impl<'a> Parser<'a> {
         let create_token_id = self.last_token_id();
         let mut span = create_span;
 
-        // Optional OR REPLACE
-        let mut or_replace_span: Option<Span> = None;
-        let mut or_token_id: Option<crate::cst::TokenId> = None;
-        let mut replace_token_id: Option<crate::cst::TokenId> = None;
-
-        if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                let or_tok = self
-                    .advance()
-                    .expect_invariant("OR keyword should be available after peek");
-                or_token_id = Some(self.last_token_id());
-
-                if let Some(replace_tok) = self.peek_non_trivia() {
-                    if matches!(replace_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                        let replace = self
-                            .advance()
-                            .expect_invariant("REPLACE keyword should be available after peek");
-                        replace_token_id = Some(self.last_token_id());
-                        or_replace_span = Some(Span {
-                            start: or_tok.span.start,
-                            end: replace.span.end,
-                        });
-                        span.end = replace.span.end;
-                    }
-                }
-            }
+        // Optional OR REPLACE or OR ALTER
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
+        let (or_token_id, replace_token_id) = or_clause.replace_tokens();
+        if let Some(clause) = or_clause.span {
+            span.end = clause.end;
         }
 
         // Expect ROW keyword
@@ -221,7 +201,7 @@ impl<'a> Parser<'a> {
             return self.parse_create_row_access_policy_bigquery(
                 create_span,
                 create_token_id,
-                or_replace_span,
+                or_clause.clause(),
                 or_token_id,
                 replace_token_id,
                 row_span,
@@ -393,7 +373,7 @@ impl<'a> Parser<'a> {
             span,
             syntax_id: Some(syntax_id),
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             row_span,
             access_span,
             policy_span,
@@ -575,7 +555,7 @@ impl<'a> Parser<'a> {
         &mut self,
         create_span: Span,
         create_token_id: crate::cst::TokenId,
-        or_replace_span: Option<Span>,
+        or_clause: Option<AstOrClause>,
         or_token_id: Option<crate::cst::TokenId>,
         replace_token_id: Option<crate::cst::TokenId>,
         row_span: Span,
@@ -801,7 +781,7 @@ impl<'a> Parser<'a> {
             span,
             syntax_id: Some(syntax_id),
             create_span,
-            or_replace_span,
+            or_clause,
             row_span,
             access_span,
             policy_span,

@@ -170,9 +170,9 @@ fn parse_create_foreign_catalog_using_connection() {
 }
 
 #[test]
-fn parse_create_foreign_catalog_using_share() {
+fn parse_create_catalog_using_share() {
     assert!(parses_as_create_catalog(
-        "CREATE FOREIGN CATALOG shared_catalog USING SHARE 'provider.share1';"
+        "CREATE CATALOG shared_catalog USING SHARE provider.share1;"
     ));
 }
 

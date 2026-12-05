@@ -19,6 +19,7 @@
 //! - ON_CONFLICT value is a bare identifier OR a string literal
 //! - `ADD ALLOWED_VALUES` vs `DROP ALLOWED_VALUES`: ADD is Identifier, DROP is Keyword
 
+use crate::ast::AstOrWord;
 use crate::ast::AstStmt;
 use crate::ast::{
     AstAlterTag, AstAlterTagAction, AstAlterTagActionKind, AstCreateTag, AstTagAllowedValues,
@@ -47,31 +48,8 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
 
-        // Optional OR REPLACE
-        let or_replace_span = if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                let or_tok = self.advance().expect_invariant("OR keyword after peek");
-                let replace_tok = self
-                    .advance()
-                    .ok_or_eof(self.current_span(), vec!["REPLACE".to_string()])?;
-                if !matches!(replace_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                    return Err(ParseError::new(
-                        replace_tok.span,
-                        ParseErrorKind::InvalidStatement {
-                            message: "Expected REPLACE after OR".to_string(),
-                        },
-                    ));
-                }
-                Some(Span {
-                    start: or_tok.span.start,
-                    end: replace_tok.span.end,
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        // Optional OR REPLACE or OR ALTER
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
 
         // TAG (Keyword)
         let tag_tok = self
@@ -178,7 +156,7 @@ impl<'a> Parser<'a> {
             node_id: self.id_gen.next(),
             span: stmt_span,
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             tag_span,
             if_not_exists_span,
             name_span,
@@ -796,7 +774,7 @@ impl<'a> Parser<'a> {
     /// [`Self::tag_list_at`], the list ending before a `,` where `ends`
     /// holds of the token after it: the next item of a list the tag list is
     /// one item of.
-    fn tag_list_until(
+    pub(crate) fn tag_list_until(
         &self,
         start: usize,
         shape: TagListShape,
@@ -897,6 +875,7 @@ impl<'a> Parser<'a> {
         if let Some((next, tags)) = self.parenthesised_tag_list_at(open, TagListShape::Assignments)
         {
             self.idx = next;
+            self.record_tag_list_secrets(&tags);
             self.record_unparsed_secrets(open, next);
             return Ok((self.tokens[next - 1].span.end, tags));
         }
@@ -941,6 +920,7 @@ impl<'a> Parser<'a> {
         };
         self.idx = end;
         // The values are not read further: their secrets are recorded as unparsed text's are.
+        self.record_tag_list_secrets(&tags);
         self.record_unparsed_secrets(start, end);
         let span = Span {
             start: self.tokens[start].span.start,

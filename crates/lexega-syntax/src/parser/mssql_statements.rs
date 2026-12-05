@@ -14,7 +14,7 @@ use crate::ast::types::{
 use crate::ast::AstStmt;
 use crate::error::{ParseError, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Punctuation, Span, TokenKind};
-use crate::parser::core::{NamePosition, Parser};
+use crate::parser::core::Parser;
 
 /// Peek the lexemes of up to two non-trivia tokens starting at the
 /// parser's current cursor without consuming. Returns `(first, second)`
@@ -56,7 +56,7 @@ impl<'a> Parser<'a> {
         };
         significant_after(self.idx)
             .and_then(significant_after)
-            .and_then(|i| self.name_span_at(i, NamePosition::Object))
+            .and_then(|i| self.principal_span_at(i))
             .map(|(_, span)| span)
     }
 
@@ -128,23 +128,13 @@ impl<'a> Parser<'a> {
                 "expected opening parenthesis".to_string(),
             ));
         }
-        let start = lparen.span.start;
-        let mut end = lparen.span.end;
-        let mut depth = 1u32;
-
-        while depth > 0 {
-            let tok = self
-                .advance()
-                .ok_or_eof(self.current_span(), vec![")".to_string()])?;
-            match tok.kind {
-                TokenKind::Punctuation(Punctuation::LParen) => depth += 1,
-                TokenKind::Punctuation(Punctuation::RParen) => depth -= 1,
-                _ => {}
-            }
-            end = tok.span.end;
-        }
-
-        Ok(Span { start, end })
+        // The block closes before its statement or batch ends.
+        let close = self.closing_paren_or_err(self.idx - 1)?;
+        self.idx = close + 1;
+        Ok(Span {
+            start: lparen.span.start,
+            end: self.tokens[close].span.end,
+        })
     }
 
     // ───────────────────────────────────────────────────────────────
@@ -184,6 +174,7 @@ impl<'a> Parser<'a> {
 
         // Optional AUTHORIZATION owner
         let mut authorization_span = None;
+        let mut owner_span = None;
         if let Some(tok) = self.peek_non_trivia() {
             if matches!(tok.kind, TokenKind::Identifier { .. })
                 && tok
@@ -192,13 +183,12 @@ impl<'a> Parser<'a> {
             {
                 let auth_start = tok.span.start;
                 self.advance(); // AUTHORIZATION
-                let owner_tok = self
-                    .advance()
-                    .ok_or_eof(self.current_span(), vec!["owner_name".to_string()])?;
+                let owner = self.parse_principal_span()?;
                 authorization_span = Some(Span {
                     start: auth_start,
-                    end: owner_tok.span.end,
+                    end: owner.end,
                 });
+                owner_span = Some(owner);
             }
         }
 
@@ -230,6 +220,7 @@ impl<'a> Parser<'a> {
                 keyword_span,
                 name_span,
                 authorization_span,
+                owner_span,
                 with_options_span,
             },
         )))

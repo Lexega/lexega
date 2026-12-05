@@ -13,6 +13,7 @@
 //! auto-resume/suspend settings are the recognition surface; which families
 //! or settings are costly or risky is YAML policy.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     types::AstComputePoolAction, AstAlterComputePool, AstCreateComputePool, AstDrop, NodeId,
 };
@@ -65,10 +66,9 @@ pub struct ComputePoolTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct ComputePoolOptions {
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
-    /// `OR REPLACE` present (CREATE only).
-    pub or_replace: bool,
 }
 
 /// Lower a typed [`AstCreateComputePool`] into a [`ComputePoolPlan`].
@@ -80,9 +80,8 @@ pub fn lower_create_compute_pool_to_compute_pool_plan(
         action: ComputePoolAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: ComputePoolOptions {
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
-            or_replace: s.or_replace_span.is_some(),
         },
         instance_family: upper_text(source, s.instance_family_span),
         auto_resume: bool_from_span(source, s.auto_resume_span),
@@ -103,9 +102,8 @@ pub fn lower_alter_compute_pool_to_compute_pool_plan(
         action: ComputePoolAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: ComputePoolOptions {
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
-            or_replace: false,
         },
         instance_family: upper_text(source, s.instance_family_span),
         auto_resume: bool_from_span(source, s.auto_resume_span),
@@ -127,9 +125,8 @@ pub fn lower_drop_compute_pool_to_compute_pool_plan(s: &AstDrop, source: &str) -
             .as_ref()
             .map(|name| target_from_span(source, name.span)),
         options: ComputePoolOptions {
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
-            or_replace: false,
         },
         instance_family: None,
         auto_resume: None,

@@ -19,20 +19,20 @@
 //!   `NOTIFICATION_PROVIDER`, `AWS_SNS_TOPIC_ARN`, `WEBHOOK_URL`, …)
 //!   are unquoted `Identifier` tokens.
 //!
-//! The parser captures `ENABLED`, `TYPE`, `DIRECTION`,
-//! `NOTIFICATION_PROVIDER`, and `COMMENT` as typed slots and routes
-//! everything else through the `extras` slot. Consumers that need a
-//! provider-specific property promote it to a typed
-//! slots without re-shaping the parser.
+//! A CREATE's properties are read into `properties`; `ENABLED`, `TYPE`,
+//! `DIRECTION`, `NOTIFICATION_PROVIDER` and `COMMENT` are also kept in
+//! typed slots.
 
+use crate::ast::AstOrWord;
 use crate::ast::{
     AstAlterNotificationIntegration, AstAlterNotificationIntegrationAction,
     AstAlterNotificationIntegrationActionKind, AstCreateNotificationIntegration,
-    AstDropNotificationIntegration, AstStmt, AstUnknownClause, UnknownKind,
+    AstDropNotificationIntegration, AstStmt,
 };
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Punctuation, Span, TokenKind};
 use crate::parser::core::Parser;
+use crate::parser::snowflake_account_ddl::walk_object_properties;
 use crate::parser::tag::TagListShape;
 
 impl<'a> Parser<'a> {
@@ -48,32 +48,7 @@ impl<'a> Parser<'a> {
         let start = create_span.start;
 
         // Optional OR REPLACE.
-        let or_replace_span = if let Some(tok) = self.peek_non_trivia() {
-            if matches!(&tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                let or_tok = self
-                    .advance()
-                    .expect_invariant("OR keyword in CREATE NOTIFICATION INTEGRATION");
-                let replace_tok = self
-                    .advance()
-                    .ok_or_eof(self.current_span(), vec!["REPLACE".to_string()])?;
-                if !matches!(replace_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                    return Err(ParseError::new(
-                        replace_tok.span,
-                        ParseErrorKind::InvalidStatement {
-                            message: "Expected REPLACE after OR".to_string(),
-                        },
-                    ));
-                }
-                Some(Span {
-                    start: or_tok.span.start,
-                    end: replace_tok.span.end,
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
 
         // NOTIFICATION keyword.
         let notification_tok = self
@@ -136,83 +111,43 @@ impl<'a> Parser<'a> {
         };
 
         let integration_name_span = self.parse_qualified_name_span()?;
-        let mut end = integration_name_span.end;
+
+        // A value in parentheses is kept as written: the secrets inside are
+        // recorded as unparsed text's are.
+        let properties = self.record_paren_group_secrets_of(walk_object_properties)?;
+        let end = self
+            .last_consumed_span()
+            .map_or(integration_name_span.end, |last| last.end);
 
         let mut enabled_span: Option<Span> = None;
         let mut type_span: Option<Span> = None;
         let mut direction_span: Option<Span> = None;
         let mut notification_provider_span: Option<Span> = None;
         let mut comment_span: Option<Span> = None;
-        let mut extras: Vec<AstUnknownClause> = Vec::new();
-
-        while let Some(tok) = self.peek_non_trivia() {
-            if matches!(
-                &tok.kind,
-                TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
-            ) {
-                break;
-            }
-            let prop_start = tok.span.start;
-
-            match &tok.kind {
-                TokenKind::Keyword(Keyword::Type) => {
-                    self.advance();
-                    let _eq = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["=".to_string()])?;
-                    let val = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["value".to_string()])?;
-                    end = val.span.end;
-                    type_span = Some(Span {
-                        start: prop_start,
-                        end,
-                    });
-                }
-                TokenKind::Keyword(Keyword::Comment) => {
-                    self.advance();
-                    let _eq = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["=".to_string()])?;
-                    let val = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["value".to_string()])?;
-                    end = val.span.end;
-                    comment_span = Some(Span {
-                        start: prop_start,
-                        end,
-                    });
-                }
-                TokenKind::Identifier { .. } => {
-                    let lexeme_upper = tok.lexeme(self.source).to_uppercase();
-                    self.advance();
-                    let _eq = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["=".to_string()])?;
-                    end = consume_property_value(self)?;
-                    let prop_span = Span {
-                        start: prop_start,
-                        end,
-                    };
-                    match lexeme_upper.as_str() {
-                        "ENABLED" => enabled_span = Some(prop_span),
-                        "DIRECTION" => direction_span = Some(prop_span),
-                        "NOTIFICATION_PROVIDER" => notification_provider_span = Some(prop_span),
-                        _ => {
-                            extras.push(AstUnknownClause {
-                                introducer: Some(Span {
-                                    start: prop_start,
-                                    end: tok.span.end,
-                                }),
-                                span: prop_span,
-                                kind: UnknownKind::Property,
-                                node_id: self.id_gen.next(),
-                            });
-                        }
-                    }
-                }
-                _ => break,
-            }
+        for property in &properties {
+            let name = self
+                .source
+                .get(property.name_span.start as usize..property.name_span.end as usize)
+                .unwrap_or("");
+            let slot = if name.eq_ignore_ascii_case("ENABLED") {
+                &mut enabled_span
+            } else if name.eq_ignore_ascii_case("TYPE") {
+                &mut type_span
+            } else if name.eq_ignore_ascii_case("DIRECTION") {
+                &mut direction_span
+            } else if name.eq_ignore_ascii_case("NOTIFICATION_PROVIDER") {
+                &mut notification_provider_span
+            } else if name.eq_ignore_ascii_case("COMMENT") {
+                &mut comment_span
+            } else {
+                continue;
+            };
+            *slot = Some(Span {
+                start: property.name_span.start,
+                end: property
+                    .value_span
+                    .map_or(property.name_span.end, |value| value.end),
+            });
         }
 
         let stmt_span = Span { start, end };
@@ -220,7 +155,7 @@ impl<'a> Parser<'a> {
             node_id: self.id_gen.next(),
             span: stmt_span,
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             notification_span,
             integration_span,
@@ -230,7 +165,7 @@ impl<'a> Parser<'a> {
             direction_span,
             notification_provider_span,
             comment_span,
-            extras,
+            properties,
         };
         Ok(AstStmt::CreateNotificationIntegration(Box::new(ast)))
     }

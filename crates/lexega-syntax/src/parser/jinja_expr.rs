@@ -43,7 +43,71 @@ impl<'a> Parser<'a> {
     /// Returns `None` if parsing fails (expression is malformed or empty).
     pub(crate) fn parse_jinja_expr(&mut self) -> ParseResult<Option<JinjaExpr>> {
         let _depth = self.track_depth("jinja_expr")?;
-        self.parse_jinja_or_expr()
+        let Some(then_expr) = self.parse_jinja_or_expr()? else {
+            return Ok(None);
+        };
+        if !self
+            .peek()
+            .is_some_and(|tok| tok.kind == TokenKind::JinjaIf)
+        {
+            return Ok(Some(then_expr));
+        }
+        // `then if condition [else otherwise]`, its `else` taking the rest.
+        self.advance();
+        let if_keyword = self.last_token_id();
+        let Some(condition) = self.parse_jinja_or_expr()? else {
+            return Ok(None);
+        };
+        let (else_keyword, else_expr) = if self
+            .peek()
+            .is_some_and(|tok| tok.kind == TokenKind::JinjaElse)
+        {
+            self.advance();
+            let else_keyword = self.last_token_id();
+            let Some(otherwise) = self.parse_jinja_expr()? else {
+                return Ok(None);
+            };
+            (Some(else_keyword), Some(otherwise))
+        } else {
+            (None, None)
+        };
+        let span = Span {
+            start: then_expr.span.start,
+            end: else_expr
+                .as_ref()
+                .map_or(condition.span.end, |otherwise| otherwise.span.end),
+        };
+        let then_id = then_expr
+            .syntax_id
+            .expect_invariant("then expression missing syntax_id");
+        let condition_id = condition
+            .syntax_id
+            .expect_invariant("condition missing syntax_id");
+        let else_id = else_expr.as_ref().map(|otherwise| {
+            otherwise
+                .syntax_id
+                .expect_invariant("else expression missing syntax_id")
+        });
+        let expr = JinjaExpr {
+            node_id: crate::ast::NodeId::new(span.start),
+            kind: JinjaExprKind::Conditional {
+                then_expr: Box::new(then_expr),
+                condition: Box::new(condition),
+                else_expr: else_expr.map(Box::new),
+            },
+            span,
+            syntax_id: None,
+        };
+        Ok(Some(self.attach_jinja_expr_syntax(
+            expr,
+            SyntaxJinjaExprKind::Conditional {
+                then_expr: then_id,
+                if_keyword,
+                condition: condition_id,
+                else_keyword,
+                else_expr: else_id,
+            },
+        )))
     }
 
     #[inline]
@@ -1422,6 +1486,170 @@ impl<'a> Parser<'a> {
         } else {
             None
         }
+    }
+}
+
+/// Why a template's text is not Jinja ([`jinja_syntax`]), with the offset
+/// of what shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotJinja {
+    /// A `{{`, `{%` or `{#` is never closed.
+    Unclosed(u32),
+    /// A `{{ … }}` holds no expression that parses.
+    Expression(u32),
+    /// A block tag closes or continues no block open where it is.
+    StrayTag(u32),
+    /// A block is never closed.
+    UnclosedBlock(u32),
+}
+
+impl NotJinja {
+    /// The offset of what shows it.
+    pub fn at(self) -> u32 {
+        match self {
+            NotJinja::Unclosed(at)
+            | NotJinja::Expression(at)
+            | NotJinja::StrayTag(at)
+            | NotJinja::UnclosedBlock(at) => at,
+        }
+    }
+}
+
+impl std::fmt::Display for NotJinja {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            NotJinja::Unclosed(_) => "a `{{`, `{%` or `{#` is not closed",
+            NotJinja::Expression(_) => "a `{{ … }}` holds no expression that parses",
+            NotJinja::StrayTag(_) => "a block tag closes no block open there",
+            NotJinja::UnclosedBlock(_) => "a block is not closed",
+        })
+    }
+}
+
+/// The block tags that open a block, each with the tag that closes it.
+const JINJA_BLOCKS: &[(&str, &str)] = &[
+    ("if", "endif"),
+    ("for", "endfor"),
+    ("macro", "endmacro"),
+    ("call", "endcall"),
+    ("filter", "endfilter"),
+    ("with", "endwith"),
+    ("block", "endblock"),
+    ("test", "endtest"),
+    ("materialization", "endmaterialization"),
+    ("snapshot", "endsnapshot"),
+    ("docs", "enddocs"),
+    ("autoescape", "endautoescape"),
+];
+
+/// The offset just past the `{% endraw %}` (a `-` beside either delimiter
+/// allowed) that first follows `from` in `source`.
+fn raw_block_end(source: &str, from: usize) -> Option<usize> {
+    let mut at = from;
+    loop {
+        let open = at + source.get(at..)?.find("{%")?;
+        let close = open + source.get(open..)?.find("%}")?;
+        let tag = source.get(open + 2..close)?.trim_matches('-').trim();
+        if tag == "endraw" {
+            return Some(close + 2);
+        }
+        at = open + 2;
+    }
+}
+
+/// Whether `source`, lexed in `dialect`, is Jinja: each `{{`, `{%` and `{#`
+/// closed, each `{{ … }}` an expression that parses, and each block tag
+/// closing the block open where it is. A tag that opens no block this
+/// knows of is taken as Jinja; a `{% raw %}` block's text is not read.
+pub fn jinja_syntax(source: &str, dialect: &dyn crate::dialect::Dialect) -> Result<(), NotJinja> {
+    use crate::lexer::{JinjaDelimiters, TriviaKind};
+    let tokens = crate::lexer::tokenize_with_jinja(source, dialect, JinjaDelimiters::Blocks).tokens;
+    let text = |span: Span| {
+        source
+            .get(span.start as usize..span.end as usize)
+            .unwrap_or_default()
+    };
+    let closed_comment = |span: Span| {
+        let comment = text(span);
+        comment.len() >= 4 && comment.ends_with("#}")
+    };
+    for token in &tokens {
+        let trivia = token.leading_trivia.iter().chain(&token.trailing_trivia);
+        for comment in trivia.filter(|trivia| trivia.kind == TriviaKind::JinjaComment) {
+            if !closed_comment(comment.span) {
+                return Err(NotJinja::Unclosed(comment.span.start));
+            }
+        }
+        if token.kind == TokenKind::JinjaComment && !closed_comment(token.span) {
+            return Err(NotJinja::Unclosed(token.span.start));
+        }
+    }
+    // The blocks open, innermost last: each with the tag that closes it and
+    // where it opened.
+    let mut open: Vec<(&str, &str, u32)> = Vec::new();
+    let mut i = 0;
+    while let Some(token) = tokens.get(i) {
+        let close_kind = if token.kind == TokenKind::JinjaExprOpen {
+            TokenKind::JinjaExprClose
+        } else if token.kind == TokenKind::JinjaStmtOpen {
+            TokenKind::JinjaStmtClose
+        } else {
+            i += 1;
+            continue;
+        };
+        let start = token.span.start;
+        let close = tokens
+            .get(i + 1..)
+            .and_then(|rest| rest.iter().position(|t| t.kind == close_kind))
+            .map(|at| i + 1 + at)
+            .ok_or(NotJinja::Unclosed(start))?;
+        let inner = tokens.get(i + 1..close).unwrap_or_default();
+        i = close + 1;
+        let tag = inner.first().map(|t| text(t.span).to_ascii_lowercase());
+        if close_kind == TokenKind::JinjaExprClose {
+            let mut parser = Parser::with_dialect(source, inner, dialect);
+            match parser.parse_jinja_expr() {
+                Ok(Some(_)) if parser.peek().is_none() => continue,
+                Ok(_) | Err(_) => return Err(NotJinja::Expression(start)),
+            }
+        }
+        let Some(tag) = tag else {
+            return Err(NotJinja::StrayTag(start));
+        };
+        let assigns = inner.iter().any(|t| text(t.span) == "=");
+        if tag == "raw" {
+            // Its text is not Jinja: read on from past its `{% endraw %}`.
+            let tag_end = tokens
+                .get(close)
+                .map_or(source.len(), |t| t.span.end as usize);
+            let end = raw_block_end(source, tag_end).ok_or(NotJinja::UnclosedBlock(start))?;
+            i = tokens
+                .iter()
+                .position(|t| t.span.start as usize >= end)
+                .unwrap_or(tokens.len());
+        } else if tag == "set" && !assigns {
+            open.push(("set", "endset", start));
+        } else if let Some((opens, closes)) = JINJA_BLOCKS.iter().find(|(opens, _)| *opens == tag) {
+            open.push((opens, closes, start));
+        } else if tag == "elif" || tag == "else" {
+            let continues = open
+                .last()
+                .is_some_and(|(opens, _, _)| *opens == "if" || (*opens == "for" && tag == "else"));
+            if !continues {
+                return Err(NotJinja::StrayTag(start));
+            }
+        } else if tag.starts_with("end") {
+            match open.last() {
+                Some((_, closes, _)) if *closes == tag => {
+                    open.pop();
+                }
+                Some(_) | None => return Err(NotJinja::StrayTag(start)),
+            }
+        }
+    }
+    match open.last() {
+        Some((_, _, at)) => Err(NotJinja::UnclosedBlock(*at)),
+        None => Ok(()),
     }
 }
 

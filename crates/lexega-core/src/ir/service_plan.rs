@@ -14,6 +14,7 @@
 //! declares `EXTERNAL_ACCESS_INTEGRATIONS` (network egress); which egress is
 //! acceptable is YAML.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{types::AstServiceAction, AstAlterService, AstCreateService, AstDrop, NodeId};
 use crate::ir::utils::slice_span;
 use crate::lexer::token::Span;
@@ -59,8 +60,8 @@ pub struct ServiceTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct ServiceOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -70,8 +71,7 @@ pub fn lower_create_service_to_service_plan(s: &AstCreateService, source: &str) 
         action: ServiceAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: ServiceOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         in_compute_pool: name_text(source, s.compute_pool_span),
@@ -88,8 +88,7 @@ pub fn lower_alter_service_to_service_plan(s: &AstAlterService, source: &str) ->
         action: ServiceAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: ServiceOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         in_compute_pool: None,
@@ -110,8 +109,7 @@ pub fn lower_drop_service_to_service_plan(s: &AstDrop, source: &str) -> ServiceP
             .as_ref()
             .map(|name| target_from_span(source, name.span)),
         options: ServiceOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         in_compute_pool: None,

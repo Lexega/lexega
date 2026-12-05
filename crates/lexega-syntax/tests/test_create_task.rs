@@ -204,3 +204,98 @@ fn test_alter_task_modify_as_block_is_one_statement() {
         lexega_syntax::AstStmt::AlterTask(_)
     ));
 }
+
+/// A task's `WHEN` condition is an expression; text that is not one is kept
+/// unread and the statement is read in part.
+#[test]
+fn test_create_task_when_is_an_expression() {
+    let sql = "CREATE TASK t WAREHOUSE = w WHEN SYSTEM$STREAM_HAS_DATA('s') AND x > 1 AS SELECT 1;";
+    let lexega_syntax::AstStmt::CreateTask(task) = one_statement(sql) else {
+        panic!("not a CREATE TASK");
+    };
+    let Some(Ok(condition)) = task.when.as_ref() else {
+        panic!("when {:?}", task.when);
+    };
+    let text = |s: lexega_syntax::lexer::Span| &sql[s.start as usize..s.end as usize];
+    assert_eq!(
+        text(condition.span()),
+        "SYSTEM$STREAM_HAS_DATA('s') AND x > 1"
+    );
+    assert_eq!(
+        task.when_span.map(text),
+        Some("WHEN SYSTEM$STREAM_HAS_DATA('s') AND x > 1")
+    );
+    assert!(one_statement(sql).unread().is_empty());
+    let formatted = format_sql(sql).expect("should format");
+    verify_formatting_safe(sql, &formatted).expect("should preserve tokens");
+
+    let bad = "CREATE TASK t WHEN x > > 1 AS SELECT 1;";
+    let stmt = one_statement(bad);
+    let lexega_syntax::AstStmt::CreateTask(task) = &stmt else {
+        panic!("not a CREATE TASK");
+    };
+    assert!(matches!(task.when, Some(Err(_))), "when {:?}", task.when);
+    assert_eq!(stmt.unread().len(), 1);
+}
+
+/// `ALTER TASK … MODIFY WHEN` holds its condition as an expression.
+#[test]
+fn test_alter_task_modify_when_is_an_expression() {
+    let sql = "ALTER TASK t MODIFY WHEN SYSTEM$STREAM_HAS_DATA('s');";
+    let lexega_syntax::AstStmt::AlterTask(task) = one_statement(sql) else {
+        panic!("not an ALTER TASK");
+    };
+    let lexega_syntax::ast::AstAlterTaskActionKind::ModifyWhen {
+        condition_span,
+        condition,
+        ..
+    } = &task.action.kind
+    else {
+        panic!("action {:?}", task.action.kind);
+    };
+    assert_eq!(
+        &sql[condition_span.start as usize..condition_span.end as usize],
+        "SYSTEM$STREAM_HAS_DATA('s')"
+    );
+    assert!(condition.is_ok());
+    let formatted = format_sql(sql).expect("should format");
+    verify_formatting_safe(sql, &formatted).expect("should preserve tokens");
+}
+
+/// A pipe holds the `COPY INTO` it loads with as a body statement; text that
+/// is not one statement is kept unread.
+#[test]
+fn test_create_pipe_copy_is_a_statement() {
+    let sql =
+        "CREATE PIPE p AUTO_INGEST = TRUE AS COPY INTO t FROM @s FILE_FORMAT = (TYPE = 'JSON');";
+    let stmt = one_statement(sql);
+    let lexega_syntax::AstStmt::CreatePipe(pipe) = &stmt else {
+        panic!("not a CREATE PIPE");
+    };
+    assert!(matches!(pipe.copy, Some(Ok(_))), "copy {:?}", pipe.copy);
+    assert!(stmt.unread().is_empty());
+    let bodies = stmt.bodies();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0].role, lexega_syntax::ast::BodyRole::Routine);
+    let formatted = format_sql(sql).expect("should format");
+    verify_formatting_safe(sql, &formatted).expect("should preserve tokens");
+
+    let bad = "CREATE PIPE p AS COPY INTO ;";
+    let stmt = one_statement(bad);
+    let lexega_syntax::AstStmt::CreatePipe(pipe) = &stmt else {
+        panic!("not a CREATE PIPE");
+    };
+    assert!(matches!(pipe.copy, Some(Err(_))), "copy {:?}", pipe.copy);
+    assert_eq!(stmt.unread().len(), 1);
+    assert!(stmt.bodies().is_empty());
+    // A `;` inside the body's parentheses ends no statement: the body that
+    // stops there is not the whole body, which is kept unread, one statement.
+    let split =
+        "CREATE PIPE p AS COPY INTO t FROM (SELECT $1 FROM @s;) FILE_FORMAT = (TYPE = 'JSON');";
+    let script = lexega_syntax::parse_sql(split).expect("parses");
+    assert_eq!(script.stmts.len(), 1, "{:?}", script.stmts);
+    let lexega_syntax::AstStmt::CreatePipe(pipe) = &script.stmts[0] else {
+        panic!("not a CREATE PIPE");
+    };
+    assert!(matches!(pipe.copy, Some(Err(_))), "copy {:?}", pipe.copy);
+}

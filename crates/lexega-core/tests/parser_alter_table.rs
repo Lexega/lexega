@@ -1745,7 +1745,8 @@ fn an_action_kept_as_written_is_named_by_its_leading_words() {
                 assert!(!unique, "{sql}");
                 columns
             }
-            lexega_core::ast::AstConstraintKind::ForeignKey { .. } => panic!("{sql}"),
+            lexega_core::ast::AstConstraintKind::ForeignKey { .. }
+            | lexega_core::ast::AstConstraintKind::Expect { .. } => panic!("{sql}"),
         };
         assert_eq!(details.name.map(|span| spanned(sql, span)), name, "{sql}");
         assert_eq!(columns.len(), 1, "{sql}");
@@ -2177,7 +2178,7 @@ fn a_column_alteration_lists_each_column() {
         else {
             panic!("a column list expected: {sql}: {:?}", alter.actions[0].kind);
         };
-        let names: Vec<&str> = columns.iter().map(|c| spanned(&sql, *c)).collect();
+        let names: Vec<&str> = columns.iter().map(|c| spanned(&sql, c.name_span)).collect();
         assert_eq!(names, ["email", "name"], "{sql}");
         formats_stably(&sql, snowflake());
     }

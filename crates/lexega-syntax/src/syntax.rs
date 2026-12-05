@@ -421,7 +421,8 @@ pub struct SyntaxCteId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SyntaxBinaryOpId(pub u32);
 
-/// ID for a quantified subquery syntax node (`expr <op> ANY/ALL (SELECT ...)`)
+/// ID for a quantified comparison syntax node (`expr <op> ANY/ALL (...)`,
+/// with a query or an array)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SyntaxQuantifiedSubqueryId(pub u32);
 
@@ -615,9 +616,9 @@ pub struct SyntaxPgDeallocateStmtId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SyntaxPgCopyStmtId(pub u32);
 
-/// ID for a PG REFRESH MATERIALIZED VIEW statement syntax node
+/// ID for a `REFRESH` statement syntax node
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SyntaxPgRefreshMatviewStmtId(pub u32);
+pub struct SyntaxRefreshStmtId(pub u32);
 
 /// ID for a set operator syntax node (UNION/INTERSECT/EXCEPT/MINUS [ALL|DISTINCT])
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -792,6 +793,8 @@ pub struct SyntaxCompoundInterval {
 /// Explicitly owns bracket tokens.
 #[derive(Debug, Clone, Copy)]
 pub struct SyntaxArraySubscript {
+    /// The `:` written before the bracket (`col:[0]`)
+    pub colon: Option<TokenId>,
     /// Opening bracket token
     pub l_bracket: TokenId,
     /// Closing bracket token
@@ -921,6 +924,8 @@ pub struct SyntaxColonField {
 /// Example: `payload["customer_id"]`
 #[derive(Debug, Clone, Copy)]
 pub struct SyntaxBracketField {
+    /// The `:` written before the bracket (`col:['key']`)
+    pub colon: Option<TokenId>,
     /// Opening bracket token
     pub l_bracket: TokenId,
     /// Closing bracket token
@@ -1298,13 +1303,17 @@ pub struct SyntaxSetOperator {
     pub op_keyword: TokenId,
     /// Optional modifier keyword token (ALL or DISTINCT)
     pub modifier_keyword: Option<TokenId>,
+    /// BigQuery's mode (`FULL [OUTER]`, …) before the operator.
+    pub mode: Option<Span>,
+    /// `BY NAME [ON (…)]` or `CORRESPONDING [BY (…)]` after the operator.
+    pub pairing: Option<Span>,
     /// Span covering the entire set operator (keyword + optional modifier)
     pub span: Span,
 }
 
-/// Quantified subquery comparison: `<left> <op> ANY/ALL (SELECT ...)`
+/// Quantified comparison: `<left> <op> ANY/SOME/ALL (...)`
 ///
-/// Example: `price < ANY (SELECT cost FROM products)`
+/// Examples: `price < ANY (SELECT cost FROM products)`, `id = ANY (ids)`
 ///
 /// Owns the operator and quantifier tokens for structural trivia preservation.
 /// The operator identity and quantifier type are stored separately in the semantic AST.
@@ -1312,9 +1321,9 @@ pub struct SyntaxSetOperator {
 pub struct SyntaxQuantifiedSubquery {
     /// The comparison operator token (=, !=, <, <=, >, >=)
     pub op_token: TokenId,
-    /// The quantifier keyword token (ANY or ALL)
+    /// The quantifier keyword token (ANY, SOME or ALL)
     pub quantifier_keyword: TokenId,
-    /// Span covering the entire quantified subquery expression
+    /// Span from the operator to the closing parenthesis
     pub span: Span,
 }
 
@@ -1509,9 +1518,12 @@ pub struct SyntaxInlineConstraint {
 /// Syntax: VALUES (expr, expr), (expr, expr)
 #[derive(Debug, Clone)]
 pub struct SyntaxValues {
-    pub values_keyword: TokenId,   // VALUES keyword token
-    pub row_lparens: Vec<TokenId>, // Opening ( for each row
-    pub row_rparens: Vec<TokenId>, // Closing ) for each row
+    pub values_keyword: TokenId, // VALUES keyword token
+    /// The opening `(` of each row; `None` for a row written without
+    /// parentheses (Databricks `VALUES 1, 2, 3`).
+    pub row_lparens: Vec<Option<TokenId>>,
+    /// The closing `)` of each row; `None` where it has none.
+    pub row_rparens: Vec<Option<TokenId>>,
     pub span: Span,
 }
 
@@ -1555,6 +1567,8 @@ pub struct SyntaxViewColumnList {
 pub struct SyntaxViewColumn {
     /// Column name token
     pub name: TokenId,
+    /// The data type after the name, with its `NOT NULL`: `a INT NOT NULL`.
+    pub data_type: Option<Span>,
     /// Optional COMMENT attribute
     pub comment_id: Option<SyntaxViewColumnCommentId>,
     /// Optional MASKING POLICY attribute
@@ -1588,8 +1602,8 @@ pub struct SyntaxViewColumnMaskingPolicy {
     pub masking_keyword: TokenId,
     /// POLICY keyword token
     pub policy_keyword: TokenId,
-    /// Policy name token
-    pub policy_name: TokenId,
+    /// The policy's name, every part of it
+    pub policy_name: Span,
     /// Optional USING keyword
     pub using_keyword: Option<TokenId>,
     /// Optional opening paren for USING clause
@@ -1610,8 +1624,8 @@ pub struct SyntaxViewColumnProjectionPolicy {
     pub projection_keyword: TokenId,
     /// POLICY keyword token
     pub policy_keyword: TokenId,
-    /// Policy name token
-    pub policy_name: TokenId,
+    /// The policy's name, every part of it
+    pub policy_name: Span,
     /// Span covering entire attribute
     pub span: Span,
 }
@@ -2481,6 +2495,8 @@ pub struct SyntaxDropStream {
 pub struct SyntaxCreateIndexStmt {
     /// CREATE keyword token
     pub create_keyword: TokenId,
+    /// `OR REPLACE` (Snowflake), where written
+    pub or_replace_span: Option<Span>,
     /// UNIQUE keyword token (if present)
     pub unique_keyword: Option<TokenId>,
     /// CLUSTERED / NONCLUSTERED keyword token (T-SQL index type, if present)
@@ -2525,21 +2541,27 @@ pub struct SyntaxCreateIndexStmt {
     pub span: Span,
 }
 
-/// COMMENT ON {object_type} object_name IS {'text' | NULL}
+/// COMMENT [IF EXISTS] ON {object_type} object IS {'text' | NULL}
 #[derive(Debug, Clone, Copy)]
 pub struct SyntaxCommentOnStmt {
     /// COMMENT keyword token
     pub comment_keyword: TokenId,
+    /// `IF EXISTS` span (if present)
+    pub if_exists_span: Option<Span>,
     /// ON keyword token
     pub on_keyword: TokenId,
     /// Object kind span (TABLE, COLUMN, INDEX, etc. — may be multi-word)
     pub object_kind_span: Span,
-    /// Object name span (qualified identifier, WITHOUT signature parens)
+    /// Object name span (qualified identifier, WITHOUT signature parens), or
+    /// the span of the text in place of a name
     pub object_name_span: Span,
-    /// Left paren of function/procedure signature (if present)
+    /// Left paren of a routine's or an operator's signature (if present)
     pub signature_l_paren: Option<TokenId>,
-    /// Right paren of function/procedure signature (if present)
+    /// Right paren of a routine's or an operator's signature (if present)
     pub signature_r_paren: Option<TokenId>,
+    /// Span of `ON [DOMAIN] name`, `USING method` or `LANGUAGE name` after
+    /// the object (if present)
+    pub qualifier_span: Option<Span>,
     /// IS keyword token
     pub is_keyword: TokenId,
     /// Comment value span (string literal or NULL)
@@ -3019,9 +3041,9 @@ pub struct SyntaxPgCopyStmt {
     pub span: Span,
 }
 
-/// Syntax node for PG REFRESH MATERIALIZED VIEW
+/// Syntax node for `REFRESH`
 #[derive(Debug, Clone, Copy)]
-pub struct SyntaxPgRefreshMatviewStmt {
+pub struct SyntaxRefreshStmt {
     pub refresh_keyword: TokenId,
     pub span: Span,
 }
@@ -3176,7 +3198,7 @@ pub struct SyntaxArena {
     pub pg_execute_stmts: Vec<SyntaxPgExecuteStmt>,
     pub pg_deallocate_stmts: Vec<SyntaxPgDeallocateStmt>,
     pub pg_copy_stmts: Vec<SyntaxPgCopyStmt>,
-    pub pg_refresh_matview_stmts: Vec<SyntaxPgRefreshMatviewStmt>,
+    pub refresh_stmts: Vec<SyntaxRefreshStmt>,
     pub set_operators: Vec<SyntaxSetOperator>,
     // Databricks utility statement CST storage
     pub optimize_stmts: Vec<SyntaxOptimizeStmt>,
@@ -5108,20 +5130,14 @@ impl SyntaxArena {
         &self.pg_copy_stmts[id.0 as usize]
     }
 
-    pub fn alloc_pg_refresh_matview_stmt(
-        &mut self,
-        node: SyntaxPgRefreshMatviewStmt,
-    ) -> SyntaxPgRefreshMatviewStmtId {
-        let id = SyntaxPgRefreshMatviewStmtId(self.pg_refresh_matview_stmts.len() as u32);
-        self.pg_refresh_matview_stmts.push(node);
+    pub fn alloc_refresh_stmt(&mut self, node: SyntaxRefreshStmt) -> SyntaxRefreshStmtId {
+        let id = SyntaxRefreshStmtId(self.refresh_stmts.len() as u32);
+        self.refresh_stmts.push(node);
         id
     }
 
-    pub fn get_pg_refresh_matview_stmt(
-        &self,
-        id: SyntaxPgRefreshMatviewStmtId,
-    ) -> &SyntaxPgRefreshMatviewStmt {
-        &self.pg_refresh_matview_stmts[id.0 as usize]
+    pub fn get_refresh_stmt(&self, id: SyntaxRefreshStmtId) -> &SyntaxRefreshStmt {
+        &self.refresh_stmts[id.0 as usize]
     }
 
     pub fn alloc_set_operator(&mut self, node: SyntaxSetOperator) -> SyntaxSetOperatorId {

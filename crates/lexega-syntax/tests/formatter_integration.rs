@@ -7,7 +7,8 @@
 //! is extracted correctly from spans and formatted according to configuration.
 
 use lexega_syntax::{
-    format_sql, format_sql_with_config, FormatterConfig, IdentifierCase, KeywordCase,
+    dialect_from_name, format_sql, format_sql_with_config, verify_formatting_safe_with_dialect,
+    FormatterConfig, IdentifierCase, KeywordCase,
 };
 
 #[test]
@@ -169,4 +170,70 @@ fn a_run_of_operators_formats_byte_exact_however_long() {
             assert!(formatted == sql, "{ops:?}, {n} operands: {formatted:.200}");
         }
     }
+}
+
+// A column written with its qualifier formats with it, once, and is laid
+// out as any other item of its list.
+
+/// `sql` formatted in `dialect`, checked to keep every token and to format
+/// to itself again.
+fn formatted(dialect: &str, sql: &str) -> String {
+    let dialect = dialect_from_name(dialect).expect("a dialect");
+    let config = FormatterConfig {
+        dialect: dialect.clone(),
+        ..FormatterConfig::default()
+    };
+    let out = format_sql_with_config(sql, &config).expect("formats");
+    verify_formatting_safe_with_dialect(sql, &out, &*dialect)
+        .unwrap_or_else(|e| panic!("{sql:?} formatted as {out:?}: {e}"));
+    let again = format_sql_with_config(&out, &config).expect("formats again");
+    assert_eq!(again, out, "{sql:?} formats otherwise the second time");
+    out
+}
+
+#[test]
+fn a_qualified_replace_item_after_the_first_is_written_once() {
+    assert_eq!(
+        formatted("snowflake", "SELECT * REPLACE (a AS a, s.b AS b) FROM s"),
+        "SELECT * REPLACE (a AS a,s.b AS b)\nFROM s"
+    );
+    assert_eq!(
+        formatted("bigquery", "SELECT * REPLACE (s.a AS a, s.b AS b) FROM s"),
+        "SELECT * REPLACE (s.a AS a,s.b AS b)\nFROM s"
+    );
+}
+
+#[test]
+fn a_foreach_over_a_qualified_array_keeps_the_qualifier() {
+    assert_eq!(
+        formatted(
+            "postgres",
+            "BEGIN\n  FOREACH x IN ARRAY r.arr LOOP\n    y := y + x;\n  END LOOP;\nEND;"
+        ),
+        "\nBEGIN\n    FOREACH x IN ARRAY r.arr LOOP\n        y := y + x;\n    END LOOP;\nEND;"
+    );
+}
+
+#[test]
+fn a_qualified_go_column_breaks_as_any_item() {
+    // Only a bare `go` stays off the start of a line, where it would end
+    // the batch.
+    assert_eq!(
+        formatted("mssql", "SELECT a FROM x GROUP BY a, x.go"),
+        "SELECT a\nFROM x\nGROUP BY\n    a,\n    x.go"
+    );
+    assert_eq!(
+        formatted("mssql", "SELECT a FROM x GROUP BY a, go"),
+        "SELECT a\nFROM x\nGROUP BY\n    a, go"
+    );
+    assert_eq!(
+        formatted(
+            "mssql",
+            "INSERT INTO t VALUES (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, \
+             bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, x.go), (1, 2, 3)"
+        ),
+        "INSERT INTO t\nVALUES (\n    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,\n    \
+         bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,\n    x.go\n),\n\
+         (\n    1,\n    2,\n    3\n)"
+    );
 }

@@ -25,10 +25,12 @@ pub struct DefinerLowered {
     /// True when an explicit account is named (not `CURRENT_USER`); the body
     /// then runs under that account's privileges regardless of the invoker.
     pub explicit: bool,
-    /// The definer user name (dequoted), when explicit.
-    pub user: Option<String>,
-    /// The host part of a `user@host` definer, when present.
-    pub host: Option<String>,
+    /// The definer user name (dequoted), when explicit, and where it is
+    /// written.
+    pub user: Option<(String, Span)>,
+    /// The host part of a `user@host` definer, when present, and where it
+    /// is written.
+    pub host: Option<(String, Span)>,
 }
 
 /// CREATE vs ALTER — drives `DdlAction` / `StatementKind` in the projection.
@@ -82,8 +84,8 @@ pub(crate) fn lower_definer(definer: &AstDefiner, source: &str) -> DefinerLowere
         } => DefinerLowered {
             explicit: true,
             user: span_text(source, *user_span)
-                .map(|u| super::span_extract::literal_value_or_name(&u)),
-            host: host_span.and_then(|h| span_text(source, h)),
+                .map(|u| (super::span_extract::literal_value_or_name(&u), *user_span)),
+            host: host_span.and_then(|h| span_text(source, h).map(|host| (host, h))),
         },
     }
 }

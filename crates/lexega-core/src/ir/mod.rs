@@ -29,8 +29,8 @@
 //!
 //! - [`scalar::SqlType`] is a `{ repr: String }` stub; there is no type lattice
 //!   (intentional — Lexega is a governance/lineage processor, not an optimizer).
-//! - [`plan::ScriptPlan`] is a reserved stub: there is no cross-statement /
-//!   script-level plan; `StatementPlan` is per-statement.
+//! - There is no cross-statement / script-level plan; `StatementPlan` is
+//!   per-statement.
 //! - No plan-level canonicalization rewrites (no decorrelation, no join
 //!   reordering). Also intentional.
 //!
@@ -91,6 +91,7 @@ pub mod lower_ddl;
 pub mod lower_dispatch;
 pub mod lower_inputs;
 pub mod match_recognize_pattern;
+pub mod mcp_server_plan;
 pub mod model_catalog;
 pub mod mysql_load_data_plan;
 pub mod network_rule_plan;
@@ -153,7 +154,9 @@ pub mod visitor;
 pub mod volatile_expr;
 pub mod volume_plan;
 pub mod warehouse_plan;
-pub use account_plan::{lower_alter_account_params_to_plan, AccountParameterIr, AccountPlan};
+pub use account_plan::{
+    lower_alter_account_params_to_plan, AccountParameterIr, AccountPlan, AccountUrlIr,
+};
 pub use account_provisioning_plan::{
     lower_create_account_to_plan, lower_create_managed_account_to_plan, lower_drop_account_to_plan,
     lower_drop_managed_account_to_plan, AccountProvisioningAction, AccountProvisioningOptions,
@@ -227,7 +230,7 @@ pub use datashare_plan::{
     DatashareTarget,
 };
 pub use dbcc_plan::{lower_dbcc_to_dbcc_plan, MssqlDbccPlan};
-pub use ddl_plan::DdlPlan;
+pub use ddl_plan::{CloneOrigin, CreateDisposition, DdlPlan, IrTimeTravel, IrTimeTravelPoint};
 pub use derived_facts::{
     derive_facts_from_plan, derive_scan_modifier_facts, ChangesTag, DerivedFacts, OriginTag,
     ScanModifierFact, TimeTravelTag,
@@ -261,7 +264,7 @@ pub use file_format_plan::{
     lower_drop_file_format_to_plan, FileFormatAction, FileFormatOptions, FileFormatPlan,
     FileFormatTarget,
 };
-pub use flow_plan::{lower_create_flow_to_flow_plan, FlowAction, FlowPlan};
+pub use flow_plan::{lower_create_flow_to_flow_plan, FlowAction, FlowMode, FlowPlan};
 pub use foreign_server_plan::{
     lower_alter_foreign_server_to_plan, lower_create_foreign_server_to_plan, ForeignServerAction,
     ForeignServerPlan,
@@ -273,7 +276,7 @@ pub use function_plan::{
     lower_create_table_function_to_function_plan, lower_drop_function_to_function_plan,
     FunctionAction, FunctionAlterActionKindIr, FunctionAlterActionShape, FunctionBodyShape,
     FunctionBodyStatementKindIr, FunctionOptions, FunctionPlan, FunctionPropertiesShape,
-    FunctionPropertyKeyIr, FunctionTarget,
+    FunctionPropertyKeyIr, FunctionTarget, StagedCode,
 };
 pub(crate) use git_repository_plan::GitRepositoryAlterActionIr;
 pub use git_repository_plan::{
@@ -298,22 +301,25 @@ pub use import_foreign_schema_plan::{
 };
 pub use integration_plan::{
     lower_alter_api_integration_to_integration_plan,
+    lower_alter_catalog_integration_to_integration_plan,
     lower_alter_external_access_integration_to_integration_plan,
     lower_alter_notification_integration_to_integration_plan,
     lower_alter_security_integration_to_integration_plan,
     lower_alter_storage_integration_to_integration_plan,
     lower_create_api_integration_to_integration_plan,
+    lower_create_catalog_integration_to_integration_plan,
     lower_create_external_access_integration_to_integration_plan,
     lower_create_notification_integration_to_integration_plan,
     lower_create_security_integration_to_integration_plan,
     lower_create_storage_integration_to_integration_plan,
     lower_drop_api_integration_to_integration_plan,
+    lower_drop_catalog_integration_to_integration_plan,
     lower_drop_external_access_integration_to_integration_plan,
     lower_drop_notification_integration_to_integration_plan,
     lower_drop_security_integration_to_integration_plan,
     lower_drop_storage_integration_to_integration_plan, ApiIntegrationShape,
-    ExternalAccessIntegrationShape, IntegrationAction, IntegrationKindIr, IntegrationPlan,
-    IntegrationPlanVariant, NotificationIntegrationShape, SecurityIntegrationPropertyIr,
+    CatalogIntegrationShape, ExternalAccessIntegrationShape, IntegrationAction, IntegrationKindIr,
+    IntegrationPlan, IntegrationPlanVariant, IntegrationPropertyIr, NotificationIntegrationShape,
     SecurityIntegrationShape, StorageIntegrationShape,
 };
 pub use key_backup_plan::{lower_key_backup_to_plan, MssqlKeyBackupPlan};
@@ -332,12 +338,17 @@ pub use lower::{
 pub use lower_ddl::lower_ddl_stmt;
 pub use lower_dispatch::lower_stmt;
 pub use lower_inputs::{IrLowerInputs, LoweredStatement};
-pub use model_catalog::{ModelCatalog, ModelEntry};
+pub use mcp_server_plan::{
+    lower_create_external_mcp_server_to_plan, lower_create_mcp_server_to_plan,
+    lower_drop_mcp_server_to_plan, ExternalMcpConnectionIr, McpServerAction, McpServerKindIr,
+    McpServerPlan, McpSpecificationIr, McpToolIr, McpToolSelectionIr,
+};
+pub use model_catalog::{ModelCatalog, ModelEntry, ModelResolution};
 pub use mysql_load_data_plan::{lower_mysql_load_data_to_plan, MysqlLoadDataPlan};
 pub use network_rule_plan::{
     lower_alter_network_rule_to_network_rule_plan, lower_create_network_rule_to_network_rule_plan,
-    lower_drop_network_rule_to_network_rule_plan, NetworkRuleAction, NetworkRuleOptions,
-    NetworkRulePlan, NetworkRuleTarget,
+    lower_drop_network_rule_to_network_rule_plan, NetworkRuleAction, NetworkRuleModeGiven,
+    NetworkRuleModeKnown, NetworkRuleOptions, NetworkRulePlan, NetworkRuleTarget,
 };
 pub use normalize::{
     is_ignore_quoted_active, normalize_identifier, normalize_identifier_as, normalize_string_name,
@@ -374,22 +385,24 @@ pub use policy_plan::{
     lower_alter_masking_policy_to_policy_plan, lower_alter_network_policy_to_policy_plan,
     lower_alter_password_policy_to_policy_plan, lower_alter_pg_policy_to_policy_plan,
     lower_alter_projection_policy_to_policy_plan, lower_alter_row_access_policy_to_policy_plan,
-    lower_alter_session_policy_to_policy_plan, lower_create_aggregation_policy_to_policy_plan,
+    lower_alter_session_policy_to_policy_plan, lower_create_abac_policy_to_plan,
+    lower_create_aggregation_policy_to_policy_plan,
     lower_create_authentication_policy_to_policy_plan, lower_create_join_policy_to_policy_plan,
     lower_create_masking_policy_to_policy_plan, lower_create_network_policy_to_policy_plan,
     lower_create_password_policy_to_policy_plan, lower_create_pg_policy_to_policy_plan,
     lower_create_projection_policy_to_policy_plan, lower_create_row_access_policy_to_policy_plan,
-    lower_create_session_policy_to_policy_plan, lower_drop_aggregation_policy_to_policy_plan,
-    lower_drop_authentication_policy_to_policy_plan, lower_drop_join_policy_to_policy_plan,
-    lower_drop_masking_policy_to_policy_plan, lower_drop_network_policy_to_policy_plan,
-    lower_drop_password_policy_to_policy_plan, lower_drop_pg_policy_to_policy_plan,
-    lower_drop_projection_policy_to_policy_plan, lower_drop_row_access_policy_to_policy_plan,
-    lower_drop_session_policy_to_policy_plan, AggregationPolicyShape, AuthenticationPolicyShape,
-    JoinPolicyShape, MaskingArgumentIr, MaskingPolicyShape, NetworkPolicyShape,
-    PasswordPolicyFieldIr, PasswordPolicyShape, PgPolicyCommandIr, PgPolicyPermissivenessIr,
-    PolicyAction, PolicyCommentAction, PolicyKindIr, PolicyPlan, PolicyPlanVariant,
-    ProjectionPolicyShape, RowAccessArgumentIr, RowAccessPolicyShape, SessionPolicyFieldIr,
-    SessionPolicyShape,
+    lower_create_session_policy_to_policy_plan, lower_drop_abac_policy_to_plan,
+    lower_drop_aggregation_policy_to_policy_plan, lower_drop_authentication_policy_to_policy_plan,
+    lower_drop_join_policy_to_policy_plan, lower_drop_masking_policy_to_policy_plan,
+    lower_drop_network_policy_to_policy_plan, lower_drop_password_policy_to_policy_plan,
+    lower_drop_pg_policy_to_policy_plan, lower_drop_projection_policy_to_policy_plan,
+    lower_drop_row_access_policy_to_policy_plan, lower_drop_session_policy_to_policy_plan,
+    AbacPolicyAction, AbacPolicyKindIr, AbacPolicyPlan, AggregationPolicyShape,
+    AuthenticationPolicyShape, JoinPolicyShape, MaskingArgumentIr, MaskingPolicyShape,
+    NetworkPolicyShape, PasswordPolicyFieldIr, PasswordPolicyShape, PgPolicyCommandIr,
+    PgPolicyPermissivenessIr, PolicyAction, PolicyCommentAction, PolicyKindIr, PolicyPlan,
+    PolicyPlanVariant, ProjectionPolicyShape, RowAccessArgumentIr, RowAccessPolicyShape,
+    SessionPolicyFieldIr, SessionPolicyShape,
 };
 pub use pretty::PrettyPlan;
 pub use privilege_plan::{
@@ -422,6 +435,7 @@ pub use scalar::*;
 pub use schema_plan::{
     lower_alter_schema_to_schema_plan, lower_create_schema_to_schema_plan,
     lower_drop_schema_to_schema_plan, SchemaAction, SchemaOptions, SchemaPlan, SchemaTarget,
+    SchemaTransfer, SchemaTransferEntity,
 };
 pub(crate) use schema_plan::{IrSchemaAlterAction, IrSchemaCreateOrigin};
 pub use secret_plan::{
@@ -446,7 +460,8 @@ pub use service_plan::{
     lower_drop_service_to_service_plan, ServiceAction, ServiceOptions, ServicePlan, ServiceTarget,
 };
 pub use session_plan::{
-    lower_alter_session_to_session_plan, SessionAction, SessionParamIr, SessionPlan,
+    lower_alter_session_to_session_plan, lower_pg_set_to_session_plan, SessionAction,
+    SessionParamIr, SessionPlan, SessionValueIr,
 };
 pub use share_plan::{
     lower_alter_share_to_share_plan, lower_create_share_to_share_plan,
@@ -515,7 +530,7 @@ pub use task_plan::{
     TaskCreateOptionsShape, TaskOptions, TaskOverlapPolicyIr, TaskPlan, TaskTarget,
 };
 pub use trigger_create_plan::{lower_create_mysql_trigger_to_plan, TriggerCreatePlan};
-pub use types::SessionContext;
+pub use types::{SessionContext, SessionPart};
 pub use use_plan::{lower_use_to_use_plan, UseKind, UsePlan, UseTarget};
 pub use user_mapping_plan::{
     lower_alter_user_mapping_to_plan, lower_create_user_mapping_to_plan,

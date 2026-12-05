@@ -4,8 +4,6 @@
 //! Tests for Snowflake CREATE / DROP DATA METRIC FUNCTION statements.
 //!
 //! Covers parsing/formatting round-trips and the SNW-DMF-* lifecycle rules.
-//! (The ALTER TABLE ADD/DROP DATA METRIC FUNCTION table-attach is covered by
-//! `test_data_metric_function_attach.rs`.)
 
 use lexega_core::{
     analyzer::RuleMatch, format_sql_with_config, verify_formatting_safe, FormatterConfig,

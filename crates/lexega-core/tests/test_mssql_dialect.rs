@@ -2029,27 +2029,27 @@ fn a_string_alias_publishes_the_quoted_name() {
                 "SELECT c AS 'Customer Name', d 'x' FROM t WHERE id = 1",
                 dialect
             ),
-            ((1, 1, 0), names(&["CUSTOMER NAME", "X"])),
+            ((1, 1, 0), names(&["'Customer Name'", "'x'"])),
             "{dialect}"
         );
     }
-    // A string is read as T-SQL writes it: `N` prefix, doubled quote.
+    // A string is printed as T-SQL writes it: `N` prefix, doubled quote.
     assert_eq!(
         published_aliases(
             "SELECT c AS N'Name', d 'it''s' FROM t WHERE id = 1",
             "mssql"
         ),
-        ((1, 1, 0), names(&["NAME", "IT'S"]))
+        ((1, 1, 0), names(&["N'Name'", "'it''s'"]))
     );
     // Written without a terminator, the next statement is its own.
     assert_eq!(
         published_aliases("SELECT c 'x' FROM t WHERE id = 1\nDELETE FROM t", "mssql"),
-        ((2, 2, 0), names(&["X"]))
+        ((2, 2, 0), names(&["'x'"]))
     );
     // MySQL reads a `"…"` string as a string.
     assert_eq!(
         published_aliases("SELECT c \"x\" FROM t", "mysql"),
-        ((1, 1, 0), names(&["X"]))
+        ((1, 1, 0), names(&["\"x\""]))
     );
     // A dialect that writes no string alias does not read one.
     assert_eq!(

@@ -4,7 +4,9 @@
 //! The recognition build: every source is analyzed with the facts its own
 //! structure determines, and templates are analyzed as written.
 
-use std::path::Path;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 
@@ -12,9 +14,12 @@ use lexega_core::analyzer::{AnalysisConfig, AnalysisReport};
 use lexega_core::dialect::DialectRef;
 use lexega_core::ir::DialectCatalogs;
 use lexega_core::rules::Rule;
+use lexega_core::template::profile::{
+    project_target, NamespaceKey, ProfileError, ProfileRenderer, ProfileTarget, RenderedValue,
+};
 use lexega_core::template::{
-    has_jinja_syntax, render_substituted, RenderArtifacts, SubstitutionConfig, UnresolvedVariables,
-    VariableContext,
+    has_jinja_syntax, project_root_above, render_substituted, ProjectsOnDisk, RenderArtifacts,
+    SubstitutionConfig, UnresolvedVariables, VariableContext,
 };
 use lexega_core::Engine;
 
@@ -22,22 +27,34 @@ use crate::extension::{
     Capability, Extension, FormatRenderOptions, FormatRenderer, PolicyGate, PolicySetup, Session,
     SessionOptions,
 };
-use crate::io::{load_variable_context, resolve_dialect, SessionCatalogs};
-use crate::usage::print_top_usage;
+use crate::io::{
+    adapter_dialect_note, dialect_of_adapter, load_variable_context, project_of, resolve_dialect,
+    session_parts, SessionCatalogs,
+};
+use crate::usage::top_help;
 
 /// Why a template comes back unrendered.
 const NOT_RENDERED: &str = "this build does not render templates";
 
-/// Commands this build refuses by name, each with what it does.
-const FULL_BUILD_COMMANDS: &[(&str, &str)] = &[
+/// Commands this build refuses by name, each with what it does: the
+/// commands the full build adds.
+pub const FULL_BUILD_COMMANDS: &[(&str, &str)] = &[
     ("diff", "Semantic diff between two commits"),
     (
         "init",
         "Project setup (a baseline report, a policy and a CI workflow)",
     ),
     ("policy", "Policy enforcement"),
+    (
+        "policy-init",
+        "Generating a starter policy from a risk report",
+    ),
     ("policy-lint", "Policy file validation"),
     ("dashboard", "The local results dashboard"),
+    (
+        "decisions",
+        "Verifying, signing and summarizing decision records",
+    ),
     ("mcp", "The MCP server that gates SQL for AI agents"),
     ("license", "License management"),
 ];
@@ -96,6 +113,17 @@ impl Extension for Recognition {
         FULL_BUILD_COMMANDS.iter().any(|(name, _)| *name == command)
     }
 
+    /// Recognition does not render a model's `config()` calls, where
+    /// `persist_docs` may be set: it cannot tell.
+    fn persists_docs(
+        &self,
+        _commit: &str,
+        _project_root: &std::path::Path,
+        resources: &[crate::extension::DocumentedResource],
+    ) -> Vec<Option<bool>> {
+        vec![None; resources.len()]
+    }
+
     fn run_command(&self, command: &str, _args: &[String]) -> bool {
         let Some((_, what)) = FULL_BUILD_COMMANDS
             .iter()
@@ -109,8 +137,18 @@ impl Extension for Recognition {
         process::exit(1);
     }
 
-    fn usage(&self, program: &str) {
-        print_top_usage(program);
+    fn top_help(&self, program: &str) -> String {
+        top_help(program, self)
+    }
+}
+
+/// The profile renderer of a build that renders no templates: a templated
+/// value of `profiles.yml` is one it does not render.
+struct NoTemplates;
+
+impl ProfileRenderer for NoTemplates {
+    fn render(&mut self, _text: &str) -> RenderedValue {
+        RenderedValue::NotRendered(NOT_RENDERED.to_string())
     }
 }
 
@@ -129,16 +167,36 @@ pub struct RecognitionSession {
     substitution: SubstitutionConfig,
     unresolved: UnresolvedVariables,
     custom_rules: Option<Arc<[Rule]>>,
-    masking: Arc<lexega_core::rules::MaskingPolicy>,
     /// The dialects' function catalogs every analysis of the run reads.
     function_catalogs: DialectCatalogs,
     trace_mode: bool,
     verbose_mode: bool,
     catalog: Option<SessionCatalogs>,
     /// Where a table named without a database or schema is looked for,
-    /// where the run says.
+    /// where the run says: each part it gives before a dbt profile's.
     default_schema: Option<lexega_core::ir::SessionContext>,
+    /// The dialect `--dialect` gives; `None` where the run gives none, each
+    /// file then read in its dbt project's ([`Self::dialect_of`]).
     dialect: Option<DialectRef>,
+    /// The run's reading of the dbt projects on disk, by which each file's
+    /// project is found.
+    projects: ProjectsOnDisk,
+    /// What the profile of each dbt project gives, by the project's root
+    /// (`None`: outside every project), read once a run.
+    profiles: RefCell<BTreeMap<Option<PathBuf>, ProjectProfile>>,
+    /// The projects whose dialect the run has said it reads them in.
+    dialects_told: RefCell<std::collections::BTreeSet<PathBuf>>,
+    /// Each project whose adapter no dialect reads, as a run's note.
+    dialect_notes: RefCell<Vec<String>>,
+}
+
+/// What a dbt project's profile gives the run.
+#[derive(Debug, Clone, Default)]
+struct ProjectProfile {
+    /// The database and schema its connection opens in.
+    namespace: (Option<String>, Option<String>),
+    /// Its target's adapter (`type`), where the profile gives one.
+    adapter: Option<String>,
 }
 
 impl RecognitionSession {
@@ -163,14 +221,123 @@ impl RecognitionSession {
             substitution: options.substitution.clone(),
             unresolved: UnresolvedVariables::default(),
             custom_rules: options.custom_rules.map(Arc::from),
-            masking: options.masking,
             function_catalogs: DialectCatalogs::default(),
             trace_mode: options.trace_mode,
             verbose_mode: options.verbose_mode,
             catalog,
             default_schema: options.default_schema.cloned(),
             dialect: None,
+            projects: options.projects.clone(),
+            profiles: RefCell::default(),
+            dialects_told: RefCell::default(),
+            dialect_notes: RefCell::default(),
         })
+    }
+
+    /// The root of the dbt project the file `source_file` names is in, or
+    /// the working directory's where it names none, and what its profile
+    /// gives. What the profile gives that this build cannot read is said
+    /// once, and is not taken.
+    fn project_profile(&self, source_file: Option<&str>) -> (Option<PathBuf>, ProjectProfile) {
+        let file = source_file.map(Path::new).filter(|path| path.is_file());
+        let root = match file {
+            Some(file) => project_of(file, &self.projects).ok().flatten(),
+            None => std::env::current_dir()
+                .ok()
+                .and_then(|here| project_root_above(&here, &self.projects)),
+        };
+        if let Some(read) = self.profiles.borrow().get(&root) {
+            return (root, read.clone());
+        }
+        let read = match &root {
+            Some(root) => read_project_profile(root),
+            None => ProjectProfile::default(),
+        };
+        self.profiles
+            .borrow_mut()
+            .insert(root.clone(), read.clone());
+        (root, read)
+    }
+
+    /// The database and schema a source starts in by its dbt project's
+    /// profile ([`Self::project_profile`]).
+    fn profile_namespace(&self, source_file: Option<&str>) -> (Option<String>, Option<String>) {
+        self.project_profile(source_file).1.namespace
+    }
+
+    /// The dialect `source_file` is read in: `--dialect`'s, else that of
+    /// its dbt project's adapter ([`dialect_of_adapter`]), else the default.
+    /// Each project read so is said once; one whose adapter no dialect
+    /// reads is read in the default, and the run says so in its notes.
+    fn dialect_of(&self, source_file: Option<&str>) -> Option<DialectRef> {
+        if self.dialect.is_some() {
+            return self.dialect.clone();
+        }
+        let (
+            Some(root),
+            ProjectProfile {
+                adapter: Some(adapter),
+                ..
+            },
+        ) = self.project_profile(source_file)
+        else {
+            return None;
+        };
+        let dialect = dialect_of_adapter(&adapter);
+        if self.dialects_told.borrow_mut().insert(root.clone()) {
+            if let Some(told) = adapter_dialect_note(&root, &adapter, dialect.as_ref()) {
+                eprintln!("{told}");
+                if dialect.is_none() {
+                    self.dialect_notes.borrow_mut().push(told);
+                }
+            }
+        }
+        dialect
+    }
+}
+
+/// What the profile of the dbt project at `root` gives: the database and
+/// schema its connection opens in, and its adapter. A part the profile
+/// gives as a template is not taken, and the run says so; a project with no
+/// profile, or none this build can read, gives none.
+fn read_project_profile(root: &Path) -> ProjectProfile {
+    match project_target(root, &mut NoTemplates) {
+        Ok(Some(target)) => {
+            say_namespace_not_taken(&target);
+            ProjectProfile {
+                namespace: target.session_namespace(),
+                adapter: target.adapter_type.clone(),
+            }
+        }
+        Err(error @ ProfileError::TargetNotRendered { .. }) => {
+            eprintln!("⚠️  {error}. The run does not start in this profile's database and schema.");
+            ProjectProfile::default()
+        }
+        Ok(None)
+        | Err(
+            ProfileError::NotLocated
+            | ProfileError::ProjectUnreadable(_)
+            | ProfileError::ProjectDoesNotParse(_)
+            | ProfileError::NotFound(_)
+            | ProfileError::Unreadable(_)
+            | ProfileError::DoesNotParse(_)
+            | ProfileError::NoProfile(_)
+            | ProfileError::NoOutputs(_)
+            | ProfileError::NoTarget { .. },
+        ) => ProjectProfile::default(),
+    }
+}
+
+/// Say each part of the database and schema `target` names that this build
+/// cannot read, and that the run does not start in it.
+fn say_namespace_not_taken(target: &ProfileTarget) {
+    for (key, refused) in target.namespace_not_rendered() {
+        let part = match key {
+            NamespaceKey::Adapter => "database and schema",
+            NamespaceKey::Database => "database",
+            NamespaceKey::Schema => "schema",
+        };
+        eprintln!("⚠️  {refused}. The run does not start in this profile's {part}.");
     }
 }
 
@@ -195,9 +362,61 @@ impl Session for RecognitionSession {
     }
 
     fn render(&self, input: &str) -> Result<RenderArtifacts, String> {
+        self.render_in(input, &self.dialect_of(None))
+    }
+
+    fn render_file(&self, path: Option<&Path>, input: &str) -> Result<RenderArtifacts, String> {
+        let file = path.and_then(Path::to_str);
+        self.render_in(input, &self.dialect_of(file))
+    }
+
+    fn analyze(
+        &self,
+        render: &RenderArtifacts,
+        source_file: Option<&str>,
+    ) -> Result<AnalysisReport, String> {
+        let (session_db, session_schema) = session_parts(
+            self.default_schema.as_ref(),
+            self.profile_namespace(source_file),
+        );
+        let dialect = self.dialect_of(source_file);
+        let catalog = self
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.index_for(&dialect))
+            .transpose()?;
+        let config = AnalysisConfig {
+            custom_rules: self.custom_rules.clone(),
+            function_catalogs: self.function_catalogs.clone(),
+            trace_mode: self.trace_mode,
+            verbose_mode: self.verbose_mode,
+            session_db,
+            session_schema,
+            session_unknown: Vec::new(),
+            dialect,
+            parameters: Vec::new(),
+        };
+        Engine::recognition()
+            .analyze_risk_with_source_map(render, &config, catalog.as_deref(), source_file)
+            .map_err(|e| format!("Analysis error: {}", e))
+    }
+
+    fn dialect_notes(&self) -> Vec<String> {
+        self.dialect_notes.borrow().clone()
+    }
+}
+
+impl RecognitionSession {
+    /// `input`'s variables substituted as `dialect` reads them; a template
+    /// is not rendered.
+    fn render_in(
+        &self,
+        input: &str,
+        dialect: &Option<DialectRef>,
+    ) -> Result<RenderArtifacts, String> {
         render_substituted(
             input,
-            &self.dialect,
+            dialect,
             &self.substitution,
             Some(&self.vars),
             |unresolved| {
@@ -206,38 +425,30 @@ impl Session for RecognitionSession {
                 }
             },
             |sql| {
-                Ok(if has_jinja_syntax(sql) {
-                    RenderArtifacts::not_rendered(sql.to_string(), NOT_RENDERED.to_string())
-                } else {
-                    RenderArtifacts::raw(sql.to_string())
-                })
+                if !has_jinja_syntax(sql) {
+                    return Ok(RenderArtifacts::raw(sql.to_string()));
+                }
+                // A text that is not Jinja is read as SQL.
+                let reading = dialect
+                    .clone()
+                    .unwrap_or_else(lexega_core::dialect::snowflake);
+                Ok(
+                    match lexega_core::parser::jinja_expr::jinja_syntax(sql, reading.as_ref()) {
+                        Ok(()) => {
+                            RenderArtifacts::not_rendered(sql.to_string(), NOT_RENDERED.to_string())
+                        }
+                        Err(why) => {
+                            let at = why.at() as usize;
+                            let line = sql.get(..at).unwrap_or_default().matches('\n').count() + 1;
+                            RenderArtifacts::not_jinja(
+                                sql.to_string(),
+                                format!("the text is not a Jinja template: {why} (line {line})"),
+                                reading.as_ref(),
+                            )
+                        }
+                    },
+                )
             },
         )
-    }
-
-    fn analyze(
-        &self,
-        render: &RenderArtifacts,
-        source_file: Option<&str>,
-    ) -> Result<AnalysisReport, String> {
-        let session = self.default_schema.as_ref();
-        let config = AnalysisConfig {
-            custom_rules: self.custom_rules.clone(),
-            masking: self.masking.clone(),
-            function_catalogs: self.function_catalogs.clone(),
-            trace_mode: self.trace_mode,
-            verbose_mode: self.verbose_mode,
-            session_db: session.and_then(|session| session.db.clone()),
-            session_schema: session.and_then(|session| session.schema.clone()),
-            dialect: self.dialect.clone(),
-        };
-        let catalog = self
-            .catalog
-            .as_ref()
-            .map(SessionCatalogs::current)
-            .transpose()?;
-        Engine::recognition()
-            .analyze_risk_with_source_map(render, &config, catalog.map(Arc::as_ref), source_file)
-            .map_err(|e| format!("Analysis error: {}", e))
     }
 }

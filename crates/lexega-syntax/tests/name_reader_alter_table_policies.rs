@@ -3,10 +3,8 @@
 
 //! The shapes the policies and functions `ALTER TABLE` attaches are written in, each read whole as the name it is.
 
-mod name_shapes;
-
+use crate::name_shapes::reads_whole;
 use lexega_syntax::dialect;
-use name_shapes::reads_whole;
 
 #[test]
 fn databricks_alter_table_alter_column_c_set_mask_name() {
@@ -59,6 +57,7 @@ fn snowflake_alter_table_add_row_access_policy_name() {
             "ALTER TABLE crm.customers ADD ROW ACCESS POLICY «{{ target.schema }}.rap_region» ON (region);",
             "ALTER TABLE crm.customers ADD ROW ACCESS POLICY «\"S 1\".\"RAP_REGION X\"» ON (region);",
             "ALTER TABLE crm.customers ADD ROW ACCESS POLICY «d1.stage.rap_region» ON (region);",
+            "ALTER EXTERNAL TABLE crm.events ADD ROW ACCESS POLICY «s1.rap_region» ON (region);",
             "ALTER TABLE crm.customers ADD ROW ACCESS POLICY «IDENTIFIER('d1.s1.rap_region')» ON (region);",
         ],
     );

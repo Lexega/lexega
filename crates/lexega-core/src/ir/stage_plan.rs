@@ -12,6 +12,7 @@
 //! and URL literal content (`URL='...'` / `SET URL='...'` / the
 //! quoted-string location of `COPY INTO 's3://…'`).
 
+use super::ddl_plan::CreateDisposition;
 use super::ddl_plan::DdlTarget;
 use crate::ast::{
     AstAlterStage, AstAlterStageActionKind, AstCopyOption, AstCreateStage, AstDrop,
@@ -31,9 +32,11 @@ use crate::lexer::token::Span;
 /// their credential options across actions.
 #[derive(Debug, Clone)]
 pub struct StagePlan {
+    /// What a `CLONE` copies and when; `None` for anything else.
+    pub clone_origin: Option<super::CloneOrigin>,
     pub action: StageAction,
-    /// `OR REPLACE` present (CREATE STAGE only).
-    pub or_replace: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub credentials: StageCredentials,
     /// URL literal content (quotes stripped). `None` when the
     /// statement has no URL clause / SET URL action, or when the
@@ -231,10 +234,14 @@ pub fn lower_create_stage_to_stage_plan(
         None => (false, false),
     };
     StagePlan {
+        clone_origin: s
+            .clone_source
+            .as_ref()
+            .map(|clone| super::CloneOrigin::of(clone.span, None, source)),
         action: StageAction::Create,
         copy_options: Vec::new(),
         target: super::lower_ddl::target_from(s.name_span, source),
-        or_replace: s.or_replace_span.is_some(),
+        disposition: CreateDisposition::of(s.or_clause, false),
         credentials,
         url_span: s
             .url_clause
@@ -307,6 +314,7 @@ pub fn lower_alter_stage_to_stage_plan(
                         encryption_enabled = true;
                     }
                 }
+                inline_options.extend(enc.master_key.iter().map(lower_credential_option));
             }
             AstAlterStageActionKind::SetTag(_) => set_tag = true,
             AstAlterStageActionKind::UnsetTag(_) => unset_tag = true,
@@ -327,10 +335,11 @@ pub fn lower_alter_stage_to_stage_plan(
     };
 
     StagePlan {
+        clone_origin: None,
         action: StageAction::Alter,
         copy_options: Vec::new(),
         target: super::lower_ddl::target_from(s.name_span, source),
-        or_replace: false,
+        disposition: CreateDisposition::Create,
         credentials,
         url_literal,
         url_span,
@@ -347,25 +356,17 @@ pub fn lower_alter_stage_to_stage_plan(
     }
 }
 
-/// Lower a generic `AstStmt::Drop` into a [`StagePlan`] when the
-/// `object_type_span` resolves to `STAGE` (case-insensitive).
-///
-/// Returns `None` for any other object type — DROP for non-stage
-/// targets is handled by the generic DDL lowering elsewhere.
-pub fn lower_drop_stage_to_stage_plan(s: &AstDrop, source: &str) -> Option<StagePlan> {
-    let object_type_span = s.object_type_span?;
-    let text = source.get(object_type_span.start as usize..object_type_span.end as usize)?;
-    if !text.trim().eq_ignore_ascii_case("STAGE") {
-        return None;
-    }
-    Some(StagePlan {
+/// Lower a generic `AstStmt::Drop` of a `STAGE` into a [`StagePlan`].
+pub fn lower_drop_stage_to_stage_plan(s: &AstDrop, source: &str) -> StagePlan {
+    StagePlan {
+        clone_origin: None,
         action: StageAction::Drop,
         copy_options: Vec::new(),
         target: s
             .target_name
             .as_ref()
             .and_then(|name| super::lower_ddl::target_from_name(name, source)),
-        or_replace: false,
+        disposition: CreateDisposition::Create,
         credentials: StageCredentials::None,
         url_literal: None,
         url_span: None,
@@ -379,7 +380,7 @@ pub fn lower_drop_stage_to_stage_plan(s: &AstDrop, source: &str) -> Option<Stage
         has_unknown_clauses: false,
         node_id: s.node_id,
         span: s.span,
-    })
+    }
 }
 
 /// Resolve `AstCreateStage.encryption_clause` (a span covering the
@@ -443,8 +444,9 @@ pub fn lower_copy_into_location_to_stage_plan(
     let url_password_literals = location.url_password_literals(source);
     let unbounded_export = classify_copy_into_location_unbounded(source, from_span);
     StagePlan {
+        clone_origin: None,
         action: StageAction::CopyToLocation,
-        or_replace: false,
+        disposition: CreateDisposition::Create,
         credentials: creds,
         url_literal,
         url_span: location.span.filter(|_| location.url_literal().is_some()),
@@ -493,8 +495,9 @@ pub fn lower_copy_into_table_to_stage_plan(
     let url_literal = location.url_literal();
     let url_password_literals = location.url_password_literals(source);
     StagePlan {
+        clone_origin: None,
         action: StageAction::CopyToTable,
-        or_replace: false,
+        disposition: CreateDisposition::Create,
         credentials: creds,
         url_literal,
         url_span: location.span.filter(|_| location.url_literal().is_some()),
@@ -541,10 +544,11 @@ pub fn lower_unload_to_stage_plan(
     let url_literal = location.url_literal();
     let url_password_literals = location.url_password_literals(source);
     StagePlan {
+        clone_origin: None,
         action: StageAction::Unload,
         copy_options: Vec::new(),
         target: None,
-        or_replace: false,
+        disposition: CreateDisposition::Create,
         credentials: creds,
         url_literal,
         url_span: location.span.filter(|_| location.url_literal().is_some()),
@@ -585,10 +589,11 @@ pub fn lower_redshift_copy_to_stage_plan(
     let url_literal = location.url_literal();
     let url_password_literals = location.url_password_literals(source);
     StagePlan {
+        clone_origin: None,
         action: StageAction::Load,
         copy_options: Vec::new(),
         target: super::lower_ddl::target_from(table_name, source),
-        or_replace: false,
+        disposition: CreateDisposition::Create,
         credentials: creds,
         url_literal,
         url_span: location.span.filter(|_| location.url_literal().is_some()),
@@ -620,15 +625,16 @@ pub fn lower_redshift_copy_to_stage_plan(
 /// rather than performing a string scan, so `WHERE`/`(` inside string
 /// literals or comments do not influence the classification.
 fn classify_copy_into_location_unbounded(source: &str, from_span: Span) -> bool {
-    use crate::lexer::{tokenize, Punctuation, TokenKind};
+    use crate::lexer::{Punctuation, TokenKind};
 
     let Some(text) = source.get(from_span.start as usize..from_span.end as usize) else {
         return false;
     };
-    let has_lparen = tokenize(text)
-        .tokens
-        .iter()
-        .any(|tok| matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)));
+    let has_lparen =
+        crate::ir::normalize::tokenize_in_force(text, &crate::dialect::SnowflakeDialect)
+            .tokens
+            .iter()
+            .any(|tok| matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)));
     // A bare table reference is always unbounded; a subquery only when it
     // has no WHERE.
     !has_lparen || lacks_where(text)
@@ -637,9 +643,9 @@ fn classify_copy_into_location_unbounded(source: &str, from_span: Span) -> bool 
 /// True when `text`, tokenized as it stands, holds no `WHERE` keyword: a
 /// `WHERE` inside one of its string literals or comments does not count.
 fn lacks_where(text: &str) -> bool {
-    use crate::lexer::{tokenize, Keyword, TokenKind};
+    use crate::lexer::{Keyword, TokenKind};
 
-    !tokenize(text)
+    !crate::ir::normalize::tokenize_in_force(text, &crate::dialect::SnowflakeDialect)
         .tokens
         .iter()
         .any(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::Where)))
@@ -672,9 +678,9 @@ fn classify_unload_unbounded(
 
 /// True when the query text holds a `FROM` keyword: it reads a table.
 fn reads_from(text: &str) -> bool {
-    use crate::lexer::{tokenize, Keyword, TokenKind};
+    use crate::lexer::{Keyword, TokenKind};
 
-    tokenize(text)
+    crate::ir::normalize::tokenize_in_force(text, &crate::dialect::SnowflakeDialect)
         .tokens
         .iter()
         .any(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::From)))

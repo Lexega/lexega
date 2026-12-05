@@ -14,6 +14,7 @@
 //! - ALLOW and ENFORCEMENT are Identifiers, not Keywords
 //! - Body uses arrow operator (->) and is full SQL expression
 
+use crate::ast::AstOrWord;
 use crate::ast::AstStmt;
 use crate::ast::{
     AstAlterProjectionPolicy, AstAlterProjectionPolicyAction, AstAlterProjectionPolicyActionKind,
@@ -41,42 +42,8 @@ impl<'a> Parser<'a> {
         let create_token_id = self.last_token_id();
 
         // Optional OR REPLACE
-        let (or_replace_span, or_token_id, replace_token_id) =
-            if let Some(tok) = self.peek_non_trivia() {
-                if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                    let or_tok = self
-                        .advance()
-                        .expect_invariant("OR token after peek in create_projection_policy");
-                    let or_token_id = self.last_token_id();
-
-                    let replace_tok = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["REPLACE".to_string()])?;
-                    if !matches!(replace_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                        return Err(ParseError::new(
-                            replace_tok.span,
-                            ParseErrorKind::InvalidStatement {
-                                message: "Expected REPLACE after OR".to_string(),
-                            },
-                        ));
-                    }
-                    let replace_token_id = self.last_token_id();
-
-                    let or_replace_span = Span {
-                        start: or_tok.span.start,
-                        end: replace_tok.span.end,
-                    };
-                    (
-                        Some(or_replace_span),
-                        Some(or_token_id),
-                        Some(replace_token_id),
-                    )
-                } else {
-                    (None, None, None)
-                }
-            } else {
-                (None, None, None)
-            };
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
+        let (or_token_id, replace_token_id) = or_clause.replace_tokens();
 
         // PROJECTION (Identifier, NOT Keyword!)
         let projection_tok = self
@@ -359,7 +326,7 @@ impl<'a> Parser<'a> {
             span: stmt_span,
             syntax_id: Some(syntax_id),
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             projection_span,
             policy_span,
@@ -591,22 +558,7 @@ impl<'a> Parser<'a> {
                             }
                             Err(_) => {
                                 // Fallback: capture everything until semicolon/EOF
-                                let expr_start = self.current_span().start;
-                                let mut expr_end = expr_start;
-
-                                while let Some(tok) = self.peek_non_trivia() {
-                                    if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi))
-                                    {
-                                        break;
-                                    }
-                                    expr_end = tok.span.end;
-                                    self.advance();
-                                }
-
-                                let span = Span {
-                                    start: expr_start,
-                                    end: expr_end,
-                                };
+                                let span = self.consume_to_statement_end(self.current_span().start);
                                 (None, span)
                             }
                         };

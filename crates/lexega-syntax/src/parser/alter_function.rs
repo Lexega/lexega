@@ -18,7 +18,9 @@
 
 use crate::ast::types::AstUnknownClause;
 use crate::ast::AstStmt;
-use crate::ast::{AstAlterFunction, AstAlterFunctionAction, AstAlterFunctionActionKind};
+use crate::ast::{
+    AstAlterFunction, AstAlterFunctionAction, AstAlterFunctionActionKind, AstAlteredRoutine,
+};
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Operator, Punctuation, Span, TokenKind};
 use crate::parser::core::Parser;
@@ -37,11 +39,18 @@ pub(crate) fn try_parse_alter_function(p: &mut Parser<'_>) -> ParseResult<AstStm
         .ok_or_eof(p.current_span(), vec!["ALTER".to_string()])?;
     let alter_span = alter_tok.span;
 
-    // FUNCTION
+    // FUNCTION, or PostgreSQL's ROUTINE
     let function_tok = p
         .advance()
         .ok_or_eof(p.current_span(), vec!["FUNCTION".to_string()])?;
-    if !matches!(function_tok.kind, TokenKind::Keyword(Keyword::Function)) {
+    let object = if matches!(function_tok.kind, TokenKind::Keyword(Keyword::Function)) {
+        AstAlteredRoutine::Function
+    } else if function_tok
+        .lexeme(p.source)
+        .eq_ignore_ascii_case("ROUTINE")
+    {
+        AstAlteredRoutine::Routine
+    } else {
         return Err(ParseError::new(
             function_tok.span,
             ParseErrorKind::InvalidStatement {
@@ -51,7 +60,7 @@ pub(crate) fn try_parse_alter_function(p: &mut Parser<'_>) -> ParseResult<AstStm
                 ),
             },
         ));
-    }
+    };
     let function_span = function_tok.span;
 
     // Optional IF EXISTS
@@ -60,8 +69,13 @@ pub(crate) fn try_parse_alter_function(p: &mut Parser<'_>) -> ParseResult<AstStm
     // Function name (qualified name)
     let name_span = p.parse_qualified_name_span()?;
 
-    // Signature: (type, type, ...)
-    let signature_span = parse_signature_type_list(p)?;
+    // Signature: (type, type, ...); Databricks writes the name alone.
+    let signature_span = match p.peek_non_trivia() {
+        Some(tok) if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) => {
+            Some(parse_signature_type_list(p)?)
+        }
+        Some(_) | None => None,
+    };
 
     // Parse action
     let mut extras: Vec<AstUnknownClause> = Vec::new();
@@ -79,6 +93,7 @@ pub(crate) fn try_parse_alter_function(p: &mut Parser<'_>) -> ParseResult<AstStm
         span: stmt_span,
         alter_span,
         function_span,
+        object,
         if_exists_span,
         name_span,
         signature_span,
@@ -238,6 +253,52 @@ pub(crate) fn consume_balanced_parens(p: &mut Parser<'_>) -> ParseResult<Span> {
     Ok(Span { start, end })
 }
 
+/// Consumes PostgreSQL's `SET SCHEMA <schema>` at the cursor and returns the
+/// spans of `SET`, `SCHEMA` and the schema; `None`, consuming nothing, where
+/// it is not written.
+pub(crate) fn take_set_schema(p: &mut Parser<'_>) -> ParseResult<Option<(Span, Span, Span)>> {
+    p.skip_trivia();
+    let at = p.idx;
+    let Some(name) = p.words_end(at, &["SET", "SCHEMA"]) else {
+        return Ok(None);
+    };
+    let (set_span, schema_span) = (p.tokens[at].span, p.tokens[at + 1].span);
+    p.idx = name;
+    let name_span = p.parse_qualified_name_span()?;
+    Ok(Some((set_span, schema_span, name_span)))
+}
+
+/// Consumes PostgreSQL's `[NO] DEPENDS ON EXTENSION <extension>` at the
+/// cursor and returns the spans of `NO` and the extension; `None`,
+/// consuming nothing, where it is not written.
+pub(crate) fn take_depends_on_extension(
+    p: &mut Parser<'_>,
+) -> ParseResult<Option<(Option<Span>, Span)>> {
+    p.skip_trivia();
+    let at = p.idx;
+    let no = p.word_at(at, "NO");
+    let Some(name) = p.words_end(at + usize::from(no), &["DEPENDS", "ON", "EXTENSION"]) else {
+        return Ok(None);
+    };
+    let no_span = no.then(|| p.tokens[at].span);
+    p.idx = name;
+    let extension_span = p.parse_qualified_name_span()?;
+    Ok(Some((no_span, extension_span)))
+}
+
+/// The options an `ALTER` sets from the cursor
+/// ([`crate::parser::scripting::take_routine_alteration`]), where its first
+/// word is no `SET` or the dialect's `SET` there sets a setting.
+pub(crate) fn take_alteration(p: &mut Parser<'_>) -> Option<crate::ast::AstRoutineAlteration> {
+    let set_first = p
+        .peek_non_trivia()
+        .is_some_and(|tok| tok.kind == TokenKind::Keyword(Keyword::Set));
+    if set_first && !p.dialect.alter_routine_sets_settings() {
+        return None;
+    }
+    crate::parser::scripting::take_routine_alteration(p)
+}
+
 /// Parse ALTER FUNCTION action.
 fn parse_alter_function_action(
     p: &mut Parser<'_>,
@@ -245,21 +306,41 @@ fn parse_alter_function_action(
 ) -> ParseResult<AstAlterFunctionAction> {
     let action_start = p.current_span().start;
 
-    let kind = if let Some(tok) = p.peek_non_trivia() {
+    p.skip_trivia();
+    let kind = if let Some((next, principal)) = p.owner_to_at(p.idx) {
+        p.idx = next;
+        AstAlterFunctionActionKind::OwnerTo { principal }
+    } else if let Some((set_span, schema_span, name_span)) = take_set_schema(p)? {
+        AstAlterFunctionActionKind::SetSchema {
+            set_span,
+            schema_span,
+            name_span,
+        }
+    } else if let Some((no_span, extension_span)) = take_depends_on_extension(p)? {
+        AstAlterFunctionActionKind::DependsOnExtension {
+            no_span,
+            extension_span,
+        }
+    } else if let Some(alteration) = take_alteration(p) {
+        AstAlterFunctionActionKind::Characteristics(alteration)
+    } else if let Some(tok) = p.peek_non_trivia() {
         match tok.kind {
             TokenKind::Keyword(Keyword::Rename) => parse_rename_action(p)?,
             TokenKind::Keyword(Keyword::Set) => parse_set_action_function(p)?,
             TokenKind::Keyword(Keyword::Unset) => parse_unset_action_function(p)?,
             _ => {
                 // Unknown action - consume to end of statement
-                let span = consume_to_statement_end(p, action_start)?;
+                let span =
+                    p.record_unparsed_secrets_of(|p| p.consume_to_statement_end(action_start));
                 extras.push(AstUnknownClause {
                     node_id: p.id_gen.next(),
                     introducer: None,
-                    span,
+                    text: crate::ast::UnreadText { span },
                     kind: crate::ast::types::UnknownKind::Clause,
                 });
-                AstAlterFunctionActionKind::Unknown { span }
+                AstAlterFunctionActionKind::Unknown {
+                    text: crate::ast::UnreadText { span },
+                }
             }
         }
     } else {
@@ -306,7 +387,13 @@ fn get_action_end(kind: &AstAlterFunctionActionKind) -> u32 {
         AstAlterFunctionActionKind::SetCompression { value_span, .. } => value_span.end,
         AstAlterFunctionActionKind::SetRequestTranslator { udf_span, .. } => udf_span.end,
         AstAlterFunctionActionKind::SetResponseTranslator { udf_span, .. } => udf_span.end,
-        AstAlterFunctionActionKind::Unknown { span } => span.end,
+        AstAlterFunctionActionKind::OwnerTo { principal } => principal.end,
+        AstAlterFunctionActionKind::Characteristics(alteration) => alteration.span.end,
+        AstAlterFunctionActionKind::SetSchema { name_span, .. } => name_span.end,
+        AstAlterFunctionActionKind::DependsOnExtension { extension_span, .. } => extension_span.end,
+        AstAlterFunctionActionKind::Unknown {
+            text: crate::ast::UnreadText { span },
+        } => span.end,
     }
 }
 
@@ -770,20 +857,4 @@ fn parse_set_response_translator(
         response_translator_span,
         udf_span,
     })
-}
-
-/// Consume tokens until statement end (semicolon or EOF).
-fn consume_to_statement_end(p: &mut Parser<'_>, start: u32) -> ParseResult<Span> {
-    let from = p.idx;
-    let mut end = start;
-    while let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-            break;
-        }
-        let t = p.advance().expect_invariant("token consumed after peek");
-        end = t.span.end;
-    }
-    // The text is not read: its secrets are recorded as unparsed text's are.
-    p.record_unparsed_secrets(from, p.idx);
-    Ok(Span { start, end })
 }

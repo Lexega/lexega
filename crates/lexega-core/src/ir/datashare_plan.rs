@@ -14,6 +14,7 @@
 //! `INCLUDENEW` auto-share flag. Governance ("publicly accessible = critical")
 //! is policy and lives in YAML; the IR only surfaces the typed facts.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::types::{AstAlterDatashareActionKind, AstDatashareObjectKind};
 use crate::ast::{AstAlterDatashare, AstCreateDatashare, NodeId};
 use crate::lexer::token::Span;
@@ -54,8 +55,8 @@ pub struct DatashareTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct DatashareOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
 }
 
 /// Object kind referenced by an ADD/REMOVE datashare action (IR tier).
@@ -83,8 +84,7 @@ pub fn lower_create_datashare_to_datashare_plan(
         action: DatashareAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: DatashareOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
         },
         publicly_accessible: s.publicly_accessible,
         includenew_set: false,

@@ -208,6 +208,12 @@ pub struct CatalogTableSchema {
     #[serde(default)]
     pub columns: Vec<CatalogColumnSchema>,
 
+    /// Whether `columns` lists the table's columns in the order the table
+    /// declares them. A column read by its position (`$1`, an alias's
+    /// column list) is then the column listed there.
+    #[serde(default)]
+    pub columns_in_order: bool,
+
     /// Best-effort/approximate row count (optional; may be stale).
     #[serde(default)]
     pub row_count_estimate: Option<u64>,
@@ -448,17 +454,21 @@ pub struct CatalogGrantsSchema {
 }
 
 /// A role hierarchy edge: GRANT ROLE parent TO ROLE child.
+///
+/// A role or user name is an identifier, as a table's name is: a plain
+/// string, or `{"name": "Data Eng", "case_sensitive": true}` for a role
+/// created quoted, which is then matched by its exact text.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(rename = "CatalogRoleEdgeSchema"))]
 pub struct CatalogRoleEdgeSchema {
     /// Role being granted (the parent in the hierarchy).
     #[serde(rename = "parent")]
-    pub parent_role: String,
+    pub parent_role: CatalogIdentSchema,
 
     /// Role receiving the grant (the child, inherits parent's privileges).
     #[serde(rename = "child")]
-    pub child_role: String,
+    pub child_role: CatalogIdentSchema,
 
     /// WITH GRANT OPTION modifier.
     #[serde(default)]
@@ -471,7 +481,7 @@ pub struct CatalogRoleEdgeSchema {
 #[cfg_attr(feature = "schema", schemars(rename = "CatalogObjectPrivilegeSchema"))]
 pub struct CatalogObjectPrivilegeSchema {
     /// Role with the privilege.
-    pub role: String,
+    pub role: CatalogIdentSchema,
 
     /// Privilege type (SELECT, INSERT, USAGE, OWNERSHIP, etc.).
     pub privilege: String,
@@ -490,8 +500,8 @@ pub struct CatalogObjectPrivilegeSchema {
 #[cfg_attr(feature = "schema", schemars(rename = "CatalogUserRoleSchema"))]
 pub struct CatalogUserRoleSchema {
     /// User name.
-    pub user: String,
+    pub user: CatalogIdentSchema,
 
     /// Role assigned to the user.
-    pub role: String,
+    pub role: CatalogIdentSchema,
 }

@@ -35,6 +35,18 @@ pub fn format_insert(printer: &mut Printer, insert: &AstInsert) -> Result<(), Fo
         printer.push_keyword_span(ignore_span);
     }
 
+    // Databricks, in a flow: ONCE
+    if let Some(once_span) = insert.once_span {
+        printer.space();
+        printer.push_keyword_span(once_span);
+    }
+
+    // Databricks: WITH SCHEMA EVOLUTION
+    if let Some(evolution_span) = insert.with_schema_evolution_span {
+        printer.space();
+        printer.push_span(evolution_span);
+    }
+
     // OVERWRITE (if present)
     if let Some(overwrite_span) = insert.overwrite_span {
         printer.space();
@@ -81,6 +93,18 @@ pub fn format_insert(printer: &mut Printer, insert: &AstInsert) -> Result<(), Fo
     if let Some(columns_span) = insert.columns_span {
         printer.space();
         printer.push_span(columns_span);
+    }
+
+    // Databricks: BY NAME in place of the column list
+    if let Some(by_name_span) = insert.by_name_span {
+        printer.space();
+        printer.push_span(by_name_span);
+    }
+
+    // Databricks: REPLACE WHERE | USING | ON
+    if let Some(ref replace) = insert.replace {
+        printer.newline();
+        printer.push_span(replace.span());
     }
 
     // PostgreSQL: OVERRIDING { SYSTEM | USER } VALUE
@@ -154,9 +178,15 @@ pub fn format_insert(printer: &mut Printer, insert: &AstInsert) -> Result<(), Fo
                             printer.space();
                         }
 
-                        // The row's parentheses, from the source.
+                        // The row's parentheses, from the source; a row whose
+                        // span is its one expression's has none.
                         let row_span = insert.values_rows_spans.get(idx).copied();
+                        let bare = matches!(
+                            (row_span, row_exprs.as_slice()),
+                            (Some(row), [only]) if only.span() == row
+                        );
                         match row_span.and_then(|row| printer.token_span_from(row.start)) {
+                            _ if bare => {}
                             Some(open) => printer.push_span(open),
                             None => printer.push_char('('),
                         }
@@ -202,6 +232,7 @@ pub fn format_insert(printer: &mut Printer, insert: &AstInsert) -> Result<(), Fo
                         }
 
                         match row_span.and_then(|row| printer.token_span_ending_at(row.end)) {
+                            _ if bare => {}
                             Some(close) => printer.push_span(close),
                             None => printer.push_char(')'),
                         }
@@ -252,6 +283,10 @@ pub fn format_insert(printer: &mut Printer, insert: &AstInsert) -> Result<(), Fo
                 printer.newline();
                 use crate::formatter::statements::select::format_select;
                 format_select(printer, parsed_query.as_ref())?;
+                if let Some(alias) = insert.source_alias_span {
+                    printer.space();
+                    printer.push_span(alias);
+                }
             } else if let Some(body_span) = insert.body_span {
                 // Fallback: extract body as-is if not parsed
                 printer.newline();
@@ -989,7 +1024,7 @@ fn format_merge_action(
             printer.space();
             printer.push_keyword_span(*name_span);
         }
-        AstMergeActionKind::UpdateSetStar { update_span } => {
+        AstMergeActionKind::UpdateSetStar { update_span, .. } => {
             printer.newline();
             printer.push_span(*update_span);
         }
@@ -1024,7 +1059,7 @@ fn format_merge_action(
             printer.space();
             printer.push_keyword_span(*name_span);
         }
-        AstMergeActionKind::InsertStar { insert_span }
+        AstMergeActionKind::InsertStar { insert_span, .. }
         | AstMergeActionKind::InsertRow { insert_span } => {
             printer.newline();
             printer.push_span(*insert_span);

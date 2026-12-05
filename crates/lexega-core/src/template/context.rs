@@ -13,9 +13,10 @@
 
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
 /// Variable context for template rendering
 #[derive(Debug, Clone, Default)]
@@ -25,6 +26,82 @@ pub struct VariableContext {
 
     /// Track which source each variable came from (for debugging)
     sources: HashMap<String, VariableSource>,
+
+    /// The environment variables the run may read, as read.
+    env: EnvAllowlist,
+}
+
+/// The environment variables a run may read (`--var-env`), each with the
+/// value the environment gave it when it was read. Nothing else of the
+/// environment is read.
+#[derive(Debug, Clone, Default)]
+pub struct EnvAllowlist {
+    /// By name; `None` where the environment does not set it.
+    values: Arc<BTreeMap<String, Option<String>>>,
+}
+
+/// What a run reads of one environment variable ([`EnvAllowlist::get`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvRead<'a> {
+    /// The run does not read it.
+    NotListed,
+    /// The run reads it, and the environment does not set it.
+    Unset,
+    /// The run reads it, and this is its value.
+    Set(&'a str),
+}
+
+impl EnvAllowlist {
+    /// Read each of `names` not read yet from the environment, once.
+    fn extend(&mut self, names: &[String]) {
+        let unread: Vec<&String> = names
+            .iter()
+            .filter(|name| !self.values.contains_key(name.as_str()))
+            .collect();
+        if unread.is_empty() {
+            return;
+        }
+        let values = Arc::make_mut(&mut self.values);
+        for name in unread {
+            values.insert(name.clone(), std::env::var(name).ok());
+        }
+    }
+
+    /// What the run reads of `name`, spelled exactly.
+    pub fn get(&self, name: &str) -> EnvRead<'_> {
+        match self.values.get(name) {
+            None => EnvRead::NotListed,
+            Some(None) => EnvRead::Unset,
+            Some(Some(value)) => EnvRead::Set(value),
+        }
+    }
+
+    /// Each name listed and the value the environment set it to.
+    fn set_values(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.values
+            .iter()
+            .filter_map(|(name, value)| value.as_deref().map(|value| (name.as_str(), value)))
+    }
+
+    /// The values read, which every report masks.
+    pub fn withheld(&self) -> super::WithheldTexts {
+        super::WithheldTexts::new(self.set_values().map(|(_, value)| value.to_string()))
+    }
+
+    /// These names and `other`'s; a name both list keeps this list's value.
+    fn merge(&mut self, other: &Self) {
+        if other
+            .values
+            .keys()
+            .all(|name| self.values.contains_key(name))
+        {
+            return;
+        }
+        let values = Arc::make_mut(&mut self.values);
+        for (name, value) in other.values.iter() {
+            values.entry(name.clone()).or_insert_with(|| value.clone());
+        }
+    }
 }
 
 /// What a SnowSQL config gave [`VariableContext::load_from_snowsql_config`].
@@ -164,6 +241,20 @@ pub struct LexegaConfig {
     /// `[session]`: the namespace a run starts in.
     #[serde(default)]
     pub session: Option<SessionSettings>,
+    /// `[files]`: which files beyond the SQL file names a run knows it reads
+    /// as SQL.
+    #[serde(default)]
+    pub files: Option<FileSettings>,
+}
+
+/// `[files]` in .lexega.toml.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileSettings {
+    /// Glob patterns, from the directory of the `.lexega.toml`, of files
+    /// read as SQL whatever their names.
+    #[serde(default)]
+    pub read_as_sql: Vec<String>,
 }
 
 /// `[session]` in .lexega.toml: where a table named without a database or
@@ -280,20 +371,30 @@ impl VariableContext {
     }
 
     /// Load values for an explicit allowlist of environment variable names
-    /// (`--var-env NAME`). Values stay strings
-    /// (environment values are text, never JSON-coerced); a name absent from
-    /// the environment is silently skipped — the substitution pass's
+    /// (`--var-env NAME`), each read once: the names are those a template's
+    /// `env_var` reads ([`Self::env`]), and the value of each the
+    /// environment sets is a variable. Values stay strings (environment
+    /// values are text, never JSON-coerced); a name absent from the
+    /// environment gives no variable — the substitution pass's
     /// unresolved-marker degradation reports it.
     pub fn load_from_env_allowlist(&mut self, names: &[String]) {
+        self.env.extend(names);
+        let env = self.env.clone();
         for name in names {
-            if let Ok(value) = std::env::var(name) {
-                self.set(
+            match env.get(name) {
+                EnvRead::Set(value) => self.set(
                     name.clone(),
-                    Value::String(value),
+                    Value::String(value.to_string()),
                     VariableSource::EnvAllowlist,
-                );
+                ),
+                EnvRead::Unset | EnvRead::NotListed => {}
             }
         }
+    }
+
+    /// The environment variables the run may read, as read.
+    pub fn env(&self) -> &EnvAllowlist {
+        &self.env
     }
 
     /// Load variables from the `[variables]` section of a SnowSQL config file
@@ -450,38 +551,33 @@ impl VariableContext {
                 self.set(key, value, VariableSource::ConfigFile);
             }
 
-            // If dbt config present, try to load from profiles.yml
+            // If dbt config present, try to load from profiles.yml, as
+            // dbt reads it for the project the config file is in: the
+            // nearest folder at or above it holding a `dbt_project.yml`.
             if let Some(dbt_config) = template.dbt {
-                self.load_from_dbt_profile(dbt_config)?;
+                let project_root = path.parent().and_then(|dir| {
+                    dir.ancestors()
+                        .find(|dir| dir.join(super::PROJECT_FILE).is_file())
+                });
+                self.load_from_dbt_profile(dbt_config, project_root)?;
             }
         }
 
         Ok(())
     }
 
-    /// Load from dbt profiles.yml
-    fn load_from_dbt_profile(&mut self, dbt_config: DbtConfig) -> Result<(), ContextError> {
-        // Find dbt profiles directory
-        let profiles_path = if let Ok(dbt_profiles_dir) = std::env::var("DBT_PROFILES_DIR") {
-            PathBuf::from(dbt_profiles_dir).join("profiles.yml")
-        } else {
-            #[cfg(feature = "cli")]
-            {
-                if let Some(home) = dirs::home_dir() {
-                    home.join(".dbt").join("profiles.yml")
-                } else {
-                    return Err(ContextError::new(
-                        "Could not locate dbt profiles directory. Set DBT_PROFILES_DIR or ensure ~/.dbt exists"
-                    ));
-                }
-            }
-            #[cfg(not(feature = "cli"))]
-            {
-                return Err(ContextError::new(
-                    "Could not locate dbt profiles directory. Set DBT_PROFILES_DIR or ensure ~/.dbt exists"
-                ));
-            }
-        };
+    /// Load from the dbt `profiles.yml` dbt reads for the project whose
+    /// root is `project_root` ([`super::profiles_file`]).
+    fn load_from_dbt_profile(
+        &mut self,
+        dbt_config: DbtConfig,
+        project_root: Option<&Path>,
+    ) -> Result<(), ContextError> {
+        let profiles_path = super::profiles_file(project_root).ok_or_else(|| {
+            ContextError::new(
+                "Could not locate dbt profiles directory. Set DBT_PROFILES_DIR or ensure ~/.dbt exists",
+            )
+        })?;
 
         if !profiles_path.exists() {
             return Err(ContextError::new(format!(
@@ -559,6 +655,7 @@ impl VariableContext {
 
     /// Merge another context into this one, respecting priority
     pub fn merge(&mut self, other: Self) {
+        self.env.merge(&other.env);
         for (key, value) in other.variables {
             let source = other
                 .sources
@@ -638,8 +735,18 @@ mod tests {
         ctx.load_from_env_allowlist(&[name.to_string(), "LEXEGA_TEST_ENV_ABSENT".to_string()]);
         assert_eq!(ctx.get(name), Some(&Value::String("ELT".to_string())));
         assert_eq!(ctx.source_of(name), Some(VariableSource::EnvAllowlist));
-        // Absent names are silently skipped.
+        // An absent name gives no variable, and stays listed.
         assert_eq!(ctx.get("LEXEGA_TEST_ENV_ABSENT"), None);
+        assert_eq!(ctx.env().get("LEXEGA_TEST_ENV_ABSENT"), EnvRead::Unset);
+        assert_eq!(ctx.env().get(name), EnvRead::Set("ELT"));
+        assert_eq!(
+            ctx.env().get("LEXEGA_TEST_ENV_UNLISTED"),
+            EnvRead::NotListed
+        );
+        assert_eq!(
+            ctx.env().withheld(),
+            crate::template::WithheldTexts::new(["ELT".to_string()])
+        );
         // Explicit --var beats the environment; environment beats config file.
         ctx.set(
             name.to_string(),

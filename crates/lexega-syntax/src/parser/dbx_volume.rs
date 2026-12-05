@@ -26,6 +26,7 @@ use crate::ast::types::{
     AlterVolumeActionKind, AstAlterVolume, AstCreateVolume, AstDropVolume, AstStmt,
     AstStorageLocation,
 };
+use crate::ast::AstOrWord;
 use crate::error::{ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Operator, Punctuation, Span, TokenKind};
 use crate::parser::core::Parser;
@@ -44,7 +45,7 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
 
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
 
         // Check for optional EXTERNAL
         let mut is_external = false;
@@ -191,7 +192,7 @@ impl<'a> Parser<'a> {
             span,
             is_external,
             if_not_exists,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             volume_name_span,
             location_span,
             comment_span,
@@ -466,8 +467,13 @@ impl<'a> Parser<'a> {
                     },
                 ));
             }
-            let principal_span = self.parse_qualified_name_span()?;
-            (AlterVolumeActionKind::OwnerTo, principal_span.end)
+            let principal_span = self.parse_principal_span()?;
+            (
+                AlterVolumeActionKind::OwnerTo {
+                    principal: principal_span,
+                },
+                principal_span.end,
+            )
         } else if matches!(action_tok.kind, TokenKind::Keyword(Keyword::Set)) {
             // SET OWNER TO principal | SET TAGS (...)
             self.advance(); // consume SET
@@ -500,8 +506,13 @@ impl<'a> Parser<'a> {
                         },
                     ));
                 }
-                let principal_span = self.parse_qualified_name_span()?;
-                (AlterVolumeActionKind::OwnerTo, principal_span.end)
+                let principal_span = self.parse_principal_span()?;
+                (
+                    AlterVolumeActionKind::OwnerTo {
+                        principal: principal_span,
+                    },
+                    principal_span.end,
+                )
             } else if matches!(next_tok.kind, TokenKind::Identifier { .. })
                 && next_lex.eq_ignore_ascii_case("TAGS")
             {
@@ -641,33 +652,12 @@ impl<'a> Parser<'a> {
             ));
         }
 
-        let mut depth: u32 = 1;
-        loop {
-            let tok = self
-                .advance()
-                .ok_or_eof(self.current_span(), vec![")".to_string()])?;
-            match tok.kind {
-                TokenKind::Punctuation(Punctuation::LParen) => depth += 1,
-                TokenKind::Punctuation(Punctuation::RParen) => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let end = tok.span.end;
-                        // The text is not read: its secrets are recorded as
-                        // unparsed text's are.
-                        self.record_unparsed_secrets(from, self.idx);
-                        return Ok(end);
-                    }
-                }
-                TokenKind::Eof => {
-                    return Err(ParseError::new(
-                        tok.span,
-                        ParseErrorKind::InvalidStatement {
-                            message: "Unexpected EOF inside parenthesized block".to_string(),
-                        },
-                    ));
-                }
-                _ => {} // consume everything inside
-            }
-        }
+        // The block closes before its statement or batch ends.
+        let close = self.closing_paren_or_err(self.idx - 1)?;
+        self.idx = close + 1;
+        // The text is not read: its secrets are recorded as unparsed text's
+        // are.
+        self.record_unparsed_secrets(from, self.idx);
+        Ok(self.tokens[close].span.end)
     }
 }

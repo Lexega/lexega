@@ -322,6 +322,53 @@ fn an_account_or_role_written_as_a_string_keeps_its_quotes() {
     }
 }
 
+// A MySQL account is a user or a role, which MySQL writes alike: the
+// statement does not say which, even where the script creates it.
+#[test]
+fn an_account_a_grant_names_is_of_unknown_kind() {
+    for (sql, grantee) in [
+        ("GRANT SELECT ON shop.orders TO 'app'@'%'", 0),
+        (
+            "GRANT SELECT ON shop.* TO reporting, 'kiosk'@'localhost'",
+            1,
+        ),
+        ("GRANT 'reporting' TO 'app'@'%'", 0),
+        ("REVOKE SELECT ON shop.orders FROM 'app'@'%'", 0),
+        (
+            "CREATE ROLE 'reporting';\nGRANT SELECT ON shop.orders TO 'reporting'",
+            0,
+        ),
+    ] {
+        let config = AnalysisConfig {
+            trace_mode: true,
+            ..mysql_cfg()
+        };
+        let report = analyze_risk_with_policy_config(sql, &config).expect("should analyze");
+        let json = serde_json::to_value(&report).expect("report serializes");
+        let last = json["statement_traces"]
+            .as_array()
+            .and_then(|traces| traces.last())
+            .cloned()
+            .expect("a statement");
+        assert_eq!(
+            last["facts"]["privilege"]["grantees"][grantee]["kind"], "unknown",
+            "{sql}"
+        );
+    }
+    let facts = mysql_facts("GRANT SELECT ON shop.orders TO 'app'@'%' AS 'admin'@'localhost'");
+    assert_eq!(facts["privilege"]["as_principal"]["kind"], "unknown");
+    let report =
+        analyze_risk_with_policy_config("GRANT SELECT ON shop.orders TO 'app'@'%'", &mysql_cfg())
+            .expect("should analyze");
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id() == Some("GRT-TO-USER")),
+        "an account may be a user"
+    );
+}
+
 // ── Administration statements ─────────────────────────────────────────────
 
 /// Each administration statement is read whole and has its own kind.

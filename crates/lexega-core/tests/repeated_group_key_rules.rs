@@ -144,6 +144,7 @@ fn catalog_with_tagged_ssn() -> CatalogIndex {
                     constraints: vec![],
                     comment: None,
                     tags: vec![],
+                    columns_in_order: true,
                 }],
             }],
         }],

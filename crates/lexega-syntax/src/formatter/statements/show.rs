@@ -25,23 +25,44 @@ pub fn format_show(printer: &mut Printer, show: &AstShow) -> Result<(), Formatte
         printer.space();
     }
 
-    // HISTORY (optional) - use push_span for trivia preservation
-    if let Some(history_span) = show.history_span {
+    // HISTORY, where written before the object phrase or after it.
+    let history_after = matches!(
+        (show.history_span, show.object_span),
+        (Some(history), Some(object)) if history.start > object.start
+    );
+    if let Some(history_span) = show.history_span.filter(|_| !history_after) {
         printer.push_span(history_span);
         printer.space();
     }
 
-    // Object phrase (TABLES, VIEWS, etc.) - use push_span for trivia preservation
+    // Object phrase (TABLES, VIEWS, CREATE TABLE t, COLUMNS FROM t): its
+    // keywords cased, the names in it as written.
     if let Some(obj_span) = show.object_span {
-        printer.push_keyword_span(obj_span);
+        printer.push_words_span(obj_span);
+    }
+    if let Some(history_span) = show.history_span.filter(|_| history_after) {
+        printer.space();
+        printer.push_span(history_span);
     }
 
-    // LIKE clause - use push_span for trivia preservation
-    if let Some(like_span) = show.like_pattern_span {
-        printer.space();
-        printer.push_keyword("LIKE");
-        printer.space();
-        printer.push_span(like_span); // String literal - preserve original case
+    // The pattern, with its `LIKE` where written: before the IN scope, or
+    // after it.
+    let pattern_after_scope = matches!(
+        (show.like_pattern_span, show.in_span),
+        (Some(pattern), Some(scope)) if pattern.start > scope.start
+    );
+    let push_pattern = |printer: &mut Printer| {
+        if let Some(pattern) = show.like_pattern_span {
+            if let Some(like) = show.like_span {
+                printer.space();
+                printer.push_keyword_span(like);
+            }
+            printer.space();
+            printer.push_span(pattern); // String literal - preserve original case
+        }
+    };
+    if !pattern_after_scope {
+        push_pattern(printer);
     }
 
     // IN clause - use push_span for trivia preservation
@@ -54,6 +75,19 @@ pub fn format_show(printer: &mut Printer, show: &AstShow) -> Result<(), Formatte
         if let Some(scope_span) = show.in_scope_span {
             printer.push_span(scope_span);
         }
+    }
+    // `IN <table> IN <schema>`, as written.
+    if let Some(table_schema) = show.table_schema_span {
+        printer.space();
+        printer.push_span(table_schema);
+    }
+    if pattern_after_scope {
+        push_pattern(printer);
+    }
+    // `PARTITION (…)`, as written.
+    if let Some(partition) = show.partition_span {
+        printer.space();
+        printer.push_span(partition);
     }
 
     // STARTS WITH clause, as written: its span holds the keywords too.

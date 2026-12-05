@@ -247,7 +247,7 @@ pub fn preprocess<'a>(
             snow.as_ref()
         }
     };
-    let lex = crate::lexer::tokenize_with_dialect(src, d);
+    let lex = crate::ir::normalize::tokenize_in_force(src, d);
     let comments = comment_spans(&lex.tokens);
     let strings = string_spans(&lex.tokens);
     let (out, placeholders) = substitute(src, config, &comments, &strings, ext_vars);

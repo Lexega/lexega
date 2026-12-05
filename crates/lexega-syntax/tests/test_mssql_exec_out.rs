@@ -23,6 +23,8 @@ fn exec_of(sql: &str) -> (AstMssqlExec, usize) {
 
 fn arg_texts<'a>(exec: &AstMssqlExec, sql: &'a str) -> Vec<&'a str> {
     exec.args
+        .as_deref()
+        .unwrap_or_else(|text| panic!("arguments unread at {text:?}\n{sql}"))
         .iter()
         .map(|a| &sql[a.span.start as usize..a.span.end as usize])
         .collect()

@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use super::artifacts::{DecisionArtifactFormat, ReportArtifactFormat};
+use super::options::{Choice, Fold, ValueSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RenderDiagnosticsLevel {
@@ -15,17 +16,22 @@ pub enum RenderDiagnosticsLevel {
     All,
 }
 
+/// The values `--render-diagnostics` takes.
+pub const RENDER_DIAGNOSTICS: ValueSet<RenderDiagnosticsLevel> = ValueSet::new(
+    Fold::TrimAsciiLowercase,
+    &[
+        (RenderDiagnosticsLevel::None, Choice::new("none")),
+        (RenderDiagnosticsLevel::Summary, Choice::new("summary")),
+        (RenderDiagnosticsLevel::Impacted, Choice::new("impacted")),
+        (RenderDiagnosticsLevel::All, Choice::new("all")),
+    ],
+);
+
 impl RenderDiagnosticsLevel {
     pub fn from_cli_arg(s: &str) -> Result<Self, String> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "none" => Ok(Self::None),
-            "summary" => Ok(Self::Summary),
-            "impacted" => Ok(Self::Impacted),
-            "all" => Ok(Self::All),
-            _ => {
-                Err("--render-diagnostics must be one of: none, summary, impacted, all".to_string())
-            }
-        }
+        RENDER_DIAGNOSTICS.read(s).ok_or_else(|| {
+            "--render-diagnostics must be one of: none, summary, impacted, all".to_string()
+        })
     }
 }
 
@@ -43,10 +49,10 @@ pub(crate) struct BatchProcessingConfig<'a> {
     pub quiet_mode: bool,
     pub runtime_mode: bool, // Runtime/agent mode: decision-only JSON to stdout
 
-    // Policy options
-    pub policy_path: Option<&'a str>,
+    // Policy options: the policy and its exceptions as the run read them.
+    pub policy: Option<&'a crate::io::GoverningText>,
     pub policy_env: Option<&'a str>,
-    pub exceptions_path: Option<&'a str>,
+    pub exceptions: Option<&'a crate::io::GoverningText>,
     pub decision_out: Option<&'a str>,
     pub report_out: Option<&'a str>,
 
@@ -67,8 +73,6 @@ pub(crate) struct BatchProcessingConfig<'a> {
     /// ([`crate::io::resolve_default_schema`]).
     pub default_schema: Option<&'a lexega_core::ir::SessionContext>,
     pub custom_rules: Option<Vec<lexega_core::rules::Rule>>,
-    /// The masking policy the custom rule file states; empty by default.
-    pub masking: std::sync::Arc<lexega_core::rules::MaskingPolicy>,
 
     // dbt options
     pub load_macros: bool,
@@ -88,6 +92,9 @@ pub(crate) struct BatchProcessingConfig<'a> {
 
     // Filtering options
     pub min_severity: Option<lexega_core::analyzer::RiskLevel>,
+    /// The lowest level change findings are shown at, where it differs
+    /// from `min_severity`'s.
+    pub min_change_severity: Option<lexega_core::analyzer::RiskLevel>,
 
     // Detail mode - show per-file findings in batch output
     pub detail_mode: bool,
@@ -125,14 +132,27 @@ pub(crate) struct BatchProcessingConfig<'a> {
 impl<'a> BatchProcessingConfig<'a> {
     /// Check if policy enforcement is enabled
     pub fn policy_enabled(&self) -> bool {
-        self.policy_path.is_some()
+        self.policy.is_some()
+    }
+
+    /// The levels the run shows findings at; `None` where it shows every
+    /// level.
+    pub fn thresholds(&self) -> Option<super::output::Thresholds> {
+        self.min_severity.map(|findings| super::output::Thresholds {
+            findings,
+            change: self.min_change_severity.unwrap_or(findings),
+        })
     }
 
     /// Whether the run writes something a program reads: a report in a
     /// machine-readable format on stdout, a `--report-out` file, or a
     /// policy's decisions.
     pub fn writes_records(&self) -> bool {
-        writes_records(self.output_format, self.report_out, self.policy_path)
+        writes_records(
+            self.output_format,
+            self.report_out,
+            self.policy.map(|policy| policy.uri.as_str()),
+        )
     }
 }
 
@@ -172,21 +192,25 @@ impl std::error::Error for RepeatedOption {}
 /// first: a gate must not drop the policy it was given.
 #[derive(Debug, Default)]
 pub struct GivenOptions {
-    values: BTreeMap<String, String>,
+    /// Each option's first value: what it names, and the word given.
+    values: BTreeMap<String, (String, String)>,
 }
 
 impl GivenOptions {
-    /// Note `option` given as `value`. The same value again is accepted.
-    pub fn record(&mut self, option: &str, value: &str) -> Result<(), RepeatedOption> {
+    /// Note `option` given as `word`, which names the value `named`. A
+    /// second word naming the same value is accepted (`pg` after
+    /// `postgres`); one naming another is refused, quoting both words.
+    pub fn record(&mut self, option: &str, named: &str, word: &str) -> Result<(), RepeatedOption> {
         match self.values.get(option) {
-            Some(first) if first != value => Err(RepeatedOption {
+            Some((first, first_word)) if first != named => Err(RepeatedOption {
                 option: option.to_string(),
-                first: first.clone(),
-                second: value.to_string(),
+                first: first_word.clone(),
+                second: word.to_string(),
             }),
             Some(_) => Ok(()),
             None => {
-                self.values.insert(option.to_string(), value.to_string());
+                self.values
+                    .insert(option.to_string(), (named.to_string(), word.to_string()));
                 Ok(())
             }
         }

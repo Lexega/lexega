@@ -32,12 +32,13 @@
 
 use crate::ast::{
     AstAllPrivileges, AstCascadeMode, AstFunctionArgType, AstFunctionSignature, AstGrant,
-    AstGrantObject, AstGrantShape, AstGrantee, AstObjectKind, AstObjectScope,
-    AstOwnershipDisposition, AstOwnershipGrantBody, AstPluralObjectKind, AstPrivilege,
-    AstPrivilegeGrantBody, AstPrivilegeKind, AstPrivilegeList, AstPrivilegeRevokeBody, AstRevoke,
-    AstRevokeShape, AstRoleGrantBody, AstStmt,
+    AstGrantObject, AstGrantOption, AstGrantShape, AstGrantee, AstGrantor, AstNamelessSecurable,
+    AstObjectKind, AstObjectScope, AstOptionFor, AstOwnershipDisposition, AstOwnershipGrantBody,
+    AstPrivilege, AstPrivilegeGrantBody, AstPrivilegeKind, AstPrivilegeList,
+    AstPrivilegeRevokeBody, AstRevoke, AstRevokeShape, AstRoleGrantBody, AstRoleMembership,
+    AstRoleOption, AstRoleOptionKind, AstStmt,
 };
-use crate::error::{ParseError, ParseErrorKind, ParseResult};
+use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult};
 use crate::lexer::token::{Span, Token, TokenKind};
 use crate::lexer::{Keyword, Punctuation};
 use crate::parser::core::Parser;
@@ -62,11 +63,15 @@ pub(crate) fn parse_grant(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         Err(_) => {
             // Roll back and consume to semicolon as Unparsed.
             p.idx = body_start_idx;
-            let body_end = consume_to_terminator(p);
+            let body_end = p
+                .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                .end;
             AstGrantShape::Unparsed {
-                body_span: Span {
-                    start: body_start_pos,
-                    end: body_end,
+                body: crate::ast::UnreadText {
+                    span: Span {
+                        start: body_start_pos,
+                        end: body_end,
+                    },
                 },
             }
         }
@@ -93,11 +98,8 @@ pub(crate) fn parse_revoke(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     let revoke_kw = expect_keyword(p, Keyword::Revoke, "REVOKE")?;
     let stmt_start = revoke_kw.span.start;
     let keyword_span = revoke_kw.span;
-    let body_start_idx = p.idx;
-    let body_start_pos = body_start_pos_after(revoke_kw);
 
-    // Optional `GRANT OPTION FOR` prefix.
-    let grant_option_for = consume_grant_option_for(p);
+    let option_for = consume_option_for(p);
 
     let prefix_end_idx = p.idx;
     let prefix_end_pos = current_position(p);
@@ -106,13 +108,17 @@ pub(crate) fn parse_revoke(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         Ok(shape) => shape,
         Err(_) => {
             // Roll back to before the typed shape attempt (but after
-            // GRANT OPTION FOR if it was successfully consumed).
+            // `<option> OPTION FOR` if it was consumed).
             p.idx = prefix_end_idx;
-            let body_end = consume_to_terminator(p);
+            let body_end = p
+                .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                .end;
             AstRevokeShape::Unparsed {
-                body_span: Span {
-                    start: prefix_end_pos,
-                    end: body_end,
+                body: crate::ast::UnreadText {
+                    span: Span {
+                        start: prefix_end_pos,
+                        end: body_end,
+                    },
                 },
             }
         }
@@ -120,11 +126,7 @@ pub(crate) fn parse_revoke(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
 
     let cascade_mode = consume_cascade_mode(p);
 
-    // If no shape and no grant_option_for, we still need a body span.
     let span_end = current_position(p);
-
-    let _ = body_start_idx; // suppress unused-var if grant_option_for unused below
-    let _ = body_start_pos;
 
     Ok(AstStmt::Revoke(Box::new(AstRevoke {
         node_id: p.id_gen.next(),
@@ -133,7 +135,7 @@ pub(crate) fn parse_revoke(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
             end: span_end,
         },
         keyword_span,
-        grant_option_for,
+        option_for,
         shape,
         cascade_mode,
         semicolon_token: None,
@@ -158,15 +160,18 @@ fn try_parse_grant_shape(p: &mut Parser<'_>) -> ParseResult<AstGrantShape> {
         let body = parse_role_body(p, /* qualified= */ false, /* expect_to= */ true)?;
         return Ok(AstGrantShape::Role(body));
     }
+    if peek_two_lexemes_eq(p, "APPLICATION", "ROLE") {
+        let body = parse_role_body(p, /* qualified= */ true, /* expect_to= */ true)?;
+        return Ok(AstGrantShape::Role(body));
+    }
     let start = p.idx;
     match parse_privilege_grant_body(p) {
         Ok(body) => Ok(AstGrantShape::Privilege(body)),
         Err(error) => {
             p.idx = start;
-            let (roles, grantees) =
-                parse_membership_body(p, Keyword::To, "TO", /* stop_at_cascade= */ false)
-                    .map_err(|_| error)?;
-            Ok(AstGrantShape::Membership { roles, grantees })
+            let membership = parse_membership_body(p, Keyword::To, "TO", /* revoke= */ false)
+                .map_err(|_| error)?;
+            Ok(AstGrantShape::Membership(membership))
         }
     }
 }
@@ -180,15 +185,19 @@ fn try_parse_revoke_shape(p: &mut Parser<'_>) -> ParseResult<AstRevokeShape> {
         let body = parse_role_body(p, /* qualified= */ false, /* expect_to= */ false)?;
         return Ok(AstRevokeShape::Role(body));
     }
+    if peek_two_lexemes_eq(p, "APPLICATION", "ROLE") {
+        let body = parse_role_body(p, /* qualified= */ true, /* expect_to= */ false)?;
+        return Ok(AstRevokeShape::Role(body));
+    }
     let start = p.idx;
     match parse_privilege_revoke_body(p) {
         Ok(body) => Ok(AstRevokeShape::Privilege(body)),
         Err(error) => {
             p.idx = start;
-            let (roles, grantees) =
-                parse_membership_body(p, Keyword::From, "FROM", /* stop_at_cascade= */ true)
+            let membership =
+                parse_membership_body(p, Keyword::From, "FROM", /* revoke= */ true)
                     .map_err(|_| error)?;
-            Ok(AstRevokeShape::Membership { roles, grantees })
+            Ok(AstRevokeShape::Membership(membership))
         }
     }
 }
@@ -200,35 +209,109 @@ fn try_parse_revoke_shape(p: &mut Parser<'_>) -> ParseResult<AstRevokeShape> {
 fn parse_privilege_grant_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeGrantBody> {
     let privileges = parse_privilege_list(p)?;
     expect_keyword(p, Keyword::On, "ON")?;
-    let objects = parse_grant_object_list(p)?;
+    let objects = parse_privilege_objects(p, &privileges)?;
     expect_keyword(p, Keyword::To, "TO")?;
     let grantees = parse_grantee_list(p)?;
+    let for_operations = consume_for_operations(p);
     let with_grant_option = consume_with_grant_option(p);
+    let grantor = consume_granted_by(p);
     Ok(AstPrivilegeGrantBody {
         privileges,
         objects,
+        implied_securable: None,
         grantees,
         with_grant_option,
-        as_principal: None,
+        grantor,
+        for_operations,
     })
 }
 
 fn parse_privilege_revoke_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeRevokeBody> {
     let privileges = parse_privilege_list(p)?;
     expect_keyword(p, Keyword::On, "ON")?;
-    let objects = parse_grant_object_list(p)?;
+    let objects = parse_privilege_objects(p, &privileges)?;
     expect_keyword(p, Keyword::From, "FROM")?;
     let grantees = parse_grantee_list(p)?;
+    let for_operations = consume_for_operations(p);
+    let grantor = consume_granted_by(p);
     Ok(AstPrivilegeRevokeBody {
         privileges,
         objects,
+        implied_securable: None,
         grantees,
-        as_principal: None,
+        grantor,
+        for_operations,
     })
 }
 
+/// The objects after `ON`. Redshift's `ASSUMEROLE` is on IAM roles: `ON
+/// { '<role arn>' [, …] | DEFAULT | ALL }`.
+fn parse_privilege_objects(
+    p: &mut Parser<'_>,
+    privileges: &AstPrivilegeList,
+) -> ParseResult<Vec<AstGrantObject>> {
+    let assume_role = matches!(
+        privileges.privileges.as_slice(),
+        [AstPrivilege { kind: AstPrivilegeKind::Other { lexemes }, .. }] if lexemes == &["ASSUMEROLE"]
+    );
+    if !assume_role {
+        return parse_grant_object_list(p);
+    }
+    if peek_token_kind(p, TokenKind::Keyword(Keyword::All)) {
+        let keyword_span = consume_one(p)?.span;
+        return Ok(vec![AstGrantObject::All {
+            kind: AstObjectKind::IamRole,
+            keyword_span,
+        }]);
+    }
+    if peek_lexeme_eq(p, "DEFAULT") {
+        let keyword_span = consume_one(p)?.span;
+        return Ok(vec![AstGrantObject::Default {
+            kind: AstObjectKind::IamRole,
+            keyword_span,
+        }]);
+    }
+    let mut objects = Vec::new();
+    loop {
+        let name_span = consume_one(p)?.span;
+        objects.push(AstGrantObject::Single {
+            object_kind: AstObjectKind::IamRole,
+            kind_span: None,
+            name_span,
+            function_signature: None,
+        });
+        if !peek_token_kind(p, TokenKind::Punctuation(Punctuation::Comma)) {
+            return Ok(objects);
+        }
+        consume_one(p)?; // comma
+    }
+}
+
+/// Redshift `FOR { ALL | COPY | UNLOAD | EXTERNAL FUNCTION | CREATE MODEL }
+/// [, …]`, to the statement's end.
+fn consume_for_operations(p: &mut Parser<'_>) -> Option<Span> {
+    if !peek_token_kind(p, TokenKind::Keyword(Keyword::For)) {
+        return None;
+    }
+    let start = consume_one(p).ok()?.span.start;
+    let mut end = start;
+    while let Some(tok) = p.peek_non_trivia() {
+        let word = matches!(
+            tok.kind,
+            TokenKind::Identifier { .. } | TokenKind::Keyword(_)
+        );
+        let comma = tok.kind == TokenKind::Punctuation(Punctuation::Comma);
+        if !word && !comma {
+            break;
+        }
+        end = tok.span.end;
+        p.advance();
+    }
+    Some(Span { start, end })
+}
+
 /// `grantee [, …]`.
-fn parse_grantee_list(p: &mut Parser<'_>) -> ParseResult<Vec<AstGrantee>> {
+pub(crate) fn parse_grantee_list(p: &mut Parser<'_>) -> ParseResult<Vec<AstGrantee>> {
     let mut grantees = vec![parse_grantee(p)?];
     while peek_token_kind(p, TokenKind::Punctuation(Punctuation::Comma)) {
         consume_one(p)?; // comma
@@ -243,7 +326,7 @@ fn parse_role_body(
     expect_to: bool,
 ) -> ParseResult<AstRoleGrantBody> {
     let role_keyword_span = if qualified {
-        // DATABASE ROLE
+        // DATABASE ROLE, APPLICATION ROLE
         let db_tok = consume_one(p)?;
         let role_tok = consume_one(p)?;
         Span {
@@ -256,7 +339,7 @@ fn parse_role_body(
         role_tok.span
     };
 
-    let role_name_span = p.parse_qualified_name_span()?;
+    let role_name_span = p.parse_principal_span()?;
 
     if expect_to {
         expect_keyword(p, Keyword::To, "TO")?;
@@ -265,23 +348,85 @@ fn parse_role_body(
     }
 
     let grantee = parse_grantee(p)?;
-    Ok(AstRoleGrantBody {
+    let mut body = AstRoleGrantBody {
         role_keyword_span,
         role_name_span,
         grantee,
-    })
+        grant_option: None,
+        options: Vec::new(),
+        expiration: None,
+        reset_expiration: None,
+    };
+    // A grant's tail, each clause once, in any order.
+    let mut options_read = false;
+    if expect_to {
+        loop {
+            if body.grant_option.is_none() {
+                if let Some(span) = consume_with_grant_option(p) {
+                    body.grant_option = Some(span);
+                    continue;
+                }
+            }
+            if !options_read && peek_token_kind(p, TokenKind::Keyword(Keyword::With)) {
+                if let Some(options) = consume_role_option_list(p) {
+                    options_read = true;
+                    body.options = options;
+                    continue;
+                }
+            }
+            if body.expiration.is_none() {
+                if let Some(expiration) = consume_grant_expiration(p) {
+                    body.expiration = Some(expiration);
+                    continue;
+                }
+            }
+            if body.reset_expiration.is_none() {
+                if let Some(end) = p.words_end(p.idx, &["RESET", "EXPIRATION"]) {
+                    let start = p.tokens[p.idx].span.start;
+                    let finish = p.tokens[end - 1].span.end;
+                    p.idx = end;
+                    body.reset_expiration = Some(Span { start, end: finish });
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+    Ok(body)
 }
 
-/// `role [, …] {TO | FROM} grantee [, …]` and whatever follows the grantees
-/// (`WITH ADMIN OPTION`, `GRANTED BY role`), which is read to the
-/// statement's end; a trailing `CASCADE` / `RESTRICT` is left where
-/// `stop_at_cascade` says a REVOKE reads it.
+/// Snowflake `FOR INTERVAL '<n unit>'` or `UNTIL '<timestamp>'` at the
+/// current token, consumed: the end of a grant of a role to a user.
+fn consume_grant_expiration(p: &mut Parser<'_>) -> Option<crate::ast::AstGrantExpiration> {
+    let string_at = |p: &Parser<'_>, i: usize| {
+        p.tokens
+            .get(i)
+            .filter(|t| t.kind.is_string_literal())
+            .map(|t| t.span)
+    };
+    if let Some(at) = p.words_end(p.idx, &["FOR", "INTERVAL"]) {
+        let interval = string_at(p, at)?;
+        p.idx = at + 1;
+        return Some(crate::ast::AstGrantExpiration::ForInterval { interval });
+    }
+    if p.word_at(p.idx, "UNTIL") {
+        let timestamp = string_at(p, p.idx + 1)?;
+        p.idx += 2;
+        return Some(crate::ast::AstGrantExpiration::Until { timestamp });
+    }
+    None
+}
+
+/// `role [, …] {TO | FROM} grantee [, …]`, then a GRANT's `WITH <option>
+/// [, …]` and `GRANTED BY <role>`. Text after them is kept as written to
+/// the statement's end; a REVOKE's trailing `CASCADE` / `RESTRICT` is left
+/// for it to read.
 fn parse_membership_body(
     p: &mut Parser<'_>,
     separator: Keyword,
     label: &str,
-    stop_at_cascade: bool,
-) -> ParseResult<(Vec<Span>, Vec<AstGrantee>)> {
+    revoke: bool,
+) -> ParseResult<AstRoleMembership> {
     let mut roles = vec![p.parse_object_name_span()?];
     while peek_token_kind(p, TokenKind::Punctuation(Punctuation::Comma)) {
         consume_one(p)?; // comma
@@ -289,20 +434,153 @@ fn parse_membership_body(
     }
     expect_keyword(p, separator, label)?;
     let grantees = parse_grantee_list(p)?;
-    consume_membership_tail(p, stop_at_cascade);
-    Ok((roles, grantees))
+    let mut options = None;
+    let mut grantor = None;
+    loop {
+        if !revoke && options.is_none() && peek_token_kind(p, TokenKind::Keyword(Keyword::With)) {
+            match consume_role_option_list(p) {
+                Some(list) => options = Some(list),
+                None => break,
+            }
+        } else if grantor.is_none() && peek_two_lexemes_eq(p, "GRANTED", "BY") {
+            match consume_granted_by(p) {
+                Some(clause) => grantor = Some(clause),
+                None => break,
+            }
+        } else {
+            break;
+        }
+    }
+    let unread = consume_membership_tail(p, revoke);
+    Ok(AstRoleMembership {
+        roles,
+        grantees,
+        options: options.unwrap_or_default(),
+        grantor,
+        unread: unread.map(|span| crate::ast::UnreadText { span }),
+    })
 }
 
-/// Consumes the tokens left to the statement's terminator; with
-/// `stop_at_cascade`, not a `CASCADE` / `RESTRICT` that ends the statement.
-fn consume_membership_tail(p: &mut Parser<'_>, stop_at_cascade: bool) {
+/// `ADMIN`, `INHERIT` or `SET`, any case.
+fn role_option_kind(word: &str) -> Option<AstRoleOptionKind> {
+    match word {
+        "ADMIN" => Some(AstRoleOptionKind::Admin),
+        "INHERIT" => Some(AstRoleOptionKind::Inherit),
+        "SET" => Some(AstRoleOptionKind::Set),
+        _ => None,
+    }
+}
+
+/// A REVOKE's `{GRANT | ADMIN | INHERIT | SET} OPTION FOR`, consumed.
+pub(crate) fn consume_option_for(p: &mut Parser<'_>) -> Option<AstOptionFor> {
+    let lexs = peek_lexemes_n(p, 3);
+    let [(option, first), (word, _), (for_word, last)] = lexs.as_slice() else {
+        return None;
+    };
+    if word != "OPTION" || for_word != "FOR" {
+        return None;
+    }
+    let option = if option == "GRANT" {
+        AstGrantOption::Grant
+    } else {
+        AstGrantOption::Role(role_option_kind(option)?)
+    };
+    let span = Span {
+        start: first.start,
+        end: last.end,
+    };
+    for _ in 0..3 {
+        let _ = p.advance();
+    }
+    Some(AstOptionFor { option, span })
+}
+
+/// `WITH {ADMIN | INHERIT | SET} {OPTION | TRUE | FALSE} [, …]`: each
+/// option. `None` when the clause is not that list, with nothing consumed.
+pub(crate) fn consume_role_option_list(p: &mut Parser<'_>) -> Option<Vec<AstRoleOption>> {
+    let start_idx = p.idx;
+    consume_one(p).ok()?; // WITH
+    let mut options = Vec::new();
+    loop {
+        let lexs = peek_lexemes_n(p, 2);
+        let read = match lexs.as_slice() {
+            [(kind, kind_span), (value, value_span)] => role_option_kind(kind).and_then(|kind| {
+                let value = match value.as_str() {
+                    "OPTION" | "TRUE" => true,
+                    "FALSE" => false,
+                    _ => return None,
+                };
+                Some(AstRoleOption {
+                    kind,
+                    value,
+                    span: Span {
+                        start: kind_span.start,
+                        end: value_span.end,
+                    },
+                })
+            }),
+            _ => None,
+        };
+        let Some(option) = read else {
+            p.idx = start_idx;
+            return None;
+        };
+        let _ = p.advance();
+        let _ = p.advance();
+        options.push(option);
+        if !peek_token_kind(p, TokenKind::Punctuation(Punctuation::Comma)) {
+            break;
+        }
+        let _ = p.advance();
+    }
+    Some(options)
+}
+
+/// `GRANTED BY <role>`, the role a name or `CURRENT_ROLE`, `CURRENT_USER`
+/// or `SESSION_USER`. `None` with nothing consumed when the clause is not
+/// written or no role follows.
+fn consume_granted_by(p: &mut Parser<'_>) -> Option<AstGrantor> {
+    if !peek_two_lexemes_eq(p, "GRANTED", "BY") {
+        return None;
+    }
+    let start_idx = p.idx;
+    let granted = consume_one(p).ok()?.span;
+    let by = consume_one(p).ok()?.span;
+    let special = ["CURRENT_ROLE", "CURRENT_USER", "SESSION_USER"]
+        .iter()
+        .any(|word| peek_lexeme_eq(p, word));
+    let role = if special {
+        consume_one(p).ok().map(|tok| tok.span)
+    } else {
+        p.parse_object_name_span().ok()
+    };
+    match role {
+        Some(principal_name_span) => Some(AstGrantor {
+            keyword_span: Span {
+                start: granted.start,
+                end: by.end,
+            },
+            principal_name_span,
+        }),
+        None => {
+            p.idx = start_idx;
+            None
+        }
+    }
+}
+
+/// Consumes the tokens left to the statement's terminator, and with
+/// `revoke` not a `CASCADE` / `RESTRICT` that ends the statement: their
+/// span, if there are any.
+fn consume_membership_tail(p: &mut Parser<'_>, revoke: bool) -> Option<Span> {
     let from = p.idx;
+    let mut span: Option<Span> = None;
     while let Some(tok) = p.peek_non_trivia() {
         let ends = matches!(
             tok.kind,
             TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
         );
-        let cascade = stop_at_cascade
+        let cascade = revoke
             && ["CASCADE", "RESTRICT"]
                 .iter()
                 .any(|word| tok.lexeme(p.source).eq_ignore_ascii_case(word))
@@ -315,10 +593,16 @@ fn consume_membership_tail(p: &mut Parser<'_>, stop_at_cascade: bool) {
         if ends || cascade {
             break;
         }
+        let tok_span = tok.span;
+        span = Some(Span {
+            start: span.map_or(tok_span.start, |s| s.start),
+            end: tok_span.end,
+        });
         p.advance();
     }
     // The text is not read: its secrets are recorded as unparsed text's are.
     p.record_unparsed_secrets(from, p.idx);
+    span
 }
 
 fn parse_ownership_body(p: &mut Parser<'_>) -> ParseResult<AstOwnershipGrantBody> {
@@ -419,7 +703,7 @@ fn parse_one_privilege(p: &mut Parser<'_>) -> ParseResult<AstPrivilege> {
         if !is_privilege_part(tok) {
             break;
         }
-        let consumed = p.advance().expect("peek confirmed");
+        let consumed = p.advance().expect_invariant("peek confirmed");
         lexemes.push(consumed.lexeme(p.source).to_uppercase());
         end = consumed.span.end;
     }
@@ -479,8 +763,9 @@ fn is_privilege_part(tok: &Token) -> bool {
 
 /// Predicate: tokens that terminate a privilege name (followed by `ON`,
 /// comma, or `WITH`). `TO` / `FROM` terminate server-tier T-SQL
-/// permissions that omit the `ON` clause (`GRANT CONTROL SERVER TO x`);
-/// no dialect's privilege name contains either word.
+/// permissions that omit the `ON` clause (`GRANT CONTROL SERVER TO x`), and
+/// `FOR` a Databricks grant policy's (`GRANT EXECUTE FOR FUNCTIONS`); no
+/// dialect's privilege name contains any of these words.
 fn is_privilege_terminator(tok: &Token) -> bool {
     matches!(
         tok.kind,
@@ -488,6 +773,7 @@ fn is_privilege_terminator(tok: &Token) -> bool {
             | TokenKind::Keyword(Keyword::With)
             | TokenKind::Keyword(Keyword::To)
             | TokenKind::Keyword(Keyword::From)
+            | TokenKind::Keyword(Keyword::For)
             | TokenKind::Punctuation(Punctuation::Comma)
             | TokenKind::Punctuation(Punctuation::Semi)
             | TokenKind::Eof
@@ -526,6 +812,12 @@ fn classify_privilege(lexemes: &[String]) -> AstPrivilegeKind {
         "CREATE STORAGE CREDENTIAL" => CreateStorageCredential,
         "CREATE EXTERNAL LOCATION" => CreateExternalLocation,
         "SET SHARE PERMISSION" => SetSharePermission,
+        "BROWSE" => Browse,
+        "ACCESS" => Access,
+        "CREATE CATALOG" => CreateCatalog,
+        "CREATE CONNECTION" => CreateConnection,
+        "CREATE SERVICE CREDENTIAL" => CreateServiceCredential,
+        "MANAGE ALLOWLIST" => ManageAllowlist,
         // Snowflake-special
         "OWNERSHIP" => Ownership,
         "MANAGE GRANTS" => ManageGrants,
@@ -577,9 +869,6 @@ fn parse_grant_object_list(p: &mut Parser<'_>) -> ParseResult<Vec<AstGrantObject
     let mut objects = vec![first];
     while peek_token_kind(p, TokenKind::Punctuation(Punctuation::Comma)) {
         consume_one(p)?; // comma
-                         // The kind is written once; each later name's kind span is the
-                         // zero-width point where the name starts.
-        let here = p.peek_non_trivia().map(|t| t.span.start).unwrap_or(0);
         let name_span = p.parse_qualified_name_span()?;
         let function_signature = if peek_token_kind(p, TokenKind::Punctuation(Punctuation::LParen))
         {
@@ -589,10 +878,7 @@ fn parse_grant_object_list(p: &mut Parser<'_>) -> ParseResult<Vec<AstGrantObject
         };
         objects.push(AstGrantObject::Single {
             object_kind: object_kind.clone(),
-            kind_span: Span {
-                start: here,
-                end: here,
-            },
+            kind_span: None,
             name_span,
             function_signature,
         });
@@ -615,27 +901,53 @@ fn parse_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGrantObject> {
             keyword_span: tok.span,
         });
     }
+    // ON ANY FILE | ON ANONYMOUS FUNCTION (Databricks table ACLs): no name.
+    for (first_word, second_word, securable) in [
+        ("ANY", "FILE", AstNamelessSecurable::AnyFile),
+        (
+            "ANONYMOUS",
+            "FUNCTION",
+            AstNamelessSecurable::AnonymousFunction,
+        ),
+    ] {
+        if !peek_lexeme_eq(p, first_word) {
+            continue;
+        }
+        let at = p.idx;
+        let first = consume_one(p)?;
+        if peek_lexeme_eq(p, second_word) {
+            let last = consume_one(p)?;
+            return Ok(AstGrantObject::Nameless {
+                securable,
+                keyword_span: Span {
+                    start: first.span.start,
+                    end: last.span.end,
+                },
+            });
+        }
+        p.idx = at;
+    }
     // ON ALL <plural> IN ...
     if peek_token_kind(p, TokenKind::Keyword(Keyword::All)) {
         consume_one(p)?; // ALL
-        let (plural_kind, plural_kind_span) = parse_plural_object_kind(p)?;
+        let (kind, kind_span) = parse_plural_object_kind(p)?;
         expect_keyword(p, Keyword::In, "IN")?;
         let scope = parse_object_scope(p)?;
         return Ok(AstGrantObject::AllInScope {
-            plural_kind,
-            plural_kind_span,
+            kind,
+            kind_span: Some(kind_span),
             scope,
         });
     }
     // ON FUTURE <plural> IN ...
     if peek_lexeme_eq(p, "FUTURE") {
         consume_one(p)?; // FUTURE
-        let (plural_kind, plural_kind_span) = parse_plural_object_kind(p)?;
+        let (kind, kind_span) = parse_plural_object_kind(p)?;
         expect_keyword(p, Keyword::In, "IN")?;
         let scope = parse_object_scope(p)?;
         return Ok(AstGrantObject::FutureInScope {
-            plural_kind,
-            plural_kind_span,
+            kind,
+            kind_span,
             scope,
         });
     }
@@ -648,23 +960,33 @@ fn parse_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGrantObject> {
     // Otherwise it degrades to `AstGrantShape::Unparsed`, which erases the
     // grantees (and with them any grant-to-PUBLIC recognition).
     // `parse_object_kind` does not consume tokens on its error path.
-    let (object_kind, kind_span) = match parse_object_kind(p) {
-        Ok(parsed) => parsed,
-        Err(_) => {
-            // No keyword token: the object-kind span is the zero-width point at
-            // the start of the object name (GRANT is span-passthrough-formatted,
-            // so an empty kind span emits nothing).
-            let here = p.peek_non_trivia().map(|t| t.span.start).unwrap_or(0);
-            (
-                AstObjectKind::Table,
-                Span {
-                    start: here,
-                    end: here,
-                },
-            )
+    // A word read as the object kind is the kind only where a name (for a
+    // user or role, a principal's) starts after it; otherwise it is the
+    // name itself, or its first part (`GRANT SELECT ON type TO …`,
+    // `GRANT SELECT ON workspace.default.orders TO …`).
+    let before_kind = p.idx;
+    let kind = parse_object_kind(p).ok().filter(|(kind, _)| {
+        let name_follows = match kind.is_principal() {
+            true => p.principal_span_at(p.idx).is_some(),
+            false => crate::parser::principal::next_non_trivia_idx(p.tokens, p.idx)
+                .and_then(|at| p.name_span_at(at, crate::parser::core::NamePosition::Object))
+                .is_some(),
+        };
+        if !name_follows {
+            p.idx = before_kind;
         }
+        name_follows
+    });
+    let (object_kind, kind_span) = match kind {
+        Some((kind, span)) => (kind, Some(span)),
+        None => (AstObjectKind::Table, None),
     };
-    let name_span = p.parse_qualified_name_span()?;
+    // A user or role is a principal, named as a principal is.
+    let name_span = if object_kind.is_principal() {
+        p.parse_principal_span()?
+    } else {
+        p.parse_qualified_name_span()?
+    };
     let function_signature = if peek_token_kind(p, TokenKind::Punctuation(Punctuation::LParen)) {
         Some(parse_function_signature(p)?)
     } else {
@@ -687,7 +1009,7 @@ fn parse_object_scope(p: &mut Parser<'_>) -> ParseResult<AstObjectScope> {
         let kw = consume_one(p)?;
         let name_span = p.parse_qualified_name_span()?;
         Ok(AstObjectScope::Database {
-            keyword_span: kw.span,
+            keyword_span: Some(kw.span),
             name_span,
         })
     } else if lex.eq_ignore_ascii_case("SCHEMA") {
@@ -712,193 +1034,37 @@ fn parse_object_scope(p: &mut Parser<'_>) -> ParseResult<AstObjectScope> {
     }
 }
 
-/// Recognize a single-object-kind token sequence and consume it.
-/// Bounded 3-token lookahead, longest-match.
+/// The object kind written at the current token, consumed with its span.
+/// Nothing is consumed where none is written.
 fn parse_object_kind(p: &mut Parser<'_>) -> ParseResult<(AstObjectKind, Span)> {
-    let lexs = peek_lexemes_n(p, 3);
-    if lexs.is_empty() {
-        return Err(eof_err(p, "object kind"));
-    }
-
-    if lexs.len() >= 3 {
-        let joined = format!("{} {} {}", lexs[0].0, lexs[1].0, lexs[2].0);
-        if let Some(kind) = match_object_kind(&joined) {
-            let span = Span {
-                start: lexs[0].1.start,
-                end: lexs[2].1.end,
-            };
-            for _ in 0..3 {
-                consume_one(p)?;
-            }
-            return Ok((kind, span));
-        }
-    }
-    if lexs.len() >= 2 {
-        let joined = format!("{} {}", lexs[0].0, lexs[1].0);
-        if let Some(kind) = match_object_kind(&joined) {
-            let span = Span {
-                start: lexs[0].1.start,
-                end: lexs[1].1.end,
-            };
-            for _ in 0..2 {
-                consume_one(p)?;
-            }
-            return Ok((kind, span));
-        }
-    }
-    if let Some(kind) = match_object_kind(&lexs[0].0) {
-        let span = lexs[0].1;
-        consume_one(p)?;
-        return Ok((kind, span));
-    }
-
-    Err(invalid_stmt(
-        lexs[0].1,
-        format!("Unrecognized object kind '{}'", lexs[0].0),
-    ))
+    let found = p.object_kind_at(p.idx);
+    take_kind(p, found, "object kind")
 }
 
-fn match_object_kind(joined: &str) -> Option<AstObjectKind> {
-    use AstObjectKind::*;
-    Some(match joined {
-        // 1-token
-        "TABLE" => Table,
-        "VIEW" => View,
-        "SCHEMA" => Schema,
-        "DATABASE" => Database,
-        "WAREHOUSE" => Warehouse,
-        "USER" => User,
-        "ROLE" => Role,
-        "SHARE" => Share,
-        "APPLICATION" => Application,
-        "ACCOUNT" => Account,
-        "INTEGRATION" => Integration,
-        "STAGE" => Stage,
-        "FUNCTION" => Function,
-        "PROCEDURE" => Procedure,
-        "SEQUENCE" => Sequence,
-        "STREAM" => Stream,
-        "TASK" => Task,
-        "PIPE" => Pipe,
-        "TAG" => Tag,
-        "SECRET" => Secret,
-        "SERVICE" => Service,
-        "STREAMLIT" => Streamlit,
-        "ALERT" => Alert,
-        "CONNECTION" => Connection,
-        // Databricks Unity Catalog (1-token)
-        "CATALOG" => Catalog,
-        "VOLUME" => Volume,
-        "METASTORE" => Metastore,
-        // 2-token
-        "MATERIALIZED VIEW" => MaterializedView,
-        "DYNAMIC TABLE" => DynamicTable,
-        "EXTERNAL TABLE" => ExternalTable,
-        "ICEBERG TABLE" => IcebergTable,
-        "HYBRID TABLE" => HybridTable,
-        "EXTERNAL VOLUME" => ExternalVolume,
-        "EXTERNAL LOCATION" => ExternalLocation,
-        "STORAGE CREDENTIAL" => StorageCredential,
-        "FILE FORMAT" => FileFormat,
-        "FAILOVER GROUP" => FailoverGroup,
-        "REPLICATION GROUP" => ReplicationGroup,
-        "RESOURCE MONITOR" => ResourceMonitor,
-        "COMPUTE POOL" => ComputePool,
-        "DATABASE ROLE" => Role, // grantee uses Role; object kind reuses it
-        "APPLICATION PACKAGE" => ApplicationPackage,
-        "NETWORK RULE" => NetworkRule,
-        "NETWORK POLICY" => NetworkPolicy,
-        "MASKING POLICY" => MaskingPolicy,
-        "AGGREGATION POLICY" => AggregationPolicy,
-        "AUTHENTICATION POLICY" => AuthenticationPolicy,
-        "PASSWORD POLICY" => PasswordPolicy,
-        "SESSION POLICY" => SessionPolicy,
-        "PROJECTION POLICY" => ProjectionPolicy,
-        "SEMANTIC VIEW" => SemanticView,
-        // 3-token
-        "ROW ACCESS POLICY" => RowAccessPolicy,
-        "DATA METRIC FUNCTION" => DataMetricFunction,
-        _ => return None,
-    })
+/// The kind whose plural is written at the current token, consumed with
+/// its span.
+fn parse_plural_object_kind(p: &mut Parser<'_>) -> ParseResult<(AstObjectKind, Span)> {
+    let found = p.plural_object_kind_at(p.idx);
+    take_kind(p, found, "plural object kind")
 }
 
-fn parse_plural_object_kind(p: &mut Parser<'_>) -> ParseResult<(AstPluralObjectKind, Span)> {
-    let lexs = peek_lexemes_n(p, 3);
-    if lexs.is_empty() {
-        return Err(eof_err(p, "plural object kind"));
-    }
-    if lexs.len() >= 3 {
-        let joined = format!("{} {} {}", lexs[0].0, lexs[1].0, lexs[2].0);
-        if let Some(kind) = match_plural_object_kind(&joined) {
-            let span = Span {
-                start: lexs[0].1.start,
-                end: lexs[2].1.end,
-            };
-            for _ in 0..3 {
-                consume_one(p)?;
-            }
-            return Ok((kind, span));
-        }
-    }
-    if lexs.len() >= 2 {
-        let joined = format!("{} {}", lexs[0].0, lexs[1].0);
-        if let Some(kind) = match_plural_object_kind(&joined) {
-            let span = Span {
-                start: lexs[0].1.start,
-                end: lexs[1].1.end,
-            };
-            for _ in 0..2 {
-                consume_one(p)?;
-            }
-            return Ok((kind, span));
-        }
-    }
-    if let Some(kind) = match_plural_object_kind(&lexs[0].0) {
-        let span = lexs[0].1;
-        consume_one(p)?;
-        return Ok((kind, span));
-    }
-    Err(invalid_stmt(
-        lexs[0].1,
-        format!("Unrecognized plural object kind '{}'", lexs[0].0),
-    ))
-}
-
-fn match_plural_object_kind(joined: &str) -> Option<AstPluralObjectKind> {
-    use AstPluralObjectKind::*;
-    Some(match joined {
-        // 1-token
-        "TABLES" => Tables,
-        "VIEWS" => Views,
-        "SCHEMAS" => Schemas,
-        "FUNCTIONS" => Functions,
-        "PROCEDURES" => Procedures,
-        "SEQUENCES" => Sequences,
-        "STAGES" => Stages,
-        "STREAMS" => Streams,
-        "TASKS" => Tasks,
-        "PIPES" => Pipes,
-        "TAGS" => Tags,
-        // 2-token
-        "MATERIALIZED VIEWS" => MaterializedViews,
-        "DYNAMIC TABLES" => DynamicTables,
-        "EXTERNAL TABLES" => ExternalTables,
-        "ICEBERG TABLES" => IcebergTables,
-        "HYBRID TABLES" => HybridTables,
-        "FILE FORMATS" => FileFormats,
-        "MASKING POLICIES" => MaskingPolicies,
-        "AGGREGATION POLICIES" => AggregationPolicies,
-        "AUTHENTICATION POLICIES" => AuthenticationPolicies,
-        "PASSWORD POLICIES" => PasswordPolicies,
-        "NETWORK POLICIES" => NetworkPolicies,
-        "SESSION POLICIES" => SessionPolicies,
-        "PROJECTION POLICIES" => ProjectionPolicies,
-        "SEMANTIC VIEWS" => SemanticViews,
-        // 3-token
-        "ROW ACCESS POLICIES" => RowAccessPolicies,
-        "DATA METRIC FUNCTIONS" => DataMetricFunctions,
-        _ => return None,
-    })
+/// Consume the kind `found` ends at, or say none of `what` is written.
+fn take_kind(
+    p: &mut Parser<'_>,
+    found: Option<(AstObjectKind, usize)>,
+    what: &str,
+) -> ParseResult<(AstObjectKind, Span)> {
+    let Some((kind, end)) = found else {
+        let here = p.peek_non_trivia().map(|t| t.span);
+        return Err(match here {
+            Some(span) => invalid_stmt(span, format!("Unrecognized {what}")),
+            None => eof_err(p, what),
+        });
+    };
+    let start = p.tokens[p.idx].span.start;
+    let finish = p.tokens[end - 1].span.end;
+    p.idx = end;
+    Ok((kind, Span { start, end: finish }))
 }
 
 // ---------------------------------------------------------------------------
@@ -946,7 +1112,7 @@ fn parse_function_arg_type(p: &mut Parser<'_>) -> ParseResult<AstFunctionArgType
         ) {
             break;
         }
-        let consumed = p.advance().expect("peek confirmed");
+        let consumed = p.advance().expect_invariant("peek confirmed");
         end = consumed.span.end;
     }
 
@@ -963,7 +1129,7 @@ pub(crate) fn parse_grantee(p: &mut Parser<'_>) -> ParseResult<AstGrantee> {
     if peek_two_lexemes_eq(p, "DATABASE", "ROLE") {
         let db_tok = consume_one(p)?;
         let role_tok = consume_one(p)?;
-        let name_span = p.parse_qualified_name_span()?;
+        let name_span = p.parse_principal_span()?;
         return Ok(AstGrantee::DatabaseRole {
             keyword_span: Span {
                 start: db_tok.span.start,
@@ -975,7 +1141,7 @@ pub(crate) fn parse_grantee(p: &mut Parser<'_>) -> ParseResult<AstGrantee> {
     if peek_two_lexemes_eq(p, "APPLICATION", "ROLE") {
         let app_tok = consume_one(p)?;
         let role_tok = consume_one(p)?;
-        let name_span = p.parse_qualified_name_span()?;
+        let name_span = p.parse_principal_span()?;
         return Ok(AstGrantee::ApplicationRole {
             keyword_span: Span {
                 start: app_tok.span.start,
@@ -986,7 +1152,7 @@ pub(crate) fn parse_grantee(p: &mut Parser<'_>) -> ParseResult<AstGrantee> {
     }
     if peek_lexeme_eq(p, "ROLE") {
         let kw = consume_one(p)?;
-        let name_span = p.parse_qualified_name_span()?;
+        let name_span = p.parse_principal_span()?;
         return Ok(AstGrantee::Role {
             role_keyword_span: Some(kw.span),
             name_span,
@@ -994,7 +1160,7 @@ pub(crate) fn parse_grantee(p: &mut Parser<'_>) -> ParseResult<AstGrantee> {
     }
     if peek_lexeme_eq(p, "USER") {
         let kw = consume_one(p)?;
-        let name_span = p.parse_qualified_name_span()?;
+        let name_span = p.parse_principal_span()?;
         return Ok(AstGrantee::User {
             keyword_span: kw.span,
             name_span,
@@ -1002,15 +1168,23 @@ pub(crate) fn parse_grantee(p: &mut Parser<'_>) -> ParseResult<AstGrantee> {
     }
     if peek_lexeme_eq(p, "SHARE") {
         let kw = consume_one(p)?;
-        let name_span = p.parse_qualified_name_span()?;
+        let name_span = p.parse_principal_span()?;
         return Ok(AstGrantee::Share {
+            keyword_span: kw.span,
+            name_span,
+        });
+    }
+    if peek_lexeme_eq(p, "RECIPIENT") && peek_lexemes_n(p, 2).len() == 2 {
+        let kw = consume_one(p)?;
+        let name_span = p.parse_principal_span()?;
+        return Ok(AstGrantee::Recipient {
             keyword_span: kw.span,
             name_span,
         });
     }
     if peek_lexeme_eq(p, "APPLICATION") {
         let kw = consume_one(p)?;
-        let name_span = p.parse_qualified_name_span()?;
+        let name_span = p.parse_principal_span()?;
         return Ok(AstGrantee::Application {
             keyword_span: kw.span,
             name_span,
@@ -1020,23 +1194,19 @@ pub(crate) fn parse_grantee(p: &mut Parser<'_>) -> ParseResult<AstGrantee> {
     // In grantee position GROUP is unambiguous (no GROUP BY here).
     if peek_lexeme_eq(p, "GROUP") {
         let kw = consume_one(p)?;
-        let name_span = p.parse_qualified_name_span()?;
+        let name_span = p.parse_principal_span()?;
         return Ok(AstGrantee::Group {
             keyword_span: kw.span,
             name_span,
         });
     }
-    // Bare role name (`TO r1`) — ROLE keyword omitted. A MySQL grantee is
-    // `'user'@'host'`; consume an optional `@host` suffix so a REVOKE
-    // (or GRANT routed here) from `'u'@'h'` parses instead of leaving the
-    // `@host` dangling. MySQL users are projected to `Role`, mirroring the
-    // MySQL GRANT grantee reader.
-    let mut name_span = p.parse_qualified_name_span()?;
+    // A grantee with no keyword (`TO r1`). A MySQL grantee is
+    // `'user'@'host'`; consume an optional `@host` suffix so a REVOKE (or
+    // GRANT routed here) from `'u'@'h'` parses instead of leaving the
+    // `@host` dangling.
+    let mut name_span = p.parse_principal_span()?;
     name_span.end = consume_optional_grantee_host(p, name_span.end);
-    Ok(AstGrantee::Role {
-        role_keyword_span: None,
-        name_span,
-    })
+    Ok(AstGrantee::Unqualified { name_span })
 }
 
 /// Consume an optional MySQL `@host` grantee suffix, returning the extended
@@ -1075,20 +1245,12 @@ pub(crate) fn consume_with_grant_option(p: &mut Parser<'_>) -> Option<Span> {
     Some(Span { start, end })
 }
 
-pub(crate) fn consume_grant_option_for(p: &mut Parser<'_>) -> Option<Span> {
-    let lexs = peek_lexemes_n(p, 3);
-    if lexs.len() < 3 {
+/// `GRANT OPTION FOR`, consumed.
+pub(crate) fn consume_grant_option_for(p: &mut Parser<'_>) -> Option<AstOptionFor> {
+    if !peek_lexeme_eq(p, "GRANT") {
         return None;
     }
-    if lexs[0].0 != "GRANT" || lexs[1].0 != "OPTION" || lexs[2].0 != "FOR" {
-        return None;
-    }
-    let start = lexs[0].1.start;
-    let end = lexs[2].1.end;
-    for _ in 0..3 {
-        let _ = p.advance();
-    }
-    Some(Span { start, end })
+    consume_option_for(p)
 }
 
 pub(crate) fn consume_cascade_mode(p: &mut Parser<'_>) -> Option<AstCascadeMode> {
@@ -1141,7 +1303,7 @@ pub(crate) fn expect_keyword<'a>(
         );
         return Err(invalid_stmt(tok.span, msg));
     }
-    Ok(p.advance().expect("peek confirmed"))
+    Ok(p.advance().expect_invariant("peek confirmed"))
 }
 
 fn expect_punctuation<'a>(
@@ -1154,7 +1316,7 @@ fn expect_punctuation<'a>(
         let msg = format!("Expected {}, found '{}'", label, tok.lexeme(p.source));
         return Err(invalid_stmt(tok.span, msg));
     }
-    Ok(p.advance().expect("peek confirmed"))
+    Ok(p.advance().expect_invariant("peek confirmed"))
 }
 
 fn consume_one<'a>(p: &mut Parser<'a>) -> ParseResult<&'a Token> {
@@ -1201,26 +1363,6 @@ fn peek_lexemes_n(p: &Parser<'_>, max: usize) -> Vec<(String, Span)> {
         out.push((t.lexeme(p.source).to_uppercase(), t.span));
     }
     out
-}
-
-/// Consume tokens until a semicolon, EOF, or a structural Jinja delimiter.
-/// Returns the byte position one past the last consumed token.
-pub(crate) fn consume_to_terminator(p: &mut Parser<'_>) -> u32 {
-    let from = p.idx;
-    let mut end = current_position(p);
-    while let Some(tok) = p.peek_non_trivia() {
-        if matches!(
-            tok.kind,
-            TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
-        ) {
-            break;
-        }
-        let consumed = p.advance().expect("peek confirmed");
-        end = consumed.span.end;
-    }
-    // The text is not read: its secrets are recorded as unparsed text's are.
-    p.record_unparsed_secrets(from, p.idx);
-    end
 }
 
 #[inline]

@@ -112,3 +112,47 @@ fn test_view_with_comment() {
 
     println!("Formatted view with comment:\n{}", formatted.unwrap());
 }
+
+// A data source view's columns may declare their types; each is read and
+// written as it was.
+#[test]
+fn a_data_source_views_typed_columns_are_kept() {
+    use lexega_syntax::ast::AstStmt;
+    use lexega_syntax::{format_sql_with_config, FormatterConfig};
+    let config = FormatterConfig {
+        dialect: lexega_syntax::dialect_from_name("databricks").expect("dialect"),
+        ..FormatterConfig::default()
+    };
+    let src = "CREATE TEMPORARY VIEW v (a INT NOT NULL, b DECIMAL(10, 2) COMMENT 'x', c) \
+               USING parquet OPTIONS (path '/tmp/p')";
+    let formatted = format_sql_with_config(src, &config).expect("should format");
+    let text = |text: &str| text.split_whitespace().collect::<String>();
+    assert_eq!(text(&formatted), text(src));
+    lexega_syntax::verify_formatting_safe_with_dialect(src, &formatted, config.dialect.as_ref())
+        .expect("should round-trip");
+    let script =
+        lexega_syntax::parse_sql_with_dialect(src, config.dialect.as_ref()).expect("parses");
+    let Some(AstStmt::CreateView(view)) = script.stmts.first() else {
+        panic!("a view: {:?}", script.stmts);
+    };
+    let typed: Vec<(Option<&str>, bool)> = view
+        .columns
+        .iter()
+        .map(|column| {
+            (
+                column
+                    .data_type
+                    .map(|span| &src[span.start as usize..span.end as usize]),
+                column.not_null.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        typed,
+        [
+            (Some("INT"), true),
+            (Some("DECIMAL(10, 2)"), false),
+            (None, false)
+        ]
+    );
+}

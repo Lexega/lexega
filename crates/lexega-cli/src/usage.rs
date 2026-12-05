@@ -3,490 +3,565 @@
 
 //! Usage and help text.
 
-use super::cmd_catalog::BUNDLED_PULL_PROVIDERS;
+use super::cmd_analyze::{AnalyzeOption, ANALYZE_OPTIONS};
+use super::cmd_catalog::{CatalogOption, CatalogPullOption, CATALOG_OPTIONS, CATALOG_PULL_OPTIONS};
+use super::cmd_ci::{CiOption, CI_OPTIONS};
+use super::cmd_fmt::{FmtOption, FMT_OPTIONS};
+use super::cmd_review::{ReviewOption, REVIEW_OPTIONS};
 use super::extension::{Capability, Extension};
+use super::options::HelpText;
+use super::{TopOption, TOP_OPTIONS};
 
-pub fn print_top_usage(program: &str) {
-    eprintln!("Usage: {} <COMMAND> [OPTIONS]", program);
-    eprintln!();
-    eprintln!("Pre-execution SQL analysis for Snowflake, Databricks, BigQuery, PostgreSQL, MySQL, SQL Server and Redshift");
-    eprintln!();
-    eprintln!("Commands:");
-    eprintln!(
+/// The program's own options, as every build's top-level usage lists them.
+pub fn global_options(help: &mut HelpText<'_>) {
+    help.line("Global Options:");
+    help.column(23);
+    help.options(
+        &TOP_OPTIONS,
+        &[
+            TopOption::Dialect,
+            TopOption::Help,
+            TopOption::Version,
+            TopOption::Licenses,
+        ],
+    );
+}
+
+pub fn top_help(program: &str, ext: &dyn Extension) -> String {
+    let mut h = HelpText::new(ext, 23);
+    h.line(&format!("Usage: {} <COMMAND> [OPTIONS]", program));
+    h.blank();
+    h.line("Pre-execution SQL analysis for Snowflake, Databricks, BigQuery, PostgreSQL, MySQL, SQL Server and Redshift");
+    h.blank();
+    h.line("Commands:");
+    h.line(&format!(
         "  analyze      Pre-execution risk analysis (see: {} analyze --help)",
         program
-    );
-    eprintln!(
+    ));
+    h.line(&format!(
         "  review       Analyze the SQL files a commit range changes (see: {} review --help)",
         program
-    );
-    eprintln!(
+    ));
+    h.line(&format!(
         "  ci           CI entry point — review (PRs) or analyze (pushes), picked from the pipeline event (see: {} ci --help)",
         program
-    );
-    eprintln!(
+    ));
+    h.line(&format!(
         "  catalog      Catalog snapshot operations (see: {} catalog --help)",
         program
-    );
-    eprintln!(
+    ));
+    h.line(&format!(
         "  fmt          Format SQL files (see: {} fmt --help)",
         program
-    );
-    eprintln!();
-    eprintln!("Global Options:");
-    eprintln!(
-        "  --dialect <DIALECT>  SQL dialect: snowflake (default), postgresql, bigquery, mysql, mssql, databricks, redshift"
-    );
-    eprintln!("  -h, --help          Show this help message");
-    eprintln!("  -V, --version       Show the version");
-    eprintln!("  --licenses          Show third-party licenses");
-    eprintln!();
-    eprintln!("Examples:");
-    eprintln!("  {} analyze query.sql", program);
-    eprintln!(
+    ));
+    h.blank();
+    global_options(&mut h);
+    h.blank();
+    h.line("Examples:");
+    h.line(&format!("  {} analyze query.sql", program));
+    h.line(&format!(
         "  {} analyze models/ -r --format sarif > results.sarif",
         program
+    ));
+    h.line(&format!("  {} review main...HEAD --pr-comment", program));
+    h.line(&format!("  {} fmt query.sql", program));
+    h.into_string()
+}
+
+pub fn fmt_help(program: &str, ext: &dyn Extension) -> String {
+    let renders = ext.offers(Capability::TemplateRendering);
+    let mut h = HelpText::new(ext, 26);
+    h.line(&format!(
+        "Usage: {} fmt [OPTIONS] <FILE|DIRECTORY|GLOB>...",
+        program
+    ));
+    h.blank();
+    h.line("Format SQL files");
+    h.blank();
+    h.line("Options:");
+    h.options(
+        &FMT_OPTIONS,
+        &[
+            FmtOption::Dialect,
+            FmtOption::Stdin,
+            FmtOption::Output,
+            FmtOption::Recursive,
+            FmtOption::Write,
+            FmtOption::Jobs,
+            #[cfg(debug_assertions)]
+            FmtOption::Config,
+            #[cfg(debug_assertions)]
+            FmtOption::NoConfig,
+            FmtOption::Style,
+            #[cfg(debug_assertions)]
+            FmtOption::KeywordCase,
+            #[cfg(debug_assertions)]
+            FmtOption::IdentifierCase,
+            #[cfg(debug_assertions)]
+            FmtOption::AliasAlignMaxWidth,
+            #[cfg(debug_assertions)]
+            FmtOption::NormalizeQuotedIdentifiers,
+            FmtOption::Check,
+            FmtOption::VerifyOnly,
+            FmtOption::Quiet,
+            #[cfg(debug_assertions)]
+            FmtOption::Verify,
+            #[cfg(debug_assertions)]
+            FmtOption::NoVerify,
+            FmtOption::DebugTokens,
+            FmtOption::DebugStmts,
+            FmtOption::UseCst,
+            FmtOption::Help,
+        ],
     );
-    eprintln!("  {} review main...HEAD --pr-comment", program);
-    eprintln!("  {} fmt query.sql", program);
+    h.blank();
+    h.line("Styles:");
+    h.line("  compact        Minimal whitespace, longer lines");
+    h.line("  readable       Balanced formatting (default)");
+    h.line("  ultra          Maximum clarity with extra indentation");
+    h.blank();
+    #[cfg(debug_assertions)]
+    {
+        h.line("Casing:");
+        h.line("  upper          UPPERCASE (default for keywords)");
+        h.line("  lower          lowercase");
+        h.line("  title          TitleCase (keywords only)");
+        h.line("  preserve       Keep original casing (default for identifiers)");
+        h.blank();
+    }
+    if renders {
+        h.line("Jinja/dbt Template Support:");
+    } else {
+        h.line("Jinja Template Support:");
+    }
+    h.column(28);
+    h.options(
+        &FMT_OPTIONS,
+        &[
+            FmtOption::Jinja,
+            FmtOption::RenderJinja,
+            FmtOption::DbtProject,
+            FmtOption::DbtProfile,
+            FmtOption::LoadMacros,
+            FmtOption::FailOnMissingPackages,
+            FmtOption::Var,
+            FmtOption::VarFile,
+            #[cfg(debug_assertions)]
+            FmtOption::JinjaPreserve,
+            #[cfg(debug_assertions)]
+            FmtOption::JinjaFormatSql,
+            #[cfg(debug_assertions)]
+            FmtOption::JinjaIndentDelim,
+            #[cfg(debug_assertions)]
+            FmtOption::JinjaContentIndent,
+        ],
+    );
+    h.blank();
+    h.line("Safety:");
+    h.line("  --check        CI mode: Check if formatting would change files (no writes)");
+    h.line("  --verify-only  Verify formatting safety only (checks token/comment preservation)");
+    #[cfg(not(debug_assertions))]
+    {
+        h.line("  Verification   Always enabled in release builds to prevent data loss.");
+        h.line("                 Release builds refuse to write output if formatting cannot be proven safe.");
+    }
+    #[cfg(debug_assertions)]
+    h.line("  --verify       Enable verification (default). Use --no-verify to skip for testing.");
+    h.blank();
+    #[cfg(debug_assertions)]
+    {
+        h.line("Configuration:");
+        h.line("  Lexega automatically discovers .lexega.toml in your project directory.");
+        h.line("  All 89 formatting options available via .lexega.toml configuration.");
+        h.line("  Use the 3 style presets (compact, readable, ultra) as starting points.");
+        h.blank();
+        h.line("  Debug builds: Use --config <path> for custom config file location");
+        h.line("               Use --no-config to disable auto-discovery");
+        h.line("               All granular CLI flags available for testing");
+        h.blank();
+    }
+    h.blank();
+    h.line("Examples:");
+    h.line(&format!(
+        "  {} fmt query.sql                      Format to stdout",
+        program
+    ));
+    h.line(&format!(
+        "  {} fmt query.sql -o formatted.sql     Format to file",
+        program
+    ));
+    h.line(&format!(
+        "  {} fmt query.sql -w                   Format in-place",
+        program
+    ));
+    h.line(&format!(
+        "  {} fmt models/ -r -w                  Format directory recursively",
+        program
+    ));
+    h.line(&format!(
+        "  {} fmt query.sql --verify-only        Verify formatting is safe",
+        program
+    ));
+    h.line(&format!(
+        "  {} fmt query.sql -s compact           Use compact style",
+        program
+    ));
+    h.line(&format!(
+        "  {} fmt query.sql -s ultra             Ultra style",
+        program
+    ));
+    h.line(&format!(
+        "  cat query.sql | {} fmt --stdin        Read from stdin",
+        program
+    ));
+    #[cfg(debug_assertions)]
+    h.line(&format!(
+        "  {} fmt query.sql -s ultra -Q          Ultra style, normalize quoted IDs",
+        program
+    ));
+    if renders {
+        h.line(&format!(
+            "  {} fmt model.sql --jinja --var region=US",
+            program
+        ));
+        h.line("                                       Format Jinja template with variable");
+    }
+    h.line(&format!(
+        "  {} fmt models/ -r -w --jinja          Format dbt project",
+        program
+    ));
+    h.into_string()
 }
 
 pub fn print_fmt_usage(program: &str, ext: &dyn Extension) {
-    let renders = ext.offers(Capability::TemplateRendering);
-    eprintln!("Usage: {} fmt [OPTIONS] <FILE|DIRECTORY|GLOB>...", program);
-    eprintln!();
-    eprintln!("Format SQL files");
-    eprintln!();
-    eprintln!("Options:");
-    eprintln!("  --dialect <DIALECT>      SQL dialect: snowflake (default), postgresql, bigquery, mysql, mssql, databricks, redshift");
-    eprintln!("  -o, --output <file>     Write output to file instead of stdout");
-    eprintln!("  -r, --recursive         Recursively format all *.sql files in directory");
-    eprintln!("  -w, --write             Write formatted output back to source files");
-    eprintln!("  -j, --jobs <n>          Parallel jobs (default: CPU count)");
-    #[cfg(debug_assertions)]
-    {
-        eprintln!("  --config <file>         Use specific .lexega.toml config file");
-        eprintln!("  --no-config             Ignore .lexega.toml config file");
-    }
-    eprintln!("  -s, --style <style>     Formatting style (compact, readable, ultra)");
-    #[cfg(debug_assertions)]
-    {
-        eprintln!("  --keyword-case <case>   Keyword casing (upper, lower, title, preserve)");
-        eprintln!("  --identifier-case <case>");
-        eprintln!("                          Identifier casing (upper, lower, preserve)");
-        eprintln!("  --alias-align-max-width <n>");
-        eprintln!(
-            "                          Max width for alias alignment (0=unlimited, default=60)"
-        );
-        eprintln!("  -Q, --normalize-quoted-identifiers");
-        eprintln!("                          Apply identifier casing to quoted identifiers");
-        eprintln!("                          (matches QUOTED_IDENTIFIERS_IGNORE_CASE=TRUE)");
-    }
-    eprintln!("  --check                 Check if files would be reformatted (CI mode, exit 0=no changes, 1=would change)");
-    eprintln!("  --verify-only           Verify formatting safety without writing (exit 0=safe, 1=unsafe)");
-    eprintln!("  -q, --quiet             Suppress progress output (for scripting)");
-    #[cfg(debug_assertions)]
-    eprintln!("  --verify                Enable verification (always on in release builds)");
-    #[cfg(debug_assertions)]
-    eprintln!("  --no-verify             Skip verification step (faster, less safe)");
-    #[cfg(debug_assertions)]
-    eprintln!("  --debug-tokens          Dump lexer tokens and trivia for debugging");
-    #[cfg(debug_assertions)]
-    eprintln!("  --debug-stmts           Dump parsed statements with spans and types");
-    eprintln!("  -h, --help              Show this help message");
-    eprintln!();
-    eprintln!("Styles:");
-    eprintln!("  compact        Minimal whitespace, longer lines");
-    eprintln!("  readable       Balanced formatting (default)");
-    eprintln!("  ultra          Maximum clarity with extra indentation");
-    eprintln!();
-    #[cfg(debug_assertions)]
-    {
-        eprintln!("Casing:");
-        eprintln!("  upper          UPPERCASE (default for keywords)");
-        eprintln!("  lower          lowercase");
-        eprintln!("  title          TitleCase (keywords only)");
-        eprintln!("  preserve       Keep original casing (default for identifiers)");
-        eprintln!();
-    }
-    if renders {
-        eprintln!("Jinja/dbt Template Support:");
-    } else {
-        eprintln!("Jinja Template Support:");
-    }
-    eprintln!(
-        "  --jinja                   Enable Jinja template support (preserves templates in output)"
-    );
-    if renders {
-        eprintln!(
-            "  --render-jinja            Render/execute Jinja templates (converts to pure SQL)"
-        );
-        eprintln!("  --dbt-project <path>      dbt project to render every file under (default: the one each file is in)");
-        eprintln!("  --dbt-profile <name>      Use specific dbt profile");
-        eprintln!("  --load-macros             Accepted: the project's macros and dbt_packages/ always load");
-        eprintln!("  --fail-on-missing-packages  Fail if required dbt package macros are missing");
-        eprintln!(
-            "  --var KEY=VALUE           Set Jinja variable (repeatable, auto-enables rendering)"
-        );
-        eprintln!("  --var-file <file>         Load variables from JSON/YAML");
-    }
-    #[cfg(debug_assertions)]
-    {
-        eprintln!("  --jinja-preserve          Preserve original Jinja block formatting");
-        eprintln!("  --jinja-format-sql <v>    Format SQL inside Jinja blocks (true/false)");
-        eprintln!("  --jinja-indent-delim <v>  Indent {{% %}} relative to SQL (true/false)");
-        eprintln!("  --jinja-content-indent N  Extra indent for SQL in Jinja branches");
-    }
-    eprintln!();
-    eprintln!("Safety:");
-    eprintln!("  --check        CI mode: Check if formatting would change files (no writes)");
-    eprintln!("  --verify-only  Verify formatting safety only (checks token/comment preservation)");
-    #[cfg(not(debug_assertions))]
-    {
-        eprintln!("  Verification   Always enabled in release builds to prevent data loss.");
-        eprintln!("                 Release builds refuse to write output if formatting cannot be proven safe.");
-    }
-    #[cfg(debug_assertions)]
-    eprintln!(
-        "  --verify       Enable verification (default). Use --no-verify to skip for testing."
-    );
-    eprintln!();
-    #[cfg(debug_assertions)]
-    {
-        eprintln!("Configuration:");
-        eprintln!("  Lexega automatically discovers .lexega.toml in your project directory.");
-        eprintln!("  All 89 formatting options available via .lexega.toml configuration.");
-        eprintln!("  Use the 3 style presets (compact, readable, ultra) as starting points.");
-        eprintln!();
-        eprintln!("  Debug builds: Use --config <path> for custom config file location");
-        eprintln!("               Use --no-config to disable auto-discovery");
-        eprintln!("               All granular CLI flags available for testing");
-        eprintln!();
-    }
-    eprintln!();
-    eprintln!("Examples:");
-    eprintln!(
-        "  {} fmt query.sql                      Format to stdout",
-        program
-    );
-    eprintln!(
-        "  {} fmt query.sql -o formatted.sql     Format to file",
-        program
-    );
-    eprintln!(
-        "  {} fmt query.sql -w                   Format in-place",
-        program
-    );
-    eprintln!(
-        "  {} fmt models/ -r -w                  Format directory recursively",
-        program
-    );
-    eprintln!(
-        "  {} fmt query.sql --verify-only        Verify formatting is safe",
-        program
-    );
-    eprintln!(
-        "  {} fmt query.sql -s compact           Use compact style",
-        program
-    );
-    eprintln!(
-        "  {} fmt query.sql -s ultra             Ultra style",
-        program
-    );
-    eprintln!(
-        "  cat query.sql | {} fmt --stdin        Read from stdin",
-        program
-    );
-    #[cfg(debug_assertions)]
-    {
-        eprintln!(
-            "  {} fmt query.sql -s ultra -Q          Ultra style, normalize quoted IDs",
-            program
-        );
-    }
-    if renders {
-        eprintln!("  {} fmt model.sql --jinja --var region=US", program);
-        eprintln!("                                       Format Jinja template with variable");
-    }
-    eprintln!(
-        "  {} fmt models/ -r -w --jinja          Format dbt project",
-        program
-    );
+    eprint!("{}", fmt_help(program, ext));
 }
 
-pub fn print_catalog_usage(program: &str) {
-    eprintln!("Usage: {} catalog <COMMAND> [ARGS]", program);
-    eprintln!();
-    eprintln!("Manage multi-provider catalog snapshots for metadata-aware analysis");
-    eprintln!();
-    eprintln!("Commands:");
-    eprintln!("  pull     Generate a catalog snapshot by invoking the sidecar (networked)");
-    eprintln!("  inspect  Show a deterministic summary of a snapshot (offline)");
-    eprintln!("  diff     Show a deterministic diff summary between snapshots (offline)");
-    eprintln!();
-    eprintln!("Options:");
-    eprintln!(
-        "  --provider <NAME>  Catalog provider for pull: {} (default snowflake)",
-        lexega_core::builtin_catalog_provider_names().join("|")
+pub fn catalog_help(program: &str, ext: &dyn Extension) -> String {
+    let mut h = HelpText::new(ext, 21);
+    h.line(&format!("Usage: {} catalog <COMMAND> [ARGS]", program));
+    h.blank();
+    h.line("Manage multi-provider catalog snapshots for metadata-aware analysis");
+    h.blank();
+    h.line("Commands:");
+    h.line("  pull     Generate a catalog snapshot by invoking the sidecar (networked)");
+    h.line("  inspect  Show a deterministic summary of a snapshot (offline)");
+    h.line("  diff     Show a deterministic diff summary between snapshots (offline)");
+    h.blank();
+    h.line("Options:");
+    h.options(
+        &CATALOG_PULL_OPTIONS,
+        &[
+            CatalogPullOption::Out,
+            CatalogPullOption::Sidecar,
+            CatalogPullOption::Provider,
+        ],
     );
-    eprintln!(
-        "                     Extractors are bundled for {}; any other provider needs --sidecar <PATH>",
-        BUNDLED_PULL_PROVIDERS.join(", ")
+    h.options(&CATALOG_OPTIONS, &[CatalogOption::Help]);
+    h.blank();
+    h.line("Examples:");
+    h.line(&format!(
+        "  {} catalog inspect .lexega/catalog.json",
+        program
+    ));
+    h.line(&format!("  {} catalog diff old.json new.json", program));
+    h.line(&format!("  {} catalog pull --provider snowflake --out catalog.json -- --account ACCT --user USER --auth externalbrowser", program));
+    h.into_string()
+}
+
+pub fn print_catalog_usage(program: &str, ext: &dyn Extension) {
+    eprint!("{}", catalog_help(program, ext));
+}
+
+pub fn ci_help(program: &str, ext: &dyn Extension) -> String {
+    let mut h = HelpText::new(ext, 26);
+    h.line(&format!("Usage: {} ci [PATHS...] [OPTIONS]", program));
+    h.blank();
+    h.line("CI entry point: selects the analysis scope from the pipeline's event,");
+    h.line("so the same command line works under every trigger:");
+    h.blank();
+    h.line("  Pull/merge request events  ->  review <detected-base>..HEAD");
+    h.line("  Push and scheduled events  ->  analyze (snapshot of the tree)");
+    h.blank();
+    h.line("Paths must come BEFORE options. With no paths, the whole repository is");
+    h.line("checked recursively, from any folder in it. All OPTIONS are forwarded");
+    h.line(&format!(
+        "unchanged to the underlying command (see: {} analyze --help / review --help).",
+        program
+    ));
+    h.blank();
+    h.line("ci-only options:");
+    h.options(
+        &CI_OPTIONS,
+        &[CiOption::Snapshot, CiOption::Range, CiOption::Help],
     );
-    eprintln!("  -h, --help   Show this help message");
-    eprintln!();
-    eprintln!("Examples:");
-    eprintln!("  {} catalog inspect .lexega/catalog.json", program);
-    eprintln!("  {} catalog diff old.json new.json", program);
-    eprintln!("  {} catalog pull --provider snowflake --out catalog.json -- --account ACCT --user USER --auth externalbrowser", program);
+    h.blank();
+    h.line("Review-only options (a push or --snapshot run drops them, with a note):");
+    h.options(
+        &REVIEW_OPTIONS,
+        &[
+            ReviewOption::PrComment,
+            ReviewOption::Impact,
+            ReviewOption::MinChangeSeverity,
+        ],
+    );
+    h.blank();
+    h.line("Supported platforms: GitHub Actions, GitLab CI, Azure DevOps,");
+    h.line("Bitbucket Pipelines. Outside CI, ci exits with guidance instead of");
+    h.line("guessing; use analyze or review directly.");
+    h.blank();
+    h.line("Examples:");
+    if ext.offers(Capability::PolicyGate) {
+        h.line(&format!(
+            "  {} ci --policy .lexega/policy.yml --env prod --decision-out s3://bucket/lexega-data/decisions/$GITHUB_RUN_ID/",
+            program
+        ));
+        h.line(&format!("  {} ci models/ --pr-comment", program));
+    } else {
+        h.line(&format!("  {} ci --pr-comment", program));
+        h.line(&format!(
+            "  {} ci models/ --report-out results.sarif",
+            program
+        ));
+    }
+    h.into_string()
 }
 
 pub fn print_ci_usage(program: &str, ext: &dyn Extension) {
-    println!("Usage: {} ci [PATHS...] [OPTIONS]", program);
-    println!();
-    println!("CI entry point: selects the analysis scope from the pipeline's event,");
-    println!("so the same command line works under every trigger:");
-    println!();
-    println!("  Pull/merge request events  ->  review <detected-base>..HEAD");
-    println!("  Push and scheduled events  ->  analyze (snapshot of the tree)");
-    println!();
-    println!("Paths must come BEFORE options. With no paths, the whole tree is");
-    println!("analyzed recursively. All OPTIONS are forwarded unchanged to the");
-    println!(
-        "underlying command (see: {} analyze --help / review --help).",
+    print!("{}", ci_help(program, ext));
+}
+
+pub fn analyze_help(program: &str, ext: &dyn Extension) -> String {
+    let gates = ext.offers(Capability::PolicyGate);
+    let renders = ext.offers(Capability::TemplateRendering);
+    let mut h = HelpText::new(ext, 27);
+    h.line(&format!(
+        "Usage: {} analyze [OPTIONS] <FILE|DIRECTORY>...",
         program
+    ));
+    h.blank();
+    h.line("Analyze SQL for pre-execution risk assessment");
+    h.blank();
+    h.line("Input:");
+    h.line("  <FILE|DIRECTORY>...      SQL files, directories or globs to analyze (several are one batch)");
+    h.options(
+        &ANALYZE_OPTIONS,
+        &[
+            AnalyzeOption::Stdin,
+            AnalyzeOption::Recursive,
+            AnalyzeOption::Detail,
+            AnalyzeOption::CrossScript,
+            AnalyzeOption::ScanEmbedded,
+        ],
     );
-    println!();
-    println!("ci-only options:");
-    println!("  --snapshot              Force snapshot mode (skip detection)");
-    println!("  --range <BASE..HEAD>    Force change mode with an explicit range");
-    println!("  -h, --help              Show this help message");
-    println!();
-    println!("Supported platforms: GitHub Actions, GitLab CI, Azure DevOps,");
-    println!("Bitbucket Pipelines. Outside CI, ci exits with guidance instead of");
-    println!("guessing; use analyze or review directly.");
-    println!();
-    println!("Examples:");
-    if ext.offers(Capability::PolicyGate) {
-        println!(
-            "  {} ci --policy .lexega/policy.yml --env prod --decision-out s3://bucket/lexega-data/decisions/$GITHUB_RUN_ID/",
-            program
+    h.blank();
+    h.line("Dialect:");
+    h.options(&ANALYZE_OPTIONS, &[AnalyzeOption::Dialect]);
+    h.blank();
+    h.line("Strict Analysis (experimental):");
+    h.options(&ANALYZE_OPTIONS, &[AnalyzeOption::Strict]);
+    h.blank();
+    h.line("Output:");
+    h.options(
+        &ANALYZE_OPTIONS,
+        &[
+            AnalyzeOption::Format,
+            AnalyzeOption::Color,
+            AnalyzeOption::NoColor,
+            AnalyzeOption::ReportArtifactFormat,
+            AnalyzeOption::DecisionArtifactFormat,
+            AnalyzeOption::ReportOut,
+            AnalyzeOption::Trace,
+            AnalyzeOption::RenderDiagnostics,
+        ],
+    );
+    h.blank();
+    h.line("Output Filtering:");
+    h.options(&ANALYZE_OPTIONS, &[AnalyzeOption::MinSeverity]);
+    h.blank();
+    if gates {
+        h.line("Policy Enforcement (the only way to block - set LEXEGA_CI=1 for strict mode):");
+        h.options(
+            &ANALYZE_OPTIONS,
+            &[
+                AnalyzeOption::Policy,
+                AnalyzeOption::Env,
+                AnalyzeOption::DecisionOut,
+                AnalyzeOption::Exceptions,
+                AnalyzeOption::Mode,
+            ],
         );
-        println!("  {} ci models/ --pr-comment", program);
-    } else {
-        println!("  {} ci --pr-comment", program);
-        println!("  {} ci models/ --report-out results.sarif", program);
+        h.blank();
     }
+    h.line("Custom Rules:");
+    h.options(
+        &ANALYZE_OPTIONS,
+        &[
+            AnalyzeOption::CustomRules,
+            AnalyzeOption::NoBuiltin,
+            AnalyzeOption::BuiltinRules,
+            AnalyzeOption::RuleSyntax,
+            AnalyzeOption::ExplainFindings,
+            AnalyzeOption::ExplainFacts,
+            AnalyzeOption::Verbose,
+        ],
+    );
+    h.blank();
+    if renders {
+        h.line("Jinja/dbt:");
+    } else {
+        h.line("Variables:");
+    }
+    h.options(
+        &ANALYZE_OPTIONS,
+        &[
+            AnalyzeOption::DbtProject,
+            AnalyzeOption::DbtProfile,
+            AnalyzeOption::LoadMacros,
+            AnalyzeOption::FailOnMissingPackages,
+            AnalyzeOption::Var,
+            AnalyzeOption::VarFile,
+            AnalyzeOption::SnowsqlConfig,
+            AnalyzeOption::VarEnv,
+            AnalyzeOption::VarSyntax,
+        ],
+    );
+    h.blank();
+    h.line("Catalog:");
+    h.options(
+        &ANALYZE_OPTIONS,
+        &[
+            AnalyzeOption::Catalog,
+            AnalyzeOption::Provider,
+            AnalyzeOption::DefaultSchema,
+        ],
+    );
+    h.blank();
+    if gates {
+        h.line("Policy Metadata (optional):");
+    } else {
+        h.line("Report Metadata (optional):");
+    }
+    h.options(
+        &ANALYZE_OPTIONS,
+        &[
+            AnalyzeOption::Team,
+            AnalyzeOption::JobType,
+            AnalyzeOption::ChangeId,
+            AnalyzeOption::Repo,
+            AnalyzeOption::Commit,
+            AnalyzeOption::RunId,
+        ],
+    );
+    h.line("  (metadata flags are auto-detected from the CI environment when omitted; --repo also falls back to the git remote)");
+    h.blank();
+    h.options(
+        &ANALYZE_OPTIONS,
+        &[AnalyzeOption::Quiet, AnalyzeOption::Help],
+    );
+    h.blank();
+    h.line("Examples:");
+    h.line(&format!("  {} analyze query.sql", program));
+    h.line(&format!("  {} analyze models/ -r", program));
+    h.line(&format!(
+        "  {} analyze models/ -r --scan-embedded     # Also scan .py/.ipynb files",
+        program
+    ));
+    h.line(&format!("  cat query.sql | {} analyze", program));
+    h.line(&format!(
+        "  {} analyze --format json --min-severity high query.sql",
+        program
+    ));
+    h.line(&format!(
+        "  {} analyze --format sarif query.sql > results.sarif",
+        program
+    ));
+    h.line(&format!(
+        "  {} analyze --format gl-sast models/ -r > gl-sast-report.json",
+        program
+    ));
+    h.line(&format!(
+        "  {} analyze --custom-rules org_rules.yaml query.sql",
+        program
+    ));
+    if gates {
+        h.line(&format!("  {} analyze --policy policy.yaml --env prod --decision-out .lexega/decisions/$GITHUB_RUN_ID/ query.sql", program));
+    }
+    h.blank();
+    h.line("Schema Documentation (for IDE validation):");
+    if gates {
+        h.line("  Policy:     https://lexega.com/schemas/v1/policy.schema.json");
+    }
+    h.line("  Rules:      https://lexega.com/schemas/v2/custom_rules.schema.json");
+    if gates {
+        h.line("  Exceptions: https://lexega.com/schemas/v1/exceptions.schema.json");
+        h.line("  Decision:   https://lexega.com/schemas/v2/decision.schema.json");
+    }
+    h.into_string()
 }
 
 pub fn print_risk_usage(program: &str, ext: &dyn Extension) {
-    let gates = ext.offers(Capability::PolicyGate);
-    let renders = ext.offers(Capability::TemplateRendering);
-    println!("Usage: {} analyze [OPTIONS] <FILE|DIRECTORY>...", program);
-    println!();
-    println!("Analyze SQL for pre-execution risk assessment");
-    println!();
-    println!("Input:");
-    println!("  <FILE|DIRECTORY>...      SQL files, directories or globs to analyze (several are one batch)");
-    println!("  --stdin                  Read SQL from stdin (auto-detected when piped)");
-    println!("  -r, --recursive          Analyze all *.sql files in directory");
-    println!("  --detail                 In a batch report, list more places of each finding");
-    if ext.offers(Capability::CrossScript) {
-        println!("  --cross-script           Analyze a non-dbt directory as a connected set (cross-script resolution + ordering hazards)");
-    }
-    println!(
-        "  --scan-embedded          Also extract SQL from .py and .ipynb files (Spark/Databricks)"
-    );
-    println!();
-    println!("Dialect:");
-    println!("  --dialect <DIALECT>      SQL dialect: snowflake (default), postgresql, bigquery, mysql, mssql, databricks, redshift");
-    println!();
-    println!("Strict Analysis (experimental):");
-    println!("  --strict [<MODE>]        Fail on unparsed/unsupported statements, on a file");
-    println!("                           whose template did not render (alone or in a");
-    println!("                           batch), and in a batch on a file it could not read");
-    println!("                           or analyze and on a symbolic link the scan did not");
-    println!("                           follow.");
-    println!("                           MODE: off (default) | strict | pedantic");
-    println!("                           Bare --strict is equivalent to --strict strict.");
-    println!("                           Also settable via LEXEGA_STRICT env var.");
-    println!();
-    println!("Output:");
-    println!("  --format <FORMAT>        Stdout format: text (default), json, yaml, sarif, gl-sast, markdown, both");
-    println!("  --color <WHEN>           Colorize text output: auto (default), always, never (--no-color = never)");
-    println!("  --report-artifact-format <FMT>");
-    println!(
-        "                           Report/summary artifact format: json, yaml, sarif; else the"
-    );
-    println!("                           --report-out extension names it, else json (sarif under");
-    println!("                           --format sarif). It may not contradict the extension.");
-    if gates {
-        println!("  --decision-artifact-format <FMT>");
-        println!("                           Decision artifact format: json (default), yaml");
-        println!("                           (SARIF has no schema for policy decisions)");
-    }
-    println!("  --report-out <URI>       Write analysis report (local, s3://, gs://, az://)");
-    println!("  --trace                  Add each statement's facts and rule evaluation to the JSON and YAML report");
-    println!(
-        "  --render-diagnostics <L> Placeholder verbosity: none (default), summary, impacted, all"
-    );
-    println!();
-    println!("Output Filtering:");
-    println!("  --min-severity <LEVEL>   Lowest level shown and counted (info|low|medium|high|critical) [default: high]");
-    if gates {
-        println!("                           (a policy decides on every finding)");
-    }
-    println!();
-    if gates {
-        println!("Policy Enforcement (the only way to block - set LEXEGA_CI=1 for strict mode):");
-        println!("  --policy <URI>           Evaluate policy bundle (local, s3://, gs://, az://)");
-        println!("  --env <NAME>             Environment context (required with --policy)");
-        println!("  --decision-out <URI>     Write the policy's decision artifact (local, s3://, gs://, az://, or - for");
-        println!("                           standard output; required with --policy, except under --mode runtime)");
-        println!("                       Tip: use a unique per-run directory/prefix (e.g. .../$GITHUB_RUN_ID/) to avoid overwriting previous runs");
-        println!(
-            "  --exceptions <URI>       Optional exception grants file (local, s3://, gs://, az://)"
-        );
-        println!("  --mode <MODE>            ci (default), or runtime: one file or stdin, the decision as JSON on stdout");
-        println!(
-            "                           unless --decision-out names a file (requires --policy)"
-        );
-        println!();
-    }
-    println!("Custom Rules:");
-    println!(
-        "  --custom-rules <URI>     Load rules from YAML/JSON/TOML (local, s3://, gs://, az://)"
-    );
-    println!("  --no-builtin             Disable built-in rules (custom rules only)");
-    println!("  --rule-syntax            Show the custom-rule syntax primer");
-    println!(
-        "  --explain-findings       Show findings by statement (one file; text, json or yaml)"
-    );
-    println!("  --explain-facts          Show the facts rules read, by statement (one file; text or json)");
-    println!("  --verbose                Show per-statement rule-evaluation trace (matched + rejection reasons; one file)");
-    println!();
-    if renders {
-        println!("Jinja/dbt:");
-        println!("  --dbt-project <PATH>     dbt project to render every file under (default: the one each file is in)");
-        println!("  --dbt-profile <NAME>     Use specific dbt profile for rendering");
-        println!("  --load-macros            Accepted: the project's macros and dbt_packages/ always load");
-        println!("  --fail-on-missing-packages  Fail if required dbt package macros are missing");
-        println!("  --var KEY=VALUE          Set Jinja variable (repeatable)");
+    print!("{}", analyze_help(program, ext));
+}
+
+pub fn review_help(program: &str, ext: &dyn Extension) -> String {
+    let mut h = HelpText::new(ext, 27);
+    h.line(&format!(
+        "Usage: {} review <BASE..HEAD> [PATH...] [OPTIONS]",
+        program
+    ));
+    h.blank();
+    h.line("Analyze the SQL files a commit range changes, as of its head commit");
+    h.blank();
+    let decides = if ext.offers(Capability::PolicyGate) {
+        " A --policy decides only on the findings shown."
     } else {
-        println!("Variables:");
-        println!("  --var KEY=VALUE          Set a substitution variable (repeatable)");
-    }
-    println!("  --var-file <FILE>        Load variables from JSON/YAML (repeatable)");
-    println!(
-        "  --snowsql-config <FILE>  Load SnowSQL &var values from a config [variables] section (repeatable)"
+        ""
+    };
+    h.line(&format!("Each file's report shows the findings the change introduces. A finding that BASE already has, with the same rule and message on a statement with the same text, is left out and counted.{decides} When a file can't be compared with BASE, all its findings show and the coverage section says why."));
+    h.blank();
+    h.line("Arguments:");
+    h.line("  <BASE..HEAD>             Commit range. BASE...HEAD (three dots) reviews only what HEAD changed since it left BASE: a pull request's own changes. BASE..HEAD compares the two trees, so changes BASE made since then are reviewed too");
+    h.line("  [PATH...]                Limit the review to these paths (default: the whole repository, from any folder in it)");
+    h.blank();
+    h.line("Options:");
+    h.options(
+        &REVIEW_OPTIONS,
+        &[
+            ReviewOption::PrComment,
+            ReviewOption::Impact,
+            ReviewOption::Format,
+            ReviewOption::MinSeverity,
+            ReviewOption::MinChangeSeverity,
+            ReviewOption::Help,
+        ],
     );
-    println!("  --var-env <NAME>         Read a variable's value from the environment (explicit allowlist; repeatable)");
-    println!("  --var-syntax <SYNTAX>    Recognize a deployment-variable syntax: dollar-brace (default), dollar-paren, or a marker shape such as '%%NAME%%' (repeatable)");
-    println!();
-    println!("Catalog:");
-    println!("  --catalog <FILE>         Catalog snapshot for metadata-aware analysis");
-    println!(
-        "  --provider <NAME>        Catalog provider override ({})",
-        lexega_core::builtin_catalog_provider_names().join("|")
-    );
-    println!("  --default-schema <[DB.]SCHEMA>");
-    println!("                           Where a table named without a schema is looked for, until a USE or");
-    println!(
-        "                           SET search_path in the script (default: .lexega.toml [session]"
-    );
-    if renders {
-        println!("                           default_schema, else the dbt profile's, else the dialect's: dbo, public, default)");
+    h.blank();
+    h.line(&format!(
+        "The options of `{} analyze` apply here too, except --stdin (see: {} analyze --help).",
+        program, program
+    ));
+    h.line("--scan-embedded also reads the Python and notebook files the range changes.");
+    let governing = if ext.offers(Capability::PolicyGate) {
+        "A --policy, --exceptions or --custom-rules file"
     } else {
-        println!(
-            "                           default_schema, else the dialect's: dbo, public, default)"
-        );
-    }
-    println!();
-    if gates {
-        println!("Policy Metadata (optional):");
-        println!("  --team <NAME>            Team name");
-        println!("  --job-type <TYPE>        Job type (ad_hoc, scheduled)");
-    } else {
-        println!("Report Metadata (optional):");
-    }
-    println!("  --change-id <ID>         CI build/change ID");
-    println!("  --repo <NAME>            Repository name");
-    println!("  --commit <SHA>           Commit SHA");
-    println!("  --run-id <ID>            CI run identifier");
-    println!("  (metadata flags are auto-detected from the CI environment when omitted; --repo also falls back to the git remote)");
-    println!();
-    println!("  -q, --quiet              Suppress progress output (for scripting)");
-    println!("  -h, --help               Show this help message");
-    println!();
-    println!("Examples:");
-    println!("  {} analyze query.sql", program);
-    println!("  {} analyze models/ -r", program);
-    println!(
-        "  {} analyze models/ -r --scan-embedded     # Also scan .py/.ipynb files",
+        "A --custom-rules file"
+    };
+    h.line(&format!(
+        "{governing} in the repository is read as BASE has it, so a change can't edit what it is checked against. The report says when the range edits one."
+    ));
+    h.blank();
+    h.line("Examples:");
+    h.line(&format!("  {} review main...HEAD", program));
+    h.line(&format!(
+        "  {} review origin/main...HEAD models/ --pr-comment",
         program
-    );
-    println!("  cat query.sql | {} analyze", program);
-    println!(
-        "  {} analyze --format json --min-severity high query.sql",
-        program
-    );
-    println!(
-        "  {} analyze --format sarif query.sql > results.sarif",
-        program
-    );
-    println!(
-        "  {} analyze --format gl-sast models/ -r > gl-sast-report.json",
-        program
-    );
-    println!(
-        "  {} analyze --custom-rules org_rules.yaml query.sql",
-        program
-    );
-    if gates {
-        println!("  {} analyze --policy policy.yaml --env prod --decision-out .lexega/decisions/$GITHUB_RUN_ID/ query.sql", program);
-    }
-    println!();
-    println!("Schema Documentation (for IDE validation):");
-    if gates {
-        println!("  Policy:     https://lexega.com/schemas/v1/policy.schema.json");
-    }
-    println!("  Rules:      https://lexega.com/schemas/v2/custom_rules.schema.json");
-    if gates {
-        println!("  Exceptions: https://lexega.com/schemas/v1/exceptions.schema.json");
-        println!("  Decision:   https://lexega.com/schemas/v2/decision.schema.json");
-    }
+    ));
+    h.into_string()
 }
 
 pub fn print_review_usage(program: &str, ext: &dyn Extension) {
-    println!("Usage: {} review <BASE..HEAD> [PATH...] [OPTIONS]", program);
-    println!();
-    println!("Analyze the SQL files a commit range changes, as of its head commit");
-    println!();
-    println!("Arguments:");
-    println!("  <BASE..HEAD>             Commit range. BASE...HEAD (three dots) reviews only what HEAD changed since it left BASE: a pull request's own changes. BASE..HEAD compares the two trees, so changes BASE made since then are reviewed too");
-    println!("  [PATH...]                Limit the review to these paths (default: .)");
-    println!();
-    println!("Options:");
-    println!("  --pr-comment             Post the review as a pull/merge-request comment (CI)");
-    println!("  --format <FORMAT>        Stdout format: markdown (default), text, json, yaml, sarif, gl-sast, both");
-    println!("  --min-severity <LEVEL>   Lowest level shown and counted (info|low|medium|high|critical) [default: high]");
-    if ext.offers(Capability::PolicyGate) {
-        println!("                           (a policy decides on every finding)");
-    }
-    println!("  -h, --help               Show this help message");
-    println!();
-    println!(
-        "The options of `{} analyze` apply here too, except --stdin (see: {} analyze --help).",
-        program, program
-    );
-    println!("--scan-embedded also reads the Python and notebook files the range changes.");
-    println!();
-    println!("Examples:");
-    println!("  {} review main...HEAD", program);
-    println!(
-        "  {} review origin/main...HEAD models/ --pr-comment",
-        program
-    );
+    print!("{}", review_help(program, ext));
 }
 
 /// Print the custom-rule authoring primer (`--rule-syntax`).

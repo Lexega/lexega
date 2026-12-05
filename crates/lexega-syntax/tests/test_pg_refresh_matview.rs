@@ -19,7 +19,7 @@ fn parses_as(sql: &str) -> String {
     let formatted = format_sql_with_config(sql, &config)
         .unwrap_or_else(|e| panic!("Failed to parse: {e}\nSQL: {sql}"));
     // Guard: if statement falls through to OpaqueContent, formatted == original
-    // but we want to ensure it actually parsed as PgRefreshMatview
+    // but we want to ensure it actually parsed as a REFRESH
     verify_formatting_safe(sql, &formatted)
         .unwrap_or_else(|e| panic!("Formatting not safe: {e}\nSQL: {sql}\nFormatted: {formatted}"));
     formatted
@@ -187,15 +187,77 @@ fn test_refresh_roundtrip_concurrently_with_no_data() {
 }
 
 // ===========================================================================
-// Snowflake dialect isolation — REFRESH should NOT parse in Snowflake
+// One REFRESH statement, whichever dialect writes it
 // ===========================================================================
 
+/// The parser reads `REFRESH` by its words, in every dialect: each clause
+/// PostgreSQL or Databricks writes is read, and the formatter writes each
+/// clause as written, one space apart.
 #[test]
-fn test_refresh_snowflake_opaque() {
-    // With Snowflake dialect (default), REFRESH MATERIALIZED VIEW is not a known statement
-    // and should fall through gracefully (either OpaqueContent or error)
-    let sql = "REFRESH MATERIALIZED VIEW order_summary;";
-    let config = FormatterConfig::default(); // Snowflake
-                                             // Just verify it doesn't panic — may format as opaque content
-    let _ = format_sql_with_config(sql, &config);
+fn test_refresh_reads_every_clause_in_every_dialect() {
+    use lexega_syntax::ast::{AstRefreshObject, AstStmt};
+    let read = |sql: &str, dialect: &str| {
+        let dialect = lexega_syntax::dialect::dialect_from_name(dialect).expect("dialect");
+        let script = lexega_syntax::parse_sql_with_dialect(sql, dialect.as_ref()).expect("parses");
+        match script.stmts.into_iter().next() {
+            Some(AstStmt::Refresh(refresh)) => *refresh,
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+    for dialect in ["postgresql", "databricks", "snowflake", "redshift"] {
+        let refresh = read(
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY s.mv WITH NO DATA FULL WHERE d > 1 ASYNC;",
+            dialect,
+        );
+        assert_eq!(
+            refresh.object,
+            AstRefreshObject::MaterializedView,
+            "{dialect}"
+        );
+        assert!(refresh.concurrently.is_some(), "{dialect}");
+        assert_eq!(
+            refresh.with_data.map(|data| data.populate),
+            Some(false),
+            "{dialect}"
+        );
+        assert!(
+            refresh.full.is_some() && refresh.predicate.is_some(),
+            "{dialect}"
+        );
+        assert!(
+            refresh.mode.is_some() && refresh.unread.is_empty(),
+            "{dialect}"
+        );
+    }
+    let path = read("REFRESH '/tmp/path';", "databricks");
+    assert_eq!(path.object, AstRefreshObject::Path);
+    assert!(path.name.is_none() && path.path.is_some());
+    let foreign = read(
+        "REFRESH FOREIGN CATALOG c RESOLVE DBFS LOCATION;",
+        "postgresql",
+    );
+    assert_eq!(foreign.object, AstRefreshObject::ForeignCatalog);
+    assert!(foreign.resolve_dbfs_location.is_some());
+    // A clause out of order is kept unread, and the statement written as it
+    // stands.
+    let out_of_order = read("REFRESH TABLE t   FULL CONCURRENTLY;", "databricks");
+    assert!(!out_of_order.unread.is_empty());
+    let config = FormatterConfig {
+        dialect: std::sync::Arc::new(lexega_syntax::dialect::DatabricksDialect),
+        ..Default::default()
+    };
+    for (sql, formatted) in [
+        (
+            "refresh   streaming table  st   full  sync;",
+            "REFRESH streaming table st full sync;",
+        ),
+        (
+            "REFRESH TABLE t   FULL CONCURRENTLY;",
+            "REFRESH TABLE t   FULL CONCURRENTLY;",
+        ),
+    ] {
+        let out = format_sql_with_config(sql, &config).expect("formats");
+        verify_formatting_safe(sql, &out).expect("safe");
+        assert_eq!(out.trim_end(), formatted, "{sql}");
+    }
 }

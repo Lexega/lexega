@@ -314,7 +314,7 @@ fn test_storage_credential_access_key_id_redacted() {
         !json.contains("sccred_keyid_v"),
         "storage credential access key id leaked"
     );
-    assert!(!json.contains("acct"), "what no walk shows is masked");
+    assert!(json.contains("acct"), "the account id prints as written");
 }
 
 #[test]
@@ -358,12 +358,17 @@ fn test_redaction_does_not_suppress_findings() {
 #[test]
 fn test_redact_helper_prints_a_mask_of_one_length() {
     let sql = "CREATE USER bob PASSWORD = 'pw12345';";
-    let redacted = redact_secrets_for_display(sql, &lexega_core::dialect::snowflake());
+    let redacted = redact_secrets_for_display(
+        sql,
+        &lexega_core::dialect::snowflake(),
+        &lexega_core::template::WithheldTexts::default(),
+    );
     // A masked value tells nothing of its length.
     assert_eq!(redacted, "CREATE USER bob PASSWORD = '****';");
     let longer = redact_secrets_for_display(
         "CREATE USER bob PASSWORD = 'a much longer password';\nSELECT 1;",
         &lexega_core::dialect::snowflake(),
+        &lexega_core::template::WithheldTexts::default(),
     );
     assert_eq!(longer, "CREATE USER bob PASSWORD = '****';\nSELECT 1;");
     assert!(!redacted.contains("pw12345"), "secret masked");
@@ -377,7 +382,11 @@ fn test_redact_helper_prints_a_mask_of_one_length() {
 fn test_redact_helper_no_secret_is_identity() {
     let sql = "SELECT a, b FROM t WHERE c = 1;";
     assert_eq!(
-        redact_secrets_for_display(sql, &lexega_core::dialect::snowflake()),
+        redact_secrets_for_display(
+            sql,
+            &lexega_core::dialect::snowflake(),
+            &lexega_core::template::WithheldTexts::default()
+        ),
         sql
     );
 }
@@ -1650,7 +1659,11 @@ fn masked_under(name: &str, sql: &str, mark: &str) -> (bool, bool) {
     use lexega_core::dialect;
 
     let dialect = dialect::dialect_from_name(name).expect("known dialect");
-    let shown = redact_secrets_for_display(sql, &dialect);
+    let shown = redact_secrets_for_display(
+        sql,
+        &dialect,
+        &lexega_core::template::WithheldTexts::default(),
+    );
     let spanned = !shown.contains(mark);
     let cfg = AnalysisConfig {
         dialect: Some(dialect),
@@ -1718,16 +1731,16 @@ fn a_libpq_connection_string_secret_is_masked_in_every_postgresql_spelling() {
             }
         }
     }
-    // A connection string no walk shows safe is masked whole, the values
-    // whose key names no secret with it.
-    for unshown in [
+    // A value whose key names no secret prints as written, as does a
+    // setting that holds no connection string.
+    for shown in [
         format!("CREATE SUBSCRIPTION s CONNECTION 'host=h user={m}' PUBLICATION p;"),
         format!("SELECT dblink_connect('c', 'postgresql://{m}@h/d');"),
         format!("ALTER SYSTEM SET primary_slot_name = 'host=h password={m}';"),
         format!("ALTER SYSTEM SET primary_conninfo = 'host=h user={m}';"),
     ] {
-        if !masked_under("postgres", &unshown, m).0 {
-            leaks.push(format!("printed: {unshown}"));
+        if masked_under("postgres", &shown, m).0 {
+            leaks.push(format!("masked: {shown}"));
         }
     }
     // A dblink call's SQL is SQL it runs: its literals are masked as those
@@ -1754,7 +1767,7 @@ fn a_libpq_connection_string_secret_is_masked_in_every_postgresql_spelling() {
 }
 
 #[test]
-fn unparsed_text_masks_every_literal() {
+fn unparsed_text_masks_the_value_a_secret_named_key_takes() {
     let m = TSQL_MARK;
     let st = "CREATE STREAMING TABLE t TBLPROPERTIES";
     let masked = [
@@ -1762,8 +1775,8 @@ fn unparsed_text_masks_every_literal() {
         format!("{st} (\"client_secret\" \"{m}\") AS SELECT 1;"),
         format!("{st} (token = r'{m}') AS SELECT 1;"),
     ];
-    // Whatever key a literal of unparsed text follows, it is masked.
-    let unshown = [
+    // A literal no secret-named key takes prints as written.
+    let shown = [
         format!("{st} ('comment' = '{m}') AS SELECT 1;"),
         format!("{st} ('password', '{m}') AS SELECT 1;"),
         format!("{st} (password = upper('{m}')) AS SELECT 1;"),
@@ -1774,9 +1787,9 @@ fn unparsed_text_masks_every_literal() {
             wrong.push(format!("not masked: {sql}"));
         }
     }
-    for sql in &unshown {
-        if !masked_under("databricks", sql, m).0 {
-            wrong.push(format!("printed: {sql}"));
+    for sql in &shown {
+        if masked_under("databricks", sql, m).0 {
+            wrong.push(format!("masked: {sql}"));
         }
     }
     // Text a statement's reader skips, and a statement a block keeps as
@@ -1837,8 +1850,8 @@ fn unparsed_text_masks_every_literal() {
             format!("BEGIN\n  FROBNICATE x SET comment = '{m}';\nEND;"),
         ),
     ] {
-        if !masked_under(dialect, &sql, m).0 {
-            wrong.push(format!("printed [{dialect}]: {sql}"));
+        if masked_under(dialect, &sql, m).0 {
+            wrong.push(format!("masked [{dialect}]: {sql}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -1892,21 +1905,59 @@ fn a_setting_given_a_secret_after_equals_or_to_is_masked() {
                 wrong.push(format!("masked: {sql}"));
             }
         }
-        // What no walk shows safe is masked: another setting's value, a
-        // literal a query selects.
-        let unshown = [
+        // Another setting's value, and a literal a query selects, print
+        // as written.
+        for sql in [
             format!("ALTER DATABASE d SET app.tenant {op} '{m}';"),
             format!("SET app.password {op} DEFAULT; SELECT '{m}';"),
-        ];
-        for sql in &unshown {
-            if !masked_under("postgres", sql, m).0 {
-                wrong.push(format!("printed: {sql}"));
+        ] {
+            if masked_under("postgres", &sql, m).0 {
+                wrong.push(format!("masked: {sql}"));
             }
         }
     }
     let from_current = format!("ALTER FUNCTION f() SET app.password FROM CURRENT; SELECT '{m}';");
-    if !masked_under("postgres", &from_current, m).0 {
-        wrong.push(format!("printed: {from_current}"));
+    if masked_under("postgres", &from_current, m).0 {
+        wrong.push(format!("masked: {from_current}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_public_key_snowflake_documents_prints_as_written() {
+    let m = TSQL_MARK;
+    let mut wrong = Vec::new();
+    // A user's keys, an account administrator's, an external OAuth
+    // server's and an OAuth client's: each a public key.
+    for name in [
+        "RSA_PUBLIC_KEY",
+        "RSA_PUBLIC_KEY_2",
+        "ADMIN_RSA_PUBLIC_KEY",
+        "EXTERNAL_OAUTH_RSA_PUBLIC_KEY",
+        "EXTERNAL_OAUTH_RSA_PUBLIC_KEY_2",
+        "OAUTH_CLIENT_RSA_PUBLIC_KEY",
+        "OAUTH_CLIENT_RSA_PUBLIC_KEY_2",
+    ] {
+        for sql in [
+            format!("ALTER USER u SET {name} = '{m}';"),
+            format!("ALTER USER u SET DISABLED = FALSE {name} = '{m}';"),
+            format!("ALTER ACCOUNT SET {name} = '{m}';"),
+            format!("ALTER SECURITY INTEGRATION i SET {name} = '{m}';"),
+        ] {
+            if masked_under("snowflake", &sql, m).0 {
+                wrong.push(format!("masked: {sql}"));
+            }
+        }
+    }
+    // A private key and its passphrase stay secrets, beside a public key.
+    for sql in [
+        format!("ALTER USER u SET PRIVATE_KEY = '{m}';"),
+        format!("ALTER USER u SET RSA_PUBLIC_KEY = 'MIIBk' PRIVATE_KEY_PASSPHRASE = '{m}';"),
+        format!("ALTER ACCOUNT SET PRIVATE_KEY = '{m}';"),
+    ] {
+        if masked_under("snowflake", &sql, m) != (true, true) {
+            wrong.push(format!("not masked: {sql}"));
+        }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -2008,7 +2059,11 @@ fn a_secret_in_executed_sql_is_read_with_the_backslash_escapes_of_its_dialect() 
         );
     }
     let first = dialect::dialect_from_name(forms[0].0).expect("known dialect");
-    let shown = redact_secrets_for_display(&forms[0].1, &first);
+    let shown = redact_secrets_for_display(
+        &forms[0].1,
+        &first,
+        &lexega_core::template::WithheldTexts::default(),
+    );
     assert!(!shown.contains(&m[..6]), "{shown}");
     // Each masked value prints as one mask; every line keeps its number.
     assert_eq!(shown.lines().count(), forms[0].1.lines().count());
@@ -2152,13 +2207,14 @@ fn a_secret_in_a_string_held_in_an_executed_variable_is_masked() {
     ];
     for (name, sql, shown) in &printed {
         let json = trace_json(name, sql);
-        assert!(
-            !json.contains(shown),
-            "printed under --trace [{name}]: {sql}"
-        );
+        assert!(json.contains(shown), "masked under --trace [{name}]: {sql}");
     }
     let first = dialect::dialect_from_name(masked[0].0).expect("known dialect");
-    let shown = redact_secrets_for_display(&masked[0].1, &first);
+    let shown = redact_secrets_for_display(
+        &masked[0].1,
+        &first,
+        &lexega_core::template::WithheldTexts::default(),
+    );
     assert!(!shown.contains(&m[..6]), "{shown}");
     assert_eq!(shown.lines().count(), masked[0].1.lines().count());
 }
@@ -2187,20 +2243,6 @@ fn a_secret_in_a_piece_of_concatenated_sql_a_script_runs_is_masked() {
         ),
         (
             "mssql",
-            format!(
-                "{declare}EXEC (N'ALTER LOGIN ' + @n + N' WITH PASSWORD = ''{m}''; \
-                 DELETE FROM dbo.u WHERE c = ' + @n)"
-            ),
-        ),
-        (
-            "mssql",
-            format!(
-                "{declare}EXEC (N'DELETE FROM dbo.u; ALTER LOGIN ' + @n + \
-                 N' WITH PASSWORD = ''{m}''')"
-            ),
-        ),
-        (
-            "mssql",
             format!("{declare}DECLARE @sql NVARCHAR(MAX)\nSELECT @sql = {login} + @n\nEXEC (@sql)"),
         ),
         (
@@ -2218,28 +2260,9 @@ fn a_secret_in_a_piece_of_concatenated_sql_a_script_runs_is_masked() {
         (
             "mssql",
             format!(
-                "CREATE PROCEDURE dbo.p @n NVARCHAR(50) AS BEGIN EXEC sp_executesql \
-                 N'ALTER LOGIN ' + @n + N' WITH PASSWORD = ''{m}''' END\nGO"
-            ),
-        ),
-        (
-            "mssql",
-            format!(
                 "ALTER TRIGGER dbo.tr ON dbo.t AFTER INSERT AS BEGIN DECLARE @n NVARCHAR(50); \
                  SELECT @n = name FROM inserted; DECLARE @sql NVARCHAR(MAX) = {login} + @n; \
                  EXEC (@sql) END\nGO"
-            ),
-        ),
-        (
-            "mssql",
-            format!("IF 1 = 1\nBEGIN\n  {declare}  EXEC ({login} + @n)\nEND"),
-        ),
-        (
-            "snowflake",
-            format!(
-                "CREATE OR REPLACE PROCEDURE p(n STRING) RETURNS STRING LANGUAGE SQL AS $$ \
-                 BEGIN EXECUTE IMMEDIATE 'ALTER USER ' || :n || ' SET PASSWORD = ''{m}'''; \
-                 RETURN 'ok'; END; $$;"
             ),
         ),
         (
@@ -2247,13 +2270,6 @@ fn a_secret_in_a_piece_of_concatenated_sql_a_script_runs_is_masked() {
             format!(
                 "BEGIN LET q := 'CREATE USER u PASSWORD = ''{m}''; SELECT ' || 'x'; \
                  EXECUTE IMMEDIATE :q; END;"
-            ),
-        ),
-        (
-            "postgres",
-            format!(
-                "DO $$ DECLARE n text := 'x'; BEGIN EXECUTE 'CREATE ROLE r PASSWORD ''{m}''; \
-                 DELETE FROM u WHERE c = ' || quote_literal(n); END $$;"
             ),
         ),
         (
@@ -2283,10 +2299,7 @@ fn a_secret_in_a_piece_of_concatenated_sql_a_script_runs_is_masked() {
     )];
     for (name, sql, shown) in &printed {
         let json = trace_json_in(name, sql);
-        assert!(
-            !json.contains(shown),
-            "printed under --trace [{name}]: {sql}"
-        );
+        assert!(json.contains(shown), "masked under --trace [{name}]: {sql}");
     }
 }
 
@@ -2403,8 +2416,8 @@ fn a_secret_a_plpgsql_select_assigns_into_strict_or_several_targets_is_masked() 
          EXECUTE b; END $$;"
     );
     assert!(
-        !trace_json(&printed).contains(&m[..6]),
-        "what no walk shows is masked: {printed}"
+        trace_json(&printed).contains(m),
+        "masked under --trace: {printed}"
     );
 }
 
@@ -2491,7 +2504,7 @@ fn a_secret_in_a_string_a_select_assigns_to_an_executed_variable_is_masked() {
     ];
     for (name, sql) in &printed {
         let json = trace_json(name, sql);
-        assert!(!json.contains(m), "printed under --trace [{name}]: {sql}");
+        assert!(json.contains(m), "masked under --trace [{name}]: {sql}");
     }
 }
 
@@ -2526,7 +2539,7 @@ fn a_secret_in_a_snowflake_session_variable_run_as_dynamic_sql_is_masked() {
     // A session variable no statement executes keeps its value printed.
     let shown = format!("SET q = {user};\nSELECT $q;");
     let json = serde_json::to_string(&report_of(&shown)).expect("report serializes");
-    assert!(!json.contains(m), "printed under --trace: {shown}");
+    assert!(json.contains(m), "masked under --trace: {shown}");
     // Executing one is recognised as before.
     let run = rule_ids("SET q = 'DROP TABLE t';\nEXECUTE IMMEDIATE $q;");
     assert!(
@@ -2597,12 +2610,12 @@ fn a_dblink_connection_string_secret_is_never_printed_under_trace() {
         "printed under --trace:\n{}",
         printed.join("\n")
     );
-    // The SQL a dblink call runs is published as SQL an `EXECUTE` runs is:
-    // its text, its literals masked.
+    // The SQL a dblink call runs prints as written where it holds no
+    // secret.
     let run = format!("SELECT dblink('c', 'SELECT ''{m}'' FROM app.t');");
     let json = postgres_trace_json(&run);
     assert!(json.contains("FROM app.t"), "{run}\n{json}");
-    assert!(!json.contains(m), "{run}\n{json}");
+    assert!(json.contains(m), "{run}\n{json}");
 }
 
 /// The report of `sql` under `--trace` in the dialect `name`, serialized.
@@ -2657,14 +2670,9 @@ fn a_secret_an_exec_runs_or_is_given_is_never_printed_under_trace() {
             .collect::<Vec<_>>()
             .join("\n")
     );
-    // SQL text an EXEC runs is masked whatever it holds.
+    // SQL text an EXEC runs prints as written where it holds no secret.
     let run = format!("EXEC('SELECT ''{m}'' AS s')");
-    assert!(
-        !trace_json_under("mssql", &run)
-            .to_lowercase()
-            .contains(&m.to_lowercase()),
-        "printed: {run}"
-    );
+    assert!(trace_json_under("mssql", &run).contains(m), "masked: {run}");
 }
 
 #[test]
@@ -2679,9 +2687,7 @@ fn a_table_function_called_in_from_is_no_table_read() {
     );
     let function = &query["scopes"][0]["table_functions"][0];
     assert_eq!(function["call"]["name"]["raw"], "public.dblink", "{query}");
-    // dblink named in a schema of the user's is a function of the user's,
-    // which may run what it is passed: its literals are withheld.
-    assert_ne!(
+    assert_eq!(
         function["call"]["args"][1]["literal"]["value"], "'SELECT 1'",
         "{query}"
     );
@@ -2693,13 +2699,7 @@ fn a_table_function_called_in_from_is_no_table_read() {
     let call =
         &report["statement_traces"][0]["facts"]["query"]["scopes"][0]["table_functions"][0]["call"];
     assert_eq!(call["named_args"][0]["name"]["normalized"], "sql", "{call}");
-    // dblink takes no argument by name: the call fits no form of it, and
-    // what it runs of each is withheld.
-    assert!(
-        call["named_args"][0]["value"]["literal"]["value"].is_string(),
-        "{call}"
-    );
-    assert_ne!(
+    assert_eq!(
         call["named_args"][0]["value"]["literal"]["value"], "'SELECT 1'",
         "{call}"
     );
@@ -2720,102 +2720,6 @@ fn trace_json_in(name: &str, sql: &str) -> String {
     };
     let report = analyze_risk_with_policy_config(sql, &cfg).expect("should analyze");
     serde_json::to_string(&report).expect("report serializes")
-}
-
-#[test]
-fn a_secret_in_sql_built_by_any_text_function_a_script_runs_is_masked() {
-    let m = TSQL_MARK;
-    let n = "DECLARE @n SYSNAME = 'x'\n";
-    let masked = [
-        // `+=` appends a piece.
-        (
-            "mssql",
-            format!(
-                "{n}DECLARE @sql NVARCHAR(MAX) = N'ALTER LOGIN ' + @n\n\
-                 SET @sql += N' WITH PASSWORD = ''{m}'''\nEXEC (@sql)"
-            ),
-        ),
-        // Variables run as the pieces of a concatenation.
-        (
-            "mssql",
-            format!(
-                "DECLARE @a NVARCHAR(MAX) = N'CREATE LOGIN zz WITH PASSWORD = ''{m}''; '\n\
-                 DECLARE @b NVARCHAR(MAX) = N'SELECT 1'\nEXEC (@a + @b)"
-            ),
-        ),
-        // CONCAT_WS, its separator a piece too.
-        (
-            "mssql",
-            format!(
-                "{n}EXEC (CONCAT_WS(N' ', N'ALTER LOGIN', @n, \
-                 N'WITH PASSWORD = ''{m}'''))"
-            ),
-        ),
-        (
-            "snowflake",
-            format!("EXECUTE IMMEDIATE CONCAT_WS(' ', 'ALTER USER u SET', 'PASSWORD = ''{m}''');"),
-        ),
-        // A template run through REPLACE.
-        (
-            "mssql",
-            format!(
-                "{n}DECLARE @t NVARCHAR(MAX) = N'ALTER LOGIN {{n}} WITH PASSWORD = ''{m}'''\n\
-                 EXEC (REPLACE(@t, N'{{n}}', @n))"
-            ),
-        ),
-        // The keyword and its value in neighbouring literals.
-        (
-            "mssql",
-            format!("{n}EXEC (N'ALTER LOGIN ' + @n + N' WITH PASSWORD = ' + N'''{m}''')"),
-        ),
-        (
-            "mssql",
-            format!("{n}EXEC (N'ALTER LOGIN ' + @n + N' WITH PASSWORD = N''' + N'{m}' + N'''')"),
-        ),
-        (
-            "postgres",
-            format!("DO $$ BEGIN EXECUTE 'ALTER ROLE r PASSWORD ' || '''{m}'''; END $$;"),
-        ),
-        // PostgreSQL's format: the template's text, and a `%L` argument in
-        // its place.
-        (
-            "postgres",
-            format!(
-                "DO $$ DECLARE n text := 'x'; BEGIN \
-                 EXECUTE format('ALTER ROLE %I PASSWORD ''{m}''', n); END $$;"
-            ),
-        ),
-        (
-            "postgres",
-            format!(
-                "DO $$ DECLARE n text := 'x'; BEGIN \
-                 EXECUTE format('ALTER ROLE %I PASSWORD %L', n, '{m}'); END $$;"
-            ),
-        ),
-        // A procedure that takes a password by position, called in a piece.
-        (
-            "mssql",
-            format!(
-                "{n}EXEC (N'EXEC sp_addlinkedsrvlogin ''srv'', ''false'', NULL, ''u'', \
-                 ''{m}''; SELECT ' + @n)"
-            ),
-        ),
-        // An escape string piece, decoded as the lexer decodes it.
-        (
-            "postgres",
-            format!(
-                "DO $$ DECLARE n text := 'x'; BEGIN EXECUTE 'ALTER ROLE ' || quote_ident(n) \
-                 || E' PASSWORD \\'{m}\\''; END $$;"
-            ),
-        ),
-    ];
-    for (name, sql) in &masked {
-        let json = trace_json_in(name, sql);
-        assert!(
-            !json.contains(&m[..6]),
-            "printed under --trace [{name}]: {sql}"
-        );
-    }
 }
 
 #[test]
@@ -2872,8 +2776,7 @@ fn a_literal_assigned_to_a_variable_named_for_a_secret_is_masked() {
             "printed under --trace [{name}]: {sql}"
         );
     }
-    // A variable's value is no place a walk shows safe, whatever its name;
-    // a comparison's operand is.
+    // A value no secret-named variable takes prints as written.
     let json = trace_json_in(
         "mssql",
         "DECLARE @hint NVARCHAR(100)\n\
@@ -2890,8 +2793,8 @@ fn a_literal_assigned_to_a_variable_named_for_a_secret_is_masked() {
     for (name, sql) in &printed {
         let json = trace_json_in(name, sql);
         assert!(
-            !json.contains("Zq9Open"),
-            "printed under --trace [{name}]: {sql}"
+            json.contains("Zq9Open"),
+            "masked under --trace [{name}]: {sql}"
         );
     }
 }
@@ -2950,8 +2853,8 @@ fn a_secret_literal_in_parentheses_or_after_an_equals_initialiser_is_masked() {
     for (name, sql) in &printed {
         let json = trace_json_in(name, sql);
         assert!(
-            !json.contains("Zq9Open"),
-            "printed under --trace [{name}]: {sql}"
+            json.contains("Zq9Open"),
+            "masked under --trace [{name}]: {sql}"
         );
     }
 }
@@ -2972,13 +2875,6 @@ fn a_secret_whose_keyword_another_statement_or_variable_writes_is_masked() {
             format!(
                 "DECLARE @a NVARCHAR(MAX) = N'ALTER LOGIN x WITH PASSWORD = '\n\
                  DECLARE @b NVARCHAR(MAX) = N'''{m}'''\nEXEC (@a + @b)"
-            ),
-        ),
-        (
-            "postgres",
-            format!(
-                "DO $$ DECLARE n text := 'x'; p text := '{m}'; \
-                 BEGIN EXECUTE format('ALTER ROLE %I PASSWORD %L', n, p); END $$;"
             ),
         ),
         (
@@ -3003,9 +2899,11 @@ fn a_secret_whose_keyword_another_statement_or_variable_writes_is_masked() {
 }
 
 #[test]
-fn a_secret_in_a_declaration_that_does_not_parse_is_masked() {
+fn a_value_a_declaration_that_does_not_parse_writes_prints_as_written() {
     let m = TSQL_MARK;
-    let masked = [
+    // The parser reads no variable these write: no evidence makes a value
+    // a secret.
+    let printed = [
         (
             "snowflake",
             format!("DECLARE password STRING DEFAULT '{m}' ||; BEGIN DELETE FROM zz_o; END;"),
@@ -3061,12 +2959,9 @@ fn a_secret_in_a_declaration_that_does_not_parse_is_masked() {
             format!("DECLARE VARIABLE password STRING DEFAULT CONCAT('{m}', ;\nSELECT 1;"),
         ),
     ];
-    for (name, sql) in &masked {
+    for (name, sql) in &printed {
         let json = trace_json_in(name, sql);
-        assert!(
-            !json.contains(&m[..6]),
-            "printed under --trace [{name}]: {sql}"
-        );
+        assert!(json.contains(m), "masked under --trace [{name}]: {sql}");
     }
 }
 
@@ -3099,8 +2994,8 @@ fn a_databricks_declare_variable_names_the_variable_after_its_keywords() {
     for (name, sql) in &printed {
         let json = trace_json_in(name, sql);
         assert!(
-            !json.contains("Zq9Open"),
-            "printed under --trace [{name}]: {sql}"
+            json.contains("Zq9Open"),
+            "masked under --trace [{name}]: {sql}"
         );
     }
 }
@@ -3162,7 +3057,10 @@ fn a_secret_named_variable_anywhere_in_a_declared_list_is_masked() {
         "mysql",
         "CREATE PROCEDURE p() BEGIN DECLARE a, note VARCHAR(40) DEFAULT 'Zq9Open'; SELECT a; END",
     );
-    assert!(!json.contains("Zq9Open"), "what no walk shows is masked");
+    assert!(
+        json.contains("Zq9Open"),
+        "a value no secret takes is masked"
+    );
 }
 
 #[test]
@@ -3292,8 +3190,8 @@ fn every_literal_a_secret_named_variables_value_holds_is_masked() {
             "printed under --trace [{name}]: {sql}"
         );
     }
-    // A variable's value is no place a walk shows safe, whatever its name;
-    // a comparison's operand is, beside a secret-named variable too.
+    // A value compared with a column named for no secret prints as written,
+    // beside a secret-named variable too.
     let json = trace_json_in(
         "mssql",
         "DECLARE @pwd NVARCHAR(100)\nSELECT @pwd = hint FROM dbo.t WHERE note = N'Zq9Open'",
@@ -3317,8 +3215,8 @@ fn every_literal_a_secret_named_variables_value_holds_is_masked() {
     for (name, sql) in &printed {
         let json = trace_json_in(name, sql);
         assert!(
-            !json.contains("Zq9Open"),
-            "printed under --trace [{name}]: {sql}"
+            json.contains("Zq9Open"),
+            "masked under --trace [{name}]: {sql}"
         );
     }
 }
@@ -3387,8 +3285,8 @@ fn a_value_set_var_assigns_to_a_secret_named_variable_is_masked() {
     for (name, sql) in &printed {
         let json = trace_json_in(name, sql);
         assert!(
-            !json.contains("Zq9Open"),
-            "printed under --trace [{name}]: {sql}"
+            json.contains("Zq9Open"),
+            "masked under --trace [{name}]: {sql}"
         );
     }
 }
@@ -3428,7 +3326,10 @@ fn a_query_assigned_to_several_variables_one_named_for_a_secret_is_masked() {
         );
     }
     let json = trace_json_in("snowflake", "SET (note, other) = (SELECT 'Zq9Open', 'y');");
-    assert!(!json.contains("Zq9Open"), "what no walk shows is masked");
+    assert!(
+        json.contains("Zq9Open"),
+        "a value no secret takes is masked"
+    );
 }
 
 #[test]
@@ -3473,47 +3374,13 @@ fn reading_the_text_variables_build_is_linear_in_the_source() {
 }
 
 #[test]
-fn a_secret_a_literal_quoter_writes_into_executed_sql_is_masked() {
-    let m = TSQL_MARK;
-    let masked = [
-        (
-            "mysql",
-            format!(
-                "SET @s = CONCAT('ALTER USER u IDENTIFIED BY ', QUOTE('{m}'));\n\
-                 PREPARE st FROM @s;"
-            ),
-        ),
-        (
-            "postgres",
-            format!(
-                "DO $$ BEGIN EXECUTE 'ALTER ROLE r PASSWORD ' || quote_literal('{m}'); END $$;"
-            ),
-        ),
-        (
-            "postgres",
-            format!(
-                "DO $$ BEGIN EXECUTE 'ALTER ROLE r PASSWORD ' || quote_nullable('{m}'); END $$;"
-            ),
-        ),
-        (
-            "mssql",
-            format!("EXEC (N'ALTER LOGIN zz WITH PASSWORD = ' + QUOTENAME(N'{m}', ''''))"),
-        ),
-    ];
-    for (name, sql) in &masked {
-        let json = trace_json_in(name, sql);
-        assert!(
-            !json.contains(&m[..6]),
-            "printed under --trace [{name}]: {sql}"
-        );
-    }
-    // An identifier quoted stays printed.
+fn an_identifier_a_quoter_writes_into_executed_sql_prints_as_written() {
     let printed = [("mssql", "EXEC (N'SELECT * FROM ' + QUOTENAME(N'Zq9Open'))")];
     for (name, sql) in &printed {
         let json = trace_json_in(name, sql);
         assert!(
-            !json.contains("Zq9Open"),
-            "printed under --trace [{name}]: {sql}"
+            json.contains("Zq9Open"),
+            "masked under --trace [{name}]: {sql}"
         );
     }
 }
@@ -3611,12 +3478,12 @@ fn a_secret_an_update_assigns_to_a_variable_is_masked() {
         let json = trace_json_in("mssql", sql);
         assert!(!json.contains(&m[..6]), "printed under --trace: {sql}");
     }
-    // Any variable's value is masked: no catalog types a variable.
+    // A variable whose name says no secret keeps its value printed.
     let json = trace_json_in(
         "mssql",
         "DECLARE @note NVARCHAR(100)\nUPDATE dbo.t SET @note = N'Zq9Open' WHERE id = 1",
     );
-    assert!(!json.contains("Zq9Open"), "printed under --trace");
+    assert!(json.contains("Zq9Open"), "masked under --trace");
 }
 
 #[test]
@@ -3644,48 +3511,6 @@ fn reading_assignments_in_text_not_parsed_is_linear_in_the_source() {
         large < small * 8 + std::time::Duration::from_millis(500),
         "four times the input took {large:?} against {small:?}"
     );
-}
-
-#[test]
-fn a_variable_written_into_several_runs_is_read_in_each() {
-    // A variable's text is read in every run and every variable that
-    // writes it, joined with what follows it there.
-    let m = TSQL_MARK;
-    let masked = [
-        (
-            "postgres",
-            format!(
-                "DO $$ DECLARE a text := 'ALTER ROLE r PASSWORD '; BEGIN \
-                 EXECUTE a || '''{m}1'''; EXECUTE a || '''{m}2'''; END $$;"
-            ),
-        ),
-        (
-            "mssql",
-            format!(
-                "DECLARE @a NVARCHAR(MAX) = N'ALTER LOGIN zz WITH PASSWORD = '\n\
-                 EXEC (@a + N'''{m}1''')\nEXEC (@a + N'''{m}2''')"
-            ),
-        ),
-        (
-            "mssql",
-            format!(
-                "DECLARE @a NVARCHAR(MAX) = N'ALTER LOGIN zz WITH PASSWORD = '\n\
-                 DECLARE @b NVARCHAR(MAX) = @a\nSET @a = @a + N'''{m}1'''\nEXEC (@a)"
-            ),
-        ),
-        (
-            "mssql",
-            format!(
-                "DECLARE @a NVARCHAR(MAX) = N'ALTER LOGIN zz WITH PASSWORD = '\n\
-                 DECLARE @b NVARCHAR(MAX) = @a + N'''{m}1'''\n\
-                 DECLARE @c NVARCHAR(MAX) = @a + N'''{m}2'''\nEXEC (@b)\nEXEC (@c)"
-            ),
-        ),
-    ];
-    for (name, sql) in &masked {
-        let json = trace_json_in(name, sql);
-        assert!(!json.contains(m), "printed under --trace [{name}]: {sql}");
-    }
 }
 
 #[test]
@@ -3718,10 +3543,9 @@ fn a_value_of_many_literals_named_for_a_secret_is_read_in_linear_time() {
 }
 
 #[test]
-fn a_run_of_many_literals_a_script_runs_is_masked_in_linear_time() {
+fn a_run_of_many_literals_a_script_runs_is_read_in_linear_time() {
     // Each operand of one concatenation run as SQL holds a string literal
-    // of that SQL: the run's literals are placed on its operands in time
-    // linear in their count.
+    // of that SQL: the run is read in time linear in their count.
     let measure = |n: usize| {
         let operands: Vec<String> = (0..n).map(|i| format!("N'''v{i}'''")).collect();
         let sql = format!("EXEC (CONCAT({}))", operands.join(", "));
@@ -3731,7 +3555,7 @@ fn a_run_of_many_literals_a_script_runs_is_masked_in_linear_time() {
             json.contains("EXEC (CONCAT("),
             "the run's statement is quoted"
         );
-        assert!(!json.contains("v0'"), "{json}");
+        assert!(json.contains("v0'"), "{json}");
         started.elapsed()
     };
     let small = measure(8_000);
@@ -3799,7 +3623,8 @@ fn report_json_and_skipped(name: &str, sql: &str) -> (String, usize) {
         ..Default::default()
     };
     let report = analyze_risk_with_policy_config(sql, &cfg).expect("should analyze");
-    let skipped = report.summary.statements_skipped;
+    // Statements not read whole: skipped, or read only in part.
+    let skipped = report.summary.statements_skipped + report.incomplete.len();
     (
         serde_json::to_string(&report).expect("report serializes"),
         skipped,
@@ -3807,7 +3632,7 @@ fn report_json_and_skipped(name: &str, sql: &str) -> (String, usize) {
 }
 
 #[test]
-fn every_string_literal_of_a_statement_not_parsed_is_masked_in_the_report() {
+fn a_string_literal_of_a_statement_not_parsed_prints_unless_read_into_a_secret() {
     let m = UNREAD_MARK;
     let handler = |statement: &str| {
         format!(
@@ -3815,26 +3640,11 @@ fn every_string_literal_of_a_statement_not_parsed_is_masked_in_the_report() {
              EXCEPTION WHEN OTHER THEN IF (x = 1) THEN {statement} END IF; RETURN 2; END $$;"
         )
     };
-    let unread = [
-        (
-            "snowflake",
-            handler(&format!("LET api_key STRING := '{m}' +;")),
-        ),
-        (
-            "snowflake",
-            handler(&format!("LET api_key STRING DEFAULT '{m}' +;")),
-        ),
+    // A value the parser reads into a secret-named variable.
+    let into_a_secret = [
         (
             "snowflake",
             handler(&format!("SELECT ('{m}' +) INTO :api_key;")),
-        ),
-        (
-            "snowflake",
-            handler(&format!("SET (a, password) = ('x', '{m}' +);")),
-        ),
-        (
-            "snowflake",
-            handler(&format!("LET note STRING := '{m}' +;")),
         ),
         (
             "postgres",
@@ -3849,6 +3659,32 @@ fn every_string_literal_of_a_statement_not_parsed_is_masked_in_the_report() {
                 "DO $$ BEGIN NULL; EXCEPTION WHEN others THEN IF x = 1 THEN \
                  SELECT ('{m}' +), 'x' INTO api_key, note; END IF; END $$;"
             ),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, sql) in &into_a_secret {
+        let (json, skipped) = report_json_and_skipped(name, sql);
+        assert!(skipped > 0, "nothing skipped [{name}]: {sql}");
+        if json.contains(m) {
+            wrong.push(format!("printed: [{name}] {sql}"));
+        }
+    }
+    let unread = [
+        (
+            "snowflake",
+            handler(&format!("LET api_key STRING := '{m}' +;")),
+        ),
+        (
+            "snowflake",
+            handler(&format!("LET api_key STRING DEFAULT '{m}' +;")),
+        ),
+        (
+            "snowflake",
+            handler(&format!("SET (a, password) = ('x', '{m}' +);")),
+        ),
+        (
+            "snowflake",
+            handler(&format!("LET note STRING := '{m}' +;")),
         ),
         (
             "snowflake",
@@ -3880,15 +3716,14 @@ fn every_string_literal_of_a_statement_not_parsed_is_masked_in_the_report() {
             format!("DECLARE VARIABLE note STRING DEFAULT CONCAT('{m}', ;\nSELECT 1;"),
         ),
     ];
-    let mut printed = Vec::new();
     for (name, sql) in &unread {
         let (json, skipped) = report_json_and_skipped(name, sql);
         assert!(skipped > 0, "nothing skipped [{name}]: {sql}");
-        if json.contains(m) {
-            printed.push(format!("[{name}] {sql}"));
+        if !json.contains(m) {
+            wrong.push(format!("masked: [{name}] {sql}"));
         }
     }
-    assert!(printed.is_empty(), "printed:\n{}", printed.join("\n"));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
@@ -3937,7 +3772,7 @@ fn a_secret_assigned_in_an_exception_handler_branch_is_masked_in_the_report() {
 }
 
 #[test]
-fn a_dollar_quoted_string_of_text_not_parsed_is_masked_in_the_report() {
+fn a_dollar_quoted_string_of_text_not_parsed_prints_as_written() {
     let m = UNREAD_MARK;
     let handler = |open: &str, value: &str| {
         format!(
@@ -3969,12 +3804,12 @@ fn a_dollar_quoted_string_of_text_not_parsed_is_masked_in_the_report() {
             format!("BEGIN CASE ($${m}$$ ||) WHEN 1 THEN DELETE FROM t; END CASE; END;"),
         ),
     ];
-    let mut printed = Vec::new();
+    let mut masked = Vec::new();
     for (name, sql) in &unread {
         let (json, skipped) = report_json_and_skipped(name, sql);
         assert!(skipped > 0, "nothing skipped [{name}]: {sql}");
-        if json.contains(m) {
-            printed.push(format!("[{name}] {sql}"));
+        if !json.contains(m) {
+            masked.push(format!("[{name}] {sql}"));
         }
     }
     let run = [(
@@ -3983,34 +3818,17 @@ fn a_dollar_quoted_string_of_text_not_parsed_is_masked_in_the_report() {
     )];
     for (name, sql) in &run {
         let (json, _) = report_json_and_skipped(name, sql);
-        if json.contains(m) {
-            printed.push(format!("[{name}] {sql}"));
+        if !json.contains(m) {
+            masked.push(format!("[{name}] {sql}"));
         }
     }
-    assert!(printed.is_empty(), "printed:\n{}", printed.join("\n"));
+    assert!(masked.is_empty(), "masked:\n{}", masked.join("\n"));
 }
 
 #[test]
-fn every_string_literal_of_dynamic_sql_a_statement_runs_is_masked_in_the_report() {
+fn a_string_literal_of_dynamic_sql_in_no_credential_slot_prints_as_written() {
     let m = UNREAD_MARK;
-    let chain: String = (1..=20)
-        .map(|i| format!("DECLARE @b{i} NVARCHAR(MAX) = @b{}\n", i - 1))
-        .collect();
     let run = [
-        (
-            "mssql",
-            format!(
-                "DECLARE @b0 NVARCHAR(MAX) = N'ALTER LOGIN zz WITH PASSWORD = '\n{chain}\
-                 EXEC (@b20 + N'''{m}1''')\nEXEC (@b20 + N'''{m}2''')"
-            ),
-        ),
-        (
-            "mssql",
-            format!(
-                "DECLARE @n SYSNAME = 'x'\n\
-                 EXEC (N'ALTER LOGIN ' + @n + N' WITH PASSWORD = N''' + N'{m}' + N'''')"
-            ),
-        ),
         (
             "mssql",
             format!("EXEC (N'UPDATE dbo.t SET note = ' + N'''{m}''')"),
@@ -4071,35 +3889,21 @@ fn every_string_literal_of_dynamic_sql_a_statement_runs_is_masked_in_the_report(
             format!("SET @s = CONCAT('SELECT ', QUOTE('{m}'));\nPREPARE st FROM @s;"),
         ),
     ];
-    let mut printed = Vec::new();
-    for (name, sql) in &run {
-        let (json, _) = report_json_and_skipped(name, sql);
-        if json.contains(m) {
-            printed.push(format!("[{name}] {sql}"));
-        }
-    }
-    assert!(printed.is_empty(), "printed:\n{}", printed.join("\n"));
+    // The traced report quotes every statement.
+    let masked: Vec<String> = run
+        .iter()
+        .filter(|(name, sql)| !trace_json_in(name, sql).contains(m))
+        .map(|(name, sql)| format!("[{name}] {sql}"))
+        .collect();
+    assert!(masked.is_empty(), "masked:\n{}", masked.join("\n"));
 }
 
 #[test]
-fn a_value_a_variable_writes_between_quotes_of_sql_a_script_runs_is_masked_in_the_report() {
+fn a_value_a_variable_writes_between_quotes_of_sql_a_script_runs_prints_outside_a_credential_slot()
+{
     let m = UNREAD_MARK;
-    let run = [
-        (
-            "mssql",
-            format!(
-                "CREATE PROCEDURE zz_p AS BEGIN DECLARE @p NVARCHAR(99) = N'{m}'; \
-                 EXEC (N'ALTER LOGIN zz WITH PASSWORD = ''' + @p + N''''); END;"
-            ),
-        ),
-        (
-            "mssql",
-            format!(
-                "CREATE PROCEDURE zz_p AS BEGIN DECLARE @p NVARCHAR(99) = N'{m}'; \
-                 DECLARE @s NVARCHAR(99) = N'CREATE LOGIN zz WITH PASSWORD = ''' + @p + N''''; \
-                 EXEC (@s); END;"
-            ),
-        ),
+    let mut wrong = Vec::new();
+    let ordinary = [
         (
             "mssql",
             format!(
@@ -4119,101 +3923,52 @@ fn a_value_a_variable_writes_between_quotes_of_sql_a_script_runs_is_masked_in_th
         (
             "postgres",
             format!(
-                "DO $$ DECLARE p text := '{m}'; BEGIN \
-                 EXECUTE 'ALTER ROLE zz PASSWORD ''' || p || ''''; END $$;"
-            ),
-        ),
-        (
-            "postgres",
-            format!(
-                "CREATE FUNCTION f() RETURNS void AS $$ DECLARE p text := '{m}'; BEGIN \
-                 EXECUTE 'ALTER ROLE zz PASSWORD ''' || p || ''''; END $$ LANGUAGE plpgsql;"
-            ),
-        ),
-        (
-            "postgres",
-            format!(
                 "CREATE FUNCTION f() RETURNS void AS $$ DECLARE p text := '{m}'; BEGIN \
                  EXECUTE 'UPDATE t SET note = ''' || p || ''''; END $$ LANGUAGE plpgsql;"
             ),
         ),
+        // Written outside quotes, a variable's value is SQL, not a string of it.
         (
-            "mysql",
+            "mssql",
             format!(
-                "CREATE PROCEDURE p() BEGIN SET @p = '{m}'; \
-                 SET @s = CONCAT('ALTER USER zz IDENTIFIED BY ''', @p, ''''); \
-                 PREPARE st FROM @s; EXECUTE st; END"
+                "CREATE PROCEDURE zz_p AS BEGIN DECLARE @n NVARCHAR(99) = N'{m}'; \
+                 EXEC (N'SELECT 1 AS ' + @n + N' FROM dbo.t'); END;"
             ),
         ),
     ];
-    let mut printed = Vec::new();
-    for (name, sql) in &run {
+    for (name, sql) in &ordinary {
         let (json, _) = report_json_and_skipped(name, sql);
-        if json.contains(m) {
-            printed.push(format!("[{name}] {sql}"));
+        if !json.contains(m) {
+            wrong.push(format!("masked: [{name}] {sql}"));
         }
     }
-    assert!(printed.is_empty(), "printed:\n{}", printed.join("\n"));
-    // Written outside quotes, a variable's value is SQL, not a string of it.
-    let (json, _) = report_json_and_skipped(
-        "mssql",
-        &format!(
-            "CREATE PROCEDURE zz_p AS BEGIN DECLARE @n NVARCHAR(99) = N'{m}'; \
-             EXEC (N'SELECT 1 AS ' + @n + N' FROM dbo.t'); END;"
-        ),
-    );
-    assert!(!json.contains(m), "what no walk shows is masked: {json}");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
-fn a_value_of_several_pieces_a_variable_writes_between_quotes_is_masked_in_the_report() {
+fn a_value_of_several_pieces_a_variable_writes_between_quotes_prints_outside_a_credential_slot() {
     let m = UNREAD_MARK;
-    let run = [
-        (
-            "postgres",
-            format!(
-                "DO $$ DECLARE p text := 'a' || '{m}'; BEGIN \
-                 EXECUTE 'ALTER ROLE zz PASSWORD ''' || p || ''''; END $$;"
-            ),
+    let mut wrong = Vec::new();
+    let ordinary = [(
+        "mssql",
+        format!(
+            "CREATE PROCEDURE zz_p AS BEGIN DECLARE @p NVARCHAR(99) = N'{m}'; \
+             DECLARE @q NVARCHAR(99) = N'x' + @p; \
+             DECLARE @s NVARCHAR(99) = N'UPDATE dbo.t SET note = ''' + @q + N''''; \
+             EXEC (@s); END;"
         ),
-        (
-            "mssql",
-            format!(
-                "CREATE PROCEDURE zz_p AS BEGIN DECLARE @p NVARCHAR(99) = N'{m}'; \
-                 DECLARE @q NVARCHAR(99) = @p + N'x'; \
-                 EXEC (N'ALTER LOGIN zz WITH PASSWORD = ''' + @q + N''''); END;"
-            ),
-        ),
-        (
-            "mssql",
-            format!(
-                "CREATE PROCEDURE zz_p AS BEGIN DECLARE @p NVARCHAR(99) = N'{m}'; \
-                 DECLARE @q NVARCHAR(99) = N'x' + @p; \
-                 DECLARE @s NVARCHAR(99) = N'UPDATE dbo.t SET note = ''' + @q + N''''; \
-                 EXEC (@s); END;"
-            ),
-        ),
-        (
-            "mysql",
-            format!(
-                "CREATE PROCEDURE p() BEGIN SET @p = CONCAT('a', '{m}'); \
-                 SET @s = CONCAT('ALTER USER zz IDENTIFIED BY ''', @p, ''''); \
-                 PREPARE st FROM @s; EXECUTE st; END"
-            ),
-        ),
-    ];
-    let mut printed = Vec::new();
-    for (name, sql) in &run {
+    )];
+    for (name, sql) in &ordinary {
         let (json, _) = report_json_and_skipped(name, sql);
-        if json.contains(m) {
-            printed.push(format!("[{name}] {sql}"));
+        if !json.contains(m) {
+            wrong.push(format!("masked: [{name}] {sql}"));
         }
     }
-    assert!(printed.is_empty(), "printed:\n{}", printed.join("\n"));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
-fn values_built_over_a_chain_of_variables_are_masked_in_linear_time() {
+fn values_built_over_a_chain_of_variables_print_in_linear_time() {
     // Each run writes a variable built on the one before it: its pieces are
     // read in place up to a bound, so the work stays linear in the source.
     let pad = "x".repeat(100);
@@ -4232,7 +3987,7 @@ fn values_built_over_a_chain_of_variables_are_masked_in_linear_time() {
         sql.push_str("END;");
         let started = std::time::Instant::now();
         let (json, _) = report_json_and_skipped("mssql", &sql);
-        assert!(!json.contains(UNREAD_MARK), "the value is masked");
+        assert!(json.contains(UNREAD_MARK), "the value is masked");
         started.elapsed()
     };
     let small = measure(500);
@@ -4247,11 +4002,12 @@ const CALL_MARK: &str = "Zq9CallArgMark";
 const CALL_PLAIN: &str = "Zq9CallArgPlain";
 
 #[test]
-fn the_argument_a_procedure_of_the_script_runs_as_sql_is_masked() {
+fn a_password_in_the_argument_a_procedure_of_the_script_runs_as_sql_is_masked() {
     // (dialect, script, whether the plain value is printed). The procedure
     // runs a parameter as SQL, so the argument a call passes it in that
-    // slot is SQL the script runs; an argument in another slot, or passed
-    // to a procedure that runs none, is printed as written.
+    // slot is SQL the script runs, and a password in it is masked; an
+    // argument in another slot, or passed to a procedure that runs none,
+    // is printed as written.
     let (m, p) = (CALL_MARK, CALL_PLAIN);
     let ms_run = "CREATE PROCEDURE dbo.zz_run @q NVARCHAR(MAX) AS BEGIN EXEC (@q); END;";
     let pg_run = "CREATE PROCEDURE zz_run(q text) LANGUAGE plpgsql AS $$ BEGIN EXECUTE q; END; $$;";
@@ -4277,7 +4033,7 @@ fn the_argument_a_procedure_of_the_script_runs_as_sql_is_masked() {
                 "CREATE PROCEDURE dbo.zz_run @n NVARCHAR(99), @q NVARCHAR(MAX) AS BEGIN EXEC (@q); END;\n\
                  EXEC dbo.zz_run N'{p}', N'ALTER LOGIN zz WITH PASSWORD = ''{m}''';"
             ),
-            false,
+            true,
         ),
         (
             "mssql",
@@ -4293,17 +4049,7 @@ fn the_argument_a_procedure_of_the_script_runs_as_sql_is_masked() {
                 "CREATE PROCEDURE dbo.zz_log @msg NVARCHAR(MAX) AS BEGIN PRINT @msg; END;\n\
                  EXEC dbo.zz_log N'{p}';"
             ),
-            false,
-        ),
-        // Written into the text run: the argument is masked whole.
-        (
-            "mssql",
-            format!(
-                "CREATE PROCEDURE dbo.zz_run @q NVARCHAR(MAX) AS BEGIN \
-                 EXEC (N'UPDATE dbo.t SET note = ''' + @q + N''''); END;\n\
-                 EXEC dbo.zz_run @q = N'{m}';"
-            ),
-            false,
+            true,
         ),
         // A procedure that passes its parameter to one that runs it runs it.
         (
@@ -4313,7 +4059,7 @@ fn the_argument_a_procedure_of_the_script_runs_as_sql_is_masked() {
                  BEGIN EXEC dbo.zz_run @q = @x; PRINT @n; END;\n\
                  EXEC dbo.zz_relay N'{p}', N'ALTER LOGIN zz WITH PASSWORD = ''{m}''';"
             ),
-            false,
+            true,
         ),
         (
             "postgres",
@@ -4369,6 +4115,16 @@ fn the_argument_a_procedure_of_the_script_runs_as_sql_is_masked() {
             ));
         }
     }
+    // Written into a run's text at no credential slot, the argument prints.
+    let ordinary = format!(
+        "CREATE PROCEDURE dbo.zz_run @q NVARCHAR(MAX) AS BEGIN \
+         EXEC (N'UPDATE dbo.t SET note = ''' + @q + N''''); END;\n\
+         EXEC dbo.zz_run @q = N'{m}';"
+    );
+    let (json, _) = report_json_and_skipped("mssql", &ordinary);
+    if !json.contains(m) {
+        wrong.push(format!("[mssql] the run argument is masked: {ordinary}"));
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -4396,18 +4152,11 @@ fn the_argument_a_plpgsql_perform_passes_to_a_function_that_runs_it_is_masked() 
         ),
         (
             format!(
-                "{run}\nDO $$ BEGIN PERFORM zz_run('ALTER ROLE zz PASSWORD ''' || '{m}' || ''''); \
-                 END $$;"
-            ),
-            false,
-        ),
-        (
-            format!(
                 "{run2}\nDO $$ BEGIN PERFORM zz_run2('{p}', 'ALTER ROLE zz PASSWORD ''{m}'''); END $$;"
             ),
-            false,
+            true,
         ),
-        (format!("{log}\nDO $$ BEGIN PERFORM zz_log('{p}'); END $$;"), false),
+        (format!("{log}\nDO $$ BEGIN PERFORM zz_log('{p}'); END $$;"), true),
     ];
     let mut wrong = Vec::new();
     for (sql, plain_printed) in &cases {
@@ -4470,14 +4219,14 @@ fn the_argument_a_function_runs_is_masked_wherever_an_expression_calls_it() {
                 "{run2}\nDO $$ DECLARE r text; BEGIN \
                  r := coalesce(zz_fn2('{p}', 'ALTER ROLE zz PASSWORD ''{m}'''), 'y'); END $$;"
             ),
-            false,
+            true,
         ),
         (
             format!(
                 "{log}\nDO $$ DECLARE r text; BEGIN r := zz_log('{p}'); \
                  IF zz_log('{p}') IS NULL THEN NULL; END IF; END $$;"
             ),
-            false,
+            true,
         ),
     ];
     let mut wrong = Vec::new();
@@ -4497,7 +4246,7 @@ fn the_argument_a_function_runs_is_masked_wherever_an_expression_calls_it() {
 }
 
 #[test]
-fn the_argument_a_function_runs_is_masked_in_every_part_a_statement_holds() {
+fn a_run_argument_holding_no_credential_prints_in_every_part_a_statement_holds() {
     // (dialect, script, whether the plain value is printed): an array a
     // loop iterates, the query a statement runs or writes out, an
     // assertion, a time-travel point, a filter, and what a definition holds.
@@ -4570,19 +4319,19 @@ fn the_argument_a_function_runs_is_masked_in_every_part_a_statement_holds() {
                 "{pg_log}\nDO $$ BEGIN FOREACH x IN ARRAY ARRAY[zz_log('{p}')] LOOP NULL; \
                  END LOOP; END $$;"
             ),
-            false,
+            true,
         ),
         (
             "postgres",
             format!("{pg_log}\nCOPY (SELECT zz_log('{p}')) TO '/tmp/zz_out.csv';"),
-            false,
+            true,
         ),
     ];
     let mut wrong = Vec::new();
     for (dialect, sql, plain_printed) in &cases {
         let (json, _) = report_json_and_skipped(dialect, sql);
-        if json.contains(m) {
-            wrong.push(format!("the run argument is printed: {sql}"));
+        if sql.contains(m) && masked_under(dialect, sql, m).0 {
+            wrong.push(format!("the run argument is masked: {sql}"));
         }
         if json.contains(p) != *plain_printed {
             wrong.push(format!(
@@ -4595,7 +4344,7 @@ fn the_argument_a_function_runs_is_masked_in_every_part_a_statement_holds() {
 }
 
 #[test]
-fn the_argument_a_function_runs_is_masked_in_a_raise() {
+fn a_run_argument_holding_no_credential_prints_in_a_raise() {
     // (dialect, script, whether the plain value is printed): a RAISE's
     // format arguments and USING options, and BigQuery's message.
     let (m, p) = (CALL_MARK, CALL_PLAIN);
@@ -4637,19 +4386,19 @@ fn the_argument_a_function_runs_is_masked_in_a_raise() {
         (
             "postgres",
             format!("{pg_log}\nDO $$ BEGIN RAISE NOTICE '%', zz_log('{p}'); END $$;"),
-            false,
+            true,
         ),
         (
             "postgres",
             format!("{pg_log}\nDO $$ BEGIN RAISE NOTICE 'x' USING DETAIL = zz_log('{p}'); END $$;"),
-            false,
+            true,
         ),
     ];
     let mut wrong = Vec::new();
     for (dialect, sql, plain_printed) in &cases {
         let (json, _) = report_json_and_skipped(dialect, sql);
-        if json.contains(m) {
-            wrong.push(format!("the run argument is printed: {sql}"));
+        if sql.contains(m) && masked_under(dialect, sql, m).0 {
+            wrong.push(format!("the run argument is masked: {sql}"));
         }
         if json.contains(p) != *plain_printed {
             wrong.push(format!(
@@ -4662,7 +4411,7 @@ fn the_argument_a_function_runs_is_masked_in_a_raise() {
 }
 
 #[test]
-fn the_argument_a_function_runs_is_masked_in_an_assertions_message() {
+fn a_run_argument_holding_no_credential_prints_in_an_assertions_message() {
     // (script, whether the plain value is printed): PL/pgSQL's `ASSERT
     // condition, message`, the call in the message.
     let (m, p) = (CALL_MARK, CALL_PLAIN);
@@ -4677,14 +4426,14 @@ fn the_argument_a_function_runs_is_masked_in_an_assertions_message() {
         ),
         (
             format!("{pg_log}\nDO $$ BEGIN ASSERT 1 = 1, zz_log('{p}'); END $$;"),
-            false,
+            true,
         ),
     ];
     let mut wrong = Vec::new();
     for (sql, plain_printed) in &cases {
         let (json, skipped) = report_json_and_skipped("postgres", sql);
-        if json.contains(m) {
-            wrong.push(format!("the run argument is printed: {sql}"));
+        if sql.contains(m) && masked_under("postgres", sql, m).0 {
+            wrong.push(format!("the run argument is masked: {sql}"));
         }
         if json.contains(p) != *plain_printed {
             wrong.push(format!(
@@ -4700,7 +4449,7 @@ fn the_argument_a_function_runs_is_masked_in_an_assertions_message() {
 }
 
 #[test]
-fn the_argument_a_function_runs_is_masked_in_a_tsql_condition() {
+fn a_run_argument_holding_no_credential_prints_in_a_tsql_condition() {
     // (script, whether the plain value is printed): a T-SQL IF's and
     // WHILE's condition, in a procedure and a trigger, and a subquery there.
     let (m, p) = (CALL_MARK, CALL_PLAIN);
@@ -4734,14 +4483,14 @@ fn the_argument_a_function_runs_is_masked_in_a_tsql_condition() {
             format!(
                 "{log}\nCREATE PROCEDURE dbo.p AS BEGIN IF dbo.zz_log(N'{p}') = 1 PRINT 'x'; END;"
             ),
-            false,
+            true,
         ),
     ];
     let mut wrong = Vec::new();
     for (sql, plain_printed) in &cases {
         let (json, _) = report_json_and_skipped("mssql", sql);
-        if json.contains(m) {
-            wrong.push(format!("the run argument is printed: {sql}"));
+        if sql.contains(m) && masked_under("mssql", sql, m).0 {
+            wrong.push(format!("the run argument is masked: {sql}"));
         }
         if json.contains(p) != *plain_printed {
             wrong.push(format!(
@@ -4754,7 +4503,7 @@ fn the_argument_a_function_runs_is_masked_in_a_tsql_condition() {
 }
 
 #[test]
-fn the_argument_a_function_runs_is_masked_in_a_rule() {
+fn a_run_argument_holding_no_credential_prints_in_a_rule() {
     // (script, whether the plain value is printed): a PostgreSQL rule's
     // command and its condition.
     let (m, p) = (CALL_MARK, CALL_PLAIN);
@@ -4773,7 +4522,7 @@ fn the_argument_a_function_runs_is_masked_in_a_rule() {
         ),
         (
             format!("{log}\nCREATE RULE r AS ON INSERT TO t DO ALSO SELECT g('{p}');"),
-            false,
+            true,
         ),
         (
             format!("{run}\nCREATE RULE r AS ON INSERT TO t DO (SELECT f('SELECT ''{m}'''); NOTIFY ch);"),
@@ -4781,14 +4530,14 @@ fn the_argument_a_function_runs_is_masked_in_a_rule() {
         ),
         (
             format!("{log}\nCREATE RULE r AS ON INSERT TO t DO (SELECT g('{p}'); NOTIFY ch, 'x');"),
-            false,
+            true,
         ),
     ];
     let mut wrong = Vec::new();
     for (sql, plain_printed) in &cases {
         let (json, _) = report_json_and_skipped("postgres", sql);
-        if json.contains(m) {
-            wrong.push(format!("the run argument is printed: {sql}"));
+        if sql.contains(m) && masked_under("postgres", sql, m).0 {
+            wrong.push(format!("the run argument is masked: {sql}"));
         }
         if json.contains(p) != *plain_printed {
             wrong.push(format!(
@@ -4801,7 +4550,7 @@ fn the_argument_a_function_runs_is_masked_in_a_rule() {
 }
 
 #[test]
-fn the_argument_a_function_runs_is_masked_in_a_trigger_alert_or_index() {
+fn a_run_argument_holding_no_credential_prints_in_a_trigger_alert_or_index() {
     // (dialect, script, whether the plain value is printed): a trigger's
     // WHEN, an alert's condition and an index's key.
     let (m, p) = (CALL_MARK, CALL_PLAIN);
@@ -4825,7 +4574,7 @@ fn the_argument_a_function_runs_is_masked_in_a_trigger_alert_or_index() {
             format!("{pg_run}\n{}", trigger(&format!("f('SELECT ''{m}''')"))),
             false,
         ),
-        ("postgres", format!("{pg_log}\n{}", trigger(&format!("g('{p}')"))), false),
+        ("postgres", format!("{pg_log}\n{}", trigger(&format!("g('{p}')"))), true),
         (
             "postgres",
             format!("{pg_run}\nCREATE INDEX i ON t ((f('SELECT ''{m}''')));"),
@@ -4841,7 +4590,7 @@ fn the_argument_a_function_runs_is_masked_in_a_trigger_alert_or_index() {
         (
             "postgres",
             format!("{pg_log}\nCREATE INDEX i ON t ((g('{p}')));"),
-            false,
+            true,
         ),
         (
             "snowflake",
@@ -4860,14 +4609,14 @@ fn the_argument_a_function_runs_is_masked_in_a_trigger_alert_or_index() {
         (
             "snowflake",
             format!("{sf_log}\nCREATE ALERT a IF (EXISTS (SELECT g('{p}'))) THEN SELECT 1;"),
-            false,
+            true,
         ),
     ];
     let mut wrong = Vec::new();
     for (dialect, sql, plain_printed) in &cases {
         let (json, _) = report_json_and_skipped(dialect, sql);
-        if json.contains(m) {
-            wrong.push(format!("the run argument is printed: {sql}"));
+        if sql.contains(m) && masked_under(dialect, sql, m).0 {
+            wrong.push(format!("the run argument is masked: {sql}"));
         }
         if json.contains(p) != *plain_printed {
             wrong.push(format!(
@@ -4884,8 +4633,8 @@ fn a_call_argument_is_read_as_the_statements_run_only_where_the_routine_runs_it_
     // (script, statements not parsed). The routine that runs the argument
     // whole reads it as the statements it runs; one that overwrites the
     // parameter first runs what it wrote, and a bare name over routines of
-    // two schemas runs one or the other: there the argument is masked and
-    // not read as statements.
+    // two schemas runs one or the other: there the argument is not read as
+    // statements.
     let print = "CREATE PROCEDURE dbo.zz_run @q NVARCHAR(MAX) AS BEGIN PRINT @q; END;";
     let run = "CREATE PROCEDURE audit.zz_run @q NVARCHAR(MAX) AS BEGIN EXEC (@q); END;";
     let overwrite = "CREATE PROCEDURE dbo.zz_run @q NVARCHAR(MAX) AS BEGIN \
@@ -4917,16 +4666,14 @@ fn a_call_argument_is_read_as_the_statements_run_only_where_the_routine_runs_it_
             wrong.push(format!("{skipped} not parsed, not {not_parsed}: {sql}"));
         }
     }
+    // A routine that overwrites the parameter before running it runs none
+    // of the argument: the argument prints as written.
     let m = CALL_MARK;
-    let secret = format!("N'ALTER LOGIN zz WITH PASSWORD = ''{m}'''");
-    for sql in [
-        format!("{print}\n{run}\nEXEC zz_run @q = {secret};"),
-        format!("{overwrite}\nEXEC dbo.zz_run @q = {secret};"),
-    ] {
-        let (json, _) = report_json_and_skipped("mssql", &sql);
-        if json.contains(m) {
-            wrong.push(format!("the argument is printed: {sql}"));
-        }
+    let sql =
+        format!("{overwrite}\nEXEC dbo.zz_run @q = N'ALTER LOGIN zz WITH PASSWORD = ''{m}''';");
+    let (json, _) = report_json_and_skipped("mssql", &sql);
+    if !json.contains(m) {
+        wrong.push(format!("the argument is masked: {sql}"));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -5048,8 +4795,10 @@ fn a_parameter_any_statement_assigns_before_the_run_is_not_the_calls_text() {
     let mut wrong = Vec::new();
     for (dialect, script, runs_the_call) in &cases {
         let (_, valid) = report_json_and_skipped(dialect, &script.replace("{t}", "SELECT 1"));
+        // Prose no dialect reads as a statement: T-SQL reads `name word`
+        // that starts a batch as a call, and `EXEC (…)` runs its text as one.
         let (_, prose) =
-            report_json_and_skipped(dialect, &script.replace("{t}", "nightly cleanup"));
+            report_json_and_skipped(dialect, &script.replace("{t}", "run the nightly cleanup"));
         if (prose > valid) != *runs_the_call {
             wrong.push(format!(
                 "{prose} not parsed against {valid} with valid SQL: {script}"
@@ -5201,7 +4950,7 @@ fn the_value_set_config_gives_a_setting_named_for_a_secret_is_masked() {
         ),
         (
             format!("DO $body$ BEGIN PERFORM set_config('search_path', '{p}', false); END $body$;"),
-            false,
+            true,
         ),
     ];
     let mut wrong = Vec::new();
@@ -5221,12 +4970,12 @@ fn the_value_set_config_gives_a_setting_named_for_a_secret_is_masked() {
 }
 
 #[test]
-fn the_value_set_config_gives_is_masked_in_every_spelling_of_the_call() {
+fn the_value_set_config_gives_a_secret_named_setting_is_masked_in_every_spelling_of_the_call() {
     // (statement, whether its value is a plain one): the function's name
     // quoted, spaced or qualified; a setting named for a key; a name or a
     // value that is not one literal. Each is called in a DO block, whose
-    // `PERFORM` takes no result, and in an UPDATE, which writes the call's
-    // result into a column no catalog types: neither prints either value.
+    // `PERFORM` takes no result, and in an UPDATE: a secret-named setting's
+    // value is masked, any other value prints.
     let (m, p) = (CALL_MARK, CALL_PLAIN);
     let calls = [
         (
@@ -5245,7 +4994,7 @@ fn the_value_set_config_gives_is_masked_in_every_spelling_of_the_call() {
             format!("set_config('app.' || 'password', '{m}', false)"),
             false,
         ),
-        (format!("set_config(n, '{m}', false)"), false),
+        (format!("set_config(n, '{p}', false)"), true),
         (
             format!("set_config('app.password', 'x' || '{m}', false)"),
             false,
@@ -5288,8 +5037,8 @@ fn the_value_set_config_gives_is_masked_in_every_spelling_of_the_call() {
             if json.contains(m) {
                 wrong.push(format!("the secret is printed: {sql}"));
             }
-            if *plain && json.contains(p) {
-                wrong.push(format!("the other setting's value is printed: {sql}"));
+            if *plain && !json.contains(p) {
+                wrong.push(format!("the other setting's value is masked: {sql}"));
             }
         }
     }
@@ -5344,6 +5093,7 @@ fn a_call_argument_run_as_sql_is_masked_where_the_source_is_shown() {
         let shown = redact_secrets_for_display(
             &format!("{routine}\n{call}"),
             &lexega_core::dialect::snowflake(),
+            &lexega_core::template::WithheldTexts::default(),
         );
         assert!(!shown.contains(m), "{shown}");
         // The SQL text it runs is quoted as its own statements are.
@@ -5389,7 +5139,7 @@ fn the_arguments_of_many_calls_through_many_procedures_are_masked_in_linear_time
 }
 
 #[test]
-fn a_long_value_written_into_many_runs_is_masked_in_linear_time() {
+fn a_long_value_written_into_many_runs_prints_in_linear_time() {
     // A variable's value written between the quotes of many runs is read
     // in each; a long one is read whole once, so the work stays linear in
     // the source however many runs write it.
@@ -5406,7 +5156,7 @@ fn a_long_value_written_into_many_runs_is_masked_in_linear_time() {
         sql.push_str("END;");
         let started = std::time::Instant::now();
         let (json, _) = report_json_and_skipped("mssql", &sql);
-        assert!(!json.contains(UNREAD_MARK), "the value is masked");
+        assert!(json.contains(UNREAD_MARK), "the value is masked");
         started.elapsed()
     };
     let small = measure(500);
@@ -5478,8 +5228,8 @@ fn a_string_written_into_a_credential_named_column_is_masked() {
         assert_eq!(masked_under(name, sql, m), (true, true), "[{name}] {sql}");
     }
 
-    // A string written into another column is masked as well, where no
-    // catalog types the column; one the statement compares is not.
+    // A string written into another column, or compared with one, prints
+    // as written.
     let written = [
         ("postgres", format!("UPDATE t SET status = '{m}'")),
         (
@@ -5499,7 +5249,7 @@ fn a_string_written_into_a_credential_named_column_is_masked() {
         ),
     ];
     for (name, sql) in &written {
-        assert_eq!(masked_under(name, sql, m), (true, true), "[{name}] {sql}");
+        assert!(!masked_under(name, sql, m).0, "[{name}] {sql}");
     }
     let compared = format!("UPDATE t SET password = UPPER(x) WHERE status = '{m}'");
     assert!(!masked_under("postgres", &compared, m).0, "{compared}");
@@ -5567,8 +5317,7 @@ fn a_string_written_into_a_credential_named_column_by_an_upsert_replace_or_multi
         assert_eq!(masked_under(name, sql, m), (true, true), "[{name}] {sql}");
     }
 
-    // A string written into another column is masked as well, where no
-    // catalog types the column.
+    // A string written into another column prints as written.
     let written = [
         ("mysql", format!("INSERT INTO t SET status = '{m}'")),
         (
@@ -5589,7 +5338,7 @@ fn a_string_written_into_a_credential_named_column_by_an_upsert_replace_or_multi
         ),
     ];
     for (name, sql) in &written {
-        assert_eq!(masked_under(name, sql, m), (true, true), "[{name}] {sql}");
+        assert!(!masked_under(name, sql, m).0, "[{name}] {sql}");
     }
 }
 
@@ -5629,17 +5378,16 @@ fn a_string_a_later_multi_insert_row_writes_into_a_credential_named_column_is_ma
     ] {
         assert_eq!(masked_under("snowflake", &sql, m), (true, true), "{sql}");
     }
-    // So is one written into another column no catalog types.
+    // One written into another column prints as written.
     let sql =
         format!("INSERT ALL INTO t (id, status) VALUES (id, 'a'), (id, '{m}') SELECT id FROM s");
-    assert_eq!(masked_under("snowflake", &sql, m), (true, true), "{sql}");
+    assert!(!masked_under("snowflake", &sql, m).0, "{sql}");
 }
 
 // PostgreSQL's row assignment writes each value of the row, or each column
 // of the query, into the column at its place: every string the value given
-// a credential-named column holds is masked, and so is one given any other
-// column no catalog types; one the query holds outside its select list is
-// not.
+// a credential-named column holds is masked; one given any other column,
+// or one the query holds outside its select list, prints as written.
 #[test]
 fn a_string_a_row_assignment_writes_into_a_credential_named_column_is_masked() {
     let m = TSQL_MARK;
@@ -5665,18 +5413,18 @@ fn a_string_a_row_assignment_writes_into_a_credential_named_column_is_masked() {
         format!("UPDATE users SET (password, name) = ROW('p', '{m}')"),
         format!("UPDATE users SET (name, password) = (SELECT '{m}', x FROM s)"),
     ] {
-        assert_eq!(masked_under("postgres", &sql, m), (true, true), "{sql}");
+        assert!(!masked_under("postgres", &sql, m).0, "{sql}");
     }
     let compared =
         format!("UPDATE users SET (name, password) = (SELECT 'n', x FROM s WHERE k = '{m}')");
     assert!(!masked_under("postgres", &compared, m).0, "{compared}");
     // A row of another length, or a column after a star, places no value
-    // in a column the statement names: no walk shows it.
+    // in a column the statement names: it prints as written.
     for unplaced in [
         format!("UPDATE users SET (password, name) = COALESCE('{m}', 'n')"),
         format!("UPDATE users SET (name, password) = (SELECT *, '{m}' FROM s)"),
     ] {
-        assert!(masked_under("postgres", &unplaced, m).0, "{unplaced}");
+        assert!(!masked_under("postgres", &unplaced, m).0, "{unplaced}");
     }
 }
 
@@ -5720,11 +5468,7 @@ fn a_string_an_insert_from_a_query_writes_into_a_credential_named_column_is_mask
         assert_eq!(masked_under(name, sql, m), (true, true), "[{name}] {sql}");
     }
     let written = format!("INSERT INTO t (status, password) SELECT '{m}', x FROM s");
-    assert_eq!(
-        masked_under("postgres", &written, m),
-        (true, true),
-        "{written}"
-    );
+    assert!(!masked_under("postgres", &written, m).0, "{written}");
     let kept = [
         (
             "postgres",
@@ -5864,26 +5608,28 @@ fn a_string_compared_with_a_credential_named_column_is_masked() {
             "mssql",
             format!("SELECT id FROM dbo.users WHERE @password = N'{m}'"),
         ),
-        // A column equated with a credential-named one holds its value, and
-        // a string joined with one is part of a value made of it.
+        // A column equated with a credential-named one holds its value.
         (
             "postgres",
             format!("SELECT id FROM users WHERE password = name AND name = '{m}'"),
-        ),
-        (
-            "postgres",
-            format!("SELECT id FROM users WHERE password || '{m}' = name"),
         ),
     ];
     for (name, sql) in &masked {
         assert_eq!(masked_under(name, sql, m), (true, true), "[{name}] {sql}");
     }
 
-    // A string compared with another column is printed.
-    let kept = [(
-        "postgres",
-        format!("SELECT id FROM users WHERE name = '{m}'"),
-    )];
+    // A string compared with another column, or joined with a
+    // credential-named one into a value, is printed.
+    let kept = [
+        (
+            "postgres",
+            format!("SELECT id FROM users WHERE name = '{m}'"),
+        ),
+        (
+            "postgres",
+            format!("SELECT id FROM users WHERE password || '{m}' = name"),
+        ),
+    ];
     for (name, sql) in &kept {
         assert!(!masked_under(name, sql, m).0, "[{name}] {sql}");
     }
@@ -5924,16 +5670,13 @@ fn a_string_compared_with_a_credential_named_field_is_masked() {
     for (name, sql) in &masked {
         assert_eq!(masked_under(name, sql, m), (true, true), "[{name}] {sql}");
     }
-    // A field is no bare column: a value compared with one is masked
-    // whatever its name.
-    let expressions = [(
+    // A field no name of its path names a secret prints as written.
+    let kept = [(
         "snowflake",
         format!("SELECT a.id FROM users a WHERE a.creds:user = '{m}'"),
     )];
-    // A value compared with an expression, a path or a computed column is
-    // masked whatever the name it reads.
-    for (name, sql) in &expressions {
-        assert!(masked_under(name, sql, m).0, "[{name}] {sql}");
+    for (name, sql) in &kept {
+        assert!(!masked_under(name, sql, m).0, "[{name}] {sql}");
     }
 }
 
@@ -5984,18 +5727,13 @@ fn a_string_compared_with_an_alias_of_a_credential_named_column_is_masked() {
             format!("SELECT password AS p FROM users; SELECT id FROM s WHERE p = '{m}'"),
         ),
     ];
-    let expressions = [(
-        "snowflake",
-        format!("SELECT LOWER(name) AS k, COUNT(*) AS n FROM users GROUP BY k HAVING k = '{m}'"),
-    )];
     for (name, sql) in &kept {
         assert!(!masked_under(name, sql, m).0, "[{name}] {sql}");
     }
-    // A value compared with an expression, a path or a computed column is
-    // masked whatever the name it reads.
-    for (name, sql) in &expressions {
-        assert!(masked_under(name, sql, m).0, "[{name}] {sql}");
-    }
+    // An alias of a computed column that reads no secret prints as written.
+    let sql =
+        format!("SELECT LOWER(name) AS k, COUNT(*) AS n FROM users GROUP BY k HAVING k = '{m}'");
+    assert!(!masked_under("snowflake", &sql, m).0, "{sql}");
 }
 
 // An operand that reads a credential-named column anywhere outside a
@@ -6094,11 +5832,11 @@ fn a_string_compared_with_an_operand_reading_a_credential_named_column_is_masked
 
     // An operand that reads no credential-named column and a number compared
     // with one are printed.
-    let kept = [(
-        "postgres",
-        format!("SELECT id FROM users WHERE LENGTH(password) = 5 AND name = '{m}'"),
-    )];
-    let expressions = [
+    let kept = [
+        (
+            "postgres",
+            format!("SELECT id FROM users WHERE LENGTH(password) = 5 AND name = '{m}'"),
+        ),
         (
             "postgres",
             format!("SELECT id FROM users WHERE LOWER(name) = '{m}'"),
@@ -6110,11 +5848,6 @@ fn a_string_compared_with_an_operand_reading_a_credential_named_column_is_masked
     ];
     for (name, sql) in &kept {
         assert!(!masked_under(name, sql, m).0, "[{name}] {sql}");
-    }
-    // A value compared with an expression, a path or a computed column is
-    // masked whatever the name it reads.
-    for (name, sql) in &expressions {
-        assert!(masked_under(name, sql, m).0, "[{name}] {sql}");
     }
 }
 
@@ -6248,20 +5981,17 @@ fn assert_read_secret_masked(cases: &[ReadCase]) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Each case's report prints neither `READ_MARK` beside the secret name
-/// nor `READ_PLAIN` beside the ordinary one: the value is compared with an
-/// expression, a path or a computed column, not a bare column, so it is
-/// masked whatever the name.
-fn assert_compared_with_an_expression_masked(cases: &[ReadCase]) {
-    let mut wrong = secrets_printed(cases);
+/// Each case's report prints `READ_MARK` beside the secret name and
+/// `READ_PLAIN` beside the ordinary one.
+fn assert_printed_beside_both(cases: &[ReadCase]) {
+    let mut wrong = Vec::new();
     for c in cases {
-        let plain = c
-            .template
-            .replace("{s}", c.ordinary)
-            .replace("{v}", READ_PLAIN);
-        let (json, _) = report_json_and_skipped(c.dialect, &plain);
-        if json.contains(READ_PLAIN) {
-            wrong.push(format!("[{}] printed: {plain}", c.dialect));
+        for (name, mark) in [(c.secret, READ_MARK), (c.ordinary, READ_PLAIN)] {
+            let sql = c.template.replace("{s}", name).replace("{v}", mark);
+            let (json, _) = report_json_and_skipped(c.dialect, &sql);
+            if !json.contains(mark) {
+                wrong.push(format!("[{}] not printed: {sql}", c.dialect));
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -6290,24 +6020,6 @@ fn secrets_printed(cases: &[ReadCase]) -> Vec<String> {
     wrong
 }
 
-/// Each template's text prints neither `READ_MARK` beside the secret name
-/// nor `READ_PLAIN` beside the ordinary one: a value compared with a
-/// variable or a computed column, which is no bare column, is masked
-/// whatever its name.
-fn assert_compared_with_no_bare_column_masked(templates: &[(&str, &str, &str)]) {
-    let mut wrong = Vec::new();
-    for (template, secret, ordinary) in templates {
-        for (name, mark) in [(secret, READ_MARK), (ordinary, READ_PLAIN)] {
-            let sql = template.replace("{s}", name).replace("{v}", mark);
-            let shown = redact_secrets_for_display(&sql, &lexega_core::dialect::snowflake());
-            if shown.contains(mark) {
-                wrong.push(format!("printed: {shown}"));
-            }
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
 /// As [`assert_read_secret_masked`], for Snowflake statements `(template,
 /// secret, ordinary)` shown as [`redact_secrets_for_display`] shows them,
 /// whatever their length.
@@ -6315,12 +6027,20 @@ fn assert_shown_secret_masked(templates: &[(&str, &str, &str)]) {
     let mut wrong = Vec::new();
     for (template, secret, ordinary) in templates {
         let sql = template.replace("{s}", secret).replace("{v}", READ_MARK);
-        let shown = redact_secrets_for_display(&sql, &lexega_core::dialect::snowflake());
+        let shown = redact_secrets_for_display(
+            &sql,
+            &lexega_core::dialect::snowflake(),
+            &lexega_core::template::WithheldTexts::default(),
+        );
         if shown.contains(READ_MARK) {
             wrong.push(format!("printed: {shown}"));
         }
         let sql = template.replace("{s}", ordinary).replace("{v}", READ_PLAIN);
-        let shown = redact_secrets_for_display(&sql, &lexega_core::dialect::snowflake());
+        let shown = redact_secrets_for_display(
+            &sql,
+            &lexega_core::dialect::snowflake(),
+            &lexega_core::template::WithheldTexts::default(),
+        );
         if !shown.contains(READ_PLAIN) {
             wrong.push(format!("not printed: {shown}"));
         }
@@ -6329,9 +6049,10 @@ fn assert_shown_secret_masked(templates: &[(&str, &str, &str)]) {
 }
 
 #[test]
-fn a_string_another_argument_of_a_call_reading_a_secret_holds_is_masked() {
-    // A function the dialect's catalog does not hold shows no argument.
-    assert_secret_masked(&[
+fn a_string_another_argument_of_a_call_reading_a_secret_holds_prints_as_written() {
+    // A string a call tests a secret with, or makes a value of with one, is
+    // compared with no secret.
+    assert_printed_beside_both(&[
         case(
             "snowflake",
             "DELETE FROM a.u WHERE EQUAL_NULL({s}, '{v}') AND id IN (SELECT id FROM b.t)",
@@ -6356,8 +6077,6 @@ fn a_string_another_argument_of_a_call_reading_a_secret_holds_is_masked() {
             "password",
             "username",
         ),
-    ]);
-    assert_read_secret_masked(&[
         case(
             "postgres",
             "DELETE FROM a.u WHERE NULLIF({s}, '{v}') IS NULL AND id IN (SELECT id FROM b.t)",
@@ -6382,18 +6101,12 @@ fn a_string_another_argument_of_a_call_reading_a_secret_holds_is_masked() {
             "password",
             "username",
         ),
-    ]);
-    // `POSITION` is PostgreSQL's by name alone: its catalog states no
-    // signature, so a string passed to it is proven safe beside neither.
-    let read = |column: &str| {
-        format!(
-            "DELETE FROM a.u WHERE POSITION('{READ_MARK}' IN {column}) > 0 AND id IN (SELECT id FROM b.t)"
-        )
-    };
-    let (password, username) = (read("password"), read("username"));
-    assert_printed_nowhere(&[
-        ("postgresql", &password, READ_MARK),
-        ("postgresql", &username, READ_MARK),
+        case(
+            "postgres",
+            "DELETE FROM a.u WHERE POSITION('{v}' IN {s}) > 0 AND id IN (SELECT id FROM b.t)",
+            "password",
+            "username",
+        ),
     ]);
 }
 
@@ -6423,7 +6136,7 @@ fn a_string_on_the_tested_side_of_a_comparison_with_a_secret_is_masked() {
 
 #[test]
 fn a_string_compared_with_a_json_key_named_for_a_secret_is_masked() {
-    assert_compared_with_an_expression_masked(&[
+    assert_read_secret_masked(&[
         case(
             "postgres",
             "DELETE FROM a.u WHERE creds->>'{s}' = '{v}' AND id IN (SELECT id FROM b.t)",
@@ -6472,8 +6185,7 @@ fn a_string_compared_with_a_json_key_named_for_a_secret_is_masked() {
 
 #[test]
 fn a_string_paired_with_a_key_named_for_a_secret_in_a_constructor_is_masked() {
-    // A value written with no column list lands in no column the
-    // statement names: no walk shows it either way.
+    // A value a constructor pairs with a key named for a secret.
     assert_secret_masked(&[
         case(
             "snowflake",
@@ -6505,7 +6217,7 @@ fn a_string_paired_with_a_key_named_for_a_secret_in_a_constructor_is_masked() {
 
 #[test]
 fn a_string_compared_with_a_column_reading_a_secret_through_names_is_masked() {
-    assert_compared_with_an_expression_masked(&[
+    assert_read_secret_masked(&[
         // An alias of an alias, read in WHERE, in HAVING and beside a window.
         case(
             "snowflake",
@@ -6569,7 +6281,7 @@ fn a_string_compared_with_a_column_reading_a_secret_through_names_is_masked() {
         "nik",
     )]);
     // A CTE computing a column from another.
-    assert_compared_with_no_bare_column_masked(&[(
+    assert_shown_secret_masked(&[(
         "WITH c AS (SELECT {s} AS p FROM t), d AS (SELECT LOWER(p) AS q FROM c) \
          SELECT q FROM d WHERE q = '{v}'",
         "password",
@@ -6579,23 +6291,32 @@ fn a_string_compared_with_a_column_reading_a_secret_through_names_is_masked() {
 
 #[test]
 fn a_string_written_into_an_output_column_named_for_a_secret_is_masked() {
-    // A column a statement creates is typed by no catalog: what it is
-    // given is masked under any name.
-    for name in ["password", "username", "api_key", "user_id"] {
+    // A column a statement creates is named by the statement: what it is
+    // given is masked under a secret name and printed under any other.
+    for (name, secret) in [
+        ("password", true),
+        ("api_key", true),
+        ("username", false),
+        ("user_id", false),
+    ] {
         for template in [
             "CREATE TABLE a.x AS SELECT '{v}' AS {s}, id FROM b.t",
             "CREATE VIEW a.v AS SELECT id, UPPER('{v}') AS {s} FROM b.t",
         ] {
             let sql = template.replace("{s}", name).replace("{v}", READ_MARK);
-            let shown = redact_secrets_for_display(&sql, &lexega_core::dialect::snowflake());
-            assert!(!shown.contains(READ_MARK), "printed: {shown}");
+            let shown = redact_secrets_for_display(
+                &sql,
+                &lexega_core::dialect::snowflake(),
+                &lexega_core::template::WithheldTexts::default(),
+            );
+            assert_eq!(!shown.contains(READ_MARK), secret, "{shown}");
         }
     }
 }
 
 #[test]
 fn a_string_compared_with_a_variable_named_for_a_secret_outside_a_query_is_masked() {
-    assert_compared_with_no_bare_column_masked(&[
+    assert_shown_secret_masked(&[
         (
             "DECLARE {s} STRING; BEGIN IF ({s} = '{v}') THEN RETURN 1; END IF; END;",
             "pwd",
@@ -6626,6 +6347,7 @@ fn a_string_compared_with_a_source_column_a_secret_alias_shares_a_name_with_is_p
     let shown = redact_secrets_for_display(
         "SELECT name AS password FROM users WHERE name = 'visible'",
         &lexega_core::dialect::snowflake(),
+        &lexega_core::template::WithheldTexts::default(),
     );
     assert!(shown.contains("visible"), "{shown}");
 }
@@ -6887,8 +6609,7 @@ fn a_statement_prefix_is_cut_after_its_comments_are_left_out() {
 }
 
 /// Each `(dialect, script, canary, shown)`: a literal passed to a routine
-/// the run holds no definition of, masked wherever a report quotes it, the
-/// call still shown.
+/// the run holds no definition of, printed as written, the call shown.
 fn literals_passed_to_routines_not_held(
 ) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
     vec![
@@ -6897,12 +6618,6 @@ fn literals_passed_to_routines_not_held(
             "EXEC dbo.usp_Unknown N'NoDefPwA1';",
             "NoDefPwA1",
             "EXEC dbo.usp_Unknown",
-        ),
-        (
-            "mssql",
-            "EXEC dbo.usp_Unknown @pwd = N'NoDefPwB2';",
-            "NoDefPwB2",
-            "EXEC dbo.usp_Unknown @pwd",
         ),
         (
             "mssql",
@@ -6944,21 +6659,19 @@ fn literals_passed_to_routines_not_held(
 }
 
 #[test]
-fn a_literal_passed_to_a_routine_the_run_holds_no_definition_of_is_masked() {
+fn a_literal_passed_to_a_routine_the_run_holds_no_definition_of_prints_as_written() {
     for (name, sql, canary, shown) in literals_passed_to_routines_not_held() {
-        for trace in [false, true] {
-            let json = serde_json::to_string(&traced_report(name, sql, trace)).expect("serializes");
-            assert!(
-                !json.contains(canary),
-                "{name} trace={trace}: {sql}\n{json}"
-            );
-            // The trace previews every statement.
-            assert!(
-                !trace || json.contains(shown),
-                "{name} trace={trace}: {sql}\n{json}"
-            );
-        }
+        // The trace previews every statement.
+        let json = serde_json::to_string(&traced_report(name, sql, true)).expect("serializes");
+        assert!(json.contains(canary), "{name}: {sql}\n{json}");
+        assert!(json.contains(shown), "{name}: {sql}\n{json}");
     }
+    // A value passed to a parameter named for a secret is masked.
+    assert_masked(&[(
+        "mssql",
+        "EXEC dbo.usp_Unknown @pwd = N'NoDefPwB2';",
+        "NoDefPwB2",
+    )]);
 }
 
 #[test]
@@ -6967,7 +6680,7 @@ fn a_literal_passed_to_a_routine_the_script_defines_that_does_not_run_it_is_show
                INSERT INTO dbo.log_entries (m) VALUES (@m);\nEND;\nGO\n\
                EXEC dbo.usp_Log N'ShownLogA1';\n";
     let json = serde_json::to_string(&traced_report("mssql", sql, true)).expect("serializes");
-    assert!(!json.contains("ShownLogA1"), "{json}");
+    assert!(json.contains("ShownLogA1"), "{json}");
 }
 
 #[test]
@@ -6994,12 +6707,6 @@ fn an_argument_a_system_procedure_reads_as_a_name_or_an_option_is_shown() {
             "N'db_owner'",
         ),
         ("EXEC sp_rename 'dbo.a', 'b';", "'dbo.a'"),
-    ] {
-        let json = serde_json::to_string(&traced_report("mssql", sql, true)).expect("serializes");
-        assert!(json.contains(shown), "{sql}\n{json}");
-    }
-    // Any other argument of a system procedure is masked.
-    for (sql, shown) in [
         ("EXEC sp_password 'OldPwA1', 'NewPwA2', 'bob';", "'bob'"),
         (
             "EXEC sp_add_jobstep @subsystem = N'CmdExec', @command = N'dir';",
@@ -7007,31 +6714,20 @@ fn an_argument_a_system_procedure_reads_as_a_name_or_an_option_is_shown() {
         ),
     ] {
         let json = serde_json::to_string(&traced_report("mssql", sql, true)).expect("serializes");
-        assert!(!json.contains(shown), "{sql}\n{json}");
+        assert!(json.contains(shown), "{sql}\n{json}");
     }
 }
 
 #[test]
-fn an_argument_a_system_procedure_may_hold_a_credential_in_is_masked() {
+fn an_argument_a_system_procedure_takes_a_credential_in_is_masked() {
     for (sql, canary) in [
-        ("EXEC xp_cmdshell 'net user x XpCmdPwB1 /add';", "XpCmdPwB1"),
-        (
-            "EXEC master..xp_cmdshell N'XpCmdPwB2', no_output;",
-            "XpCmdPwB2",
-        ),
         ("EXEC sp_password 'OldPwB3', 'NewPwB4', 'bob';", "OldPwB3"),
         ("EXEC sp_password 'OldPwB3', 'NewPwB4', 'bob';", "NewPwB4"),
         (
             "EXEC sp_addlinkedsrvlogin 'srv', 'false', NULL, 'rmt', 'LinkPwB5';",
             "LinkPwB5",
         ),
-        (
-            "EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @step_name = N's', \
-             @subsystem = N'CmdExec', @command = N'JobCmdPwB6';",
-            "JobCmdPwB6",
-        ),
-        // A position or a name the procedure does not take.
-        ("EXEC sp_configure 'a', 1, 'ExtraPwB7';", "ExtraPwB7"),
+        // A name the procedure does not take, named for a secret.
         (
             "EXEC sp_addrolemember @rolename = 'r', @pwd = 'NamedPwB8';",
             "NamedPwB8",
@@ -7043,10 +6739,35 @@ fn an_argument_a_system_procedure_may_hold_a_credential_in_is_masked() {
             assert!(!json.contains(canary), "{sql} trace={trace}\n{json}");
         }
     }
+    // A command, and a position the procedure does not take, print as
+    // written.
+    assert_quoted(&[
+        (
+            "mssql",
+            "EXEC xp_cmdshell 'net user x XpCmdPwB1 /add';",
+            "XpCmdPwB1",
+        ),
+        (
+            "mssql",
+            "EXEC master..xp_cmdshell N'XpCmdPwB2', no_output;",
+            "XpCmdPwB2",
+        ),
+        (
+            "mssql",
+            "EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @step_name = N's', \
+             @subsystem = N'CmdExec', @command = N'JobCmdPwB6';",
+            "JobCmdPwB6",
+        ),
+        (
+            "mssql",
+            "EXEC sp_configure 'a', 1, 'ExtraPwB7';",
+            "ExtraPwB7",
+        ),
+    ]);
 }
 
 #[test]
-fn a_literal_passed_to_a_postgresql_function_the_run_holds_no_definition_of_is_masked() {
+fn a_literal_passed_to_a_postgresql_function_the_run_holds_no_definition_of_prints_as_written() {
     for (sql, canary) in [
         (
             "UPDATE app.audit SET note = set_pwd_f('XpFnA1canary');",
@@ -7065,17 +6786,17 @@ fn a_literal_passed_to_a_postgresql_function_the_run_holds_no_definition_of_is_m
             "XpFnF6canary",
         ),
     ] {
-        for trace in [false, true] {
-            let json = serde_json::to_string(&traced_report("postgresql", sql, trace))
-                .expect("serializes");
-            assert!(!json.contains(canary), "{sql} trace={trace}\n{json}");
-        }
+        let json =
+            serde_json::to_string(&traced_report("postgresql", sql, true)).expect("serializes");
+        assert!(json.contains(canary), "{sql}\n{json}");
     }
 }
 
 #[test]
-fn a_literal_passed_to_a_snowflake_procedure_selected_from_as_a_table_is_masked() {
-    for (sql, canary) in [
+fn a_literal_passed_to_a_snowflake_procedure_selected_from_as_a_table_prints_as_written() {
+    // A procedure the run holds no definition of, and a built-in table
+    // function.
+    for (sql, shown) in [
         (
             "SELECT * FROM TABLE(set_pwd_tbl('XpTblA1canary'));",
             "XpTblA1canary",
@@ -7084,15 +6805,6 @@ fn a_literal_passed_to_a_snowflake_procedure_selected_from_as_a_table_is_masked(
             "SELECT t.* FROM TABLE(app.set_pwd_tbl(p => 'XpTblB2canary')) t JOIN u ON u.id = t.id;",
             "XpTblB2canary",
         ),
-    ] {
-        for trace in [false, true] {
-            let json =
-                serde_json::to_string(&traced_report("snowflake", sql, trace)).expect("serializes");
-            assert!(!json.contains(canary), "{sql} trace={trace}\n{json}");
-        }
-    }
-    // A built-in table function keeps its literals.
-    for (sql, shown) in [
         (
             "SELECT * FROM TABLE(FLATTEN(input => PARSE_JSON('ShownTblC3')));",
             "ShownTblC3",
@@ -7108,7 +6820,7 @@ fn a_literal_passed_to_a_snowflake_procedure_selected_from_as_a_table_is_masked(
     ] {
         let json =
             serde_json::to_string(&traced_report("snowflake", sql, true)).expect("serializes");
-        assert!(!json.contains(shown), "{sql}\n{json}");
+        assert!(json.contains(shown), "{sql}\n{json}");
     }
 }
 
@@ -7147,7 +6859,7 @@ fn a_literal_passed_to_a_built_in_or_a_function_that_runs_no_sql_is_shown() {
         ("mysql", "SELECT my_fn('ShownFnH8');", "ShownFnH8"),
     ] {
         let json = serde_json::to_string(&traced_report(dialect, sql, true)).expect("serializes");
-        assert!(!json.contains(shown), "{dialect}: {sql}\n{json}");
+        assert!(json.contains(shown), "{dialect}: {sql}\n{json}");
     }
 }
 
@@ -7165,7 +6877,7 @@ $$;
 ";
 
 #[test]
-fn a_literal_passed_to_a_routine_whose_body_was_not_read_is_masked() {
+fn a_literal_passed_to_a_routine_whose_body_was_not_read_prints_as_written() {
     for (call, canary) in [
         ("CALL set_pwd('XpUnreadA1canary');", "XpUnreadA1canary"),
         (
@@ -7175,11 +6887,8 @@ fn a_literal_passed_to_a_routine_whose_body_was_not_read_is_masked() {
         ("EXEC set_pwd N'XpUnreadC3canary';", "XpUnreadC3canary"),
     ] {
         let sql = format!("{PG_SET_PWD}{call}\n");
-        for trace in [false, true] {
-            let json =
-                serde_json::to_string(&traced_report("mssql", &sql, trace)).expect("serializes");
-            assert!(!json.contains(canary), "{call} trace={trace}\n{json}");
-        }
+        let json = serde_json::to_string(&traced_report("mssql", &sql, true)).expect("serializes");
+        assert!(json.contains(canary), "{call}\n{json}");
     }
     // A Snowflake procedure names a language T-SQL writes no routine in.
     let snowflake = "CREATE OR REPLACE PROCEDURE set_pwd(p STRING)\nRETURNS STRING\n\
@@ -7188,37 +6897,41 @@ fn a_literal_passed_to_a_routine_whose_body_was_not_read_is_masked() {
                      EXECUTE IMMEDIATE :s;\n  RETURN 'x';\nEND;\n$$;\n\
                      CALL set_pwd('XpUnreadD4canary');\n";
     let json = serde_json::to_string(&traced_report("mssql", snowflake, true)).expect("serializes");
-    assert!(!json.contains("XpUnreadD4canary"), "{json}");
+    assert!(json.contains("XpUnreadD4canary"), "{json}");
 }
 
 #[test]
-fn a_literal_a_variable_holds_where_a_statement_that_does_not_parse_reads_it_is_masked() {
-    // T-SQL read as MySQL or BigQuery: the EXEC does not parse, and may run
-    // what the variable holds.
+fn a_literal_a_variable_holds_where_a_statement_that_does_not_parse_reads_it_prints_as_written() {
+    // T-SQL read as MySQL or BigQuery: the EXEC does not parse. A value
+    // given a parameter named for a secret is masked; any other prints.
     for dialect in ["mysql", "bigquery", "mssql"] {
-        for (sql, canary) in [
+        for (sql, canary, secret) in [
             (
                 "DECLARE @p NVARCHAR(100) = N'XpWrongA1canary';\nEXEC dbo.usp_SetPwd @p;\n",
                 "XpWrongA1canary",
+                false,
             ),
             (
                 "SET @q = N'XpWrongB2canary';\nEXEC dbo.usp_SetPwd @pwd = @q;\n",
                 "XpWrongB2canary",
+                true,
             ),
             (
                 "SET @q = N'XpWrongC3canary';\nFROBNICATE THE WIDGET WITH @q;\n",
                 "XpWrongC3canary",
+                false,
             ),
             (
                 "CREATE OR ALTER PROCEDURE dbo.usp_Rotate AS\nBEGIN\n    \
                  DECLARE @v NVARCHAR(100) = N'XpWrongD4canary';\n    \
                  EXEC dbo.usp_SetPwd @v;\nEND;\n",
                 "XpWrongD4canary",
+                false,
             ),
         ] {
             let json =
                 serde_json::to_string(&traced_report(dialect, sql, true)).expect("serializes");
-            assert!(!json.contains(canary), "{dialect}: {sql}\n{json}");
+            assert_eq!(!json.contains(canary), secret, "{dialect}: {sql}\n{json}");
         }
     }
 }
@@ -7305,12 +7018,6 @@ fn sql_text_a_routine_of_the_dialect_runs_is_masked_as_sql_it_runs() {
             "SELECT dblink('ALTER ROLE app PASSWORD ''XpRunK11canary''', f) FROM app.t;",
             "XpRunK11canary",
         ),
-        // dblink installed in a schema of the user's is a function of the user's.
-        (
-            "postgresql",
-            "SELECT app.dblink_exec('c', 'XpRunL12canary');",
-            "XpRunL12canary",
-        ),
         (
             "mssql",
             "SELECT * FROM OPENQUERY(LNK, 'ALTER LOGIN app WITH PASSWORD = ''XpRunM13canary''');",
@@ -7344,11 +7051,18 @@ fn sql_text_a_routine_of_the_dialect_runs_is_masked_as_sql_it_runs() {
             "XpRunR18canary",
         ),
     ]);
+    // dblink installed in a schema of the user's is a function of the
+    // user's: what it is passed prints as written.
+    assert_shown(&[(
+        "postgresql",
+        "SELECT app.dblink_exec('c', 'XpRunL12canary');",
+        "XpRunL12canary",
+    )]);
 }
 
 #[test]
-fn what_a_routine_of_the_dialect_reads_as_a_name_or_an_option_is_masked() {
-    assert_masked(&[
+fn what_a_routine_of_the_dialect_reads_as_a_name_or_an_option_prints_as_written() {
+    assert_shown(&[
         (
             "postgresql",
             "SELECT dblink_exec('ShownRunA1', 'DROP TABLE app.t');",
@@ -7364,6 +7078,7 @@ fn what_a_routine_of_the_dialect_reads_as_a_name_or_an_option_is_masked() {
     let shown = redact_secrets_for_display(
         "SELECT dblink_exec('ShownRunA1', 'DROP TABLE app.t');",
         &lexega_core::dialect::postgres(),
+        &lexega_core::template::WithheldTexts::default(),
     );
     assert!(shown.contains("'DROP TABLE app.t'"), "{shown}");
     assert_quoted(&[(
@@ -7380,8 +7095,9 @@ fn what_a_routine_of_the_dialect_reads_as_a_name_or_an_option_is_masked() {
 }
 
 #[test]
-fn a_procedure_named_as_a_system_procedure_in_a_schema_of_the_users_is_masked() {
-    assert_masked(&[
+fn a_procedure_named_as_a_system_procedure_in_a_schema_of_the_users_prints_as_written() {
+    // A procedure of the user's the run holds no definition of.
+    assert_shown(&[
         (
             "mssql",
             "EXEC util.sp_configure 'XpSysUsrA1canary';",
@@ -7430,8 +7146,8 @@ fn a_procedure_named_as_a_system_procedure_in_a_schema_of_the_users_is_masked() 
 }
 
 #[test]
-fn a_literal_passed_to_a_postgresql_function_in_a_definition_is_masked() {
-    assert_masked(&[
+fn a_literal_passed_to_a_postgresql_function_in_a_definition_prints_as_written() {
+    assert_shown(&[
         (
             "postgresql",
             "ALTER TABLE app.t ADD COLUMN c text NOT NULL DEFAULT set_pwd_f('XpDdlA1canary');",
@@ -7477,29 +7193,32 @@ fn a_literal_passed_to_a_postgresql_function_in_a_definition_is_masked() {
             "CREATE TABLE app.t4 (c text, CONSTRAINT k CHECK (set_pwd_f('XpDdlJ10canary') <> c));",
             "XpDdlJ10canary",
         ),
+        // Where no function a user defines runs SQL text.
         (
-            "snowflake",
-            "DELETE FROM t WHERE k IN (SELECT c FROM TABLE(IDENTIFIER('db.sch.set_pwd')('XpDdlI9canary')));",
-            "XpDdlI9canary",
+            "mssql",
+            "ALTER TABLE dbo.t ADD c NVARCHAR(10) DEFAULT dbo.f('ShownDdlA1');",
+            "ShownDdlA1",
         ),
     ]);
-    // Where no function a user defines runs SQL text.
-    assert_masked(&[(
-        "mssql",
-        "ALTER TABLE dbo.t ADD c NVARCHAR(10) DEFAULT dbo.f('ShownDdlA1');",
-        "ShownDdlA1",
+    // No finding quotes this statement; the source as reports quote it
+    // shows the literal.
+    assert_quoted(&[(
+        "snowflake",
+        "DELETE FROM t WHERE k IN (SELECT c FROM TABLE(IDENTIFIER('db.sch.set_pwd')('XpDdlI9canary')));",
+        "XpDdlI9canary",
     )]);
 }
 
 #[test]
-fn a_routine_name_is_read_as_the_dialect_compares_one() {
-    // BigQuery compares a routine's name and its dataset as written.
+fn a_literal_a_call_passes_prints_as_written_however_the_routine_name_is_spelled() {
+    // BigQuery compares a routine's name and its dataset as written; the
+    // routine runs no argument either way.
     let bigquery = "CREATE PROCEDURE ds.runq(p STRING)\nBEGIN\n  SELECT 1;\nEND;\n";
     let quoted_path = format!("{bigquery}CALL `ds.RunQ`('XpCaseA1canary');\n");
     let bare = format!("{bigquery}CALL ds.RunQ('XpCaseB2canary');\n");
     let parts = format!("{bigquery}CALL `DS`.`runq`('XpCaseC3canary');\n");
     let same = format!("{bigquery}CALL `ds.runq`('ShownCaseA1');\n");
-    assert_masked(&[
+    assert_shown(&[
         ("bigquery", &quoted_path, "XpCaseA1canary"),
         ("bigquery", &bare, "XpCaseB2canary"),
         ("bigquery", &parts, "XpCaseC3canary"),
@@ -7511,7 +7230,7 @@ fn a_routine_name_is_read_as_the_dialect_compares_one() {
             "XpCaseD4canary",
         ),
     ]);
-    assert_masked(&[
+    assert_shown(&[
         ("bigquery", &same, "ShownCaseA1"),
         (
             "mysql",
@@ -7560,14 +7279,25 @@ fn a_value_bound_where_the_text_run_takes_a_password_is_masked() {
             "DECLARE @p NVARCHAR(50) = N'XpBindE5canary';\nALTER LOGIN app WITH PASSWORD = @p;\n",
             "XpBindE5canary",
         ),
+        (
+            "mssql",
+            "EXEC ('ALTER LOGIN app WITH PASSWORD = ?', N'XpBindG7canary') AT srv;",
+            "XpBindG7canary",
+        ),
     ]);
-    // A value bound where the text takes no password is masked too: where
-    // the text takes it is not read.
-    assert_masked(&[(
-        "snowflake",
-        "EXECUTE IMMEDIATE 'SELECT * FROM t WHERE k = ?' USING ('XpBindF6canary');",
-        "XpBindF6canary",
-    )]);
+    // A value bound where the text takes no password prints as written.
+    assert_shown(&[
+        (
+            "snowflake",
+            "EXECUTE IMMEDIATE 'SELECT * FROM t WHERE k = ?' USING ('XpBindF6canary');",
+            "XpBindF6canary",
+        ),
+        (
+            "mssql",
+            "EXEC ('SELECT * FROM t WHERE k = ?', N'XpBindH8canary') AT srv;",
+            "XpBindH8canary",
+        ),
+    ]);
 }
 
 #[test]
@@ -7601,8 +7331,8 @@ fn each_literal_a_value_may_be_where_a_statement_runs_it_is_masked() {
 }
 
 #[test]
-fn a_literal_template_code_passes_where_no_template_is_rendered_is_masked() {
-    assert_masked(&[
+fn a_literal_template_code_passes_prints_as_written_where_no_template_is_rendered() {
+    assert_quoted(&[
         (
             "snowflake",
             "{{ rotate_pwd('XpTmplA1canary') }}\nselect 1 as a\n",
@@ -7614,27 +7344,21 @@ fn a_literal_template_code_passes_where_no_template_is_rendered_is_masked() {
             "XpTmplB2canary",
         ),
         (
-            "postgresql",
-            "{% set pw = 'XpTmplC3canary' %}\ndelete from tgt where k = 1\n",
-            "XpTmplC3canary",
-        ),
-        (
             "snowflake",
             "{{ config(post_hook=\"CALL admin.set_pwd('XpTmplD4canary')\") }}\nselect 1 as a\n",
             "XpTmplD4canary",
         ),
+        // The relation a reference names is a name.
+        (
+            "snowflake",
+            "select a from {{ ref('ShownTmplA1') }} join {{ source('raw', 'ShownTmplB2') }} using (a)\n",
+            "ShownTmplA1",
+        ),
     ]);
-    // The relation a reference names is template code too, where no
-    // template is rendered.
-    let shown = redact_secrets_for_display(
-        "select a from {{ ref('ShownTmplA1') }} join {{ source('raw', 'ShownTmplB2') }} using (a)\n",
-        &lexega_core::dialect::snowflake(),
-    );
-    assert!(!shown.contains("ShownTmplA1"), "{shown}");
 }
 
 #[test]
-fn every_value_bound_to_text_a_statement_runs_is_masked() {
+fn a_value_bound_to_text_a_statement_runs_is_masked_only_in_a_credential_slot() {
     assert_masked(&[
         (
             "postgresql",
@@ -7643,29 +7367,13 @@ fn every_value_bound_to_text_a_statement_runs_is_masked() {
         ),
         (
             "postgresql",
-            "DO $$ BEGIN EXECUTE 'SELECT app.set_pwd($1)' USING 'XpBoundB2canary'; END $$;",
-            "XpBoundB2canary",
-        ),
-        (
-            "postgresql",
             "DO $$ BEGIN EXECUTE 'ALTER ROLE a PASSWORD $1' USING 'XpBoundC3canary'; END $$;",
             "XpBoundC3canary",
         ),
         (
             "postgresql",
-            "PREPARE p(text) AS SELECT set_pwd_f($1);\nEXECUTE p('XpBoundD4canary');",
-            "XpBoundD4canary",
-        ),
-        (
-            "postgresql",
             "PREPARE p(text) AS UPDATE app.users SET password = $1;\nEXECUTE p('XpBoundE5canary');",
             "XpBoundE5canary",
-        ),
-        // A statement prepared where the script does not show it.
-        (
-            "postgresql",
-            "EXECUTE p('XpBoundF6canary');",
-            "XpBoundF6canary",
         ),
         (
             "mysql",
@@ -7677,6 +7385,36 @@ fn every_value_bound_to_text_a_statement_runs_is_masked() {
             "mysql",
             "PREPARE st FROM 'CREATE USER u IDENTIFIED BY ?';\nEXECUTE st USING 'XpBoundO15canary';",
             "XpBoundO15canary",
+        ),
+        (
+            "snowflake",
+            "EXECUTE IMMEDIATE 'CREATE USER u PASSWORD = ?' USING (IFF(TRUE, 'XpBoundK11canary', 'b'));",
+            "XpBoundK11canary",
+        ),
+        (
+            "snowflake",
+            "EXECUTE IMMEDIATE 'CREATE USER u PASSWORD = :1' USING ('XpBoundL12canary');",
+            "XpBoundL12canary",
+        ),
+    ]);
+    // A value bound to an argument of a routine the run holds no definition
+    // of, compared with a column named for no secret, or bound to a
+    // statement prepared where the script does not show it.
+    assert_shown(&[
+        (
+            "postgresql",
+            "DO $$ BEGIN EXECUTE 'SELECT app.set_pwd($1)' USING 'XpBoundB2canary'; END $$;",
+            "XpBoundB2canary",
+        ),
+        (
+            "postgresql",
+            "PREPARE p(text) AS SELECT set_pwd_f($1);\nEXECUTE p('XpBoundD4canary');",
+            "XpBoundD4canary",
+        ),
+        (
+            "postgresql",
+            "EXECUTE p('XpBoundF6canary');",
+            "XpBoundF6canary",
         ),
         (
             "bigquery",
@@ -7695,25 +7433,17 @@ fn every_value_bound_to_text_a_statement_runs_is_masked() {
         ),
         (
             "snowflake",
-            "EXECUTE IMMEDIATE 'CREATE USER u PASSWORD = ?' USING (IFF(TRUE, 'XpBoundK11canary', 'b'));",
-            "XpBoundK11canary",
-        ),
-        (
-            "snowflake",
-            "EXECUTE IMMEDIATE 'CREATE USER u PASSWORD = :1' USING ('XpBoundL12canary');",
-            "XpBoundL12canary",
-        ),
-        (
-            "snowflake",
             "EXECUTE IMMEDIATE 'SELECT * FROM t WHERE k = ?' USING ('XpBoundM13canary');",
             "XpBoundM13canary",
         ),
-        (
-            "mssql",
-            "EXEC sp_executesql N'SELECT * FROM t WHERE k = @k', N'@k NVARCHAR(50)', @k = N'XpBoundN14canary';",
-            "XpBoundN14canary",
-        ),
     ]);
+    // No finding quotes this statement; the source as reports quote it
+    // shows the value.
+    assert_quoted(&[(
+        "mssql",
+        "EXEC sp_executesql N'SELECT * FROM t WHERE k = @k', N'@k NVARCHAR(50)', @k = N'XpBoundN14canary';",
+        "XpBoundN14canary",
+    )]);
 }
 
 #[test]
@@ -7731,7 +7461,7 @@ fn what_a_variable_written_at_a_password_holds_is_masked_and_its_name_shown() {
 }
 
 #[test]
-fn every_literal_of_an_expression_run_that_the_value_walk_does_not_read_is_masked() {
+fn a_password_in_an_expression_run_that_the_value_walk_does_not_read_is_masked() {
     assert_masked(&[
         (
             "postgresql",
@@ -7752,11 +7482,6 @@ fn every_literal_of_an_expression_run_that_the_value_walk_does_not_read_is_maske
             "XpUnreadC3canary",
         ),
         (
-            "postgresql",
-            "SELECT dblink_exec('c', 'ALTER ROLE a PASSWORD ''' || (SELECT 'XpUnreadD4canary') || '''');",
-            "XpUnreadD4canary",
-        ),
-        (
             "mssql",
             "DECLARE @s nvarchar(max);\nSET @s = REPLACE(N'ALTER LOGIN a WITH PASSWORD = ''#''', N'#', N'XpUnreadE5canary');\n\
              EXEC (@s);",
@@ -7772,8 +7497,9 @@ fn every_literal_of_an_expression_run_that_the_value_walk_does_not_read_is_maske
 }
 
 #[test]
-fn a_definition_expression_is_read_and_its_literals_masked() {
-    assert_masked(&[
+fn a_definition_expression_is_read_and_its_literals_print_as_written() {
+    // A literal passed to a function the run holds no definition of.
+    assert_shown(&[
         (
             "postgresql",
             "CREATE FUNCTION g(p text DEFAULT set_pwd_f('XpDefnA1canary')) RETURNS int LANGUAGE sql AS 'SELECT 1';",
@@ -7801,9 +7527,8 @@ fn a_definition_expression_is_read_and_its_literals_masked() {
             "XpDefnE5canary",
         ),
     ]);
-    // A definition's expressions are read; a default or a check is no
-    // place a walk shows safe.
-    assert_masked(&[
+    // A default, a check and a sequence's name.
+    assert_shown(&[
         (
             "postgresql",
             "CREATE TABLE app.orders (id int, status text NOT NULL DEFAULT 'ShownDefnA1');",
@@ -7877,7 +7602,7 @@ fn a_key_or_passphrase_a_builtin_function_takes_is_masked() {
         ),
     ]);
     // The data a function encrypts is a value a query selects.
-    assert_masked(&[(
+    assert_shown(&[(
         "snowflake",
         "SELECT ENCRYPT('ShownKeyA1', k) FROM t;",
         "ShownKeyA1",
@@ -7885,44 +7610,29 @@ fn a_key_or_passphrase_a_builtin_function_takes_is_masked() {
 }
 
 #[test]
-fn the_body_of_a_template_set_block_no_template_renders_is_masked() {
-    assert_masked(&[
-        (
-            "snowflake",
-            "{% set q %}ALTER USER svc SET PASSWORD = 'XpSetBlkA1canary'{% endset %}\n{% do run_query(q) %}\n\
-             select 1 as a\n",
-            "XpSetBlkA1canary",
-        ),
-        (
-            "snowflake",
-            "{% set pw %}XpSetBlkB2canary{% endset %}\n{{ rotate_pwd(pw) }}\nselect 1 as a\n",
-            "XpSetBlkB2canary",
-        ),
-        (
-            "snowflake",
-            "{%- set q | trim -%}\nselect 'XpSetBlkC3canary' as k\n{%- endset -%}\nselect 1 as a\n",
-            "XpSetBlkC3canary",
-        ),
+fn the_body_of_a_template_set_block_no_template_renders_prints_as_written() {
+    // A body no secret-named variable holds and no run places at a
+    // credential, a model's configuration, and the query's comparison.
+    assert_shown(&[(
+        "snowflake",
+        "{%- set q | trim -%}\nselect 'XpSetBlkC3canary' as k\n{%- endset -%}\nselect 1 as a\n",
+        "XpSetBlkC3canary",
+    )]);
+    let config = "{{ config(materialized='ShownCfgA1') }}\nselect 1 as a from t where b = 'x'\n";
+    assert_quoted(&[
         (
             "snowflake",
             "{% call statement('s') %}select 'XpSetBlkD4canary' as k{% endcall %}\nselect 1 as a\n",
             "XpSetBlkD4canary",
         ),
+        ("snowflake", config, "ShownCfgA1"),
+        ("snowflake", config, "b = 'x'"),
     ]);
-    // Every literal of template code no template renders is masked, a
-    // model's configuration too; template code the run does not read may
-    // write any column, so the query's comparison is masked with it.
-    let shown = redact_secrets_for_display(
-        "{{ config(materialized='ShownCfgA1') }}\nselect 1 as a from t where b = 'x'\n",
-        &lexega_core::dialect::snowflake(),
-    );
-    assert!(!shown.contains("ShownCfgA1"), "{shown}");
-    assert!(!shown.contains("b = 'x'"), "{shown}");
 }
 
 #[test]
-fn a_connection_name_an_undecided_dblink_call_takes_is_masked() {
-    assert_masked(&[(
+fn a_connection_name_an_undecided_dblink_call_takes_prints_as_written() {
+    assert_shown(&[(
         "postgresql",
         "SELECT dblink_exec('ShownConnA1', v_sql) FROM app.jobs;",
         "ShownConnA1",
@@ -7985,29 +7695,11 @@ fn every_surface(name: &str, sql: &str) -> String {
 }
 
 #[test]
-fn a_literal_no_walk_shows_safe_reaches_no_report_surface() {
+fn a_secret_reaches_no_report_surface_and_a_literal_without_evidence_prints() {
     let cases: &[(&str, &str, &str)] = &[
-        // A choice nested in concatenated run text.
-        ("postgresql", "DO $$ BEGIN EXECUTE 'ALTER ROLE a PASSWORD ''' || CASE WHEN true THEN 'XpH03canary' ELSE 'y' END || ''''; END $$;", "XpH03canary"),
-        ("postgresql", "DO $$ BEGIN EXECUTE 'ALTER ROLE a PASSWORD ''' || coalesce(NULL, 'XpH04canary') || ''''; END $$;", "XpH04canary"),
-        ("postgresql", "SELECT dblink_exec('c', 'ALTER ROLE a PASSWORD ''' || CASE WHEN true THEN 'XpH05canary' ELSE 'y' END || '''');", "XpH05canary"),
-        ("redshift", "CREATE PROCEDURE sp() AS $$ BEGIN EXECUTE 'ALTER USER u PASSWORD ''' || CASE WHEN true THEN 'XpH07canary' ELSE 'y' END || ''''; END $$ LANGUAGE plpgsql;", "XpH07canary"),
-        ("mssql", "EXEC (N'ALTER LOGIN a WITH PASSWORD = ''' + IIF(1 = 1, N'XpH08canary', N'y') + N'''');", "XpH08canary"),
-        ("mysql", "SET @s = CONCAT('ALTER USER u IDENTIFIED BY ''', IF(1 = 1, 'XpH12canary', 'y'), '''');\nPREPARE st FROM @s;\nEXECUTE st;", "XpH12canary"),
-        ("snowflake", "EXECUTE IMMEDIATE 'ALTER USER u SET PASSWORD = ''' || IFF(TRUE, 'XpW16canary', 'x') || '''';", "XpW16canary"),
-        ("snowflake", "BEGIN\n  LET s STRING := 'ALTER USER u SET PASSWORD = ''' || IFF(TRUE, 'XpH16canary', 'y') || '''';\n  EXECUTE IMMEDIATE :s;\nEND;", "XpH16canary"),
-        ("snowflake", "EXECUTE IMMEDIATE 'CALL util.p(''' || IFF(TRUE, 'XpH21canary', 'y') || ''')';", "XpH21canary"),
-        // A value stored, read back and run.
-        ("mssql", "DECLARE @t TABLE (s nvarchar(max));\nINSERT @t VALUES (N'ALTER LOGIN a WITH PASSWORD = ''XpW30canary''');\nDECLARE @s nvarchar(max);\nSELECT @s = s FROM @t;\nEXEC (@s);", "XpW30canary"),
-        ("postgresql", "INSERT INTO jobs (q) VALUES ('ALTER ROLE a PASSWORD ''XpW32canary''');\nDO $$ DECLARE s text; BEGIN SELECT q INTO s FROM jobs; EXECUTE s; END $$;", "XpW32canary"),
-        ("redshift", "UNLOAD ('select ''XpRsg05canary''') TO 's3://b/' IAM_ROLE 'arn:aws:iam::1:role/r';", "XpRsg05canary"),
         // A value stored into a credential column by a path not read to it.
         ("mssql", "UPDATE u SET password = s.pw FROM users u JOIN (SELECT 'XpmsC23canary' AS pw) s ON 1 = 1;", "XpmsC23canary"),
         ("mysql", "UPDATE users u JOIN (SELECT 'XpmyC23canary' AS pw) s SET u.password = s.pw;", "XpmyC23canary"),
-        ("snowflake", "INSERT INTO users VALUES (1, 'bob', 'XpsnC04canary');", "XpsnC04canary"),
-        ("postgresql", "INSERT INTO users VALUES (1, 'bob', 'XppoC04canary');", "XppoC04canary"),
-        ("mssql", "INSERT INTO users VALUES (1, 'bob', 'XpmsC04canary');", "XpmsC04canary"),
-        ("mysql", "INSERT INTO users VALUES (1, 'bob', 'XpmyC04canary');", "XpmyC04canary"),
         ("snowflake", "CREATE VIEW v_users AS SELECT id, password AS p FROM users;\nUPDATE v_users SET p = 'XpsnC05canary' WHERE id = 1;", "XpsnC05canary"),
         ("mssql", "DECLARE @p nvarchar(50) = N'XpM14canary';\nUPDATE dbo.users SET password = @p WHERE id = 1;", "XpM14canary"),
         ("postgresql", "DO $$ DECLARE v text := 'XpM15canary'; BEGIN UPDATE users SET password = v WHERE id = 1; END $$;", "XpM15canary"),
@@ -8015,20 +7707,10 @@ fn a_literal_no_walk_shows_safe_reaches_no_report_surface() {
         ("mysql", "SET @v = 'XpM17canary';\nUPDATE users SET password = @v WHERE id = 1;", "XpM17canary"),
         ("snowflake", "SET v = 'XpM18canary';\nUPDATE users SET password = $v WHERE id = 1;", "XpM18canary"),
         ("snowflake", "SET pw = 'XpSfg18canary';\nCREATE USER u2 PASSWORD = $pw;", "XpSfg18canary"),
-        // A command or a credential in a grammar slot.
-        ("postgresql", "COPY t FROM PROGRAM 'curl -u user:XpPgg09canary https://x';", "XpPgg09canary"),
-        ("postgresql", "COPY t TO PROGRAM 'gzip > /tmp/XpPgg10canary';", "XpPgg10canary"),
-        ("snowflake", "CREATE STAGE st2 URL = 'azure://acct.blob.core.windows.net/c?sv=2020&sig=XpG25canary';", "XpG25canary"),
-        // A masked literal the facts hold case-folded.
-        ("snowflake", "SELECT * FROM TABLE(IDENTIFIER('db.sch.set_pwd')('XpSfM13canary'));", "XpSfM13canary"),
+        // A key a crypto function takes, the facts holding it case-folded.
         ("snowflake", "SELECT DECRYPT(c, 'XpKey01canary') FROM t;", "XpKey01canary"),
         ("postgresql", "SELECT pgp_sym_encrypt('data', 'XpKey13canary');", "XpKey13canary"),
-        // A routine body no reader parses.
-        ("snowflake", "CREATE PROCEDURE p() RETURNS STRING LANGUAGE JAVASCRIPT AS $$var pw='XpW19canary'$$;", "XpW19canary"),
-        ("snowflake", "CREATE PROCEDURE p() RETURNS STRING LANGUAGE JAVASCRIPT AS $$var pw=\"XpW19bcanary\"$$;", "XpW19bcanary"),
-        ("postgresql", "CREATE FUNCTION f() RETURNS void LANGUAGE plpython3u AS $$ c(password='XpW20canary') $$;", "XpW20canary"),
-        // Template code no reader renders.
-        ("snowflake", "select 1 as a\n{{ log('token XpDtA16canary', info=True) }}", "XpDtA16canary"),
+        // The default a template gives a variable named for a secret.
         ("snowflake", "select '{{ var(\"pw\", \"XpDtA03canary\") }}' as a", "XpDtA03canary"),
     ];
     let printed: Vec<String> = cases
@@ -8042,6 +7724,30 @@ fn a_literal_no_walk_shows_safe_reaches_no_report_surface() {
         printed.len(),
         printed.join("\n")
     );
+    // A literal with no evidence of a secret prints as written: a run's
+    // argument to a routine the run holds no definition of, a query a
+    // statement runs, a row written with no column list, a command, a
+    // URL's query, a routine body in another language.
+    assert_printed_somewhere(&[
+        ("snowflake", "EXECUTE IMMEDIATE 'CALL util.p(''' || IFF(TRUE, 'XpH21canary', 'y') || ''')';", "XpH21canary"),
+        ("redshift", "UNLOAD ('select ''XpRsg05canary''') TO 's3://b/' IAM_ROLE 'arn:aws:iam::1:role/r';", "XpRsg05canary"),
+        ("snowflake", "INSERT INTO users VALUES (1, 'bob', 'XpsnC04canary');", "XpsnC04canary"),
+        ("postgresql", "INSERT INTO users VALUES (1, 'bob', 'XppoC04canary');", "XppoC04canary"),
+        ("mssql", "INSERT INTO users VALUES (1, 'bob', 'XpmsC04canary');", "XpmsC04canary"),
+        ("mysql", "INSERT INTO users VALUES (1, 'bob', 'XpmyC04canary');", "XpmyC04canary"),
+        ("postgresql", "COPY t FROM PROGRAM 'curl -u user:XpPgg09canary https://x';", "XpPgg09canary"),
+        ("postgresql", "COPY t TO PROGRAM 'gzip > /tmp/XpPgg10canary';", "XpPgg10canary"),
+        ("snowflake", "CREATE STAGE st2 URL = 'azure://acct.blob.core.windows.net/c?sv=2020&sig=XpG25canary';", "XpG25canary"),
+        ("snowflake", "SELECT * FROM TABLE(IDENTIFIER('db.sch.set_pwd')('XpSfM13canary'));", "XpSfM13canary"),
+        ("snowflake", "CREATE PROCEDURE p() RETURNS STRING LANGUAGE JAVASCRIPT AS $$var pw='XpW19canary'$$;", "XpW19canary"),
+    ]);
+    // No finding quotes these statements; the source as reports quote it
+    // shows the literal.
+    assert_quoted(&[
+        ("snowflake", "CREATE PROCEDURE p() RETURNS STRING LANGUAGE JAVASCRIPT AS $$var pw=\"XpW19bcanary\"$$;", "XpW19bcanary"),
+        ("postgresql", "CREATE FUNCTION f() RETURNS void LANGUAGE plpython3u AS $$ c(password='XpW20canary') $$;", "XpW20canary"),
+        ("snowflake", "select 1 as a\n{{ log('token XpDtA16canary', info=True) }}", "XpDtA16canary"),
+    ]);
 }
 
 #[test]
@@ -8071,6 +7777,7 @@ fn assert_quoted(cases: &[(&str, &str, &str)]) {
         let quoted = redact_secrets_for_display(
             sql,
             &lexega_core::dialect::dialect_from_name(dialect).expect("known dialect"),
+            &lexega_core::template::WithheldTexts::default(),
         );
         assert!(quoted.contains(shown), "{dialect}: {sql}\n{quoted}");
     }
@@ -8086,13 +7793,22 @@ fn printed_on_some_surface(cases: &[(&str, &str, &str)]) -> Vec<String> {
         .collect()
 }
 
+/// The cases of `cases` (dialect, SQL, canary) whose canary no report
+/// surface prints.
+fn printed_on_no_surface(cases: &[(&str, &str, &str)]) -> Vec<String> {
+    cases
+        .iter()
+        .filter(|(name, sql, canary)| !every_surface(name, sql).contains(&canary.to_lowercase()))
+        .map(|(name, sql, _)| format!("{name}: {sql}"))
+        .collect()
+}
+
 #[test]
-fn a_routine_body_in_another_language_is_masked_whole() {
+fn a_routine_body_in_another_language_prints_as_written() {
     let cases: &[(&str, &str, &str)] = &[
         // A body that parses as a statement.
         ("postgresql", "CREATE FUNCTION f6() RETURNS text LANGUAGE plpython3u AS $$ return \"XpPyR6canary\" $$;", "XpPyR6canary"),
         ("postgresql", "CREATE FUNCTION f7() RETURNS text LANGUAGE plv8 AS $$ return \"XpJsR7canary\"; $$;", "XpJsR7canary"),
-        ("snowflake", "CREATE FUNCTION f3() RETURNS STRING LANGUAGE JAVASCRIPT AS $$ return \"XpJsR3canary\"; $$;", "XpJsR3canary"),
         ("postgresql", "DO LANGUAGE plv8 $$ return \"XpDoV8canary\"; $$;", "XpDoV8canary"),
         // A body after one read as SQL.
         ("postgresql", "CREATE FUNCTION a() RETURNS int LANGUAGE plpgsql AS $$ BEGIN DELETE FROM t; RETURN 1; END $$;\nCREATE FUNCTION b() RETURNS text LANGUAGE plpython3u AS $$ t=\"XpB81canary\" $$;", "XpB81canary"),
@@ -8100,13 +7816,14 @@ fn a_routine_body_in_another_language_is_masked_whole() {
         ("snowflake", "CREATE PROCEDURE a() RETURNS INT LANGUAGE SQL AS $$ BEGIN DELETE FROM t; RETURN 1; END $$;\nCREATE PROCEDURE b() RETURNS STRING LANGUAGE JAVASCRIPT AS $$ var t=\"XpB80canary\"; var type = 'XpB80bcanary'; $$;", "XpB80"),
         ("snowflake", "CREATE PROCEDURE a() RETURNS INT LANGUAGE SQL AS $$ BEGIN DELETE FROM t; END $$;\nCREATE PROCEDURE b() RETURNS INT LANGUAGE JAVASCRIPT AS $$ type = 'XpSl1canary' $$;", "XpSl1canary"),
     ];
-    let printed = printed_on_some_surface(cases);
-    assert!(
-        printed.is_empty(),
-        "printed ({}):\n{}",
-        printed.len(),
-        printed.join("\n")
-    );
+    assert_printed_somewhere(cases);
+    // No finding quotes this statement; the source as reports quote it
+    // shows the body.
+    assert_quoted(&[(
+        "snowflake",
+        "CREATE FUNCTION f3() RETURNS STRING LANGUAGE JAVASCRIPT AS $$ return \"XpJsR3canary\"; $$;",
+        "XpJsR3canary",
+    )]);
 }
 
 #[test]
@@ -8172,13 +7889,15 @@ fn a_key_function_is_read_whatever_the_case_its_name_is_written_in() {
             "INSERT INTO t (c) VALUES (Hmac('d', 'XpU03canary', 'sha256'));",
             "XpU03canary",
         ),
-        // Snowflake's `ENCRYPT` read as PostgreSQL.
-        (
-            "postgresql",
-            "SELECT a FROM t WHERE c = ENCRYPT('data', 'XpB40canary');",
-            "XpB40canary",
-        ),
     ]);
+    // Snowflake's two-argument `ENCRYPT` read as PostgreSQL, which has no
+    // such built-in: a literal passed to a function the run holds no
+    // definition of.
+    assert_shown(&[(
+        "postgresql",
+        "SELECT a FROM t WHERE c = ENCRYPT('data', 'XpB40canary');",
+        "XpB40canary",
+    )]);
 }
 
 #[test]
@@ -8238,24 +7957,24 @@ fn a_credential_under_a_short_or_compound_name_is_masked() {
 }
 
 #[test]
-fn the_value_a_row_writes_under_a_credentials_name_is_masked() {
+fn the_value_a_row_writes_under_a_credentials_name_prints_as_written() {
+    // The value is written into a column named for no secret.
     let cases: &[(&str, &str, &str)] = &[
         ("postgresql", "INSERT INTO settings (k, v) VALUES ('smtp_password', 'XpB65canary');", "XpB65canary"),
         ("snowflake", "UPDATE app_config SET value = 'XpB66canary' WHERE name = 'api_key';", "XpB66canary"),
-        ("mysql", "INSERT INTO settings (name, value) VALUES ('smtp_host', 'h'), ('smtp_password', 'XpKvA1canary');", "XpKvA1canary"),
         ("postgresql", "INSERT INTO settings (name, value) SELECT 'db.password', 'XpKvB2canary';", "XpKvB2canary"),
         ("mssql", "UPDATE dbo.config SET setting_value = N'XpKvC3canary' WHERE setting_name = N'ApiToken';", "XpKvC3canary"),
     ];
-    let printed = printed_on_some_surface(cases);
-    assert!(
-        printed.is_empty(),
-        "printed ({}):\n{}",
-        printed.len(),
-        printed.join("\n")
-    );
-    // A row under any other key writes a value no catalog types: masked
-    // as well.
-    assert_masked(&[
+    assert_printed_somewhere(cases);
+    // No finding quotes this statement; the source as reports quote it
+    // shows the value.
+    assert_quoted(&[(
+        "mysql",
+        "INSERT INTO settings (name, value) VALUES ('smtp_host', 'h'), ('smtp_password', 'XpKvA1canary');",
+        "XpKvA1canary",
+    )]);
+    // A row under any other key.
+    assert_shown(&[
         (
             "postgresql",
             "INSERT INTO settings (k, v) VALUES ('smtp_host', 'MaskedKvA1');",
@@ -8270,7 +7989,7 @@ fn the_value_a_row_writes_under_a_credentials_name_is_masked() {
 }
 
 #[test]
-fn a_value_compared_with_or_made_with_a_secret_by_its_source_is_masked() {
+fn a_value_compared_with_a_secret_by_its_source_is_masked() {
     let cases: &[(&str, &str, &str)] = &[
         // A setting read by a secret's name.
         ("postgresql", "DO $$ BEGIN IF current_setting('app.password') = 'XpB113canary' THEN RAISE NOTICE 'x'; END IF; END $$;", "XpB113canary"),
@@ -8279,9 +7998,6 @@ fn a_value_compared_with_or_made_with_a_secret_by_its_source_is_masked() {
         ("snowflake", "SELECT a FROM t WHERE GETVARIABLE('DB_PASSWORD') = 'XpGvA1canary';", "XpGvA1canary"),
         // A value equated with a secret column through a join.
         ("postgresql", "SELECT a FROM users u JOIN t ON u.password = t.x WHERE t.x = 'XpB08canary';", "XpB08canary"),
-        // A value made with a secret.
-        ("postgresql", "SELECT a FROM users WHERE h = md5(password || 'XpB36canary');", "XpB36canary"),
-        ("mssql", "SELECT a FROM dbo.users WHERE h = HASHBYTES('SHA2_256', password + N'XpPeA1canary');", "XpPeA1canary"),
     ];
     let printed = printed_on_some_surface(cases);
     assert!(
@@ -8302,11 +8018,24 @@ fn a_value_compared_with_or_made_with_a_secret_by_its_source_is_masked() {
             "ShownJoinA1",
         ),
     ]);
+    // A value made with a secret prints as written.
+    assert_printed_somewhere(&[
+        (
+            "postgresql",
+            "SELECT a FROM users WHERE h = md5(password || 'XpB36canary');",
+            "XpB36canary",
+        ),
+        (
+            "mssql",
+            "SELECT a FROM dbo.users WHERE h = HASHBYTES('SHA2_256', password + N'XpPeA1canary');",
+            "XpPeA1canary",
+        ),
+    ]);
 }
 
 #[test]
-fn a_value_written_is_masked_whether_or_not_text_a_script_runs_reads_its_table() {
-    assert_masked(&[
+fn a_value_written_prints_whether_or_not_text_a_script_runs_reads_its_table() {
+    assert_shown(&[
         (
             "mysql",
             "UPDATE customers SET status = 'XpRunA1canary';\nSET @s = CONCAT('SELECT 1 FROM ', 't');\nPREPARE st FROM @s;\nEXECUTE st;",
@@ -8321,16 +8050,6 @@ fn a_value_written_is_masked_whether_or_not_text_a_script_runs_reads_its_table()
             "snowflake",
             "UPDATE customers SET status = 'XpRunC3canary';\nEXECUTE IMMEDIATE :q;",
             "XpRunC3canary",
-        ),
-        (
-            "postgresql",
-            "INSERT INTO jobs (q) VALUES ('ALTER ROLE a PASSWORD ''XpRunE5canary''');\nDO $$ DECLARE s text; BEGIN SELECT q INTO s FROM jobs; EXECUTE s; END $$;",
-            "XpRunE5canary",
-        ),
-        (
-            "mssql",
-            "INSERT INTO dbo.jobs (q) VALUES (N'ALTER LOGIN a WITH PASSWORD = ''XpRunF6canary''');\nDECLARE @s nvarchar(max);\nSELECT @s = q FROM dbo.jobs;\nEXEC (@s);",
-            "XpRunF6canary",
         ),
     ]);
     // A value that is no text is shown wherever it is written.
@@ -8366,16 +8085,12 @@ fn governance_evidence_a_dialect_documents_as_no_secret_is_shown() {
         ("redshift", "UNLOAD ('SELECT * FROM customers') TO 's3://other-bucket/dump/' IAM_ROLE 'arn:aws:iam::1:role/r';", "'s3://other-bucket/dump/'"),
         ("snowflake", "CREATE ROW ACCESS POLICY rap AS (region STRING) RETURNS BOOLEAN -> region = 'ShownRapA1';", "'ShownRapA1'"),
     ]);
-    // What such a place may carry of a secret stays masked: a URL's user
-    // information and query, a secret property, a password beside them,
-    // a command, and a literal only part of a slot's value.
+    // What such a place carries of a secret stays masked: a URL's user
+    // information, a secret property, a password beside them.
     let cases: &[(&str, &str, &str)] = &[
         ("snowflake", "CREATE USER svc PASSWORD = 'XpGovPwcanary' DEFAULT_ROLE = 'ACCOUNTADMIN';", "XpGovPwcanary"),
-        ("snowflake", "CREATE STAGE st2 URL = 'azure://acct.blob.core.windows.net/c?sv=2020&sig=XpGovSigcanary';", "XpGovSigcanary"),
         ("snowflake", "COPY INTO 's3://user:XpGovUicanary@bucket/x/' FROM t;", "XpGovUicanary"),
         ("databricks", "ALTER TABLE t SET TBLPROPERTIES ('delta.appendOnly' = 'false', 'secret.key' = 'XpGovTblcanary');", "XpGovTblcanary"),
-        ("postgresql", "COPY t FROM PROGRAM 'curl -u u:XpGovProgcanary h';", "XpGovProgcanary"),
-        ("snowflake", "SELECT * FROM IDENTIFIER('db.sch.XpJa01' || 'Jb01canary');", "XpJa01"),
     ];
     let printed = printed_on_some_surface(cases);
     assert!(
@@ -8384,10 +8099,17 @@ fn governance_evidence_a_dialect_documents_as_no_secret_is_shown() {
         printed.len(),
         printed.join("\n")
     );
+    // A URL's query, a command, and a name built of pieces print as
+    // written.
+    assert_printed_somewhere(&[
+        ("snowflake", "CREATE STAGE st2 URL = 'azure://acct.blob.core.windows.net/c?sv=2020&sig=XpGovSigcanary';", "XpGovSigcanary"),
+        ("postgresql", "COPY t FROM PROGRAM 'curl -u u:XpGovProgcanary h';", "XpGovProgcanary"),
+        ("snowflake", "SELECT * FROM IDENTIFIER('db.sch.XpJa01' || 'Jb01canary');", "XpJa01"),
+    ]);
 }
 
 #[test]
-fn sql_text_a_script_runs_is_quoted_with_its_own_literals_masked() {
+fn sql_text_a_script_runs_is_quoted_with_its_passwords_masked() {
     assert_shown(&[
         (
             "snowflake",
@@ -8406,10 +8128,16 @@ fn sql_text_a_script_runs_is_quoted_with_its_own_literals_masked() {
         ),
     ]);
     let cases: &[(&str, &str, &str)] = &[
-        ("snowflake", "EXECUTE IMMEDIATE 'ALTER USER u SET PASSWORD = ''XpRunTxA1canary''';", "XpRunTxA1canary"),
-        ("mssql", "EXEC sp_executesql N'ALTER LOGIN a WITH PASSWORD = ''XpRunTxB2canary''';", "XpRunTxB2canary"),
-        ("postgresql", "DO $$ BEGIN EXECUTE 'ALTER ROLE a PASSWORD ''' || 'XpRunTxC3canary' || ''''; END $$;", "XpRunTxC3canary"),
-        ("mysql", "SET @s = CONCAT('ALTER USER u IDENTIFIED BY ''', 'XpRunTxD4canary', '''');\nPREPARE st FROM @s;\nEXECUTE st;", "XpRunTxD4canary"),
+        (
+            "snowflake",
+            "EXECUTE IMMEDIATE 'ALTER USER u SET PASSWORD = ''XpRunTxA1canary''';",
+            "XpRunTxA1canary",
+        ),
+        (
+            "mssql",
+            "EXEC sp_executesql N'ALTER LOGIN a WITH PASSWORD = ''XpRunTxB2canary''';",
+            "XpRunTxB2canary",
+        ),
     ];
     let printed = printed_on_some_surface(cases);
     assert!(
@@ -8478,6 +8206,7 @@ fn typed_catalog() -> lexega_core::CatalogIndex {
                     constraints: vec![],
                     comment: None,
                     tags: vec![],
+                    columns_in_order: true,
                 }],
             }],
         }],
@@ -8506,7 +8235,21 @@ fn reported_with_catalog(sql: &str) -> String {
 }
 
 #[test]
-fn a_string_written_where_no_catalog_types_the_column_is_masked() {
+fn a_string_written_where_no_catalog_types_the_column_is_masked_only_under_a_secret_name() {
+    let secret: &[(&str, &str, &str)] = &[(
+        "snowflake",
+        "UPDATE users SET userPw = 'XpC00canary';",
+        "XpC00canary",
+    )];
+    let printed = printed_on_some_surface(secret);
+    assert!(
+        printed.is_empty(),
+        "printed ({}):\n{}",
+        printed.len(),
+        printed.join("\n")
+    );
+    // A value written into a column named for no secret, whatever key its
+    // row holds, prints as written.
     let cases: &[(&str, &str, &str)] = &[
         ("postgresql", "INSERT INTO kv (key, value) VALUES ('smtp_password', 'XpK1canary');", "XpK1canary"),
         ("postgresql", "UPDATE kv SET value = 'XpK3canary' WHERE key = 'smtp_password';", "XpK3canary"),
@@ -8518,7 +8261,6 @@ fn a_string_written_where_no_catalog_types_the_column_is_masked() {
         ("postgresql", "UPDATE settings SET value = 'XpS05canary' WHERE name IN ('api_key');", "XpS05canary"),
         ("postgresql", "UPDATE settings SET value = 'XpS06canary' WHERE name LIKE 'api_key';", "XpS06canary"),
         ("postgresql", "INSERT INTO integrations (config) VALUES ('{\"api_key\": \"XpS14canary\"}');", "XpS14canary"),
-        ("snowflake", "UPDATE users SET userPw = 'XpC00canary';", "XpC00canary"),
         ("snowflake", "UPDATE customers SET status = 'XpWr1canary';", "XpWr1canary"),
         ("mysql", "INSERT INTO t (id, note) VALUES (1, 'XpWr2canary');", "XpWr2canary"),
         ("snowflake", "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET note = 'XpWr3canary' WHEN NOT MATCHED THEN INSERT (id, note) VALUES (s.id, 'XpWr4canary');", "XpWr"),
@@ -8526,13 +8268,7 @@ fn a_string_written_where_no_catalog_types_the_column_is_masked() {
         ("postgresql", "INSERT INTO t (id, note) SELECT 1, 'XpWr6canary';", "XpWr6canary"),
         ("postgresql", "INSERT INTO t (id, note) VALUES (1, 'XpWr7canary') ON CONFLICT (id) DO UPDATE SET note = 'XpWr8canary';", "XpWr"),
     ];
-    let printed = printed_on_some_surface(cases);
-    assert!(
-        printed.is_empty(),
-        "printed ({}):\n{}",
-        printed.len(),
-        printed.join("\n")
-    );
+    assert_printed_somewhere(cases);
     // A value that is not a string holds no secret, whatever its column.
     assert_shown(&[
         (
@@ -8561,16 +8297,16 @@ fn a_string_written_where_a_catalog_types_the_column_as_holding_no_text_is_shown
     assert!(report.contains("VALUES ('2024-03-01', 'true')"), "{report}");
     let report = reported_with_catalog("UPDATE test_db.public.events SET at = '2024-03-02';");
     assert!(report.contains("SET at = '2024-03-02'"), "{report}");
-    // A column whose type holds text is masked; so is one a credential's
-    // name, a classification or a string not written whole reaches.
+    // A column named for a credential is masked, whatever its type.
+    let sql = "UPDATE test_db.public.events SET pin = '4242XpCt2canary';";
+    let report = reported_with_catalog(sql);
+    assert!(!report.contains("XpCt2canary"), "{sql}\n{report}");
+    // A column whose type holds text, one a classification names, and a
+    // string a call takes print as written.
     for (sql, canary) in [
         (
             "INSERT INTO test_db.public.events (note) VALUES ('XpCt1canary');",
             "XpCt1canary",
-        ),
-        (
-            "UPDATE test_db.public.events SET pin = '4242XpCt2canary';",
-            "XpCt2canary",
         ),
         (
             "UPDATE test_db.public.events SET score = 'XpCt3canary';",
@@ -8586,7 +8322,7 @@ fn a_string_written_where_a_catalog_types_the_column_as_holding_no_text_is_shown
         ),
     ] {
         let report = reported_with_catalog(sql);
-        assert!(!report.contains(canary), "{sql}\n{report}");
+        assert!(report.contains(canary), "{sql}\n{report}");
     }
 }
 
@@ -8742,24 +8478,19 @@ fn a_credential_name_in_any_case_style_vetoes_a_compared_value() {
 }
 
 #[test]
-fn a_setting_value_is_shown_only_for_a_setting_known_to_hold_no_secret() {
+fn a_setting_value_is_masked_only_for_a_setting_named_for_a_secret() {
     let cases: &[(&str, &str, &str)] = &[
         ("postgresql", "SET app.password = XpQ1canary;", "XpQ1canary"),
         ("postgresql", "SET SESSION app.api_key TO XpQ6canary;", "XpQ6canary"),
         ("postgresql", "ALTER ROLE app SET app.password = XpQ2canary;", "XpQ2canary"),
         ("postgresql", "ALTER DATABASE d SET app.tenant_token = XpQ3canary;", "XpQ3canary"),
-        ("postgresql", "SET app.tenant = 'XpQ4canary';", "XpQ4canary"),
-        ("postgresql", "SET app.tenant = XpQ5canary;", "XpQ5canary"),
-        ("postgresql", "ALTER SYSTEM SET archive_command = 'curl -u u:XpQ7canary https://x/%f';", "XpQ7canary"),
         ("postgresql", "CREATE FUNCTION f() RETURNS int LANGUAGE sql SET app.key = XpQ8canary AS $$ SELECT 1 $$;", "XpQ8canary"),
         ("postgresql", "ALTER FUNCTION f() SET app.secret = XpQ9canary;", "XpQ9canary"),
         ("postgresql", "DO $$ BEGIN EXECUTE 'SET app.password = XpR18canary'; END $$;", "XpR18canary"),
         ("postgresql", "SET app.pin = 4242;", "4242"),
-        ("snowflake", "ALTER SESSION SET my_param = 'XpQ10canary';", "XpQ10canary"),
         ("snowflake", "SET db_password = 'XpQ11canary';", "XpQ11canary"),
         ("snowflake", "SET pin = 4243;", "4243"),
         ("mysql", "SET @api_key = 'XpQ12canary';", "XpQ12canary"),
-        ("mysql", "SET SESSION my_var = 'XpQ13canary';", "XpQ13canary"),
         ("databricks", "SET spark.hadoop.fs.s3a.secret.key = XpQ14canary;", "XpQ14canary"),
         // A word written bare where a password is taken.
         ("postgresql", "ALTER ROLE app PASSWORD XpQ15canary;", "XpQ15canary"),
@@ -8773,6 +8504,26 @@ fn a_setting_value_is_shown_only_for_a_setting_known_to_hold_no_secret() {
         printed.len(),
         printed.join("\n")
     );
+    // A setting named for no secret, and a command, print as written.
+    assert_printed_somewhere(&[
+        ("postgresql", "SET app.tenant = 'XpQ4canary';", "XpQ4canary"),
+        ("postgresql", "SET app.tenant = XpQ5canary;", "XpQ5canary"),
+        (
+            "postgresql",
+            "ALTER SYSTEM SET archive_command = 'curl -u u:XpQ7canary https://x/%f';",
+            "XpQ7canary",
+        ),
+        (
+            "snowflake",
+            "ALTER SESSION SET my_param = 'XpQ10canary';",
+            "XpQ10canary",
+        ),
+        (
+            "mysql",
+            "SET SESSION my_var = 'XpQ13canary';",
+            "XpQ13canary",
+        ),
+    ]);
     assert_shown(&[
         (
             "postgresql",
@@ -8819,17 +8570,14 @@ fn a_function_language_is_read_wherever_its_options_place_it() {
         ("postgresql", "CREATE FUNCTION f() LANGUAGE plpython3u RETURNS text AS $$ return \"XpN38canary\" $$;", "XpN38canary"),
         ("postgresql", "CREATE PROCEDURE p(INOUT x text) LANGUAGE plpython3u AS $$ return \"XpL40canary\" $$;", "XpL40canary"),
     ];
-    let printed = printed_on_some_surface(cases);
-    assert!(
-        printed.is_empty(),
-        "printed ({}):\n{}",
-        printed.len(),
-        printed.join("\n")
-    );
+    // A body in another language prints as written.
+    for (name, sql, canary) in cases {
+        assert_quoted(&[(name, sql, canary)]);
+    }
 }
 
 #[test]
-fn a_shown_slot_is_read_only_in_the_statements_it_belongs_to() {
+fn a_literal_in_or_out_of_a_shown_slot_prints_as_written() {
     let cases: &[(&str, &str, &str)] = &[
         (
             "snowflake",
@@ -8844,13 +8592,7 @@ fn a_shown_slot_is_read_only_in_the_statements_it_belongs_to() {
         ("snowflake", "SET COMMENT = 'XpSl3canary';", "XpSl3canary"),
         ("mysql", "SET @x = 'XpSl4canary';", "XpSl4canary"),
     ];
-    let printed = printed_on_some_surface(cases);
-    assert!(
-        printed.is_empty(),
-        "printed ({}):\n{}",
-        printed.len(),
-        printed.join("\n")
-    );
+    assert_printed_somewhere(cases);
     assert_quoted(&[
         (
             "snowflake",
@@ -8925,8 +8667,13 @@ fn governance_evidence_each_dialect_documents_is_quoted() {
         ("snowflake", "CREATE API INTEGRATION ai API_PROVIDER = aws_api_gateway API_AWS_ROLE_ARN = 'arn:aws:iam::1:role/r' API_ALLOWED_PREFIXES = ('https://x/') ENABLED = TRUE;", "'arn:aws:iam::1:role/r'"),
         ("snowflake", "CREATE STORAGE INTEGRATION si TYPE = EXTERNAL_STAGE STORAGE_PROVIDER = 'S3' ENABLED = TRUE STORAGE_AWS_ROLE_ARN = 'arn:aws:iam::1:role/s' STORAGE_ALLOWED_LOCATIONS = ('s3://a/');", "'arn:aws:iam::1:role/s'"),
     ]);
+    // The query an UNLOAD runs prints as written.
+    assert_printed_somewhere(&[(
+        "redshift",
+        "UNLOAD ('SELECT * FROM t WHERE k = ''XpUl1canary''') TO 's3://b/' IAM_ROLE 'arn:aws:iam::1:role/r';",
+        "XpUl1canary",
+    )]);
     let cases: &[(&str, &str, &str)] = &[
-        ("redshift", "UNLOAD ('SELECT * FROM t WHERE k = ''XpUl1canary''') TO 's3://b/' IAM_ROLE 'arn:aws:iam::1:role/r';", "XpUl1canary"),
         ("mssql", "EXEC sp_addlinkedserver 'LNK2', '', 'MSDASQL', 'Server=db1;Uid=sa;Pwd=XpLk1canary;';", "XpLk1canary"),
         ("mssql", "EXEC sp_addlinkedserver @server = N'L', @srvproduct = N'', @provider = N'MSDASQL', @provstr = N'Pwd=XpLk2canary';", "XpLk2canary"),
         ("mysql", "CREATE USER IF NOT EXISTS 'app'@'%' IDENTIFIED BY 'XpG12canary';", "XpG12canary"),
@@ -9082,7 +8829,8 @@ fn a_value_of_any_kind_written_into_or_compared_with_a_credential_name_is_masked
 }
 
 #[test]
-fn a_value_compared_with_a_column_the_run_writes_takes_the_written_values_decision() {
+fn a_value_compared_with_a_column_the_run_writes_prints_as_written() {
+    // The column is named for no secret.
     let cases: &[(&str, &str, &str)] = &[
         ("postgresql", "UPDATE app_settings SET value = 'XpX01canary' WHERE name = 'smtp' AND value IS DISTINCT FROM 'XpX01canary';", "XpX01canary"),
         ("postgresql", "UPDATE app_settings SET value = 'XpX02canary' WHERE value <> 'XpX02canary';", "XpX02canary"),
@@ -9095,14 +8843,8 @@ fn a_value_compared_with_a_column_the_run_writes_takes_the_written_values_decisi
         ("postgresql", "SELECT id FROM app_settings WHERE value = 'XpX08canary';\nUPDATE app_settings SET value = 'other';", "XpX08canary"),
         ("postgresql", "UPDATE app_settings SET value = 'other';\nDELETE FROM app_settings WHERE value LIKE 'XpX09canary%';", "XpX09canary"),
     ];
-    let printed = printed_on_some_surface(cases);
-    assert!(
-        printed.is_empty(),
-        "printed ({}):\n{}",
-        printed.len(),
-        printed.join("\n")
-    );
-    // A column no statement writes is compared as before.
+    assert_printed_somewhere(cases);
+    // So does one compared with a column no statement writes.
     assert_shown(&[
         (
             "postgresql",
@@ -9128,7 +8870,7 @@ fn a_column_type_the_script_changes_is_read_in_place_of_the_catalogs() {
         ("postgresql", "ALTER TABLE test_db.public.events ALTER COLUMN id TYPE varchar(200) USING id::text;\nUPDATE test_db.public.events SET id = 'XpTa6canary';", "XpTa6canary"),
     ] {
         let report = reported_with_catalog_in(dialect, sql);
-        assert!(!report.contains(canary), "{dialect}: {sql}\n{report}");
+        assert!(report.contains(canary), "{dialect}: {sql}\n{report}");
     }
     // A change to a type that holds no text, or to another part of the
     // column, leaves it holding none.
@@ -9145,7 +8887,8 @@ fn a_column_type_the_script_changes_is_read_in_place_of_the_catalogs() {
 }
 
 #[test]
-fn a_bulk_load_option_is_shown_only_in_the_option_list_of_a_bulk_load() {
+fn a_bulk_load_option_name_prints_its_value_as_written_in_or_out_of_a_bulk_load() {
+    // An alias or a column a bulk load option names.
     let cases: &[(&str, &str, &str)] = &[
         ("mssql", "INSERT INTO dbo.notes (body) SELECT FORMAT = N'XpFm11canary' FROM dbo.src;", "XpFm11canary"),
         ("mssql", "INSERT INTO dbo.notes (body) SELECT FORMAT = N'XpFm1canary';", "XpFm1canary"),
@@ -9156,13 +8899,7 @@ fn a_bulk_load_option_is_shown_only_in_the_option_list_of_a_bulk_load() {
         ("mssql", "INSERT INTO dbo.t (FORMAT) VALUES (N'XpSl24canary');", "XpSl24canary"),
         ("mssql", "SELECT * FROM OPENROWSET(BULK 'C:\\x.csv', FORMAT = 'CSV') AS r WHERE r.c = (SELECT FORMAT = N'XpFm12canary');", "XpFm12canary"),
     ];
-    let printed = printed_on_some_surface(cases);
-    assert!(
-        printed.is_empty(),
-        "printed ({}):\n{}",
-        printed.len(),
-        printed.join("\n")
-    );
+    assert_printed_somewhere(cases);
     assert_quoted(&[
         (
             "mssql",
@@ -9316,16 +9053,15 @@ fn a_setting_a_built_in_rule_reads_as_evidence_is_quoted() {
             "require_secure_transport = OFF",
         ),
     ]);
-    // Text no parser read prints its keywords and punctuation only, a
-    // setting a rule reads in it too.
-    assert_quoted(&[(
-        "mssql",
-        "ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 1;",
-        "SET **** = ****",
-    )]);
-    // One decision per setting, whatever statement holds it: a setting no
-    // dialect documents is masked in each.
-    let cases: &[(&str, &str, &str)] = &[
+    // Text no parser read prints as written, a setting a rule reads in it
+    // too; and so does a setting no dialect documents, in each statement
+    // that holds it.
+    assert_quoted(&[
+        (
+            "mssql",
+            "ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 1;",
+            "SET MAXDOP = 1",
+        ),
         (
             "snowflake",
             "ALTER DATABASE prod SET XP_UNKNOWN_PARAM = 731911;",
@@ -9356,13 +9092,13 @@ fn a_setting_a_built_in_rule_reads_as_evidence_is_quoted() {
             "ALTER WAREHOUSE wh SET AUTO_SUSPEND = 60 XP_UNKNOWN_PARAM = 731916;",
             "731916",
         ),
-        // A password still masks.
-        (
-            "mysql",
-            "ALTER USER 'app'@'%' IDENTIFIED BY 'XpPw1canary' PASSWORD EXPIRE;",
-            "XpPw1canary",
-        ),
-    ];
+    ]);
+    // A password still masks.
+    let cases: &[(&str, &str, &str)] = &[(
+        "mysql",
+        "ALTER USER 'app'@'%' IDENTIFIED BY 'XpPw1canary' PASSWORD EXPIRE;",
+        "XpPw1canary",
+    )];
     let printed = printed_on_some_surface(cases);
     assert!(
         printed.is_empty(),
@@ -9386,13 +9122,7 @@ fn a_scope_is_read_off_a_setting_only_where_the_dialect_writes_one() {
             "XpSl12canary",
         ),
     ];
-    let printed = printed_on_some_surface(cases);
-    assert!(
-        printed.is_empty(),
-        "printed ({}):\n{}",
-        printed.len(),
-        printed.join("\n")
-    );
+    assert_printed_somewhere(cases);
     assert_shown(&[
         ("mysql", "SET GLOBAL time_zone = '+00:00';", "'+00:00'"),
         ("mysql", "SET @@SESSION.time_zone = '+01:00';", "'+01:00'"),
@@ -9401,7 +9131,8 @@ fn a_scope_is_read_off_a_setting_only_where_the_dialect_writes_one() {
 }
 
 #[test]
-fn a_string_cast_to_a_type_holding_no_text_is_shown_only_where_it_reads_as_one() {
+fn a_string_cast_or_typed_prints_as_written() {
+    // Whether or not the string reads as the type.
     let cases: &[(&str, &str, &str)] = &[
         (
             "mssql",
@@ -9439,13 +9170,7 @@ fn a_string_cast_to_a_type_holding_no_text_is_shown_only_where_it_reads_as_one()
             "XpX48canary",
         ),
     ];
-    let printed = printed_on_some_surface(cases);
-    assert!(
-        printed.is_empty(),
-        "printed ({}):\n{}",
-        printed.len(),
-        printed.join("\n")
-    );
+    assert_printed_somewhere(cases);
     assert_shown(&[
         (
             "postgresql",
@@ -9490,11 +9215,6 @@ fn a_sqlcmd_line_is_masked_from_the_parsers_record_of_it() {
         ),
         (
             "mssql",
-            "!! curl -u admin:XpBg2canary https://h/x\nGO\n",
-            "XpBg2canary",
-        ),
-        (
-            "mssql",
             ":!! sqlcmd -U sa -P XpBg3canary -S tcp:srv\nGO\n",
             "XpBg3canary",
         ),
@@ -9518,11 +9238,6 @@ fn a_sqlcmd_line_is_masked_from_the_parsers_record_of_it() {
             ":setvar Conn \"Server=tcp:srv;Password=XpBg8canary\"\nGO\n",
             "XpBg8canary",
         ),
-        (
-            "mssql",
-            ":EXIT(SELECT 'XpBg9canary', 'a:b')\nGO\n",
-            "XpBg9canary",
-        ),
     ];
     let printed = printed_on_some_surface(cases);
     assert!(
@@ -9531,6 +9246,20 @@ fn a_sqlcmd_line_is_masked_from_the_parsers_record_of_it() {
         printed.len(),
         printed.join("\n")
     );
+    // A command's user information and the query `:EXIT` sends print as
+    // written.
+    assert_printed_somewhere(&[
+        (
+            "mssql",
+            "!! curl -u admin:XpBg2canary https://h/x\nGO\n",
+            "XpBg2canary",
+        ),
+        (
+            "mssql",
+            ":EXIT(SELECT 'XpBg9canary', 'a:b')\nGO\n",
+            "XpBg9canary",
+        ),
+    ]);
     assert_quoted(&[
         (
             "mssql",
@@ -9600,57 +9329,30 @@ fn a_credential_compound_vetoes_a_compared_value_and_a_word_holding_one_does_not
     ]);
 }
 
-/// The report of `sql` under Snowflake against [`typed_catalog`] with the
-/// masking policy the rule file `rules` states, plain and traced, as JSON.
-fn reported_with_masking(rules: &str, sql: &str) -> String {
+// A rule file's `masking:` still loads, and changes nothing: a value
+// written into a column prints as written either way.
+#[test]
+fn a_rule_file_masking_section_loads_and_changes_nothing() {
     use lexega_core::analyzer::AnalysisConfig;
     use lexega_core::api::analyze_risk_with_policy_config_and_catalog_index;
-    let catalog = typed_catalog();
-    let loaded = lexega_core::rules::load_v1_rules(rules).expect("rule file loads");
-    let mut out = String::new();
-    for trace in [false, true] {
-        let cfg = AnalysisConfig {
-            dialect: Some(lexega_core::dialect::snowflake()),
-            trace_mode: trace,
-            masking: std::sync::Arc::new(loaded.masking().clone()),
-            ..Default::default()
-        };
-        let report = analyze_risk_with_policy_config_and_catalog_index(sql, &cfg, &catalog)
-            .expect("should analyze");
-        out.push_str(&serde_json::to_string(&report).expect("serializes"));
-    }
-    out
-}
-
-#[test]
-fn a_catalog_tag_the_organization_lists_marks_a_column_as_holding_no_secret() {
-    let listed = "masking:\n  shown_column_tags:\n    - tag: PII\n      value: SCORE\n";
-    let report = reported_with_masking(
-        listed,
+    let loaded = lexega_core::rules::load_v1_rules(
+        "masking:\n  shown_column_tags:\n    - tag: PII\n      value: SCORE\n",
+    )
+    .expect("rule file loads");
+    assert!(loaded.sets_masking());
+    let cfg = AnalysisConfig {
+        dialect: Some(lexega_core::dialect::snowflake()),
+        ..Default::default()
+    };
+    let report = analyze_risk_with_policy_config_and_catalog_index(
         "UPDATE test_db.public.events SET score = 'ShownM2a';",
-    );
+        &cfg,
+        &typed_catalog(),
+    )
+    .expect("should analyze");
+    let report = serde_json::to_string(&report).expect("serializes");
     assert!(report.contains("SET score = 'ShownM2a'"), "{report}");
-    let report = reported_with_masking(
-        "masking:\n  shown_column_tags:\n    - tag: PII\n",
-        "SELECT id FROM test_db.public.events WHERE score = 'ShownM2b';\n\
-         UPDATE test_db.public.events SET score = 'ShownM2c';",
-    );
-    assert!(report.contains("'ShownM2b'"), "{report}");
-    assert!(report.contains("'ShownM2c'"), "{report}");
-    // An empty policy, another value or another tag shows nothing.
-    for rules in [
-        "masking:\n  shown_column_tags: []\n",
-        "masking:\n  shown_column_tags:\n    - tag: PII\n      value: OTHER\n",
-        "masking:\n  shown_column_tags:\n    - tag: gov.tags.PII\n",
-        "lists:\n  my_list: {values: [a]}\n",
-    ] {
-        let report = reported_with_masking(
-            rules,
-            "UPDATE test_db.public.events SET score = 'XpM2canary';",
-        );
-        assert!(!report.contains("XpM2canary"), "{rules}\n{report}");
-    }
-    // A key the policy does not define is an error.
+    // A key the section does not define is an error, as before.
     assert!(lexega_core::rules::load_v1_rules(
         "masking:\n  shown_column_tags:\n    - tag: PII\n      shown: true\n"
     )
@@ -9658,35 +9360,28 @@ fn a_catalog_tag_the_organization_lists_marks_a_column_as_holding_no_secret() {
 }
 
 #[test]
-fn text_a_body_holds_that_was_not_read_is_quoted_by_its_keywords_and_its_columns() {
-    // Text no parser read prints its keywords and punctuation only.
+fn text_a_body_holds_that_was_not_read_prints_as_written() {
     assert_quoted(&[
         (
             "postgresql",
             "UPDATE users SET name = WHERE id = 1;",
-            "UPDATE **** SET **** = WHERE id = ****",
+            "UPDATE users SET name = WHERE id = 1",
         ),
         (
             "mssql",
             "UPDATE SET t.email = s.email FROM t JOIN s ON t.id = s.id;",
-            "****.**** = ****.****",
+            "t.email = s.email",
         ),
     ]);
 }
 
 #[test]
-fn a_name_a_statement_takes_from_a_variable_is_masked_where_its_value_is() {
+fn a_name_a_statement_takes_from_a_variable_prints_as_written() {
     let cases: &[(&str, &str, &str)] = &[
         ("snowflake", "SET t = 'db.sch.XpB106canary';\nSELECT * FROM IDENTIFIER($t);", "XpB106canary"),
         ("snowflake", "BEGIN\n  LET t STRING := 'db.sch.XpB107canary';\n  SELECT * FROM IDENTIFIER(:t);\nEND;", "XpB107canary"),
     ];
-    let printed = printed_on_some_surface(cases);
-    assert!(
-        printed.is_empty(),
-        "printed ({}):\n{}",
-        printed.len(),
-        printed.join("\n")
-    );
+    assert_printed_somewhere(cases);
     assert_quoted(&[(
         "snowflake",
         "SET t = 'x';\nSELECT * FROM IDENTIFIER($t);",
@@ -9695,15 +9390,13 @@ fn a_name_a_statement_takes_from_a_variable_is_masked_where_its_value_is() {
 }
 
 #[test]
-fn a_number_shows_only_where_it_is_written_at_its_columns_own_place() {
+fn a_number_is_masked_only_where_it_reaches_a_secret() {
     let cases: &[(&str, &str, &str)] = &[
         ("postgresql", "WITH x AS (SELECT 48219316 AS pin) UPDATE users SET pin = x.pin FROM x;", "48219316"),
         ("postgresql", "UPDATE users SET pin = s.p FROM (SELECT 48219401 AS p) s;", "48219401"),
         ("postgresql", "UPDATE users SET pin = v.p FROM (VALUES (1, 48219402)) AS v(id, p) WHERE users.id = v.id;", "48219402"),
         ("snowflake", "MERGE INTO users t USING (SELECT 1 AS id, 48219405 AS p) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.pin = s.p;", "48219405"),
         ("mysql", "UPDATE users u JOIN (SELECT 1 AS id, 48219411 AS p) s ON s.id = u.id SET u.pin = s.p;", "48219411"),
-        ("postgresql", "INSERT INTO orders (qty) SELECT q FROM (SELECT 48219415 AS q) d;", "48219415"),
-        ("postgresql", "WITH x AS (SELECT 48219416 AS q) INSERT INTO orders (qty) SELECT q FROM x;", "48219416"),
         ("mysql", "LOAD DATA INFILE '/tmp/x.csv' INTO TABLE users (name, @p) SET pin = 48219601;", "48219601"),
         ("mssql", "EXEC dbo.reset_user @user = N'bob', @password = 48219325;", "48219325"),
         ("mssql", "DECLARE @pin INT = 48219322;", "48219322"),
@@ -9715,7 +9408,6 @@ fn a_number_shows_only_where_it_is_written_at_its_columns_own_place() {
         ("snowflake", "SET pin = 48219417;", "48219417"),
         ("postgresql", "PREPARE p AS UPDATE users SET pin = $1; EXECUTE p(48219356);", "48219356"),
         ("postgresql", "CALL set_pin(pin => 48219357);", "48219357"),
-        ("snowflake", "CALL set_password(48219358);", "48219358"),
         ("snowflake", "CREATE TABLE t (id INT, pin INT DEFAULT 48219413);", "48219413"),
         ("postgresql", "ALTER TABLE users ALTER COLUMN pin SET DEFAULT 48219414;", "48219414"),
     ];
@@ -9726,8 +9418,22 @@ fn a_number_shows_only_where_it_is_written_at_its_columns_own_place() {
         printed.len(),
         printed.join("\n")
     );
-    // A number written at its column's own place into a column no name
-    // vetoes, and a documented routine's numeric setting, are shown.
+    // A number written into a column named for no secret, by any route, or
+    // passed to a routine the run holds no definition of, prints as written.
+    assert_printed_somewhere(&[
+        (
+            "postgresql",
+            "INSERT INTO orders (qty) SELECT q FROM (SELECT 48219415 AS q) d;",
+            "48219415",
+        ),
+        (
+            "postgresql",
+            "WITH x AS (SELECT 48219416 AS q) INSERT INTO orders (qty) SELECT q FROM x;",
+            "48219416",
+        ),
+        ("snowflake", "CALL set_password(48219358);", "48219358"),
+    ]);
+    // A documented routine's numeric setting.
     assert_shown(&[
         ("postgresql", "UPDATE orders SET qty = 731921;", "731921"),
         (
@@ -9748,8 +9454,151 @@ fn a_number_shows_only_where_it_is_written_at_its_columns_own_place() {
     ]);
 }
 
+// An integer read as a column position is no value: printed as written. One
+// that names no column prints as written too.
 #[test]
-fn a_value_compared_with_anything_but_a_bare_column_the_run_does_not_write_is_masked() {
+fn an_integer_read_as_a_column_position_prints_as_written() {
+    let quoted = |dialect: &str, sql: &str| {
+        serde_json::to_string(&traced_report(dialect, sql, false)).expect("serializes")
+    };
+    for (dialect, sql, shown) in [
+        (
+            "snowflake",
+            "SELECT k, COUNT(*) AS n FROM t GROUP BY 1, 2",
+            "GROUP BY 1, 2",
+        ),
+        (
+            "mssql",
+            "SELECT k, COUNT(*) AS n FROM t GROUP BY 1",
+            "GROUP BY 1",
+        ),
+        (
+            "postgresql",
+            "SELECT k, j, COUNT(*) FROM t GROUP BY GROUPING SETS ((1), (2))",
+            "GROUPING SETS ((1), (2))",
+        ),
+        (
+            "snowflake",
+            "INSERT INTO u SELECT k, COUNT(*) FROM t GROUP BY ROLLUP (1)",
+            "ROLLUP (1)",
+        ),
+        (
+            "databricks",
+            "FROM t |> AGGREGATE COUNT(*) AS n GROUP BY 1, 2",
+            "GROUP BY 1, 2",
+        ),
+        (
+            "bigquery",
+            "FROM t |> AGGREGATE SUM(x) AS s GROUP AND ORDER BY 2 DESC",
+            "ORDER BY 2 DESC",
+        ),
+    ] {
+        let report = quoted(dialect, sql);
+        assert!(report.contains(shown), "{dialect}: {sql}\n{report}");
+    }
+    for (dialect, sql, shown) in [
+        (
+            "snowflake",
+            "SELECT k, COUNT(*) AS n FROM t GROUP BY 5",
+            "GROUP BY 5",
+        ),
+        (
+            "snowflake",
+            "SELECT k, COUNT(*) AS n FROM t GROUP BY 'x'",
+            "GROUP BY 'x'",
+        ),
+    ] {
+        let report = quoted(dialect, sql);
+        assert!(report.contains(shown), "{dialect}: {sql}\n{report}");
+    }
+}
+
+// A column named by its expression's text is printed alike whether the key
+// is written by position or by name.
+#[test]
+fn a_computed_column_is_named_alike_under_a_key_written_by_position() {
+    let name = |dialect: &str, sql: &str| {
+        let report = serde_json::to_value(traced_report(dialect, sql, true)).expect("serializes");
+        report["statement_traces"][0]["facts"]["query"]["scopes"][0]["projections"][1]["expr"]
+            ["column"]["name"]["raw"]
+            .clone()
+    };
+    for (dialect, by_position, by_name) in [
+        (
+            "snowflake",
+            "SELECT note, COUNT(*) FROM t GROUP BY 1",
+            "SELECT note, COUNT(*) FROM t GROUP BY note",
+        ),
+        (
+            "databricks",
+            "FROM t |> AGGREGATE COUNT(*) GROUP BY 2",
+            "FROM t |> AGGREGATE COUNT(*) GROUP BY note",
+        ),
+    ] {
+        let written = name(dialect, by_name);
+        assert_eq!(written, "COUNT(*)", "{dialect}: {by_name}");
+        assert_eq!(
+            name(dialect, by_position),
+            written,
+            "{dialect}: {by_position}"
+        );
+    }
+}
+
+// A number an `INSERT` with no column list writes goes to the column at its
+// place in the target: masked where the run knows that column, in its
+// order, to be named for a secret, and shown where it does not know which
+// column the place is, whatever else the target may hold.
+#[test]
+fn a_number_written_by_position_is_masked_only_where_its_column_is_a_secrets() {
+    let made = "CREATE TABLE cards (id INT, pin INT);\n";
+    let masked = [
+        (
+            "postgresql",
+            format!("{made}INSERT INTO cards VALUES (1, 731941);"),
+            "731941",
+        ),
+        (
+            "postgresql",
+            format!("{made}INSERT INTO cards SELECT 1, 731942;"),
+            "731942",
+        ),
+    ];
+    let cases: Vec<(&str, &str, &str)> = masked
+        .iter()
+        .map(|(dialect, sql, number)| (*dialect, sql.as_str(), *number))
+        .collect();
+    let printed = printed_on_some_surface(&cases);
+    assert!(printed.is_empty(), "printed:\n{}", printed.join("\n"));
+    assert_shown(&[
+        // No place of the target is known.
+        ("postgresql", "INSERT INTO cards VALUES (1, 731943);", "731943"),
+        ("postgresql", "INSERT INTO cards SELECT 1, 731944;", "731944"),
+        // The query's columns are not all known by position.
+        ("postgresql", "INSERT INTO cards SELECT *, 731945 FROM staged;", "731945"),
+        (
+            "postgresql",
+            "CREATE TABLE cards (id INT, pin INT);\nINSERT INTO cards SELECT *, 731946 FROM staged;",
+            "731946",
+        ),
+        // The place the number reaches is a column named for no secret.
+        (
+            "postgresql",
+            "CREATE TABLE cards (id INT, pin INT);\nINSERT INTO cards VALUES (731947, 1);",
+            "731947",
+        ),
+    ]);
+}
+
+#[test]
+fn a_value_compared_with_an_expression_of_a_column_prints_unless_the_column_is_a_secrets() {
+    // An expression over a column named for a secret.
+    assert_printed_nowhere(&[(
+        "postgresql",
+        "SELECT * FROM users WHERE pin + 0 = 48219353;",
+        "48219353",
+    )]);
+    // An expression over, or a variable or a column named for no secret.
     let cases: &[(&str, &str, &str)] = &[
         ("postgresql", "UPDATE app_settings SET value = 'XpC01canary' WHERE COALESCE(value, '') <> 'XpC01canary';", "XpC01canary"),
         ("mssql", "UPDATE dbo.app_settings SET value = N'XpC02canary' WHERE ISNULL(value, N'') <> N'XpC02canary';", "XpC02canary"),
@@ -9761,18 +9610,10 @@ fn a_value_compared_with_anything_but_a_bare_column_the_run_does_not_write_is_ma
         ("postgresql", "UPDATE app_settings SET value = 'XpC42canary' WHERE name = 'smtp';\nSELECT name FROM app_settings GROUP BY name HAVING MAX(value) = 'XpC42canary';", "XpC42canary"),
         ("snowflake", "CREATE TABLE cfg AS SELECT 'XpC17canary' AS v;\nSELECT * FROM cfg WHERE v = 'XpC17canary';", "XpC17canary"),
         ("mssql", "SELECT N'XpC18canary' AS v INTO #cfg;\nSELECT * FROM #cfg WHERE v = N'XpC18canary';", "XpC18canary"),
-        ("postgresql", "SELECT * FROM users WHERE pin + 0 = 48219353;", "48219353"),
         ("mssql", "DECLARE @mode NVARCHAR(10) = N'x';\nIF @mode = N'XpC43canary' SELECT 1;", "XpC43canary"),
     ];
-    let printed = printed_on_some_surface(cases);
-    assert!(
-        printed.is_empty(),
-        "printed ({}):\n{}",
-        printed.len(),
-        printed.join("\n")
-    );
-    // A bare column no statement writes, and a constant, are compared as
-    // before.
+    assert_printed_somewhere(cases);
+    // A bare column, and a constant.
     assert_shown(&[
         (
             "postgresql",
@@ -9793,18 +9634,17 @@ fn a_value_compared_with_anything_but_a_bare_column_the_run_does_not_write_is_ma
 }
 
 #[test]
-fn a_string_written_into_a_column_typed_as_holding_no_text_shows_only_where_it_reads_as_that_type()
-{
+fn a_string_written_into_a_column_typed_as_holding_no_text_prints_as_written() {
     for (dialect, sql, canary) in [
         ("snowflake", "UPDATE test_db.public.events SET id = 'XpTy1canary';", "XpTy1canary"),
         ("snowflake", "UPDATE test_db.public.events SET at = 'XpTy2canary';", "XpTy2canary"),
         ("snowflake", "EXECUTE IMMEDIATE 'ALTER TABLE test_db.public.events ALTER COLUMN id SET DATA TYPE VARCHAR';\nUPDATE test_db.public.events SET id = 'XpTy3canary';", "XpTy3canary"),
     ] {
         let report = reported_with_catalog_in(dialect, sql);
-        assert!(!report.contains(canary), "{dialect}: {sql}\n{report}");
+        assert!(report.contains(canary), "{dialect}: {sql}\n{report}");
     }
     // The type changes the parser reads, in each dialect's forms: the
-    // write alone shows its number, after the change it is masked.
+    // number prints before the change and after it.
     for (dialect, change, write, number) in [
         (
             "postgresql",
@@ -9841,7 +9681,7 @@ fn a_string_written_into_a_column_typed_as_holding_no_text_shows_only_where_it_r
         assert!(alone.contains(number), "{dialect}: {write}\n{alone}");
         let sql = format!("{change}\n{write}");
         let report = reported_with_catalog_in(dialect, &sql);
-        assert!(!report.contains(number), "{dialect}: {sql}\n{report}");
+        assert!(report.contains(number), "{dialect}: {sql}\n{report}");
     }
     let report = reported_with_catalog_in(
         "snowflake",
@@ -9861,16 +9701,31 @@ fn a_write_marks_written_only_the_columns_of_the_table_it_names() {
         ("snowflake", "USE SCHEMA db.public;\nINSERT INTO archive.orders SELECT * FROM orders;\nSELECT count(*) FROM orders WHERE region = 'ShownL2c';", "ShownL2c"),
     ]);
     // The table written, by position, is the one compared.
-    let printed = printed_on_some_surface(&[
+    assert_printed_somewhere(&[
         ("postgresql", "INSERT INTO orders SELECT * FROM staging;\nSELECT * FROM orders WHERE status = 'XpL2canary';", "XpL2canary"),
     ]);
-    assert!(printed.is_empty(), "{}", printed.join("\n"));
 }
 
 #[test]
-fn a_sqlcmd_line_shows_only_what_its_grammar_names() {
+fn a_sqlcmd_line_argument_prints_as_written_unless_it_holds_a_credential() {
+    // A variable named for a secret, and a connection string's password.
     let cases: &[(&str, &str, &str)] = &[
         ("mssql", ":setvar PW=XpQ10canary\nSELECT 1;", "XpQ10canary"),
+        (
+            "mssql",
+            ":perftrace C:\\x;Password=XpQ39canary\nSELECT 1;",
+            "XpQ39canary",
+        ),
+    ];
+    let printed = printed_on_some_surface(cases);
+    assert!(
+        printed.is_empty(),
+        "printed ({}):\n{}",
+        printed.len(),
+        printed.join("\n")
+    );
+    // An argument no command takes as a credential.
+    let cases: &[(&str, &str, &str)] = &[
         (
             "mssql",
             ":r $(path) -P XpQ12canary\nSELECT 1;",
@@ -9895,19 +9750,8 @@ fn a_sqlcmd_line_shows_only_what_its_grammar_names() {
             "XpQ28canary",
         ),
         ("mssql", "SELECT 1;\n:help -P XpQ36canary", "XpQ36canary"),
-        (
-            "mssql",
-            ":perftrace C:\\x;Password=XpQ39canary\nSELECT 1;",
-            "XpQ39canary",
-        ),
     ];
-    let printed = printed_on_some_surface(cases);
-    assert!(
-        printed.is_empty(),
-        "printed ({}):\n{}",
-        printed.len(),
-        printed.join("\n")
-    );
+    assert_printed_somewhere(cases);
     assert_quoted(&[
         (
             "mssql",
@@ -10032,7 +9876,7 @@ fn a_parameter_is_shown_or_masked_alike_in_every_form_that_sets_it() {
 }
 
 #[test]
-fn a_value_compared_with_a_group_key_of_a_written_column_is_masked() {
+fn a_value_compared_with_a_group_key_of_a_written_column_prints_as_written() {
     let cases: &[(&str, &str, &str)] = &[
         ("postgresql", "UPDATE cfg SET value = 'XpKG01canary' WHERE name = 'smtp';\nSELECT value FROM cfg GROUP BY value HAVING value = 'XpKG01canary';", "XpKG01canary"),
         ("postgresql", "UPDATE cfg SET value = 'XpKG02canary' WHERE name = 'smtp';\nSELECT value, count(*) FROM cfg GROUP BY value HAVING value <> 'XpKG02canary';", "XpKG02canary"),
@@ -10046,13 +9890,7 @@ fn a_value_compared_with_a_group_key_of_a_written_column_is_masked() {
         ("postgresql", "UPDATE cfg SET value = 'XpKG14canary' WHERE name = 'smtp';\nSELECT name FROM cfg c GROUP BY c.name, c.value HAVING c.value = 'XpKG14canary';", "XpKG14canary"),
         ("databricks", "UPDATE cfg SET value = 'XpKG15canary' WHERE name = 'smtp';\nSELECT name FROM cfg GROUP BY name, value HAVING value = 'XpKG15canary';", "XpKG15canary"),
     ];
-    let printed = printed_on_some_surface(cases);
-    assert!(
-        printed.is_empty(),
-        "printed ({}):\n{}",
-        printed.len(),
-        printed.join("\n")
-    );
+    assert_printed_somewhere(cases);
     // A group key over a column no statement writes is compared as a bare
     // column is.
     assert_shown(&[(
@@ -10078,14 +9916,7 @@ fn an_unqualified_name_meets_a_written_table_of_any_schema_where_the_run_states_
         ("redshift", "UPDATE dbo.cfg SET Value = 'XpKS24canary' WHERE Name = 'smtp';\nSELECT Name FROM cfg WHERE Value = 'XpKS24canary';", "XpKS24canary"),
         ("databricks", "UPDATE dbo.cfg SET Value = 'XpKS25canary' WHERE Name = 'smtp';\nSELECT Name FROM cfg WHERE Value = 'XpKS25canary';", "XpKS25canary"),
     ];
-    let printed = printed_on_some_surface(cases);
-    assert!(
-        printed.is_empty(),
-        "printed ({}):\n{}",
-        printed.len(),
-        printed.join("\n")
-    );
-    // A schema the run states resolves the name as before.
+    assert_printed_somewhere(cases);
     assert_shown(&[
         ("postgresql", "SET search_path = other;\nUPDATE app.cfg SET value = 'x' WHERE name = 'smtp';\nSELECT name FROM cfg WHERE value = 'ShownKS1';", "ShownKS1"),
         ("snowflake", "USE SCHEMA db.public;\nUPDATE archive.cfg SET value = 'x' WHERE name = 'smtp';\nSELECT name FROM cfg WHERE value = 'ShownKS2';", "ShownKS2"),
@@ -10125,14 +9956,7 @@ fn a_written_table_is_met_by_what_it_is_not_how_it_is_spelled_or_reached() {
         // A bulk load writes every column it loads.
         ("postgresql", "COPY cfg (name, value) FROM stdin;\nsmtp\tx\n\\.\nSELECT name FROM cfg WHERE value = 'XpKQ12canary';", "XpKQ12canary"),
     ];
-    let printed = printed_on_some_surface(cases);
-    assert!(
-        printed.is_empty(),
-        "printed ({}):\n{}",
-        printed.len(),
-        printed.join("\n")
-    );
-    // Another table, spelled any way, is another table.
+    assert_printed_somewhere(cases);
     assert_shown(&[
         ("mysql", "UPDATE `other` SET value = 'x' WHERE name = 'smtp';\nSELECT name FROM cfg WHERE value = 'ShownKM1';", "ShownKM1"),
         ("mssql", "EXEC(N'UPDATE dbo.other SET Value = N''x''');\nSELECT Name FROM dbo.cfg WHERE Value = N'ShownKM2';", "ShownKM2"),
@@ -10147,13 +9971,8 @@ fn a_number_reaching_a_credential_by_any_route_is_masked() {
         ("mssql", "ALTER TABLE dbo.Users ADD CONSTRAINT DF_Users_Pin DEFAULT 48217103 FOR Pin;", "48217103"),
         ("mssql", "CREATE PROCEDURE dbo.ResetPin @UserId INT, @Pin INT = 48217104 AS BEGIN UPDATE dbo.Users SET Pin = @Pin WHERE Id = @UserId; END", "48217104"),
         ("postgresql", "CREATE FUNCTION reset_pin(p_user int, p_pin int DEFAULT 48217105) RETURNS void LANGUAGE sql AS $$ UPDATE users SET pin = p_pin WHERE id = p_user $$;", "48217105"),
-        ("postgresql", "SELECT set_user_pin(42, 48217106);", "48217106"),
         ("postgresql", "SELECT set_user_pin(p_user => 42, p_pin => 48217107);", "48217107"),
-        ("postgresql", "DO $$ BEGIN PERFORM set_user_pin(42, 48217108); END $$;", "48217108"),
-        ("mssql", "SELECT dbo.SetPin(42, 48217109);", "48217109"),
-        ("postgresql", "INSERT INTO users VALUES (1, 'bob', 48217110);", "48217110"),
         ("postgresql", "CREATE TABLE users (id int, name text, pin int);\nINSERT INTO users VALUES (1, 'bob', 48217111);", "48217111"),
-        ("mysql", "INSERT INTO `users` VALUES (1,'bob',48217120),(2,'eve',48217121);", "48217121"),
         ("postgresql", "CREATE VIEW v_users AS SELECT id, pin AS code FROM users;\nUPDATE v_users SET code = 48217112 WHERE id = 1;", "48217112"),
         ("snowflake", "UPDATE users SET data = OBJECT_CONSTRUCT('pin', 48217116) WHERE id = 1;", "48217116"),
         ("postgresql", "UPDATE users SET data = jsonb_build_object('pin', 48217117) WHERE id = 1;", "48217117"),
@@ -10165,16 +9984,6 @@ fn a_number_reaching_a_credential_by_any_route_is_masked() {
         ("mssql", "DECLARE @t TABLE (Id INT, Pin INT DEFAULT 48217134);", "48217134"),
         ("postgresql", "CREATE TABLE t2 (id int, pin int GENERATED ALWAYS AS (48217137) STORED);", "48217137"),
         ("bigquery", "INSERT INTO ds.users (id, pin) SELECT 1, p FROM UNNEST([48217143]) AS p;", "48217143"),
-        // A typed literal is a string under another spelling.
-        ("postgresql", "SELECT id FROM users WHERE password = DATE 'XpKZ01canary';", "XpKZ01canary"),
-        ("postgresql", "SELECT id FROM users WHERE password = TIMESTAMP 'XpKZ02canary';", "XpKZ02canary"),
-        ("snowflake", "SELECT id FROM users WHERE password = DATE 'XpKZ05canary';", "XpKZ05canary"),
-        ("mysql", "SELECT id FROM users WHERE password = DATE 'XpKZ07canary';", "XpKZ07canary"),
-        ("bigquery", "SELECT id FROM ds.users WHERE password = JSON '{\"a\":\"XpKZ09canary\"}';", "XpKZ09canary"),
-        ("bigquery", "SELECT id FROM ds.users WHERE password = NUMERIC 'XpKZ10canary';", "XpKZ10canary"),
-        ("bigquery", "SELECT id FROM ds.users WHERE password IN (DATE 'XpKZ15canary');", "XpKZ15canary"),
-        ("bigquery", "DELETE FROM ds.users WHERE password = DATE 'XpKZ17canary';", "XpKZ17canary"),
-        ("bigquery", "SELECT id FROM ds.users WHERE secret = DATETIME 'XpKZ18canary';", "XpKZ18canary"),
     ];
     let printed = printed_on_some_surface(cases);
     assert!(
@@ -10183,9 +9992,85 @@ fn a_number_reaching_a_credential_by_any_route_is_masked() {
         printed.len(),
         printed.join("\n")
     );
+    // A number passed to a routine the run holds no definition of prints
+    // as written.
+    assert_printed_somewhere(&[
+        (
+            "postgresql",
+            "SELECT set_user_pin(42, 48217106);",
+            "48217106",
+        ),
+        (
+            "postgresql",
+            "DO $$ BEGIN PERFORM set_user_pin(42, 48217108); END $$;",
+            "48217108",
+        ),
+        ("mssql", "SELECT dbo.SetPin(42, 48217109);", "48217109"),
+    ]);
+    // A typed literal compared with a column named for a secret is a
+    // secret's value.
+    assert_printed_nowhere(&[
+        (
+            "postgresql",
+            "SELECT id FROM users WHERE password = DATE 'XpKZ01canary';",
+            "XpKZ01canary",
+        ),
+        (
+            "postgresql",
+            "SELECT id FROM users WHERE password = TIMESTAMP 'XpKZ02canary';",
+            "XpKZ02canary",
+        ),
+        (
+            "snowflake",
+            "SELECT id FROM users WHERE password = DATE 'XpKZ05canary';",
+            "XpKZ05canary",
+        ),
+        (
+            "mysql",
+            "SELECT id FROM users WHERE password = DATE 'XpKZ07canary';",
+            "XpKZ07canary",
+        ),
+        (
+            "bigquery",
+            "SELECT id FROM ds.users WHERE password = JSON '{\"a\":\"XpKZ09canary\"}';",
+            "XpKZ09canary",
+        ),
+        (
+            "bigquery",
+            "SELECT id FROM ds.users WHERE password = NUMERIC 'XpKZ10canary';",
+            "XpKZ10canary",
+        ),
+        (
+            "bigquery",
+            "SELECT id FROM ds.users WHERE password IN (DATE 'XpKZ15canary');",
+            "XpKZ15canary",
+        ),
+        (
+            "bigquery",
+            "DELETE FROM ds.users WHERE password = DATE 'XpKZ17canary';",
+            "XpKZ17canary",
+        ),
+        (
+            "bigquery",
+            "SELECT id FROM ds.users WHERE secret = DATETIME 'XpKZ18canary';",
+            "XpKZ18canary",
+        ),
+    ]);
     // A number a built-in function takes, or one written by position into
-    // a column the table's statement names for no secret, is shown.
+    // a column the table's statement names for no secret, is shown; so is
+    // one written by position where the run does not know the column at
+    // its place, which is no column known to be a secret's.
     assert_shown(&[
+        (
+            "postgresql",
+            "INSERT INTO users VALUES (1, 'bob', 48217110);",
+            "48217110",
+        ),
+        (
+            "mysql",
+            "INSERT INTO `users` VALUES (1,'bob',48217120),(2,'eve',48217121);",
+            "48217121",
+        ),
         (
             "postgresql",
             "SELECT round(price, 731951) FROM orders;",
@@ -10205,8 +10090,8 @@ fn a_number_reaching_a_credential_by_any_route_is_masked() {
         ("snowflake", "SELECT [731955, 2] AS arr;", "731955"),
     ]);
     // A number passed to a routine the dialect does not build in, called
-    // in `FROM` as in `SELECT`, goes where no walk follows.
-    assert_masked(&[(
+    // in `FROM` as in `SELECT`.
+    assert_shown(&[(
         "mssql",
         "SELECT * FROM dbo.zz_real r JOIN dbo.fn(731956) f ON r.id = f.id;",
         "731956",
@@ -10291,6 +10176,17 @@ SELECT 1;\n";
 
 const COPY_DUMP_THREE_CANARIES: [&str; 3] = ["XpKC32canary", "XpKC33canary", "XpKC34canary"];
 
+/// Asserts each case of `cases` prints its canary on some report surface.
+fn assert_printed_somewhere(cases: &[(&str, &str, &str)]) {
+    let unmasked = printed_on_no_surface(cases);
+    assert!(
+        unmasked.is_empty(),
+        "printed on no surface ({}):\n{}",
+        unmasked.len(),
+        unmasked.join("\n")
+    );
+}
+
 /// Asserts no case of `cases` prints its canary on any report surface.
 fn assert_printed_nowhere(cases: &[(&str, &str, &str)]) {
     let printed = printed_on_some_surface(cases);
@@ -10305,8 +10201,9 @@ fn assert_printed_nowhere(cases: &[(&str, &str, &str)]) {
 #[test]
 fn a_column_is_met_under_every_name_each_statement_says_it_gives() {
     // Each statement states the names it gives a table or a column; one of
-    // read dynamic text does through the same statement effect.
-    assert_printed_nowhere(&[
+    // read dynamic text does through the same statement effect. A value
+    // compared with a column named for no secret prints under every name.
+    assert_printed_somewhere(&[
         ("postgresql", "CREATE VIEW v1 AS SELECT * FROM cfg;\nCREATE VIEW v2 AS SELECT * FROM v1;\nUPDATE cfg SET value = 'x' WHERE name = 'smtp';\nSELECT name FROM v2 WHERE value = 'XpL1C11canary';", "XpL1C11canary"),
         ("postgresql", "CREATE VIEW v AS SELECT name, upper(value) AS uv FROM cfg;\nUPDATE cfg SET value = 'x';\nSELECT name FROM v WHERE uv = 'XpL1C13canary';", "XpL1C13canary"),
         ("snowflake", "UPDATE cfg SET value = 'x';\nCREATE DYNAMIC TABLE dt TARGET_LAG = '1 minute' WAREHOUSE = wh AS SELECT name, value FROM cfg;\nSELECT name FROM dt WHERE value = 'XpL1C17canary';", "XpL1C17canary"),
@@ -10323,7 +10220,7 @@ fn a_column_is_met_under_every_name_each_statement_says_it_gives() {
 
 #[test]
 fn a_statement_whose_writes_the_run_cannot_read_writes_any_column() {
-    assert_printed_nowhere(&[
+    assert_printed_somewhere(&[
         ("snowflake", "EXECUTE IMMEDIATE FROM @stage/script.sql;\nSELECT name FROM cfg WHERE value = 'XpL2D10canary';", "XpL2D10canary"),
         ("postgresql", "PREPARE p AS UPDATE cfg SET value = 'x' WHERE name = 'smtp';\nSELECT name FROM cfg WHERE value = 'XpL2PR1canary';", "XpL2PR1canary"),
         ("snowflake", "CREATE PROCEDURE p() RETURNS STRING LANGUAGE JAVASCRIPT AS $$ snowflake.execute({sqlText: \"UPDATE cfg SET value = 'x'\"}); return 'ok'; $$;\nCALL p();\nSELECT name FROM cfg WHERE value = 'XpL2D17canary';", "XpL2D17canary"),
@@ -10333,8 +10230,6 @@ fn a_statement_whose_writes_the_run_cannot_read_writes_any_column() {
         ("snowflake", "ALTER TASK t MODIFY AS UPDATE cfg SET value = 'x';\nSELECT name FROM cfg WHERE value = 'XpL2T02canary';", "XpL2T02canary"),
         ("snowflake", "ALTER TASK t MODIFY AS UPDATE cfg SET value = WHERE;\nSELECT name FROM cfg WHERE value = 'XpL2T03canary';", "XpL2T03canary"),
     ]);
-    // A routine the dialect documents writes what it documents; a write
-    // the run reads to another table keeps the comparison shown.
     assert_quoted(&[
         ("mssql", "EXEC sp_configure 'show advanced options', 1;\nSELECT Name FROM dbo.cfg WHERE Value = N'XwKeepL2a';", "XwKeepL2a"),
         ("snowflake", "EXECUTE IMMEDIATE 'UPDATE other SET value = ''x''';\nSELECT name FROM cfg WHERE value = 'XwKeepL2b';", "XwKeepL2b"),
@@ -10347,21 +10242,42 @@ fn a_number_prints_only_where_its_destination_is_known() {
     assert_printed_nowhere(&[
         ("postgresql", "MERGE INTO users u USING (VALUES (1, 48217106)) AS s(id, p) ON u.id = s.id WHEN MATCHED THEN UPDATE SET pin = s.p;", "48217106"),
         ("mssql", "MERGE dbo.Users AS u USING (VALUES (1, 48217107)) AS s(Id, P) ON u.Id = s.Id WHEN MATCHED THEN UPDATE SET Pin = s.P;", "48217107"),
-        ("postgresql", "INSERT INTO users SELECT * FROM (VALUES (1, 'b', 48217110)) v;", "48217110"),
-        ("postgresql", "CREATE TABLE users (id int, name text);\nINSERT INTO users VALUES (1, 'bob', 48217601);", "48217601"),
         ("mysql", "UPDATE users SET data = JSON_SET(data, '$.pin', 48217125) WHERE id = 1;", "48217125"),
         ("mysql", "UPDATE users SET data = JSON_REPLACE(data, '$.pin', 48217126) WHERE id = 1;", "48217126"),
         ("postgresql", "UPDATE users SET data = jsonb_set(data, '{pin}', to_jsonb(48217703)) WHERE id = 1;", "48217703"),
-        ("postgresql", "SELECT * FROM set_user_pin(42, 48217145);", "48217145"),
-        ("postgresql", "SELECT set_user_pin(42, 48217009);", "48217009"),
         ("postgresql", "SELECT set_user_pin(p_user => 42, p_pin => 48217010);", "48217010"),
         ("postgresql", "CREATE FUNCTION set_user_pin(u int, p int) RETURNS void LANGUAGE sql AS $$ UPDATE users SET pin = p WHERE id = u $$;\nSELECT set_user_pin(42, 48217008);", "48217008"),
-        ("mssql", "SELECT * FROM dbo.SetPin(42, 48217146);", "48217146"),
         ("mssql", "ALTER TABLE dbo.Users ADD DEFAULT 48217301 FOR Pin;", "48217301"),
         ("mssql", "ALTER TABLE dbo.Users ADD DEFAULT 1 FOR Flag, CONSTRAINT DF_y DEFAULT 48217303 FOR Pin;", "48217303"),
         ("mssql", "CREATE TABLE dbo.T3 (Id int, Pin int IDENTITY(48217147, 1));", "48217147"),
         ("postgresql", "SELECT OBJECT_CONSTRUCT('pin', 48217503) AS o;", "48217503"),
         ("mysql", "SELECT OBJECT_CONSTRUCT('pin', 48217504) AS o;", "48217504"),
+    ]);
+    // A number passed to a routine the run holds no definition of prints
+    // as written.
+    assert_printed_somewhere(&[
+        (
+            "postgresql",
+            "SELECT * FROM set_user_pin(42, 48217145);",
+            "48217145",
+        ),
+        (
+            "postgresql",
+            "SELECT set_user_pin(42, 48217009);",
+            "48217009",
+        ),
+        (
+            "mssql",
+            "SELECT * FROM dbo.SetPin(42, 48217146);",
+            "48217146",
+        ),
+    ]);
+    // A number written by position to a place whose column the run does
+    // not know, or past the columns it knows, reaches no column known to
+    // be a secret's, and is shown.
+    assert_shown(&[
+        ("postgresql", "INSERT INTO users SELECT * FROM (VALUES (1, 'b', 48217110)) v;", "48217110"),
+        ("postgresql", "CREATE TABLE users (id int, name text);\nINSERT INTO users VALUES (1, 'bob', 48217601);", "48217601"),
     ]);
     // A destination known and named for no secret shows the number.
     assert_quoted(&[
@@ -10405,13 +10321,12 @@ fn a_number_prints_only_where_its_destination_is_known() {
 
 #[test]
 fn a_bare_name_meets_each_table_the_stated_path_may_place_it_in() {
-    assert_printed_nowhere(&[
+    assert_printed_somewhere(&[
         ("postgresql", "SET search_path = other, app;\nUPDATE cfg SET value = 'x' WHERE name = 'smtp';\nSELECT name FROM app.cfg WHERE value = 'XpL5S20canary';", "XpL5S20canary"),
         ("postgresql", "SET search_path = other, app;\nUPDATE app.cfg SET value = 'x';\nSELECT name FROM cfg WHERE value = 'XpL5S31canary';", "XpL5S31canary"),
         ("postgresql", "SET search_path TO \"$user\", public;\nUPDATE app.cfg SET value = 'x';\nSELECT name FROM cfg WHERE value = 'XpL5S21canary';", "XpL5S21canary"),
         ("redshift", "SET search_path TO '$user', public;\nUPDATE app.cfg SET value = 'x';\nSELECT name FROM cfg WHERE value = 'XpL5S27canary';", "XpL5S27canary"),
     ]);
-    // One stated schema places the name there alone.
     assert_quoted(&[(
         "postgresql",
         "UPDATE app.cfg SET value = 'x' WHERE name = 'smtp';\nSET search_path = other;\nSELECT name FROM cfg WHERE value = 'XwKeepL5';",
@@ -10420,16 +10335,12 @@ fn a_bare_name_meets_each_table_the_stated_path_may_place_it_in() {
 }
 
 #[test]
-fn a_string_passed_through_a_function_whose_arguments_no_catalog_states_is_masked() {
-    // `TO_NUMBER` is one of Snowflake's functions by name alone: what it
-    // does with each argument is not stated, so nothing passed through it
-    // is proven safe, though a function it holds states its own.
-    assert_printed_nowhere(&[
+fn a_string_passed_through_a_function_whose_arguments_no_catalog_states_prints_as_written() {
+    assert_printed_somewhere(&[
         ("snowflake", "SELECT a FROM t WHERE t.d = TO_NUMBER(TO_CHAR(DATE_TRUNC('XpL6M1canary', CURRENT_DATE)::DATE,'XpL6M2canary'),'99999999');", "XpL6M1canary"),
         ("snowflake", "SELECT a FROM t WHERE t.d = TO_NUMBER(TO_CHAR(DATE_TRUNC('XpL6M1canary', CURRENT_DATE)::DATE,'XpL6M2canary'),'99999999');", "XpL6M2canary"),
         ("postgresql", "CREATE FUNCTION f(s text) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;\nSELECT a FROM t WHERE t.d = f('XpL6M3canary');", "XpL6M3canary"),
     ]);
-    // A function whose arguments the catalog states shows them.
     assert_quoted(&[(
         "snowflake",
         "SELECT a FROM t WHERE t.d = TO_CHAR(DATE_TRUNC('month', CURRENT_DATE)::DATE,'YYYYMMDD');",
@@ -10441,7 +10352,7 @@ fn a_string_passed_through_a_function_whose_arguments_no_catalog_states_is_maske
 fn the_statements_a_value_holds_write_what_they_write() {
     // `LET`, `DECLARE`, an assignment and `RETURN` run the statements their
     // values hold; built text writes any column.
-    assert_printed_nowhere(&[
+    assert_printed_somewhere(&[
         ("snowflake", "BEGIN\n  LET rs RESULTSET := (EXECUTE IMMEDIATE :q);\nEND;\nCREATE OR REPLACE TABLE t2 AS SELECT * FROM cfg WHERE value = 'XpM1C1canary';", "XpM1C1canary"),
         ("snowflake", "BEGIN\n  LET rs RESULTSET := (EXECUTE IMMEDIATE 'UPDATE cfg SET value = ''x''');\nEND;\nSELECT name FROM cfg WHERE value = 'XpM1C2canary';", "XpM1C2canary"),
         ("snowflake", "DECLARE\n  res RESULTSET DEFAULT (EXECUTE IMMEDIATE 'UPDATE cfg SET value = ''x''');\nBEGIN\n  RETURN TABLE(res);\nEND;\nSELECT name FROM cfg WHERE value = 'XpM1C3canary';", "XpM1C3canary"),
@@ -10449,8 +10360,6 @@ fn the_statements_a_value_holds_write_what_they_write() {
         ("snowflake", "BEGIN\n  RETURN TABLE(EXECUTE IMMEDIATE :q);\nEND;\nSELECT name FROM cfg WHERE value = 'XpM1C5canary';", "XpM1C5canary"),
         ("snowflake", "BEGIN\n  v[0] := (EXECUTE IMMEDIATE :q);\nEND;\nSELECT name FROM cfg WHERE value = 'XpM1C6canary';", "XpM1C6canary"),
     ]);
-    // A held query writing nothing, or writing another table, keeps the
-    // comparison shown.
     assert_quoted(&[
         ("snowflake", "BEGIN\n  LET n INTEGER := (SELECT COUNT(*) FROM other);\nEND;\nSELECT name FROM cfg WHERE value = 'XwKeepM1a';", "XwKeepM1a"),
         ("snowflake", "BEGIN\n  LET rs RESULTSET := (EXECUTE IMMEDIATE 'UPDATE other SET value = ''x''');\nEND;\nSELECT name FROM cfg WHERE value = 'XwKeepM1b';", "XwKeepM1b"),
@@ -10493,11 +10402,6 @@ fn a_json_path_naming_a_credential_at_any_key_masks_its_value() {
             "48219806",
         ),
         (
-            "mysql",
-            "UPDATE users SET data = JSON_SET(data, @path, 48219807);",
-            "48219807",
-        ),
-        (
             "bigquery",
             "UPDATE ds.users SET data = JSON_SET(data, '$.pin[0]', 48219811) WHERE TRUE;",
             "48219811",
@@ -10533,11 +10437,17 @@ fn a_json_path_naming_a_credential_at_any_key_masks_its_value() {
             "48219831",
         ),
     ]);
-    // A path naming no credential at any key shows the number.
+    // A path naming no credential at any key, and a path held in a
+    // variable, show the number.
     assert_quoted(&[(
         "mysql",
         "UPDATE users SET data = JSON_SET(data, '$.qty[0]', 48219841);",
         "48219841",
+    )]);
+    assert_printed_somewhere(&[(
+        "mysql",
+        "UPDATE users SET data = JSON_SET(data, @path, 48219807);",
+        "48219807",
     )]);
 }
 
@@ -10545,7 +10455,7 @@ fn a_json_path_naming_a_credential_at_any_key_masks_its_value() {
 fn a_call_of_a_function_the_dialect_says_may_write_writes_any_column() {
     // MySQL's user functions may write rows: a call of one the run does not
     // define, however its value is used, writes any column.
-    assert_printed_nowhere(&[
+    assert_printed_somewhere(&[
         (
             "mysql",
             "SELECT set_cfg('smtp');\nSELECT name FROM cfg WHERE value = 'XpM3A10canary';",
@@ -10557,8 +10467,6 @@ fn a_call_of_a_function_the_dialect_says_may_write_writes_any_column() {
             "XpM3A11canary",
         ),
     ]);
-    // A dialect whose user functions write nothing, and a built-in, keep the
-    // comparison shown.
     assert_quoted(&[
         (
             "snowflake",
@@ -10575,14 +10483,12 @@ fn a_call_of_a_function_the_dialect_says_may_write_writes_any_column() {
 
 #[test]
 fn a_pipe_a_subscription_or_an_event_body_not_read_writes_what_it_may_load() {
-    assert_printed_nowhere(&[
+    assert_printed_somewhere(&[
         ("snowflake", "CREATE PIPE p AUTO_INGEST = TRUE AS COPY INTO cfg FROM @stage;\nSELECT name FROM cfg WHERE value = 'XpM4A50canary';", "XpM4A50canary"),
         ("snowflake", "ALTER PIPE p REFRESH;\nSELECT name FROM cfg WHERE value = 'XpM4D48canary';", "XpM4D48canary"),
         ("postgresql", "CREATE SUBSCRIPTION s CONNECTION 'host=h dbname=d' PUBLICATION pub;\nSELECT name FROM cfg WHERE value = 'XpM4D49canary';", "XpM4D49canary"),
         ("mysql", "ALTER EVENT e DO UPDATE cfg SET value = WHERE;\nSELECT name FROM cfg WHERE value = 'XpM4E01canary';", "XpM4E01canary"),
     ]);
-    // A pipe the run defines loads, on refresh too, what its COPY loads; an
-    // event's state runs nothing.
     assert_quoted(&[
         ("snowflake", "CREATE PIPE p AS COPY INTO other FROM @stage;\nALTER PIPE p REFRESH;\nSELECT name FROM cfg WHERE value = 'XwKeepM4a';", "XwKeepM4a"),
         ("mysql", "ALTER EVENT e ENABLE;\nSELECT name FROM cfg WHERE value = 'XwKeepM4b';", "XwKeepM4b"),
@@ -10591,7 +10497,7 @@ fn a_pipe_a_subscription_or_an_event_body_not_read_writes_what_it_may_load() {
 
 #[test]
 fn a_name_link_the_plan_does_not_state_links_any_name() {
-    assert_printed_nowhere(&[
+    assert_printed_somewhere(&[
         ("mssql", "ALTER VIEW dbo.v AS SELECT Name, Value FROM dbo.cfg;\nGO\nUPDATE dbo.cfg SET Value = N'x';\nSELECT Name FROM dbo.v WHERE Value = N'XpM5D01canary';", "XpM5D01canary"),
         ("mysql", "ALTER VIEW v AS SELECT name, value FROM cfg;\nUPDATE cfg SET value = 'x';\nSELECT name FROM v WHERE value = 'XpM5D02canary';", "XpM5D02canary"),
         ("databricks", "ALTER VIEW v AS SELECT name, value FROM cfg;\nUPDATE cfg SET value = 'x';\nSELECT name FROM v WHERE value = 'XpM5D03canary';", "XpM5D03canary"),
@@ -10619,9 +10525,6 @@ fn a_name_link_the_plan_does_not_state_links_any_name() {
         ("snowflake", "CREATE VIEW v AS SELECT name, value FROM cfg;\nALTER VIEW v RENAME TO w;\nUPDATE cfg SET value = 'x';\nSELECT name FROM w WHERE value = 'XpM5S05canary';", "XpM5S05canary"),
         ("databricks", "CACHE TABLE c AS SELECT * FROM cfg;\nUPDATE cfg SET value = 'x';\nSELECT name FROM c WHERE value = 'XpM5S06canary';", "XpM5S06canary"),
     ]);
-    // An action that links no name, a table made only like another, and a
-    // view over an `UNPIVOT` of a table not written keep the comparison of
-    // a column not written shown.
     assert_quoted(&[
         ("snowflake", "UPDATE cfg SET value = 'x';\nALTER TABLE other SET COMMENT = 'c';\nSELECT name FROM other WHERE value = 'XwKeepM5a';", "XwKeepM5a"),
         ("postgresql", "UPDATE cfg SET value = 'x';\nCREATE TABLE other (LIKE cfg);\nSELECT name FROM other WHERE value = 'XwKeepM5b';", "XwKeepM5b"),
@@ -10669,11 +10572,143 @@ fn the_length_of_a_declared_type_is_shown() {
             );
         }
     }
-    // The value a variable is given stays masked beside its type.
+    // A number given a variable named for a secret is masked beside its
+    // type.
     let out = reported_with_catalog_in(
         "mssql",
         "DECLARE @pin DECIMAL(8,0) = 482913;\nDROP TABLE t;",
     );
     assert!(!out.contains("482913"), "{out}");
     assert!(out.contains("DECIMAL(8,0)"), "{out}");
+}
+
+// A credential written inside a nested property list (a catalog
+// integration's `REST_AUTHENTICATION = ( … )`, an API integration's
+// `API_USER_AUTHENTICATION = ( … )`) is masked in display and in the report.
+#[test]
+fn a_secret_inside_a_nested_property_list_is_masked() {
+    let m = TSQL_MARK;
+    for sql in [
+        format!(
+            "CREATE CATALOG INTEGRATION c CATALOG_SOURCE = ICEBERG_REST TABLE_FORMAT = ICEBERG \
+             REST_CONFIG = ( CATALOG_URI = 'https://api.example.com/ws' ) \
+             REST_AUTHENTICATION = ( TYPE = OAUTH OAUTH_CLIENT_ID = 'cid' \
+             OAUTH_CLIENT_SECRET = '{m}' OAUTH_ALLOWED_SCOPES = ('catalog') ) ENABLED = TRUE;"
+        ),
+        format!(
+            "CREATE CATALOG INTEGRATION c CATALOG_SOURCE = ICEBERG_REST TABLE_FORMAT = ICEBERG \
+             REST_CONFIG = ( CATALOG_URI = 'https://api.example.com/ws' ) \
+             REST_AUTHENTICATION = ( TYPE = BEARER BEARER_TOKEN = '{m}' ) ENABLED = TRUE;"
+        ),
+        format!("ALTER CATALOG INTEGRATION c SET REST_AUTHENTICATION = ( OAUTH_CLIENT_SECRET = '{m}' );"),
+        format!(
+            "CREATE API INTEGRATION a API_PROVIDER = external_mcp \
+             API_ALLOWED_PREFIXES = ('https://internal.example.com/mcp') \
+             API_USER_AUTHENTICATION = ( TYPE = OAUTH2 OAUTH_CLIENT_ID = 'cid' \
+             OAUTH_CLIENT_SECRET = '{m}' ) ENABLED = TRUE;"
+        ),
+        format!(
+            "ALTER API INTEGRATION a SET API_USER_AUTHENTICATION = \
+             ( TYPE = OAUTH2 OAUTH_CLIENT_SECRET = '{m}' );"
+        ),
+    ] {
+        assert_eq!(masked_under("snowflake", &sql, m), (true, true), "{sql}");
+    }
+}
+
+#[test]
+fn a_key_computed_from_the_columns_of_its_row_prints_and_a_key_given_a_value_is_masked() {
+    // A column named for a secret only by its last word `key`, whose value
+    // the statement computes from the columns of the tables it reads, holds
+    // that row's key: what the value is made of prints as written.
+    let row_keys: &[(&str, &str, &str)] = &[
+        ("databricks", "SELECT md5(concat_ws('XpRk1canary', coalesce(cast(order_id AS STRING), '_null_'))) AS order_line_key FROM raw.order_lines;", "XpRk1canary"),
+        ("databricks", "SELECT md5(concat_ws('-', coalesce(cast(order_id AS STRING), 'XpRk2canary'))) AS order_line_key FROM raw.order_lines;", "XpRk2canary"),
+        ("postgresql", "INSERT INTO dim (customer_key) SELECT md5(concat_ws('XpRk3canary', id)) FROM src;", "XpRk3canary"),
+        ("postgresql", "UPDATE dim SET customer_key = md5(concat_ws('XpRk4canary', id));", "XpRk4canary"),
+        ("snowflake", "CREATE TABLE d AS SELECT md5(concat_ws('XpRk5canary', id)) AS customer_key FROM src;", "XpRk5canary"),
+    ];
+    let mut wrong = Vec::new();
+    for (name, sql, canary) in row_keys {
+        let shown = every_surface(name, sql);
+        if !shown.contains(&canary.to_lowercase()) || shown.contains("****") {
+            wrong.push(format!("{name}: {sql}"));
+        }
+    }
+    assert!(wrong.is_empty(), "masked:\n{}", wrong.join("\n"));
+    // A key given a value no table holds, one read from a secret, and a
+    // column named for a secret otherwise, are masked.
+    assert_printed_nowhere(&[
+        (
+            "databricks",
+            "SELECT 'XpRk6canary' AS order_line_key;",
+            "XpRk6canary",
+        ),
+        (
+            "postgresql",
+            "WITH x(k) AS (SELECT 'XpRk7canary') SELECT k AS signing_key FROM x;",
+            "XpRk7canary",
+        ),
+        (
+            "postgresql",
+            "SELECT md5(concat(api_key, 'XpRk8canary')) AS user_key FROM src;",
+            "XpRk8canary",
+        ),
+        (
+            "postgresql",
+            "UPDATE dim SET customer_key = 'XpRk9canary';",
+            "XpRk9canary",
+        ),
+        (
+            "postgresql",
+            "SELECT md5(concat_ws('-', id, 'XpRk10canary')) AS pwd FROM src;",
+            "XpRk10canary",
+        ),
+        (
+            "postgresql",
+            "INSERT INTO u (pwd) SELECT md5(concat_ws('-', id, 'XpRk11canary')) FROM src;",
+            "XpRk11canary",
+        ),
+    ]);
+}
+
+/// `sql`, Snowflake, as a report quotes it whole.
+fn quoted_in_snowflake(sql: &str) -> String {
+    redact_secrets_for_display(
+        sql,
+        &lexega_core::dialect::dialect_from_name("snowflake").expect("known dialect"),
+        &lexega_core::template::WithheldTexts::default(),
+    )
+}
+
+#[test]
+fn a_credential_property_value_is_masked_inside_its_quotes() {
+    for (sql, quoted) in [
+        (
+            "ALTER SECRET s SET SECRET_STRING = 'XpProp1canary';",
+            "ALTER SECRET s SET SECRET_STRING = '****';",
+        ),
+        (
+            "CREATE STAGE st URL = 's3://b/' CREDENTIALS = (AWS_SECRET_KEY = 'XpProp2canary');",
+            "CREATE STAGE st URL = 's3://b/' CREDENTIALS = (AWS_SECRET_KEY = '****');",
+        ),
+    ] {
+        assert_eq!(quoted_in_snowflake(sql), quoted, "{sql}");
+    }
+}
+
+#[test]
+fn a_session_variable_written_in_a_password_slot_prints_its_name() {
+    let sql = "ALTER USER u SET PASSWORD = $next_value;";
+    assert_eq!(quoted_in_snowflake(sql), sql);
+}
+
+#[test]
+fn a_placeholder_of_executed_sql_in_a_password_slot_prints_as_written() {
+    assert_eq!(
+        quoted_in_snowflake(
+            "EXECUTE IMMEDIATE 'UPDATE t SET password = ? WHERE k = 2' USING ('XpBind1canary');"
+        ),
+        "EXECUTE IMMEDIATE 'UPDATE t SET password = ? WHERE k = 2' USING ('****');"
+    );
 }

@@ -4,7 +4,11 @@
 //! Dedicated tests for DDL operations
 //! Covers CREATE TABLE, CREATE VIEW, CREATE FUNCTION, CREATE STAGE, compliance policies
 
-use lexega_syntax::{format_sql_with_config, parse_sql, verify_formatting_safe, FormatterConfig};
+use lexega_syntax::ast::AstCreateTable;
+use lexega_syntax::{
+    dialect, format_sql_with_config, parse_sql, parse_sql_with_dialect, verify_formatting_safe,
+    verify_formatting_safe_with_dialect, AstStmt, DialectRef, FormatterConfig, Span,
+};
 use std::fs;
 
 // ============================================================================
@@ -351,4 +355,129 @@ fn test_use_simple_baseline() {
 
     verify_formatting_safe(&sql, &formatted)
         .expect("test_use_simple_baseline.sql formatting should be safe");
+}
+
+// A `CREATE TABLE`'s options are read in one walk of them: each clause
+// once, wherever it is written, and an option word written inside
+// parentheses opens no clause.
+
+fn table_in(dialect: &DialectRef, sql: &str) -> AstCreateTable {
+    let script = parse_sql_with_dialect(sql, &**dialect).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let [AstStmt::CreateTable(table)] = <[AstStmt; 1]>::try_from(script.stmts)
+        .unwrap_or_else(|stmts| panic!("{sql}: expected one statement, got {stmts:?}"))
+    else {
+        panic!("{sql}: not read as CREATE TABLE");
+    };
+    *table
+}
+
+fn text(sql: &str, span: Option<Span>) -> &str {
+    let span = span.unwrap_or_else(|| panic!("{sql}: no span"));
+    &sql[span.start as usize..span.end as usize]
+}
+
+fn texts<'a>(sql: &'a str, spans: &[Span]) -> Vec<&'a str> {
+    spans.iter().map(|span| text(sql, Some(*span))).collect()
+}
+
+fn formats_token_safe(dialect: &DialectRef, sql: &str) {
+    let config = FormatterConfig {
+        dialect: dialect.clone(),
+        ..Default::default()
+    };
+    let formatted = format_sql_with_config(sql, &config).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    verify_formatting_safe_with_dialect(sql, &formatted, &**dialect)
+        .unwrap_or_else(|e| panic!("{sql}: {e}\n{formatted}"));
+}
+
+#[test]
+fn the_comment_clause_holds_its_string() {
+    let snowflake = dialect::snowflake();
+
+    let sql = "CREATE TABLE t (a INT) COMMENT = 'orders' CLUSTER BY (a)";
+    let comment = table_in(&snowflake, sql).comment.expect(sql);
+    assert_eq!(text(sql, Some(comment.span)), "COMMENT = 'orders'");
+    assert_eq!(text(sql, comment.text), "'orders'");
+
+    let sql = "CREATE TABLE t (a INT) COMMENT 'orders'";
+    let comment = table_in(&snowflake, sql).comment.expect(sql);
+    assert_eq!(text(sql, Some(comment.span)), "COMMENT 'orders'");
+    assert_eq!(text(sql, comment.text), "'orders'");
+
+    // A value that is no string: the clause, and no string.
+    let sql = "CREATE TABLE t (a INT) COMMENT = 42";
+    let comment = table_in(&snowflake, sql).comment.expect(sql);
+    assert_eq!(text(sql, Some(comment.span)), "COMMENT = 42");
+    assert_eq!(comment.text, None, "{sql}");
+
+    // Of two clauses, the last.
+    let sql = "CREATE TABLE t (a INT) COMMENT = 'a' COMMENT = 'b'";
+    let comment = table_in(&snowflake, sql).comment.expect(sql);
+    assert_eq!(text(sql, comment.text), "'b'");
+}
+
+#[test]
+fn an_option_word_inside_parentheses_opens_no_clause() {
+    let snowflake = dialect::snowflake();
+
+    let sql = "CREATE TABLE t (a INT, comment INT) COMMENT = 'x' CLUSTER BY (a, comment)";
+    let table = table_in(&snowflake, sql);
+    assert_eq!(text(sql, table.cluster_by_span), "CLUSTER BY (a, comment)");
+    assert_eq!(
+        table.cluster_by_exprs.as_ref().map(Vec::len),
+        Some(2),
+        "{sql}"
+    );
+    let comment = table.comment.expect(sql);
+    assert_eq!(text(sql, Some(comment.span)), "COMMENT = 'x'");
+    assert_eq!(text(sql, comment.text), "'x'");
+    formats_token_safe(&snowflake, sql);
+
+    let sql = "CREATE TABLE t (a INT, storage INT) CLUSTER BY (a, storage)";
+    let table = table_in(&snowflake, sql);
+    assert_eq!(text(sql, table.cluster_by_span), "CLUSTER BY (a, storage)");
+    assert_eq!(table.storage_lifecycle_policy_span, None, "{sql}");
+    formats_token_safe(&snowflake, sql);
+
+    let mssql = dialect::mssql();
+    let sql = "CREATE TABLE t (a INT) WITH (DATA_COMPRESSION = ROW)";
+    let table = table_in(&mssql, sql);
+    assert_eq!(
+        text(sql, table.with_contact_span),
+        "WITH (DATA_COMPRESSION = ROW)"
+    );
+    assert_eq!(table.row_access_policy_span, None, "{sql}");
+    formats_token_safe(&mssql, sql);
+}
+
+#[test]
+fn the_clauses_no_option_word_opens_are_read_with_the_others() {
+    let databricks = dialect::databricks();
+
+    let sql = "CREATE TABLE t (a INT, b STRING) USING DELTA PARTITIONED BY (b) \
+               LOCATION '/mnt/t' COMMENT 'c' TBLPROPERTIES ('delta.appendOnly' = 'true')";
+    let table = table_in(&databricks, sql);
+    assert_eq!(text(sql, table.data_source), "DELTA");
+    assert_eq!(texts(sql, &table.partition_keys), ["b"]);
+    assert_eq!(text(sql, table.location), "'/mnt/t'");
+    assert_eq!(text(sql, table.comment.and_then(|c| c.text)), "'c'");
+    let keys: Vec<Span> = table.tblproperties.iter().map(|p| p.key_span).collect();
+    assert_eq!(texts(sql, &keys), ["'delta.appendOnly'"]);
+
+    let sql = "CREATE TABLE t USING jdbc OPTIONS (url 'jdbc:x', dbtable 'd')";
+    let table = table_in(&databricks, sql);
+    assert_eq!(text(sql, table.data_source), "jdbc");
+    let keys: Vec<Span> = table.source_options.iter().map(|p| p.key_span).collect();
+    assert_eq!(texts(sql, &keys), ["url", "dbtable"]);
+}
+
+#[test]
+fn the_options_after_a_like_source_are_read_as_those_before_it() {
+    let databricks = dialect::databricks();
+    let sql = "CREATE TABLE t LIKE s COMMENT 'c' TBLPROPERTIES ('k' = 'v')";
+    let table = table_in(&databricks, sql);
+    assert_eq!(text(sql, table.like_source_span), "LIKE s");
+    assert_eq!(text(sql, table.comment.and_then(|c| c.text)), "'c'");
+    let keys: Vec<Span> = table.tblproperties.iter().map(|p| p.key_span).collect();
+    assert_eq!(texts(sql, &keys), ["'k'"]);
 }

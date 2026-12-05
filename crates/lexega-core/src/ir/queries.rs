@@ -5,8 +5,8 @@
 //!
 //! These are pure functions of plan shape. Every per-statement fact
 //! that can be answered by walking the plan tree lives here as an
-//! `impl RelPlan` method — `has_where`, `has_distinct`,
-//! `immediate_join_count`, etc. — instead of as a stored field:
+//! `impl RelPlan` method — `some_branch_has_where`, `has_distinct`,
+//! `has_implicit_cross_join`, etc. — instead of as a stored field:
 //! `RelPlan` is the source of truth.
 //!
 //! # Scope: immediate vs anywhere
@@ -15,8 +15,9 @@
 //!   Stops at scope boundaries: subqueries reached via
 //!   `ScalarExpr::Exists` / `ScalarSubquery` / `QuantifiedCmp`,
 //!   `WithScope.ctes[*].body` CTE bodies, and `DerivedTable.input`
-//!   derived-table bodies. Examples: `has_where` (the SELECT body's
-//!   WHERE), `immediate_join_count` (top-level joins).
+//!   derived-table bodies. Examples: `some_branch_has_where` (a WHERE
+//!   of the SELECT body or of a set operation's branch),
+//!   `has_implicit_cross_join` (a top-level comma join).
 //!
 //! - **Anywhere** — full recursive walk including subqueries / CTE
 //!   bodies / derived tables. Examples: `has_sample`,
@@ -37,9 +38,9 @@
 #![allow(dead_code)]
 
 use super::column::BindingTable;
-use super::plan::{CteBody, FilterKind, GroupingSpec, JoinKind, LimitKind, RelPlan, SetOpKind};
+use super::plan::{FilterKind, GroupingSpec, JoinKind, LimitKind, RelPlan, SetOpKind};
 use super::scalar::{Lit, ScalarExpr, ScopeId};
-use super::visitor::{walk_rel_plan, walk_scalar_expr, RelPlanVisitor};
+use super::visitor::{walk_rel_plan, RelPlanVisitor};
 use crate::ast::NodeId;
 use crate::context::node_metadata::{IdentKey, TableRef};
 
@@ -47,14 +48,183 @@ use crate::context::node_metadata::{IdentKey, TableRef};
 // Public methods on RelPlan
 // ────────────────────────────────────────────────────────────────────────
 
+/// Onto `out`, the filters of the relations `plan`, a block's operators
+/// over its FROM, reads whose rows reach the block
+/// ([`RelPlan::feeding_filters`]), `ctes` the CTEs in scope, innermost last.
+fn block_inputs<'a>(
+    plan: &'a RelPlan,
+    ctes: &mut Vec<&'a [super::plan::CteBinding]>,
+    out: &mut Vec<(&'a ScalarExpr, &'a RelPlan)>,
+) {
+    match plan {
+        RelPlan::WithScope {
+            ctes: bound, body, ..
+        } => {
+            ctes.push(bound);
+            block_inputs(body, ctes, out);
+            ctes.pop();
+        }
+        RelPlan::Project { input, .. }
+        | RelPlan::Filter { input, .. }
+        | RelPlan::Aggregate { input, .. }
+        | RelPlan::Window { input, .. }
+        | RelPlan::Sort { input, .. }
+        | RelPlan::Limit { input, .. } => block_inputs(input, ctes, out),
+        RelPlan::CreateAsQuery {
+            body: Some(body), ..
+        } => block_inputs(body, ctes, out),
+        RelPlan::Join {
+            left, right, kind, ..
+        } => {
+            // The sides whose rows reach the block unpadded.
+            let (left_reaches, right_reaches) = match kind {
+                JoinKind::Inner | JoinKind::Cross | JoinKind::Asof => (true, true),
+                JoinKind::LeftOuter | JoinKind::LeftSemi | JoinKind::LeftAnti => (true, false),
+                JoinKind::RightOuter | JoinKind::RightSemi | JoinKind::RightAnti => (false, true),
+                JoinKind::FullOuter => (false, false),
+            };
+            if left_reaches {
+                block_inputs(left, ctes, out);
+            }
+            if right_reaches {
+                block_inputs(right, ctes, out);
+            }
+        }
+        RelPlan::CteRef { name, .. } => {
+            let body = ctes
+                .iter()
+                .rev()
+                .flat_map(|bound| bound.iter())
+                .find(|cte| &cte.name == name)
+                .map(|cte| &cte.body);
+            // A recursive CTE's rows come from its rounds, which a filter
+            // moved into it would not commute with.
+            match body {
+                Some(super::plan::CteBody::NonRecursive(body)) => filter_view(body, ctes, out),
+                Some(super::plan::CteBody::Recursive { .. }) | None => {}
+            }
+        }
+        RelPlan::DerivedTable { input, .. } => filter_view(input, ctes, out),
+        RelPlan::Scan { .. }
+        | RelPlan::Values { .. }
+        | RelPlan::ModelRef { .. }
+        | RelPlan::SetOp { .. }
+        | RelPlan::Insert { .. }
+        | RelPlan::Update { .. }
+        | RelPlan::Delete { .. }
+        | RelPlan::Merge { .. }
+        | RelPlan::MultiInsert { .. }
+        | RelPlan::Explain { .. }
+        | RelPlan::CreateAsQuery { body: None, .. }
+        | RelPlan::CreateTableForm { .. }
+        | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
+        | RelPlan::Unnest { .. }
+        | RelPlan::Pivot { .. }
+        | RelPlan::Unpivot { .. }
+        | RelPlan::MatchRecognize { .. }
+        | RelPlan::ConnectBy { .. }
+        | RelPlan::TableSample { .. }
+        | RelPlan::InvalidInput { .. }
+        | RelPlan::ParseRecovery { .. }
+        | RelPlan::Opaque { .. } => {}
+    }
+}
+
+/// Onto `out`, the WHERE filters of `body`, a CTE's or derived table's,
+/// where it only filters, projects or sorts its input, and those of the
+/// relations that input reads ([`block_inputs`]); nothing where an
+/// aggregate, a window, a row cap, a QUALIFY or HAVING, a filter that
+/// reads items computed for it, or anything else stands between, which a
+/// filter moved into the body would not commute with.
+fn filter_view<'a>(
+    body: &'a RelPlan,
+    ctes: &mut Vec<&'a [super::plan::CteBinding]>,
+    out: &mut Vec<(&'a ScalarExpr, &'a RelPlan)>,
+) {
+    let mut wheres = Vec::new();
+    let mut node = body;
+    loop {
+        match node {
+            RelPlan::Project { input, .. } | RelPlan::Sort { input, .. } => node = input,
+            RelPlan::Filter {
+                predicate,
+                kind,
+                computed,
+                input,
+                ..
+            } => match kind {
+                FilterKind::Where if computed.is_empty() => {
+                    wheres.push((predicate, node));
+                    node = input;
+                }
+                FilterKind::Where | FilterKind::Qualify | FilterKind::Having => return,
+            },
+            RelPlan::Scan { .. }
+            | RelPlan::ModelRef { .. }
+            | RelPlan::CteRef { .. }
+            | RelPlan::DerivedTable { .. }
+            | RelPlan::Join { .. } => {
+                out.extend(wheres);
+                block_inputs(node, ctes, out);
+                return;
+            }
+            RelPlan::Aggregate { .. }
+            | RelPlan::Window { .. }
+            | RelPlan::Limit { .. }
+            | RelPlan::WithScope { .. }
+            | RelPlan::Values { .. }
+            | RelPlan::SetOp { .. }
+            | RelPlan::Insert { .. }
+            | RelPlan::Update { .. }
+            | RelPlan::Delete { .. }
+            | RelPlan::Merge { .. }
+            | RelPlan::MultiInsert { .. }
+            | RelPlan::Explain { .. }
+            | RelPlan::CreateAsQuery { .. }
+            | RelPlan::CreateTableForm { .. }
+            | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
+            | RelPlan::Unnest { .. }
+            | RelPlan::Pivot { .. }
+            | RelPlan::Unpivot { .. }
+            | RelPlan::MatchRecognize { .. }
+            | RelPlan::ConnectBy { .. }
+            | RelPlan::TableSample { .. }
+            | RelPlan::InvalidInput { .. }
+            | RelPlan::ParseRecovery { .. }
+            | RelPlan::Opaque { .. } => return,
+        }
+    }
+}
+
 impl RelPlan {
     // ── Boolean structural queries ────────────────────────────────
 
-    /// True iff a `WHERE`-shaped predicate is present in the
-    /// immediate scope:
+    /// The WHERE filters the rows of the outermost block pass before they
+    /// reach it, beyond the block's own: those of each CTE or derived
+    /// table the block's FROM reads on a side no outer join pads and no
+    /// semi or anti join only tests, whose body only filters, projects or
+    /// sorts its input (`WITH paid AS (SELECT … FROM orders WHERE paid)`),
+    /// each with the filter node that holds it. A filter moved from the
+    /// block's WHERE into such a body filters the same rows. None for a set
+    /// operation, an `INSERT`, `UPDATE`, `DELETE` or `MERGE`.
+    pub fn feeding_filters(&self) -> Vec<(&ScalarExpr, &RelPlan)> {
+        let mut out = Vec::new();
+        let mut ctes = Vec::new();
+        block_inputs(self, &mut ctes, &mut out);
+        out
+    }
+
+    /// True iff a `WHERE`-shaped predicate is present somewhere in the
+    /// immediate scope, in any branch of a set operation:
     ///
     /// - SELECT-shape: a [`RelPlan::Filter`] with
-    ///   [`FilterKind::Where`].
+    ///   [`FilterKind::Where`]. A set operation answers true when some
+    ///   branch has one: some row a branch reads may be missing from
+    ///   its rows. Whether *every* branch has one, the statement's
+    ///   `has_where` fact, is
+    ///   [`DerivedFacts::has_where`](super::derived_facts::DerivedFacts::has_where).
     /// - UPDATE / DELETE: the variant's `predicate: Option<ScalarExpr>`
     ///   field is `Some`.
     /// - MERGE: always `true`. MERGE's `ON` clause is mandatory and
@@ -72,7 +242,7 @@ impl RelPlan {
     ///
     /// Does NOT recurse into subqueries, CTE bodies, or
     /// derived-table bodies — those have their own scopes.
-    pub fn has_where(&self) -> bool {
+    pub fn some_branch_has_where(&self) -> bool {
         any_immediate(self, |p| match p {
             RelPlan::Filter {
                 kind: FilterKind::Where,
@@ -103,6 +273,7 @@ impl RelPlan {
             | RelPlan::WithScope { .. }
             | RelPlan::DerivedTable { .. }
             | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
             | RelPlan::TableSample { .. }
             | RelPlan::Pivot { .. }
             | RelPlan::Unpivot { .. }
@@ -183,46 +354,11 @@ impl RelPlan {
                 p,
                 RelPlan::Join {
                     kind: JoinKind::Cross,
-                    implicit: true,
+                    origin: crate::ir::JoinOrigin::Comma,
                     ..
                 }
             )
         })
-    }
-
-    /// True iff the immediate scope contains an [`RelPlan::Aggregate`]
-    /// node: the outer query's own aggregates, NOT aggregates
-    /// inside subqueries / CTE bodies.
-    pub fn immediate_has_aggregates(&self) -> bool {
-        any_immediate(self, |p| matches!(p, RelPlan::Aggregate { .. }))
-    }
-
-    // ── Counts ─────────────────────────────────────────────────────
-
-    /// Number of [`RelPlan::Join`] nodes in the immediate scope.
-    /// Excludes joins inside subqueries / CTE bodies / derived
-    /// tables.
-    pub fn immediate_join_count(&self) -> usize {
-        let mut n = 0usize;
-        for_each_immediate(self, |p| {
-            if matches!(p, RelPlan::Join { .. }) {
-                n += 1;
-            }
-        });
-        n
-    }
-
-    /// Number of [`RelPlan::Scan`] nodes in the immediate scope.
-    /// Excludes scans inside subqueries / CTE bodies / derived
-    /// tables.
-    pub fn immediate_table_count(&self) -> usize {
-        let mut n = 0usize;
-        for_each_immediate(self, |p| {
-            if matches!(p, RelPlan::Scan { .. }) {
-                n += 1;
-            }
-        });
-        n
     }
 }
 
@@ -511,6 +647,7 @@ impl RelPlan {
             | RelPlan::CteRef { .. }
             | RelPlan::ModelRef { .. }
             | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
             | RelPlan::Unnest { .. }
             | RelPlan::Pivot { .. }
             | RelPlan::Unpivot { .. }
@@ -615,6 +752,7 @@ impl RelPlan {
                 | RelPlan::CreateTableForm { .. }
                 | RelPlan::WithScope { .. }
                 | RelPlan::TableFunction { .. }
+                | RelPlan::Lockstep { .. }
                 | RelPlan::Unnest { .. }
                 | RelPlan::Pivot { .. }
                 | RelPlan::Unpivot { .. }
@@ -744,20 +882,6 @@ fn any_immediate<F: FnMut(&RelPlan) -> bool>(plan: &RelPlan, mut pred: F) -> boo
 
 // Suppress unused warnings for helpers that will be consumed by
 // the next sub-step's collection methods.
-#[allow(dead_code)]
-fn _unused_walk_scalar_marker(expr: &ScalarExpr) {
-    // walk_scalar_expr requires a RelPlanVisitor; this is a marker
-    // that the import is used by the AnywhereObserver default
-    // traversal at compile time.
-    let _ = walk_scalar_expr::<AnywhereObserver<fn(&RelPlan)>>;
-    let _ = expr;
-}
-
-#[allow(dead_code)]
-fn _unused_cte_body_marker(b: &CteBody) {
-    let _ = b;
-}
-
 // ────────────────────────────────────────────────────────────────────────
 // Tests
 // ────────────────────────────────────────────────────────────────────────
@@ -785,6 +909,7 @@ mod tests {
             schema: None,
             name: name.to_string(),
             span: Some(span()),
+            unknown: None,
         }
     }
 
@@ -856,7 +981,7 @@ mod tests {
         }
     }
 
-    /// `has_where` finds Filter::Where in immediate scope.
+    /// `some_branch_has_where` finds Filter::Where in immediate scope.
     #[test]
     fn has_where_immediate() {
         let plan = RelPlan::Filter {
@@ -868,11 +993,44 @@ mod tests {
             node_id: nid(2),
             span: span(),
         };
-        assert!(plan.has_where());
+        assert!(plan.some_branch_has_where());
         assert!(!plan.has_qualify());
     }
 
-    /// `has_where` does NOT recurse into derived-table bodies.
+    /// `some_branch_has_where` holds when any branch of a set operation
+    /// has a WHERE.
+    #[test]
+    fn some_branch_has_where_holds_when_one_branch_filters() {
+        use crate::ir::catalog::{CatalogDialect, FunctionCatalog};
+        let _folding = crate::ir::normalize::default_folding();
+        let lowered = |src: &str| {
+            let stmt = crate::parse_stmt_from_str(src).expect("parse");
+            let catalog = FunctionCatalog::for_dialect(CatalogDialect::Default);
+            let session = crate::ir::SessionContext::default();
+            let (plan, _, _, _) = crate::ir::lower::lower_query_full_with_bindings(
+                &stmt,
+                src,
+                crate::ir::StrictMode::Permissive,
+                &catalog,
+                &session,
+                None,
+            )
+            .expect("lower");
+            plan
+        };
+        for (src, some) in [
+            (
+                "SELECT a FROM t WHERE a > 1 UNION ALL SELECT a FROM u",
+                true,
+            ),
+            ("SELECT a FROM t EXCEPT SELECT a FROM u WHERE a > 1", true),
+            ("SELECT a FROM t UNION ALL SELECT a FROM u", false),
+        ] {
+            assert_eq!(lowered(src).some_branch_has_where(), some, "{src}");
+        }
+    }
+
+    /// `some_branch_has_where` does NOT recurse into derived-table bodies.
     #[test]
     fn has_where_does_not_cross_derived_table() {
         let inner_filter = RelPlan::Filter {
@@ -894,7 +1052,7 @@ mod tests {
             node_id: nid(3),
             span: span(),
         };
-        assert!(!outer.has_where());
+        assert!(!outer.some_branch_has_where());
     }
 
     /// `has_distinct` walks through Sort/Limit/Filter to find the top
@@ -913,6 +1071,7 @@ mod tests {
                 enumerated: Vec::new(),
                 itemized: Vec::new(),
                 complete: false,
+                unordered: 0,
                 unplaced: 0,
                 span: span(),
             })],
@@ -920,6 +1079,7 @@ mod tests {
             distinct_on: Vec::new(),
             hints: Vec::new(),
             node_id: nid(2),
+            select_span: span(),
             span: span(),
         };
         let sorted = RelPlan::Sort {
@@ -942,10 +1102,11 @@ mod tests {
             on: None,
             match_condition: None,
             using: Vec::new(),
+            merges: crate::ir::JoinMerges::none(),
             natural: false,
             directed: false,
             lateral: false,
-            implicit: true,
+            origin: crate::ir::JoinOrigin::Comma,
             hints: Vec::new(),
             node_id: nid(3),
             span: span(),
@@ -960,39 +1121,16 @@ mod tests {
             on: None,
             match_condition: None,
             using: Vec::new(),
+            merges: crate::ir::JoinMerges::none(),
             natural: false,
             directed: false,
             lateral: false,
-            implicit: false,
+            origin: crate::ir::JoinOrigin::Keyword,
             hints: Vec::new(),
             node_id: nid(3),
             span: span(),
             clause_span: span(),
         };
         assert!(!explicit.has_implicit_cross_join());
-    }
-
-    /// `immediate_join_count` and `immediate_table_count` count
-    /// nodes in the immediate scope only.
-    #[test]
-    fn counts_immediate_only() {
-        let join = RelPlan::Join {
-            left: Box::new(scan("a", 1)),
-            right: Box::new(scan("b", 2)),
-            kind: JoinKind::Inner,
-            on: None,
-            match_condition: None,
-            using: Vec::new(),
-            natural: false,
-            directed: false,
-            lateral: false,
-            implicit: false,
-            hints: Vec::new(),
-            node_id: nid(3),
-            span: span(),
-            clause_span: span(),
-        };
-        assert_eq!(join.immediate_join_count(), 1);
-        assert_eq!(join.immediate_table_count(), 2);
     }
 }

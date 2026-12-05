@@ -95,7 +95,7 @@ impl<'a> Parser<'a> {
             } => Some(BinaryOperator::IntegerDivide),
 
             // Comparison operators (normalize aliases)
-            TokenKind::Operator(Operator::Eq) => Some(BinaryOperator::Equal),
+            TokenKind::Operator(Operator::Eq | Operator::EqEq) => Some(BinaryOperator::Equal),
             TokenKind::Operator(Operator::NotEq) | TokenKind::Operator(Operator::AngleNotEq) => {
                 Some(BinaryOperator::NotEqual)
             }
@@ -224,22 +224,54 @@ impl<'a> Parser<'a> {
 
         // Handle postfix operators: ::, [], :field, ['field']
         // These can chain: data:items[0]:price
+        // The `:` of a path written `col:['key']`, held for its bracket.
+        let mut path_colon: Option<crate::cst::TokenId> = None;
         while let Some(tok) = self.peek() {
             match &tok.kind {
+                // `instance!method(…)`: a method of a class instance (a
+                // Snowflake budget or model), a call named by the
+                // instance's name, the `!` and the method's name.
+                TokenKind::Operator(crate::lexer::Operator::Bang)
+                    if matches!(expr, AstExpr::Ident { .. })
+                        && self
+                            .peek_ahead(1)
+                            .is_some_and(|method| self.can_be_identifier_token(method))
+                        && self.peek_ahead(2).is_some_and(|lp| {
+                            matches!(
+                                lp.kind,
+                                TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+                            )
+                        }) =>
+                {
+                    // Both tokens are in the call's name span.
+                    self.advance().expect_invariant("`!` confirmed by peek");
+                    let method = self
+                        .advance()
+                        .expect_invariant("method name confirmed by peek");
+                    let name_span = Span {
+                        start: expr.span().start,
+                        end: method.span.end,
+                    };
+                    expr = self.parse_function_call_from_lparen(
+                        name_span,
+                        None,
+                        crate::parser::expr_functions::CallSite::Expression,
+                    )?;
+                }
                 // :: type cast operator (PostgreSQL-style) - non-repeating, terminates postfix chain
                 TokenKind::Operator(crate::lexer::Operator::ColonColon) => {
                     let colons_token_id = self.current_token_id();
                     let colons_tok = self
                         .advance()
                         .ok_or_eof(self.current_span(), vec!["::".to_string()])?;
-                    let target_type = self.parse_data_type().ok_or_else(|| {
+                    let target_type = self.parse_cast_operator_type().ok_or_else(|| {
                         ParseError::invalid_expression(
                             self.current_span(),
                             "Expected type after :: cast operator".to_string(),
                         )
                     })??;
                     let span = Span {
-                        start: crate::parser::scripting::expr_span_start(&expr),
+                        start: expr.span().start,
                         end: self.data_type_span_end(&target_type),
                     };
 
@@ -287,7 +319,7 @@ impl<'a> Parser<'a> {
 
                     if is_array_constructor {
                         // Parse PostgreSQL ARRAY[elem1, elem2, ...] constructor
-                        let array_start = crate::parser::scripting::expr_span_start(&expr);
+                        let array_start = expr.span().start;
                         let mut elements: Vec<AstExpr> = Vec::new();
 
                         loop {
@@ -388,7 +420,7 @@ impl<'a> Parser<'a> {
                             ));
                         }
                         let span = Span {
-                            start: crate::parser::scripting::expr_span_start(&expr),
+                            start: expr.span().start,
                             end: rbracket_tok.span.end,
                         };
 
@@ -401,6 +433,7 @@ impl<'a> Parser<'a> {
                             } => {
                                 // Build and allocate syntax node for object field bracket
                                 let syntax_bracket = crate::syntax::SyntaxBracketField {
+                                    colon: path_colon.take(),
                                     l_bracket: lbracket_token_id,
                                     r_bracket: rbracket_token_id,
                                     span,
@@ -419,6 +452,7 @@ impl<'a> Parser<'a> {
                             _ => {
                                 // Build and allocate syntax node for array subscript
                                 let syntax_subscript = crate::syntax::SyntaxArraySubscript {
+                                    colon: path_colon.take(),
                                     l_bracket: lbracket_token_id,
                                     r_bracket: rbracket_token_id,
                                     span,
@@ -467,7 +501,7 @@ impl<'a> Parser<'a> {
                                 .advance()
                                 .ok_or_eof(self.current_span(), vec!["field name".to_string()])?;
                             let span = Span {
-                                start: crate::parser::scripting::expr_span_start(&expr),
+                                start: expr.span().start,
                                 end: field.span.end,
                             };
 
@@ -485,6 +519,11 @@ impl<'a> Parser<'a> {
                                 field_span: field.span,
                                 span,
                             };
+                        }
+                        // `col:['key']`, `col:[0]`: the bracket reader takes
+                        // the path from here.
+                        TokenKind::Punctuation(crate::lexer::Punctuation::LBracket) => {
+                            path_colon = Some(colon_token_id);
                         }
                         _ => {
                             // Not a valid field access, rewind and stop postfix chain
@@ -571,7 +610,7 @@ impl<'a> Parser<'a> {
                                         .advance()
                                         .ok_or_eof(self.current_span(), vec![")".to_string()])?;
                                     let span = Span {
-                                        start: crate::parser::scripting::expr_span_start(&expr),
+                                        start: expr.span().start,
                                         end: rparen.span.end,
                                     };
                                     expr = AstExpr::MethodCall {
@@ -590,7 +629,7 @@ impl<'a> Parser<'a> {
 
                             // Plain field access: expr.field
                             let span = Span {
-                                start: crate::parser::scripting::expr_span_start(&expr),
+                                start: expr.span().start,
                                 end: field.span.end,
                             };
 
@@ -608,7 +647,7 @@ impl<'a> Parser<'a> {
                                 .advance()
                                 .ok_or_eof(self.current_span(), vec!["*".to_string()])?;
                             let span = Span {
-                                start: crate::parser::scripting::expr_span_start(&expr),
+                                start: expr.span().start,
                                 end: star.span.end,
                             };
                             // Wrap as QualifiedStar with expr as qualifier
@@ -674,7 +713,7 @@ impl<'a> Parser<'a> {
                     )?;
 
                     let span = Span {
-                        start: crate::parser::scripting::expr_span_start(&expr),
+                        start: expr.span().start,
                         end: spec_tok.span.end,
                     };
 
@@ -943,7 +982,7 @@ impl<'a> Parser<'a> {
         self.advance();
 
         let span = Span {
-            start: crate::parser::scripting::expr_span_start(&match_call),
+            start: match_call.span().start,
             end: rparen_span.end,
         };
         Ok(AstExpr::MatchAgainst {
@@ -1136,6 +1175,10 @@ impl<'a> Parser<'a> {
                     // IN is first_tok, so use first_token_id
                     first_token_id
                 };
+                if self.at_unnest() {
+                    expr = self.parse_in_unnest(expr, not_span, in_tok.span)?;
+                    continue;
+                }
                 // Expect opening parenthesis for the list or subquery.
                 let lp = self.advance().ok_or_else(|| {
                     ParseError::unexpected_eof(self.current_span(), vec!["( after IN".to_string()])
@@ -1180,7 +1223,7 @@ impl<'a> Parser<'a> {
                     };
                     let rparen_token_id = self.last_token_id();
 
-                    let left_start = crate::parser::scripting::expr_span_start(&expr);
+                    let left_start = expr.span().start;
                     let span = Span {
                         start: match not_span {
                             Some(s) => s.start.min(left_start),
@@ -1211,89 +1254,58 @@ impl<'a> Parser<'a> {
                         node_id: self.id_gen.next(),
                     };
                 } else {
-                    // IN(list) case: Check if list contains Jinja control flow
-                    // Dead code: contains_jinja_in_parens always returns false
-                    let has_jinja = false;
+                    let list = self
+                        .parse_expr_list(|parser| parser.parse_add_expr_in_mode().ok())
+                        .ok_or_else(|| {
+                            ParseError::invalid_expression(
+                                self.current_span(),
+                                "Failed to parse expression list for IN".to_string(),
+                            )
+                        })?;
 
-                    if has_jinja {
-                        // Opaque mode: capture content between parens as opaque span
-                        let list_span = Span { start: 0, end: 0 }; // Dead code
-
-                        let rp = self
-                            .advance()
-                            .expect_invariant("RParen should be available");
-                        let left_start = crate::parser::scripting::expr_span_start(&expr);
-                        let span = Span {
-                            start: match not_span {
-                                Some(s) => s.start.min(left_start),
-                                None => left_start,
-                            },
-                            end: rp.span.end,
-                        };
-
-                        expr = AstExpr::InListOpaque {
-                            expr: Box::new(expr),
-                            not_span,
-                            in_span: in_tok.span,
-                            list_span,
-                            span,
-                            node_id: self.id_gen.next(),
-                        };
-                    } else {
-                        // Normal mode: parse individual expressions
-                        let list = self
-                            .parse_expr_list(|parser| parser.parse_add_expr_in_mode().ok())
-                            .ok_or_else(|| {
-                                ParseError::invalid_expression(
-                                    self.current_span(),
-                                    "Failed to parse expression list for IN".to_string(),
-                                )
-                            })?;
-
-                        let rp = self
-                            .advance()
-                            .ok_or_eof(self.current_span(), vec![")".to_string()])?;
-                        if !matches!(
-                            rp.kind,
-                            TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-                        ) {
-                            return Err(ParseError::unexpected_token(
-                                rp.span,
-                                vec![")".to_string()],
-                                Parser::token_description(rp, self.source),
-                            ));
-                        }
-
-                        let rparen_token_id = self.last_token_id(); // Capture after advance
-
-                        let left_start = crate::parser::scripting::expr_span_start(&expr);
-                        let span = Span {
-                            start: match not_span {
-                                Some(s) => s.start.min(left_start),
-                                None => left_start,
-                            },
-                            end: rp.span.end,
-                        };
-
-                        // Allocate syntax node
-                        let syntax_in_list = crate::syntax::SyntaxInList {
-                            not_keyword: not_token_id,
-                            in_keyword: in_token_id,
-                            l_paren: lparen_token_id,
-                            r_paren: rparen_token_id,
-                            span,
-                        };
-                        let syntax_id = self.syntax_arena.alloc_in_list(syntax_in_list);
-
-                        expr = AstExpr::InList {
-                            node_id: self.id_gen.next(),
-                            syntax_id,
-                            expr: Box::new(expr),
-                            list,
-                            negated: not_span.is_some(),
-                            span,
-                        };
+                    let rp = self
+                        .advance()
+                        .ok_or_eof(self.current_span(), vec![")".to_string()])?;
+                    if !matches!(
+                        rp.kind,
+                        TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
+                    ) {
+                        return Err(ParseError::unexpected_token(
+                            rp.span,
+                            vec![")".to_string()],
+                            Parser::token_description(rp, self.source),
+                        ));
                     }
+
+                    let rparen_token_id = self.last_token_id(); // Capture after advance
+
+                    let left_start = expr.span().start;
+                    let span = Span {
+                        start: match not_span {
+                            Some(s) => s.start.min(left_start),
+                            None => left_start,
+                        },
+                        end: rp.span.end,
+                    };
+
+                    // Allocate syntax node
+                    let syntax_in_list = crate::syntax::SyntaxInList {
+                        not_keyword: not_token_id,
+                        in_keyword: in_token_id,
+                        l_paren: lparen_token_id,
+                        r_paren: rparen_token_id,
+                        span,
+                    };
+                    let syntax_id = self.syntax_arena.alloc_in_list(syntax_in_list);
+
+                    expr = AstExpr::InList {
+                        node_id: self.id_gen.next(),
+                        syntax_id,
+                        expr: Box::new(expr),
+                        list,
+                        negated: not_span.is_some(),
+                        span,
+                    };
                 }
                 continue;
             }
@@ -1331,7 +1343,7 @@ impl<'a> Parser<'a> {
                         );
 
                         let span = Span {
-                            start: crate::parser::scripting::expr_span_start(&expr),
+                            start: expr.span().start,
                             end: null_tok.span.end,
                         };
 
@@ -1373,7 +1385,7 @@ impl<'a> Parser<'a> {
                         let right_expr = self.parse_cmp_expr_in_mode()?;
 
                         let span = Span {
-                            start: crate::parser::scripting::expr_span_start(&expr),
+                            start: expr.span().start,
                             end: right_expr.span().end,
                         };
 
@@ -1494,8 +1506,8 @@ impl<'a> Parser<'a> {
                 let upper = self.parse_add_expr_in_mode()?;
 
                 let span = Span {
-                    start: crate::parser::scripting::expr_span_start(&expr),
-                    end: crate::parser::scripting::expr_span_end(&upper),
+                    start: expr.span().start,
+                    end: upper.span().end,
                 };
 
                 // Build and allocate syntax node
@@ -1574,13 +1586,13 @@ impl<'a> Parser<'a> {
                 let end_pos = if let Some(sp) = odbc_escape_span {
                     sp.end
                 } else if let Some(esc) = &escape_clause {
-                    crate::parser::scripting::expr_span_end(esc)
+                    esc.span().end
                 } else {
-                    crate::parser::scripting::expr_span_end(&pattern)
+                    pattern.span().end
                 };
 
                 let span = Span {
-                    start: crate::parser::scripting::expr_span_start(&expr),
+                    start: expr.span().start,
                     end: end_pos,
                 };
 
@@ -1669,13 +1681,13 @@ impl<'a> Parser<'a> {
                 let end_pos = if let Some(sp) = odbc_escape_span {
                     sp.end
                 } else if let Some(esc) = &escape_clause {
-                    crate::parser::scripting::expr_span_end(esc)
+                    esc.span().end
                 } else {
-                    crate::parser::scripting::expr_span_end(&pattern)
+                    pattern.span().end
                 };
 
                 let span = Span {
-                    start: crate::parser::scripting::expr_span_start(&expr),
+                    start: expr.span().start,
                     end: end_pos,
                 };
 
@@ -1696,6 +1708,7 @@ impl<'a> Parser<'a> {
                 tok.kind,
                 TokenKind::Operator(
                     crate::lexer::Operator::Eq
+                        | crate::lexer::Operator::EqEq
                         | crate::lexer::Operator::NotEq
                         | crate::lexer::Operator::AngleNotEq
                         | crate::lexer::Operator::Lt
@@ -1712,95 +1725,9 @@ impl<'a> Parser<'a> {
             let op_tok = self
                 .advance()
                 .expect_invariant("Comparison operator confirmed by is_op check");
-            // Look for quantified subquery: <expr> <op> ANY/ALL (SELECT ...).
-            // ANY and ALL are lexed as keywords, not identifiers.
-            if let Some(qtok) = self.peek() {
-                let quantifier = match &qtok.kind {
-                    TokenKind::Keyword(Keyword::Any) => Some(AstQuantifier::Any),
-                    TokenKind::Keyword(Keyword::All) => Some(AstQuantifier::All),
-                    _ => None,
-                };
-                if let Some(q) = quantifier {
-                    let quantifier_token_id = self.current_token_id();
-                    let _qtok = self.advance().expect_invariant(
-                        "ANY/ALL quantifier confirmed by match in parse_cmp_expr_in_mode",
-                    );
-                    // Expect opening parenthesis.
-                    let lp = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["(".to_string()])?;
-                    if !matches!(
-                        lp.kind,
-                        TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                    ) {
-                        return Err(ParseError::unexpected_token(
-                            lp.span,
-                            vec!["(".to_string()],
-                            Parser::token_description(lp, self.source),
-                        ));
-                    }
-                    // Next token must start SELECT for quantified subquery.
-                    if let Some(next) = self.peek() {
-                        if matches!(next.kind, TokenKind::Keyword(Keyword::Select)) {
-                            // Parse subquery using natural descent
-                            let subquery = self.try_parse_set_or_select_stmt()?;
-
-                            // Expect closing paren
-                            let rparen = if let Some(tok) = self.advance() {
-                                if !matches!(
-                                    tok.kind,
-                                    TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-                                ) {
-                                    return Err(ParseError::unexpected_token(
-                                        tok.span,
-                                        vec![")".to_string()],
-                                        Parser::token_description(tok, self.source),
-                                    ));
-                                }
-                                tok
-                            } else {
-                                return Err(ParseError::unexpected_eof(
-                                    self.current_span(),
-                                    vec![") after subquery".to_string()],
-                                ));
-                            };
-
-                            // Map operator token to enum
-                            let operator = self.token_to_binary_operator(op_tok)
-                                    .ok_or_else(|| ParseError::invalid_expression(
-                                        op_tok.span,
-                                        format!("Invalid comparison operator for quantified subquery: {}", op_tok.lexeme(self.source)),
-                                    ))?;
-
-                            // Allocate syntax node
-                            let syntax_id = self.syntax_arena.alloc_quantified_subquery(
-                                crate::syntax::SyntaxQuantifiedSubquery {
-                                    op_token: op_token_id,
-                                    quantifier_keyword: quantifier_token_id,
-                                    span: Span {
-                                        start: op_tok.span.start,
-                                        end: rparen.span.end,
-                                    },
-                                },
-                            );
-
-                            let span = Span {
-                                start: op_tok.span.start,
-                                end: rparen.span.end,
-                            };
-                            expr = AstExpr::QuantifiedSubquery {
-                                node_id: self.id_gen.next(),
-                                left: Box::new(expr),
-                                operator,
-                                syntax_id,
-                                quantifier: q,
-                                subquery: Box::new(subquery),
-                                span,
-                            };
-                            continue;
-                        }
-                    }
-                }
+            if let Some(quantifier) = self.quantifier_here() {
+                expr = self.parse_quantified_comparison(expr, op_tok, op_token_id, quantifier)?;
+                continue;
             }
             let operator = self.token_to_binary_operator(op_tok).ok_or_else(|| {
                 ParseError::invalid_expression(
@@ -1812,8 +1739,8 @@ impl<'a> Parser<'a> {
                 )
             })?;
             let rhs = self.parse_add_expr_in_mode()?;
-            let left_start = crate::parser::scripting::expr_span_start(&expr);
-            let right_end = crate::parser::scripting::expr_span_end(&rhs);
+            let left_start = expr.span().start;
+            let right_end = rhs.span().end;
             let syntax_id = self
                 .syntax_arena
                 .alloc_binary_op(crate::syntax::SyntaxBinaryOp {
@@ -1835,9 +1762,146 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
+    /// The quantifier at the current token, a comparison's right side:
+    /// `ANY`, `ALL`, or `SOME` before a `(` that holds a query or, where the
+    /// dialect compares with them, an array. Any other `SOME(x)` is a call.
+    fn quantifier_here(&self) -> Option<AstQuantifier> {
+        let word = self.peek()?;
+        if matches!(word.kind, TokenKind::Keyword(Keyword::Any)) {
+            return Some(AstQuantifier::Any);
+        }
+        if matches!(word.kind, TokenKind::Keyword(Keyword::All)) {
+            return Some(AstQuantifier::All);
+        }
+        let some = matches!(word.kind, TokenKind::Keyword(Keyword::Some))
+            && self.opens_paren_at(self.idx + 1)
+            && (self.dialect.compares_array_elements()
+                || crate::parser::set_operations::query_starts_at(self, self.idx + 2));
+        some.then_some(AstQuantifier::Any)
+    }
+
+    /// `left <op> {ANY | ALL} ( … )`, from the quantifier
+    /// ([`Self::quantifier_here`]) on: the parentheses hold a query or, where
+    /// the dialect compares with them, one expression, an array.
+    fn parse_quantified_comparison(
+        &mut self,
+        left: AstExpr,
+        op_tok: &Token,
+        op_token_id: crate::cst::TokenId,
+        quantifier: AstQuantifier,
+    ) -> ParseResult<AstExpr> {
+        let operator = self
+            .token_to_binary_operator(op_tok)
+            .filter(|operator| {
+                matches!(
+                    operator,
+                    BinaryOperator::Equal
+                        | BinaryOperator::NotEqual
+                        | BinaryOperator::LessThan
+                        | BinaryOperator::LessThanOrEqual
+                        | BinaryOperator::GreaterThan
+                        | BinaryOperator::GreaterThanOrEqual
+                )
+            })
+            .ok_or_else(|| {
+                ParseError::invalid_expression(
+                    op_tok.span,
+                    format!(
+                        "Invalid comparison operator before ANY/ALL: {}",
+                        op_tok.lexeme(self.source)
+                    ),
+                )
+            })?;
+        let start = left.span().start;
+        let quantifier_keyword = self.current_token_id();
+        self.advance()
+            .expect_invariant("quantifier found by quantifier_here");
+        let open = self.idx;
+        if !self.opens_paren_at(open) {
+            return Err(ParseError::invalid_expression(
+                self.current_span(),
+                "ANY/ALL must be followed by (".to_string(),
+            ));
+        }
+        self.advance().expect_invariant("( checked above");
+        let Some(subquery) = crate::parser::set_operations::in_subquery(self)? else {
+            // The array is read with its parentheses.
+            self.idx = open;
+            let array = self.parse_compared_array()?;
+            let end = array.span().end;
+            return Ok(AstExpr::QuantifiedArray {
+                node_id: self.id_gen.next(),
+                left: Box::new(left),
+                operator,
+                syntax_id: self.alloc_quantifier(op_tok, op_token_id, quantifier_keyword, end),
+                quantifier,
+                array: Box::new(array),
+                span: Span { start, end },
+            });
+        };
+        let close = self
+            .advance()
+            .ok_or_eof(self.current_span(), vec![")".to_string()])?;
+        if !matches!(close.kind, TokenKind::Punctuation(Punctuation::RParen)) {
+            return Err(ParseError::unexpected_token(
+                close.span,
+                vec![")".to_string()],
+                Parser::token_description(close, self.source),
+            ));
+        }
+        let end = close.span.end;
+        Ok(AstExpr::QuantifiedSubquery {
+            node_id: self.id_gen.next(),
+            left: Box::new(left),
+            operator,
+            syntax_id: self.alloc_quantifier(op_tok, op_token_id, quantifier_keyword, end),
+            quantifier,
+            subquery: Box::new(subquery),
+            span: Span { start, end },
+        })
+    }
+
+    /// The array of a quantified comparison: one expression in the
+    /// parentheses at the current token. What is no array is left to read.
+    fn parse_compared_array(&mut self) -> ParseResult<AstExpr> {
+        let open = self.idx;
+        let refused = ParseError::invalid_expression(
+            self.current_span(),
+            "ANY/ALL must be followed by a subquery or an array".to_string(),
+        );
+        if !self.dialect.compares_array_elements() {
+            return Err(refused);
+        }
+        let array = self.parse_primary_expr_in_mode()?;
+        if matches!(array, AstExpr::Parenthesized { .. }) {
+            return Ok(array);
+        }
+        self.idx = open;
+        Err(refused)
+    }
+
+    fn alloc_quantifier(
+        &mut self,
+        op_tok: &Token,
+        op_token: crate::cst::TokenId,
+        quantifier_keyword: crate::cst::TokenId,
+        end: u32,
+    ) -> crate::syntax::SyntaxQuantifiedSubqueryId {
+        let span = Span {
+            start: op_tok.span.start,
+            end,
+        };
+        self.syntax_arena
+            .alloc_quantified_subquery(crate::syntax::SyntaxQuantifiedSubquery {
+                op_token,
+                quantifier_keyword,
+                span,
+            })
+    }
+
     pub(crate) fn parse_add_expr_in_mode(&mut self) -> ParseResult<AstExpr> {
         let mut expr = self.parse_mul_expr_in_mode()?;
-        let start = crate::parser::scripting::expr_span_start(&expr);
+        let start = expr.span().start;
         let mut run: Option<ChainLevel> = None;
         while let Some(tok) = self.peek() {
             let is_op = matches!(
@@ -1961,7 +2025,7 @@ impl<'a> Parser<'a> {
         // - Postfix operators (::, [], :field)
         let mut lhs = self.parse_mul_expr_in_mode()?;
         // Every expression this loop builds starts where the atom does.
-        let start = crate::parser::scripting::expr_span_start(&lhs);
+        let start = lhs.span().start;
         // The level of the run of operators `lhs` is, where this loop built it.
         let mut run: Option<ChainLevel> = None;
 
@@ -2146,6 +2210,11 @@ impl<'a> Parser<'a> {
                 break;
             }
 
+            // A `|` that is the pipe arrow ends the operand.
+            if self.pipe_arrow_ends_operand(self.idx) {
+                break;
+            }
+
             // Check for simple infix operators (+, -, *, /, =, <, >, AND, OR, etc.)
             if let Some((l_bp, r_bp)) = infix_binding_power(&tok, self.dialect) {
                 if l_bp < min_bp {
@@ -2158,13 +2227,14 @@ impl<'a> Parser<'a> {
                     ParseError::unexpected_eof(self.current_span(), vec!["operator".to_string()])
                 })?;
 
-                // Check for quantified subquery: <expr> <cmp_op> ANY/ALL (SELECT ...)
+                // Check for a quantified comparison: <expr> <cmp_op> ANY/ALL (...)
                 // This only applies to comparison operators: =, !=, <>, <, <=, >, >=,
                 // !<, !>
                 let is_comparison_op = matches!(
                     op_tok.kind,
                     TokenKind::Operator(
                         crate::lexer::Operator::Eq
+                            | crate::lexer::Operator::EqEq
                             | crate::lexer::Operator::NotEq
                             | crate::lexer::Operator::AngleNotEq
                             | crate::lexer::Operator::Lt
@@ -2177,105 +2247,11 @@ impl<'a> Parser<'a> {
                 );
 
                 if is_comparison_op {
-                    if let Some(qtok) = self.peek() {
-                        let quantifier = match &qtok.kind {
-                            TokenKind::Keyword(Keyword::Any) => {
-                                Some(crate::ast::AstQuantifier::Any)
-                            }
-                            TokenKind::Keyword(Keyword::All) => {
-                                Some(crate::ast::AstQuantifier::All)
-                            }
-                            _ => None,
-                        };
-                        if let Some(q) = quantifier {
-                            let quantifier_token_id = self.current_token_id();
-                            let _qtok = self.advance().expect_invariant(
-                                "ANY/ALL quantifier confirmed by match in parse_expr_bp",
-                            );
-
-                            // Expect opening parenthesis
-                            let lp = self.advance().ok_or_else(|| {
-                                ParseError::unexpected_eof(
-                                    self.current_span(),
-                                    vec!["(".to_string()],
-                                )
-                            })?;
-                            if !matches!(
-                                lp.kind,
-                                TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                            ) {
-                                return Err(ParseError::unexpected_token(
-                                    lp.span,
-                                    vec!["(".to_string()],
-                                    Parser::token_description(lp, self.source),
-                                ));
-                            }
-
-                            // Next token must start SELECT for quantified subquery
-                            if let Some(next) = self.peek() {
-                                if matches!(next.kind, TokenKind::Keyword(Keyword::Select)) {
-                                    let subquery = self.try_parse_set_or_select_stmt()?;
-
-                                    // Expect closing paren
-                                    let rparen = self.advance().ok_or_else(|| {
-                                        ParseError::unexpected_eof(
-                                            self.current_span(),
-                                            vec![") after subquery".to_string()],
-                                        )
-                                    })?;
-                                    if !matches!(
-                                        rparen.kind,
-                                        TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-                                    ) {
-                                        return Err(ParseError::unexpected_token(
-                                            rparen.span,
-                                            vec![")".to_string()],
-                                            Parser::token_description(rparen, self.source),
-                                        ));
-                                    }
-
-                                    let operator = self.token_to_binary_operator(op_tok).ok_or_else(|| {
-                                        ParseError::invalid_expression(
-                                            op_tok.span,
-                                            format!("Invalid comparison operator for quantified subquery: {}", op_tok.lexeme(self.source)),
-                                        )
-                                    })?;
-
-                                    let syntax_id = self.syntax_arena.alloc_quantified_subquery(
-                                        crate::syntax::SyntaxQuantifiedSubquery {
-                                            op_token: op_token_id,
-                                            quantifier_keyword: quantifier_token_id,
-                                            span: Span {
-                                                start: op_tok.span.start,
-                                                end: rparen.span.end,
-                                            },
-                                        },
-                                    );
-
-                                    let span = Span {
-                                        start,
-                                        end: rparen.span.end,
-                                    };
-
-                                    lhs = AstExpr::QuantifiedSubquery {
-                                        node_id: self.id_gen.next(),
-                                        left: Box::new(lhs),
-                                        operator,
-                                        syntax_id,
-                                        quantifier: q,
-                                        subquery: Box::new(subquery),
-                                        span,
-                                    };
-                                    run = None;
-                                    continue;
-                                }
-                            }
-                            // Not a SELECT - this is an error (ANY/ALL must be followed by subquery)
-                            return Err(ParseError::invalid_expression(
-                                lp.span,
-                                "ANY/ALL must be followed by a subquery (SELECT)".to_string(),
-                            ));
-                        }
+                    if let Some(quantifier) = self.quantifier_here() {
+                        lhs =
+                            self.parse_quantified_comparison(lhs, op_tok, op_token_id, quantifier)?;
+                        run = None;
+                        continue;
                     }
                 }
 
@@ -2318,7 +2294,7 @@ impl<'a> Parser<'a> {
     /// Called after the left-hand side expression has been parsed and AT has been
     /// confirmed to be followed by TIME ZONE or LOCAL.
     fn parse_at_time_zone(&mut self, lhs: AstExpr) -> ParseResult<AstExpr> {
-        let left_start = crate::parser::scripting::expr_span_start(&lhs);
+        let left_start = lhs.span().start;
 
         // Consume AT (identifier) and capture token ID
         let at_tok = self
@@ -2377,7 +2353,7 @@ impl<'a> Parser<'a> {
         // that belong to the outer expression.
         let zone_expr = self.parse_expr_bp(31)?;
 
-        let zone_end = crate::parser::scripting::expr_span_end(&zone_expr);
+        let zone_end = zone_expr.span().end;
         let span = Span {
             start: left_start,
             end: zone_end,
@@ -2420,7 +2396,7 @@ impl<'a> Parser<'a> {
         right: AstExpr,
         start: u32,
     ) -> (AstExpr, Option<ChainLevel>) {
-        let end = crate::parser::scripting::expr_span_end(&right);
+        let end = right.span().end;
         let level = ChainLevel::of(operator.operator);
         let extends = level.is_some() && run == level;
         let expr = match left {
@@ -2530,18 +2506,10 @@ impl<'a> Parser<'a> {
     /// PostgreSQL's `OPERATOR([schema.]op)` at token `at`: the binary
     /// operator `op` is written alone, and the index past the `)`.
     fn operator_call_at(&self, at: usize) -> Option<(BinaryOperator, usize)> {
-        let mut i = self
+        let open = self
             .words_end(at, &["OPERATOR"])
-            .filter(|&i| self.opens_paren_at(i))?
-            + 1;
-        while self.is_word_at(i)
-            && self
-                .tokens
-                .get(i + 1)
-                .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::Dot)))
-        {
-            i += 2;
-        }
+            .filter(|&i| self.opens_paren_at(i))?;
+        let i = self.operator_schema_end(open + 1);
         let operator = self
             .tokens
             .get(i)
@@ -2553,8 +2521,22 @@ impl<'a> Parser<'a> {
             .then_some((operator, i + 2))
     }
 
+    /// The index past the `schema.` written at `i` before an operator; `i`
+    /// where none is.
+    pub(crate) fn operator_schema_end(&self, mut i: usize) -> usize {
+        while self.is_word_at(i)
+            && self
+                .tokens
+                .get(i + 1)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::Dot)))
+        {
+            i += 2;
+        }
+        i
+    }
+
     /// Whether the token at `i` is `(`.
-    fn opens_paren_at(&self, i: usize) -> bool {
+    pub(crate) fn opens_paren_at(&self, i: usize) -> bool {
         self.tokens
             .get(i)
             .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)))

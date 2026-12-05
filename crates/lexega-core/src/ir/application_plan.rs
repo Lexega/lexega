@@ -14,6 +14,7 @@
 //! provider container whose DISTRIBUTION scope governs external publication.
 //! Which values are risky is YAML.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     types::AstApplicationAction, AstAlterApplication, AstAlterApplicationPackage,
     AstCreateApplication, AstCreateApplicationPackage, AstDrop, NodeId,
@@ -44,8 +45,8 @@ pub struct ApplicationTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct ApplicationOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -57,7 +58,8 @@ pub struct ApplicationPlan {
     /// Installed `FROM LISTING` (external marketplace) rather than a package.
     pub from_listing: bool,
     /// The source package / listing name (provenance).
-    pub source_name: Option<String>,
+    /// The package or listing named, dequoted, and where it is written.
+    pub source_name: Option<(String, Span)>,
     /// `DEBUG_MODE` value (CREATE or `ALTER … SET`).
     pub debug_mode: Option<bool>,
     pub(crate) actions: Vec<ApplicationAlterActionIr>,
@@ -84,12 +86,11 @@ pub fn lower_create_application_to_plan(s: &AstCreateApplication, source: &str) 
         action: ApplicationAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: ApplicationOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         from_listing: s.from_listing,
-        source_name: dequote_text(source, s.source_name_span),
+        source_name: dequote_text(source, s.source_name_span).zip(s.source_name_span),
         debug_mode: bool_from_span(source, s.debug_mode_span),
         actions: Vec::new(),
         node_id: s.node_id,
@@ -102,8 +103,7 @@ pub fn lower_alter_application_to_plan(s: &AstAlterApplication, source: &str) ->
         action: ApplicationAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: ApplicationOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         from_listing: false,
@@ -123,8 +123,7 @@ pub fn lower_drop_application_to_plan(s: &AstDrop, source: &str) -> ApplicationP
             .as_ref()
             .map(|name| target_from_span(source, name.span)),
         options: ApplicationOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         from_listing: false,
@@ -146,8 +145,7 @@ pub fn lower_create_application_package_to_plan(
         action: ApplicationAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: ApplicationOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         distribution: upper_text(source, s.distribution_span),
@@ -165,8 +163,7 @@ pub fn lower_alter_application_package_to_plan(
         action: ApplicationAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: ApplicationOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         distribution: upper_text(source, s.distribution_span),
@@ -184,8 +181,7 @@ pub fn lower_drop_application_package_to_plan(s: &AstDrop, source: &str) -> Appl
             .as_ref()
             .map(|name| target_from_span(source, name.span)),
         options: ApplicationOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         distribution: None,

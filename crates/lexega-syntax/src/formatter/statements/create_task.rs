@@ -21,15 +21,9 @@ pub fn format_create_task(
     printer.push_keyword_span(task.create_span);
 
     // OR REPLACE (if present)
-    if let Some(or_replace_span) = task.or_replace_span {
+    if let Some(or_clause) = task.or_clause {
         printer.space();
-        printer.push_span(or_replace_span);
-    }
-
-    // OR ALTER (if present)
-    if let Some(or_alter_span) = task.or_alter_span {
-        printer.space();
-        printer.push_span(or_alter_span);
+        printer.push_span(or_clause.span);
     }
 
     // TASK keyword (note: TASK is actually an Identifier in the lexer, not Keyword)
@@ -160,7 +154,7 @@ pub fn format_create_task(
                         }
                     }
                 }
-                Err(body_span) => {
+                Err(crate::ast::UnreadText { span: body_span }) => {
                     // Body couldn't be parsed, emit span as-is
                     printer.emit_comments_before(body_span.start);
                     printer.push_span(*body_span);
@@ -173,7 +167,7 @@ pub fn format_create_task(
     for extra in &task.extras {
         printer.newline();
         printer.indent_up();
-        printer.push_span(extra.span);
+        printer.push_span(extra.text.span);
         printer.indent_down();
     }
 

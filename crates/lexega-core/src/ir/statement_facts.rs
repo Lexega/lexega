@@ -78,6 +78,11 @@ pub struct StatementFacts {
     /// reads or writes, as written (T-SQL `#t`, `##t`, `@t`): the session
     /// holds them.
     pub session_tables: Vec<Span>,
+
+    /// The integers lowering reads as column positions (`GROUP BY 1`, an
+    /// integer key of a pipe `AGGREGATE`): no value, so a report prints
+    /// them.
+    pub positions: Vec<Span>,
 }
 
 impl StatementFacts {
@@ -103,6 +108,7 @@ impl StatementFacts {
             post_locking_extensions,
             jinja_fragments,
             session_tables,
+            positions,
         } = self;
         for_update.is_empty()
             && output_format.is_none()
@@ -113,6 +119,7 @@ impl StatementFacts {
             && post_locking_extensions.is_empty()
             && jinja_fragments.is_empty()
             && session_tables.is_empty()
+            && positions.is_empty()
     }
 }
 
@@ -180,6 +187,8 @@ pub struct FileExportFact {
     pub kind: FileExportKind,
     /// File-path string literal as written, including quotes.
     pub file_path: String,
+    /// Where the file path is written.
+    pub file_span: Span,
     /// Span covering the whole INTO clause.
     pub span: Span,
 }

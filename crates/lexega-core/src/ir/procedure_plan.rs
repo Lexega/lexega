@@ -22,6 +22,7 @@
 //! PROC-* rules predicate against the structural carrier; no fact field
 //! is a renamed rule verdict.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     AstAlterProcedure, AstAlterProcedureActionKind, AstCreateMssqlTrigger, AstCreateMysqlTrigger,
     AstCreateProcedureStmt, AstDefinitionVerb, AstDrop, AstStmt, ExecuteAsMode, NodeId,
@@ -46,10 +47,16 @@ pub struct ProcedurePlan {
     /// MySQL `DEFINER =` security context, when present on a CREATE.
     /// The body runs under this account's privileges.
     pub definer: Option<crate::ir::DefinerLowered>,
-    /// For a statement that defines the procedure: the rights it runs
-    /// with, its `EXECUTE AS` or else the dialect's default (Snowflake:
-    /// owner). `None` where neither says, and for any other statement.
+    /// The rights the procedure runs with: for a statement that defines it,
+    /// its `EXECUTE AS` or else the dialect's default (Snowflake: owner);
+    /// for an `ALTER`, the rights it sets. `None` where neither says, and
+    /// for any other statement.
     pub runs_as: Option<ExecuteAsMode>,
+    /// The code a stage holds that a Snowflake procedure runs.
+    pub staged: crate::ir::StagedCode,
+    /// The principal `ALTER PROCEDURE … OWNER TO <principal>` makes the
+    /// procedure's owner; `None` for any other statement.
+    pub(crate) new_owner: Option<super::privilege_plan::PrivilegeGrantee>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -71,10 +78,13 @@ pub struct ProcedureTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct ProcedureOptions {
-    pub or_replace: bool,
-    pub or_alter: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
+    /// `TEMP` / `TEMPORARY`.
+    pub temporary: bool,
+    /// Snowflake `SECURE`.
+    pub secure: bool,
 }
 
 /// Structural projection of a CREATE PROCEDURE body.
@@ -133,6 +143,10 @@ pub enum ProcedureAlterActionKindIr {
     SetTag,
     UnsetTag,
     ExecuteAs,
+    OwnerTo,
+    SetCharacteristics,
+    SetSchema,
+    DependsOnExtension,
     Unknown,
 }
 
@@ -158,10 +172,11 @@ pub enum ProcedurePropertyKeyIr {
     Other,
 }
 
-/// A routine's body block, unless it did not parse (an `AstStmt::Error`
-/// over the whole body, counted as a statement not analysed).
+/// A routine's body block, unless it did not parse (an
+/// `AstStmt::OpaqueContent` over the whole body, or the tolerant parse's
+/// `Error`, counted as a statement not analysed).
 pub(crate) fn parsed_body(body: Option<&AstStmt>) -> Option<&AstStmt> {
-    body.filter(|b| !matches!(b, AstStmt::Error { .. }))
+    body.filter(|b| !matches!(b, AstStmt::OpaqueContent { .. } | AstStmt::Error { .. }))
 }
 
 /// Lower a typed [`AstCreateProcedureStmt`] into a [`ProcedurePlan`].
@@ -174,34 +189,33 @@ pub fn lower_create_procedure_to_procedure_plan(
     // *or* the prelude carried an EXECUTE AS clause — the latter is a
     // policy-relevant property on its own (PROC-EXECAS-* rules) and
     // shouldn't be lost when the body is opaque.
-    let body_stmt = parsed_body(s.body_stmt.as_deref());
+    let body_stmt = parsed_body(s.code.body().and_then(|body| body.stmt.as_deref()));
+    let body_statements = s.code.statements();
     let parameters = parameter_keys(s.params.iter().map(|p| p.name_span), source);
     let runs_as = s.execute_as_mode.or_else(|| {
         crate::ir::normalize::dialect_in_force()
             .procedure_runs_as_owner_by_default()
             .then_some(ExecuteAsMode::Owner)
     });
-    let create_body = if body_stmt.is_some()
-        || !s.body_statements.is_empty()
-        || s.execute_as_mode.is_some()
-    {
-        let mut shape = match body_stmt {
-            Some(b) => {
-                project_create_body(b, std::slice::from_ref(b), source, reasoning, &parameters)
-            }
-            None if s.body_statements.is_empty() => ProcedureBodyShape::default(),
-            None => {
-                // The body's classifier is seeded with the routine itself,
-                // whose body is the statement list.
-                let routine = AstStmt::CreateProcedure(Box::new(s.clone()));
-                project_create_body(&routine, &s.body_statements, source, reasoning, &parameters)
-            }
+    let create_body =
+        if body_stmt.is_some() || !body_statements.is_empty() || s.execute_as_mode.is_some() {
+            let mut shape = match body_stmt {
+                Some(b) => {
+                    project_create_body(b, std::slice::from_ref(b), source, reasoning, &parameters)
+                }
+                None if body_statements.is_empty() => ProcedureBodyShape::default(),
+                None => {
+                    // The body's classifier is seeded with the routine itself,
+                    // whose body is the statement list.
+                    let routine = AstStmt::CreateProcedure(Box::new(s.clone()));
+                    project_create_body(&routine, body_statements, source, reasoning, &parameters)
+                }
+            };
+            shape.execute_as_mode = s.execute_as_mode;
+            Some(shape)
+        } else {
+            None
         };
-        shape.execute_as_mode = s.execute_as_mode;
-        Some(shape)
-    } else {
-        None
-    };
 
     ProcedurePlan {
         action: match s.verb {
@@ -210,10 +224,10 @@ pub fn lower_create_procedure_to_procedure_plan(
         },
         target: Some(target_from_span(source, s.name_span)),
         options: ProcedureOptions {
-            or_replace: s.or_replace_span.is_some(),
-            or_alter: s.or_alter_span.is_some(),
-            if_not_exists: false,
+            disposition: CreateDisposition::of(s.or_clause, false),
             if_exists: false,
+            temporary: s.temp_keyword_span.is_some(),
+            secure: s.secure_keyword_span.is_some(),
         },
         create_body,
         alter_actions: Vec::new(),
@@ -222,6 +236,8 @@ pub fn lower_create_procedure_to_procedure_plan(
             .as_ref()
             .map(|d| crate::ir::lower_definer(d, source)),
         runs_as,
+        staged: crate::ir::StagedCode::lower(s.code.handler(), s.code.libraries(), source),
+        new_owner: None,
         node_id: s.node_id,
         span: s.span,
     }
@@ -238,58 +254,72 @@ pub fn lower_alter_procedure_to_procedure_plan(
     source: &str,
 ) -> ProcedurePlan {
     let action_shape = project_alter_action(&s.action.kind, source);
+    let (runs_as, new_owner) = match &s.action.kind {
+        AstAlterProcedureActionKind::ExecuteAs { mode, .. } => (Some(*mode), None),
+        AstAlterProcedureActionKind::Characteristics(alteration) => (alteration.security(), None),
+        AstAlterProcedureActionKind::OwnerTo { principal } => (
+            None,
+            Some(super::privilege_plan::unqualified_grantee(*principal)),
+        ),
+        AstAlterProcedureActionKind::RenameTo { .. }
+        | AstAlterProcedureActionKind::SetSecure { .. }
+        | AstAlterProcedureActionKind::UnsetSecure { .. }
+        | AstAlterProcedureActionKind::SetProperties { .. }
+        | AstAlterProcedureActionKind::UnsetComment { .. }
+        | AstAlterProcedureActionKind::SetTag { .. }
+        | AstAlterProcedureActionKind::UnsetTag { .. }
+        | AstAlterProcedureActionKind::SetSchema { .. }
+        | AstAlterProcedureActionKind::DependsOnExtension { .. }
+        | AstAlterProcedureActionKind::Unknown { .. } => (None, None),
+    };
 
     ProcedurePlan {
         action: ProcedureAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: ProcedureOptions {
-            or_replace: false,
-            or_alter: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
+            temporary: false,
+            secure: false,
         },
         create_body: None,
         alter_actions: vec![action_shape],
         definer: None,
-        runs_as: None,
+        runs_as,
+        staged: crate::ir::StagedCode::default(),
+        new_owner,
         node_id: s.node_id,
         span: s.span,
     }
 }
 
-/// Lower a generic [`AstStmt::Drop`] into a [`ProcedurePlan`] when the
-/// `object_type_span` resolves to `PROCEDURE` (case-insensitive).
-///
-/// Returns `None` for any other object type — DROP for non-procedure
-/// targets is handled by other lowerings or by the generic DDL path.
-pub fn lower_drop_procedure_to_procedure_plan(s: &AstDrop, source: &str) -> Option<ProcedurePlan> {
-    let object_type_span = s.object_type_span?;
-    let text = source.get(object_type_span.start as usize..object_type_span.end as usize)?;
-    if !text.trim().eq_ignore_ascii_case("PROCEDURE") {
-        return None;
-    }
+/// Lower a generic [`AstStmt::Drop`] of a `PROCEDURE` into a
+/// [`ProcedurePlan`].
+pub fn lower_drop_procedure_to_procedure_plan(s: &AstDrop, source: &str) -> ProcedurePlan {
     let target = s
         .targets
         .first()
         .map(|target| &target.name)
         .or(s.target_name.as_ref())
         .map(|name| target_from_name(source, name));
-    Some(ProcedurePlan {
+    ProcedurePlan {
         action: ProcedureAction::Drop,
         target,
         options: ProcedureOptions {
-            or_replace: false,
-            or_alter: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
+            temporary: false,
+            secure: false,
         },
         create_body: None,
         alter_actions: Vec::new(),
         definer: None,
         runs_as: None,
+        staged: crate::ir::StagedCode::default(),
+        new_owner: None,
         node_id: s.node_id,
         span: s.span,
-    })
+    }
 }
 
 fn project_alter_action(
@@ -339,6 +369,26 @@ fn project_alter_action(
             kind: ProcedureAlterActionKindIr::ExecuteAs,
             properties: None,
             execute_as_mode: Some(*mode),
+        },
+        K::OwnerTo { .. } => ProcedureAlterActionShape {
+            kind: ProcedureAlterActionKindIr::OwnerTo,
+            properties: None,
+            execute_as_mode: None,
+        },
+        K::Characteristics(_) => ProcedureAlterActionShape {
+            kind: ProcedureAlterActionKindIr::SetCharacteristics,
+            properties: None,
+            execute_as_mode: None,
+        },
+        K::SetSchema { .. } => ProcedureAlterActionShape {
+            kind: ProcedureAlterActionKindIr::SetSchema,
+            properties: None,
+            execute_as_mode: None,
+        },
+        K::DependsOnExtension { .. } => ProcedureAlterActionShape {
+            kind: ProcedureAlterActionKindIr::DependsOnExtension,
+            properties: None,
+            execute_as_mode: None,
         },
         K::Unknown { .. } => ProcedureAlterActionShape {
             kind: ProcedureAlterActionKindIr::Unknown,
@@ -581,6 +631,7 @@ fn collect_body_statement_kinds(
         | AstStmt::Perform(_)
         | AstStmt::SetSelect(_)
         | AstStmt::ValuesQuery(_)
+        | AstStmt::PipeQuery(_)
         | AstStmt::ReplaceInto(_)
         | AstStmt::MultiInsert(_)
         | AstStmt::Update(_)
@@ -611,6 +662,10 @@ fn collect_body_statement_kinds(
         | AstStmt::AlterDatashare(_)
         | AstStmt::CreateSecurityIntegration(_)
         | AstStmt::AlterSecurityIntegration(_)
+        | AstStmt::CreateCatalogIntegration(_)
+        | AstStmt::AlterCatalogIntegration(_)
+        | AstStmt::CreateMcpServer(_)
+        | AstStmt::CreateExternalMcpServer(_)
         | AstStmt::AlterReplicationGroup(_)
         | AstStmt::AlterFailoverGroup(_)
         | AstStmt::AlterAuthenticationPolicy(_)
@@ -663,6 +718,7 @@ fn collect_body_statement_kinds(
         | AstStmt::BqDropSearchIndex(_)
         | AstStmt::BqDropSnapshotTable(_)
         | AstStmt::BqDropVectorIndex(_)
+        | AstStmt::DbxCommand(_)
         | AstStmt::BqExportData(_)
         | AstStmt::BqExportModel(_)
         | AstStmt::BqLoadData(_)
@@ -744,6 +800,7 @@ fn collect_body_statement_kinds(
         | AstStmt::MssqlExecuteAs(_)
         | AstStmt::MssqlRevert { .. }
         | AstStmt::MssqlAuditDdl(_)
+        | AstStmt::MssqlEventDdl(_)
         | AstStmt::MssqlSecurityObjectDdl(_)
         | AstStmt::Describe(_)
         | AstStmt::DescribeHistory(_)
@@ -832,7 +889,7 @@ fn collect_body_statement_kinds(
         | AstStmt::PgNotify(_)
         | AstStmt::PgPublication(_)
         | AstStmt::PgReassignOwned(_)
-        | AstStmt::PgRefreshMatview(_)
+        | AstStmt::Refresh(_)
         | AstStmt::PgSet(_)
         | AstStmt::PgSubscription(_)
         | AstStmt::PgUnlisten(_)
@@ -887,6 +944,10 @@ fn collect_body_statement_kinds(
         | AstStmt::CreateService(_)
         | AstStmt::AlterService(_)
         | AstStmt::CreateNotebook(_)
+        | AstStmt::CreateSnapshot(_)
+        | AstStmt::AlterSnapshot(_)
+        | AstStmt::CreateContact(_)
+        | AstStmt::AlterContact(_)
         | AstStmt::AlterNotebook(_)
         | AstStmt::CreateSemanticView(_)
         | AstStmt::AlterSemanticView(_)
@@ -926,6 +987,7 @@ fn collect_body_statement_kinds(
             | crate::ast::BodyRole::LoopQuery
             | crate::ast::BodyRole::Catch
             | crate::ast::BodyRole::HandlerAction
+            | crate::ast::BodyRole::Query
             | crate::ast::BodyRole::InsertExec => {}
         }
         for s in body.stmts {

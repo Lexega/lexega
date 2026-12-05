@@ -93,7 +93,9 @@ fn test_bq_drop_primary_key_parsed() {
             primary_span,
             key_span,
             if_exists_span,
+            behavior_span,
         } => {
+            assert!(behavior_span.is_none(), "No RESTRICT or CASCADE");
             assert!(drop_span.is_some());
             assert!(primary_span.is_some());
             assert!(key_span.is_some());

@@ -9,6 +9,7 @@
 //! `derive_facts_from_connection_plan` folds into a public
 //! `StatementFacts.ddl.connection` carrier.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     types::AlterConnectionAction, AstAlterConnection, AstCreateConnection, AstDropConnection,
     NodeId,
@@ -24,6 +25,8 @@ pub struct ConnectionPlan {
     pub type_present: bool,
     /// True when the CREATE statement carries `OPTIONS (…)`.
     pub options_present: bool,
+    /// The entries of the CREATE statement's `OPTIONS (…)`, in order.
+    pub(crate) settings: Vec<super::table_plan::IrTableProperty>,
     /// True when the CREATE statement carries `COMMENT '<text>'`.
     pub comment_present: bool,
     /// True for Snowflake `CREATE CONNECTION … AS REPLICA OF <src>` — an
@@ -32,6 +35,9 @@ pub struct ConnectionPlan {
     /// Typed list of `ALTER CONNECTION` action variants in source order.
     /// Empty on `Create` and `Drop`.
     pub(crate) actions: Vec<IrConnectionAlterAction>,
+    /// The principal `ALTER CONNECTION … [SET] OWNER TO <principal>` makes
+    /// the connection's owner; `None` for any other statement.
+    pub(crate) new_owner: Option<super::privilege_plan::PrivilegeGrantee>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -62,10 +68,9 @@ pub struct ConnectionTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct ConnectionOptions {
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
-    /// `OR REPLACE` present (CREATE only).
-    pub or_replace: bool,
 }
 
 pub fn lower_create_connection_to_connection_plan(
@@ -76,15 +81,27 @@ pub fn lower_create_connection_to_connection_plan(
         action: ConnectionAction::Create,
         target: Some(target_from_span(source, s.connection_name_span)),
         options: ConnectionOptions {
-            if_not_exists: s.if_not_exists,
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists),
             if_exists: false,
-            or_replace: s.or_replace_span.is_some(),
         },
         type_present: s.type_span.is_some(),
         options_present: s.options_span.is_some(),
+        settings: s
+            .options
+            .iter()
+            .map(|entry| {
+                super::table_plan::table_property(
+                    source,
+                    entry.key_span,
+                    entry.value.as_ref(),
+                    false,
+                )
+            })
+            .collect(),
         comment_present: s.comment_keyword_span.is_some(),
         is_replica: s.replica_of_span.is_some(),
         actions: Vec::new(),
+        new_owner: None,
         node_id: s.node_id,
         span: s.span,
     }
@@ -95,15 +112,45 @@ pub fn lower_alter_connection_to_connection_plan(
     source: &str,
 ) -> ConnectionPlan {
     let action = classify_alter_action(&s.action);
+    // The entries an `OPTIONS (…)` sets.
+    let settings = match &s.action {
+        AlterConnectionAction::Options { options, .. } => options
+            .iter()
+            .map(|entry| {
+                super::table_plan::table_property(
+                    source,
+                    entry.key_span,
+                    entry.value.as_ref(),
+                    false,
+                )
+            })
+            .collect(),
+        AlterConnectionAction::OwnerTo { .. }
+        | AlterConnectionAction::RenameTo { .. }
+        | AlterConnectionAction::EnableFailover { .. }
+        | AlterConnectionAction::DisableFailover { .. }
+        | AlterConnectionAction::Primary { .. } => Vec::new(),
+    };
     ConnectionPlan {
         action: ConnectionAction::Alter,
         target: Some(target_from_span(source, s.connection_name_span)),
         options: ConnectionOptions::default(),
         type_present: false,
         options_present: false,
+        settings,
         comment_present: false,
         is_replica: false,
         actions: vec![action],
+        new_owner: match &s.action {
+            AlterConnectionAction::OwnerTo {
+                owner_name_span, ..
+            } => Some(super::privilege_plan::unqualified_grantee(*owner_name_span)),
+            AlterConnectionAction::RenameTo { .. }
+            | AlterConnectionAction::Options { .. }
+            | AlterConnectionAction::EnableFailover { .. }
+            | AlterConnectionAction::DisableFailover { .. }
+            | AlterConnectionAction::Primary { .. } => None,
+        },
         node_id: s.node_id,
         span: s.span,
     }
@@ -117,15 +164,16 @@ pub fn lower_drop_connection_to_connection_plan(
         action: ConnectionAction::Drop,
         target: Some(target_from_span(source, s.connection_name_span)),
         options: ConnectionOptions {
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists,
-            or_replace: false,
         },
         type_present: false,
         options_present: false,
+        settings: Vec::new(),
         comment_present: false,
         is_replica: false,
         actions: Vec::new(),
+        new_owner: None,
         node_id: s.node_id,
         span: s.span,
     }

@@ -30,7 +30,7 @@ use crate::ast::types::{
     AstStorageCredentialProviderVariant, CredentialKind,
 };
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
-use crate::lexer::{decode_string_literal, Keyword, LiteralKind, Punctuation, Span, TokenKind};
+use crate::lexer::{decode_string_literal, Keyword, Punctuation, Span, TokenKind};
 use crate::parser::core::Parser;
 
 impl<'a> Parser<'a> {
@@ -80,19 +80,22 @@ impl<'a> Parser<'a> {
         self.consume_optional_with_keyword();
 
         // Optional provider clause (AWS_IAM_ROLE / AZURE_* / DATABRICKS_GCP_* /
-        // CLOUDFLARE_API_TOKEN). When present, the provider's last argument
-        // extends the statement span.
-        let provider = self.try_parse_storage_credential_provider()?;
-        if let Some(p) = provider.as_ref() {
-            end = provider_span_end(p).unwrap_or(end);
-        }
+        // CLOUDFLARE_API_TOKEN). When present, the clause as written, its
+        // closing parenthesis included, extends the statement span.
+        let provider = match self.try_parse_storage_credential_provider()? {
+            Some((provider, clause)) => {
+                end = clause.end;
+                Some(provider)
+            }
+            None => None,
+        };
 
         // Optional COMMENT
         let mut comment_keyword_span = None;
         let mut comment_value_span = None;
         if let Some(tok) = self.peek_non_trivia() {
             if matches!(tok.kind, TokenKind::Keyword(Keyword::Comment)) {
-                let comment_kw = self.advance().unwrap();
+                let comment_kw = self.advance().expect_invariant("COMMENT peeked above");
                 comment_keyword_span = Some(comment_kw.span);
 
                 let comment_val = self
@@ -218,7 +221,17 @@ impl<'a> Parser<'a> {
 
         // Credential name (required)
         let credential_name_span = self.parse_qualified_name_span()?;
-        let end = credential_name_span.end;
+        let mut end = credential_name_span.end;
+
+        // Optional FORCE
+        let force_span = self
+            .peek_non_trivia()
+            .filter(|t| t.lexeme(self.source).eq_ignore_ascii_case("FORCE"))
+            .map(|t| t.span);
+        if let Some(force) = force_span {
+            self.advance();
+            end = force.end;
+        }
 
         let span = Span { start, end };
 
@@ -228,6 +241,7 @@ impl<'a> Parser<'a> {
             credential_kind,
             if_exists,
             credential_name_span,
+            force_span,
         };
         Ok(AstStmt::DropStorageCredential(Box::new(ast)))
     }
@@ -267,7 +281,7 @@ impl<'a> Parser<'a> {
 
         if matches!(tok.kind, TokenKind::Keyword(Keyword::Rename)) {
             // RENAME TO new_name
-            let rename_tok = self.advance().unwrap();
+            let rename_tok = self.advance().expect_invariant("RENAME peeked above");
             let rename_span = rename_tok.span;
 
             let to_tok = self
@@ -295,7 +309,7 @@ impl<'a> Parser<'a> {
             })
         } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Set)) {
             // SET OWNER TO principal
-            let set_tok = self.advance().unwrap();
+            let set_tok = self.advance().expect_invariant("SET peeked above");
             let set_span = Some(set_tok.span);
 
             let owner_tok = self
@@ -330,7 +344,7 @@ impl<'a> Parser<'a> {
             }
             let to_span = to_tok.span;
 
-            let owner_name_span = self.parse_qualified_name_span()?;
+            let owner_name_span = self.parse_principal_span()?;
 
             Ok(AlterStorageCredentialAction::OwnerTo {
                 set_span,
@@ -340,7 +354,7 @@ impl<'a> Parser<'a> {
             })
         } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Owner)) {
             // OWNER TO principal (without SET)
-            let owner_tok = self.advance().unwrap();
+            let owner_tok = self.advance().expect_invariant("OWNER peeked above");
             let owner_span = owner_tok.span;
 
             let to_tok = self
@@ -359,7 +373,7 @@ impl<'a> Parser<'a> {
             }
             let to_span = to_tok.span;
 
-            let owner_name_span = self.parse_qualified_name_span()?;
+            let owner_name_span = self.parse_principal_span()?;
 
             Ok(AlterStorageCredentialAction::OwnerTo {
                 set_span: None,
@@ -372,8 +386,7 @@ impl<'a> Parser<'a> {
             self.consume_optional_with_keyword();
             // Try to recognize a provider keyword (AWS_IAM_ROLE etc.).
             // If we recognize one, this is a SetProvider action.
-            if let Some(provider) = self.try_parse_storage_credential_provider()? {
-                let end_span = provider_span_end_as_span(&provider).unwrap_or(tok.span);
+            if let Some((provider, end_span)) = self.try_parse_storage_credential_provider()? {
                 return Ok(AlterStorageCredentialAction::SetProvider { end_span, provider });
             }
             Err(ParseError::new(
@@ -399,30 +412,34 @@ impl<'a> Parser<'a> {
     }
 
     /// Try to parse a provider clause if the next non-trivia token is a
-    /// recognized provider keyword. Returns `None` when the next token
-    /// isn't a recognized provider — caller continues with whatever
-    /// optional tail follows.
+    /// recognized provider keyword, with the clause as written. Returns
+    /// `None` when the next token isn't a recognized provider — caller
+    /// continues with whatever optional tail follows.
     fn try_parse_storage_credential_provider(
         &mut self,
-    ) -> ParseResult<Option<AstStorageCredentialProvider>> {
+    ) -> ParseResult<Option<(AstStorageCredentialProvider, Span)>> {
         let tok = match self.peek_non_trivia() {
             Some(t) => t,
             None => return Ok(None),
         };
+        let start = tok.span.start;
         let lex = tok.lexeme(self.source);
-        if lex.eq_ignore_ascii_case("AWS_IAM_ROLE") {
-            Ok(Some(self.parse_aws_iam_role_provider()?))
+        let provider = if lex.eq_ignore_ascii_case("AWS_IAM_ROLE") {
+            self.parse_aws_iam_role_provider()?
         } else if lex.eq_ignore_ascii_case("AZURE_MANAGED_IDENTITY") {
-            Ok(Some(self.parse_azure_managed_identity_provider()?))
+            self.parse_azure_managed_identity_provider()?
         } else if lex.eq_ignore_ascii_case("AZURE_SERVICE_PRINCIPAL") {
-            Ok(Some(self.parse_azure_service_principal_provider()?))
+            self.parse_azure_service_principal_provider()?
         } else if lex.eq_ignore_ascii_case("DATABRICKS_GCP_SERVICE_ACCOUNT") {
-            Ok(Some(self.parse_databricks_gcp_service_account_provider()?))
+            self.parse_databricks_gcp_service_account_provider()?
         } else if lex.eq_ignore_ascii_case("CLOUDFLARE_API_TOKEN") {
-            Ok(Some(self.parse_cloudflare_api_token_provider()?))
+            self.parse_cloudflare_api_token_provider()?
         } else {
-            Ok(None)
-        }
+            return Ok(None);
+        };
+        // The clause as written: its keyword through the last token read.
+        let end = self.last_consumed_span().map_or(start, |last| last.end);
+        Ok(Some((provider, Span { start, end })))
     }
 
     fn parse_aws_iam_role_provider(&mut self) -> ParseResult<AstStorageCredentialProvider> {
@@ -438,7 +455,7 @@ impl<'a> Parser<'a> {
         }
         let mut all_literal_values = Vec::new();
         if let Some(t) = role_arn_text.as_ref() {
-            all_literal_values.push(t.clone());
+            all_literal_values.push((t.clone(), role_arn_span));
         }
         Ok(AstStorageCredentialProvider {
             variant: AstStorageCredentialProviderVariant::AwsIamRole {
@@ -483,10 +500,11 @@ impl<'a> Parser<'a> {
 
         let mut all_literal_values = Vec::new();
         if let Some(t) = managed_identity_id_text.as_ref() {
-            all_literal_values.push(t.clone());
+            all_literal_values.push((t.clone(), managed_identity_id_span));
         }
-        if let Some(t) = access_connector_id_text.as_ref() {
-            all_literal_values.push(t.clone());
+        if let (Some(t), Some(span)) = (access_connector_id_text.as_ref(), access_connector_id_span)
+        {
+            all_literal_values.push((t.clone(), span));
         }
 
         Ok(AstStorageCredentialProvider {
@@ -520,17 +538,14 @@ impl<'a> Parser<'a> {
             self.consume_optional_rparen();
         }
 
-        let mut all_literal_values = Vec::new();
-        for t in [
-            directory_id_text.as_ref(),
-            application_id_text.as_ref(),
-            client_secret_text.as_ref(),
+        let all_literal_values: Vec<(String, Span)> = [
+            (directory_id_text.as_ref(), directory_id_span),
+            (application_id_text.as_ref(), application_id_span),
+            (client_secret_text.as_ref(), client_secret_span),
         ]
         .into_iter()
-        .flatten()
-        {
-            all_literal_values.push(t.clone());
-        }
+        .filter_map(|(text, span)| text.map(|text| (text.clone(), span)))
+        .collect();
         let client_secret_text = self.credential_literal(client_secret_span, client_secret_text);
 
         Ok(AstStorageCredentialProvider {
@@ -585,17 +600,14 @@ impl<'a> Parser<'a> {
             self.consume_optional_rparen();
         }
 
-        let mut all_literal_values = Vec::new();
-        for t in [
-            account_id_text.as_ref(),
-            access_key_id_text.as_ref(),
-            secret_access_key_text.as_ref(),
+        let all_literal_values: Vec<(String, Span)> = [
+            (account_id_text.as_ref(), account_id_span),
+            (access_key_id_text.as_ref(), access_key_id_span),
+            (secret_access_key_text.as_ref(), secret_access_key_span),
         ]
         .into_iter()
-        .flatten()
-        {
-            all_literal_values.push(t.clone());
-        }
+        .filter_map(|(text, span)| text.map(|text| (text.clone(), span)))
+        .collect();
         let access_key_id_text = self.credential_literal(access_key_id_span, access_key_id_text);
         let secret_access_key_text =
             self.credential_literal(secret_access_key_span, secret_access_key_text);
@@ -628,14 +640,14 @@ impl<'a> Parser<'a> {
             )
         })?;
         let span = tok.span;
-        if matches!(tok.kind, TokenKind::Literal(LiteralKind::String)) {
+        if tok.kind.is_string_literal() {
             let consumed = self
                 .advance()
                 .expect_invariant("string literal consumed after kind match");
             let text =
                 decode_string_literal(consumed.lexeme(self.source), self.dialect).map(|d| d.value);
             Ok((span, text))
-        } else if matches!(tok.kind, TokenKind::Literal(LiteralKind::StringFragment)) {
+        } else if tok.kind.is_string_fragment() {
             // A string a template writes into: read whole, no literal.
             Ok((self.parse_string_with_jinja()?.span(), None))
         } else {
@@ -680,76 +692,4 @@ impl<'a> Parser<'a> {
         }
         false
     }
-}
-
-/// Returns the source byte offset where the provider's last meaningful
-/// span ends. Used to extend the enclosing statement's span past the
-/// provider arguments.
-fn provider_span_end(provider: &AstStorageCredentialProvider) -> Option<u32> {
-    use AstStorageCredentialProviderVariant as V;
-    let span = match &provider.variant {
-        V::AwsIamRole { role_arn_span, .. } => *role_arn_span,
-        V::AzureManagedIdentity {
-            managed_identity_id_span,
-            access_connector_id_span,
-            ..
-        } => access_connector_id_span.unwrap_or(*managed_identity_id_span),
-        V::AzureServicePrincipal {
-            client_secret_span, ..
-        } => *client_secret_span,
-        V::DatabricksGcpServiceAccount { keyword_span } => *keyword_span,
-        V::CloudflareApiToken {
-            secret_access_key_span,
-            ..
-        } => *secret_access_key_span,
-        V::Unparsed { body_span, .. } => return body_span.map(|s| s.end),
-    };
-    Some(span.end)
-}
-
-/// Same as [`provider_span_end`] but returns a `Span` whose `end` is the
-/// provider's last arg end and `start` is the provider keyword span's
-/// start (used to populate `AlterStorageCredentialAction::SetProvider`'s
-/// `end_span` slot, which the enclosing statement consults for its
-/// span).
-fn provider_span_end_as_span(provider: &AstStorageCredentialProvider) -> Option<Span> {
-    use AstStorageCredentialProviderVariant as V;
-    let (start, end) = match &provider.variant {
-        V::AwsIamRole {
-            keyword_span,
-            role_arn_span,
-            ..
-        } => (keyword_span.start, role_arn_span.end),
-        V::AzureManagedIdentity {
-            keyword_span,
-            managed_identity_id_span,
-            access_connector_id_span,
-            ..
-        } => (
-            keyword_span.start,
-            access_connector_id_span
-                .map(|s| s.end)
-                .unwrap_or(managed_identity_id_span.end),
-        ),
-        V::AzureServicePrincipal {
-            keyword_span,
-            client_secret_span,
-            ..
-        } => (keyword_span.start, client_secret_span.end),
-        V::DatabricksGcpServiceAccount { keyword_span } => (keyword_span.start, keyword_span.end),
-        V::CloudflareApiToken {
-            keyword_span,
-            secret_access_key_span,
-            ..
-        } => (keyword_span.start, secret_access_key_span.end),
-        V::Unparsed {
-            keyword_span,
-            body_span,
-        } => {
-            let s = keyword_span.map(|s| s.start).unwrap_or(0);
-            let e = body_span.map(|b| b.end).unwrap_or(s);
-            (s, e)
-        }
-    };
-    Some(Span { start, end })
 }

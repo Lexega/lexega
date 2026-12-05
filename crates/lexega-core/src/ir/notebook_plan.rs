@@ -12,6 +12,7 @@
 //! can reach external network endpoints); which integrations are acceptable is
 //! YAML.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{types::AstNotebookAction, AstAlterNotebook, AstCreateNotebook, AstDrop, NodeId};
 use crate::ir::utils::slice_span;
 use crate::lexer::token::Span;
@@ -53,8 +54,8 @@ pub struct NotebookTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct NotebookOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -64,8 +65,7 @@ pub fn lower_create_notebook_to_notebook_plan(s: &AstCreateNotebook, source: &st
         action: NotebookAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: NotebookOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         has_external_access_integrations: s.external_access_integrations_span.is_some(),
@@ -81,8 +81,7 @@ pub fn lower_alter_notebook_to_notebook_plan(s: &AstAlterNotebook, source: &str)
         action: NotebookAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: NotebookOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         has_external_access_integrations: s.external_access_integrations_span.is_some(),
@@ -102,8 +101,7 @@ pub fn lower_drop_notebook_to_notebook_plan(s: &AstDrop, source: &str) -> Notebo
             .as_ref()
             .map(|name| target_from_span(source, name.span)),
         options: NotebookOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         has_external_access_integrations: false,

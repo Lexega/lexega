@@ -32,9 +32,9 @@
 //! All parsers maintain complete span information for source reconstruction.
 
 use crate::ast::{
-    AstDescribeKind, AstObjectRef, AstSelect, AstSetOpKind, AstSetSelect, AstShowKind, AstStmt,
-    ShowGrantsObject, ShowGrantsRelation, ShowGrantsSpec, ShowName, ShowPolicyKind, ShowPrincipal,
-    ShowPrincipalKind, ShowScope,
+    AstDescribeKind, AstObjectKind, AstObjectRef, AstSelect, AstSetOpKind, AstSetSelect,
+    AstShowKind, AstStmt, ShowGrantsObject, ShowGrantsRelation, ShowGrantsSpec, ShowName,
+    ShowPolicyKind, ShowPrincipal, ShowPrincipalKind, ShowScope, ShowSubject,
 };
 use crate::lexer::{Keyword, Span, Token, TokenKind};
 use crate::parser::copy_into::try_parse_copy_into_stmt_with_parser;
@@ -242,40 +242,28 @@ fn consume_truncate_options(p: &mut Parser<'_>) -> crate::error::ParseResult<()>
     }
 }
 
-/// The object types of more than one word T-SQL's `DROP` names that the
-/// generic `DROP` reads.
-const TSQL_COMPOUND_OBJECT_TYPES: &[&[&str]] = &[
-    &["AVAILABILITY", "GROUP"],
-    &["BROKER", "PRIORITY"],
-    &["COLUMN", "ENCRYPTION", "KEY"],
-    &["COLUMN", "MASTER", "KEY"],
-    &["COUNTER", "SIGNATURE"],
-    &["CRYPTOGRAPHIC", "PROVIDER"],
-    &["EVENT", "NOTIFICATION"],
-    &["EVENT", "SESSION"],
-    &["EXTERNAL", "DATA", "SOURCE"],
-    &["EXTERNAL", "FILE", "FORMAT"],
-    &["EXTERNAL", "LANGUAGE"],
-    &["EXTERNAL", "LIBRARY"],
-    &["EXTERNAL", "RESOURCE", "POOL"],
-    &["EXTERNAL", "STREAM"],
-    &["EXTERNAL", "STREAMING", "JOB"],
-    &["FULLTEXT", "CATALOG"],
-    &["FULLTEXT", "INDEX"],
-    &["FULLTEXT", "STOPLIST"],
-    &["JSON", "INDEX"],
-    &["MESSAGE", "TYPE"],
-    &["PARTITION", "FUNCTION"],
-    &["PARTITION", "SCHEME"],
-    &["REMOTE", "SERVICE", "BINDING"],
-    &["RESOURCE", "POOL"],
-    &["SECURITY", "POLICY"],
-    &["SELECTIVE", "XML", "INDEX"],
-    &["SENSITIVITY", "CLASSIFICATION"],
-    &["WORKLOAD", "CLASSIFIER"],
-    &["WORKLOAD", "GROUP"],
-    &["XML", "SCHEMA", "COLLECTION"],
-];
+/// The object words a generic `DROP` takes, and the kind each names. Where
+/// several are written at a position, the longest is read ([`drop_object_at`]).
+/// The object words of a `DROP` at token `i`: whether `TEMPORARY` (or
+/// `TEMP`) comes first, the kind they name, and the index past them. A word
+/// no kind has is read as a kind of its own.
+fn drop_object_at(p: &Parser<'_>, i: usize) -> Option<(bool, AstObjectKind, usize)> {
+    let temporary = p.word_at(i, "TEMPORARY") || p.word_at(i, "TEMP");
+    let at = i + usize::from(temporary);
+    p.object_kind_at(at)
+        .or_else(|| {
+            p.is_word_at(at).then(|| {
+                let word = p.tokens[at].lexeme(p.source).to_ascii_uppercase();
+                (
+                    AstObjectKind::Other {
+                        lexemes: vec![word],
+                    },
+                    at + 1,
+                )
+            })
+        })
+        .map(|(kind, end)| (temporary, kind, end))
+}
 
 /// Parse a DROP statement (DROP TABLE, DROP VIEW, etc.)
 /// Syntax: DROP [object_type] [IF EXISTS] <name> [CASCADE | RESTRICT]
@@ -658,14 +646,14 @@ pub(crate) fn try_parse_drop_stmt_with_parser(
             return p.try_parse_drop_principal_stmt();
         } else if matches!(tok.kind, TokenKind::Identifier { .. })
             && tok.lexeme(p.source).eq_ignore_ascii_case("DATABASE")
+            && !p.dialect.database_is_schema()
         {
             // It's DROP DATABASE - reset and use specialized parser
             p.idx = saved_idx - 1; // Back to before DROP
             return p.try_parse_drop_database();
-        } else if matches!(tok.kind, TokenKind::Identifier { .. })
-            && tok.lexeme(p.source).eq_ignore_ascii_case("SCHEMA")
-        {
-            // It's DROP SCHEMA - reset and use specialized parser
+        } else if p.is_schema_word(tok) {
+            // DROP SCHEMA, or DROP DATABASE where the dialect reads
+            // DATABASE as SCHEMA
             p.idx = saved_idx - 1; // Back to before DROP
             return p.try_parse_drop_schema();
         } else if matches!(tok.kind, TokenKind::Identifier { .. })
@@ -832,6 +820,7 @@ pub(crate) fn try_parse_drop_stmt_with_parser(
             return p.try_parse_pg_drop_tablespace_stmt();
         } else if matches!(tok.kind, TokenKind::Identifier { .. })
             && tok.lexeme(p.source).eq_ignore_ascii_case("SNAPSHOT")
+            && p.words_end(p.idx, &["SNAPSHOT", "TABLE"]).is_some()
         {
             // It's DROP SNAPSHOT TABLE (BigQuery)
             p.idx = saved_idx - 1; // Back to before DROP
@@ -854,9 +843,10 @@ pub(crate) fn try_parse_drop_stmt_with_parser(
             // It's DROP MODEL (BigQuery BQML)
             p.idx = saved_idx - 1; // Back to before DROP
             return p.try_parse_bq_drop_model();
-        } else if matches!(tok.kind, TokenKind::Identifier { .. })
-            && tok.lexeme(p.source).eq_ignore_ascii_case("CATALOG")
-        {
+        } else if matches!(
+            drop_object_at(p, p.idx),
+            Some((false, AstObjectKind::Catalog, _))
+        ) {
             // It's DROP CATALOG (Databricks Unity Catalog)
             p.idx = saved_idx - 1; // Back to before DROP
             return p.try_parse_drop_catalog();
@@ -891,207 +881,21 @@ pub(crate) fn try_parse_drop_stmt_with_parser(
     let mut targets = Vec::new();
     let mut cascade_restrict_span: Option<Span> = None;
 
-    // Parse object type (TABLE, VIEW, DATABASE, SCHEMA, etc.)
-    // Handle compound types: DYNAMIC TABLE, EXTERNAL TABLE, MATERIALIZED VIEW
-    if let Some(tok) = p.peek_non_trivia() {
-        // Object type is typically a keyword (TABLE, VIEW, etc.)
-        match &tok.kind {
-            TokenKind::Keyword(_) | TokenKind::Identifier { .. } => {
-                let obj_idx = p.idx;
-                let obj_tok = p
-                    .advance()
-                    .expect_invariant("DROP: object type token confirmed by peek");
-                let mut obj_span = obj_tok.span;
-
-                // Check for compound object types: DYNAMIC TABLE, EXTERNAL TABLE, MATERIALIZED VIEW
-                if obj_tok.lexeme(p.source).eq_ignore_ascii_case("DYNAMIC")
-                    || obj_tok.lexeme(p.source).eq_ignore_ascii_case("EXTERNAL")
-                {
-                    // Look for TABLE keyword
-                    if let Some(next) = p.peek_non_trivia() {
-                        if matches!(next.kind, TokenKind::Keyword(crate::lexer::Keyword::Table)) {
-                            let table_tok = p
-                                .advance()
-                                .expect_invariant("TABLE keyword consumed after peek");
-                            obj_span.end = table_tok.span.end;
-                        }
-                    }
-                } else if obj_tok
-                    .lexeme(p.source)
-                    .eq_ignore_ascii_case("MATERIALIZED")
-                {
-                    // Look for VIEW keyword
-                    if let Some(next) = p.peek_non_trivia() {
-                        if matches!(next.kind, TokenKind::Keyword(crate::lexer::Keyword::View)) {
-                            let view_tok = p
-                                .advance()
-                                .expect_invariant("VIEW keyword consumed after peek");
-                            obj_span.end = view_tok.span.end;
-                        }
-                    }
-                } else if obj_tok.lexeme(p.source).eq_ignore_ascii_case("SECURITY") {
-                    // Look for INTEGRATION keyword (DROP SECURITY INTEGRATION)
-                    if let Some(next) = p.peek_non_trivia() {
-                        if matches!(
-                            next.kind,
-                            TokenKind::Keyword(crate::lexer::Keyword::Integration)
-                        ) {
-                            let intg_tok = p
-                                .advance()
-                                .expect_invariant("INTEGRATION keyword consumed after peek");
-                            obj_span.end = intg_tok.span.end;
-                        }
-                    }
-                } else if obj_tok.lexeme(p.source).eq_ignore_ascii_case("FILE") {
-                    // Two-word compound DROP FILE FORMAT (FORMAT lexes as a
-                    // keyword). Extend the object-type span so the downstream
-                    // `drop_target_is_file_format` gate matches.
-                    if p.peek_non_trivia().is_some_and(|t| {
-                        matches!(t.kind, TokenKind::Keyword(crate::lexer::Keyword::Format))
-                    }) {
-                        let format_tok = p.advance().expect_invariant("FORMAT consumed after peek");
-                        obj_span.end = format_tok.span.end;
-                    }
-                } else if obj_tok.lexeme(p.source).eq_ignore_ascii_case("NETWORK") {
-                    // Look for RULE identifier (DROP NETWORK RULE). DROP
-                    // NETWORK POLICY routes through its own typed parser
-                    // before reaching the generic DROP path.
-                    if let Some(next) = p.peek_non_trivia() {
-                        if matches!(next.kind, TokenKind::Identifier { .. })
-                            && next.lexeme(p.source).eq_ignore_ascii_case("RULE")
-                        {
-                            let rule_tok = p
-                                .advance()
-                                .expect_invariant("RULE identifier consumed after peek");
-                            obj_span.end = rule_tok.span.end;
-                        }
-                    }
-                } else if obj_tok.lexeme(p.source).eq_ignore_ascii_case("RESOURCE") {
-                    // Look for MONITOR identifier (DROP RESOURCE MONITOR).
-                    if let Some(next) = p.peek_non_trivia() {
-                        if matches!(next.kind, TokenKind::Identifier { .. })
-                            && next.lexeme(p.source).eq_ignore_ascii_case("MONITOR")
-                        {
-                            let monitor_tok = p
-                                .advance()
-                                .expect_invariant("MONITOR identifier consumed after peek");
-                            obj_span.end = monitor_tok.span.end;
-                        }
-                    }
-                } else if obj_tok.lexeme(p.source).eq_ignore_ascii_case("COMPUTE") {
-                    // Two-word compound DROP COMPUTE POOL.
-                    if p.peek_non_trivia()
-                        .is_some_and(|t| t.lexeme(p.source).eq_ignore_ascii_case("POOL"))
-                    {
-                        let pool_tok = p.advance().expect_invariant("POOL consumed after peek");
-                        obj_span.end = pool_tok.span.end;
-                    }
-                } else if obj_tok.lexeme(p.source).eq_ignore_ascii_case("GIT") {
-                    // Two-word compound DROP GIT REPOSITORY.
-                    if p.peek_non_trivia()
-                        .is_some_and(|t| t.lexeme(p.source).eq_ignore_ascii_case("REPOSITORY"))
-                    {
-                        let repo_tok = p
-                            .advance()
-                            .expect_invariant("REPOSITORY consumed after peek");
-                        obj_span.end = repo_tok.span.end;
-                    }
-                } else if obj_tok.lexeme(p.source).eq_ignore_ascii_case("IMAGE") {
-                    // Two-word compound DROP IMAGE REPOSITORY.
-                    if p.peek_non_trivia()
-                        .is_some_and(|t| t.lexeme(p.source).eq_ignore_ascii_case("REPOSITORY"))
-                    {
-                        let repo_tok = p
-                            .advance()
-                            .expect_invariant("REPOSITORY consumed after peek");
-                        obj_span.end = repo_tok.span.end;
-                    }
-                } else if obj_tok.lexeme(p.source).eq_ignore_ascii_case("SEMANTIC") {
-                    // Two-word compound DROP SEMANTIC VIEW (VIEW lexes as a keyword).
-                    if p.peek_non_trivia()
-                        .is_some_and(|t| t.lexeme(p.source).eq_ignore_ascii_case("VIEW"))
-                    {
-                        let view_tok = p.advance().expect_invariant("VIEW consumed after peek");
-                        obj_span.end = view_tok.span.end;
-                    }
-                } else if obj_tok.lexeme(p.source).eq_ignore_ascii_case("CORTEX") {
-                    // Three-word compound DROP CORTEX SEARCH SERVICE: extend the
-                    // object-type span past SEARCH SERVICE so the downstream
-                    // gate matches.
-                    if p.peek_non_trivia()
-                        .is_some_and(|t| t.lexeme(p.source).eq_ignore_ascii_case("SEARCH"))
-                    {
-                        let search_tok = p.advance().expect_invariant("SEARCH consumed after peek");
-                        obj_span.end = search_tok.span.end;
-                        if p.peek_non_trivia()
-                            .is_some_and(|t| t.lexeme(p.source).eq_ignore_ascii_case("SERVICE"))
-                        {
-                            let service_tok =
-                                p.advance().expect_invariant("SERVICE consumed after peek");
-                            obj_span.end = service_tok.span.end;
-                        }
-                    }
-                } else if obj_tok.lexeme(p.source).eq_ignore_ascii_case("APPLICATION") {
-                    // Two-word compound DROP APPLICATION PACKAGE (bare DROP
-                    // APPLICATION stays single-word). Extend past PACKAGE so the
-                    // package gate matches.
-                    if p.peek_non_trivia()
-                        .is_some_and(|t| t.lexeme(p.source).eq_ignore_ascii_case("PACKAGE"))
-                    {
-                        let pkg_tok = p.advance().expect_invariant("PACKAGE consumed after peek");
-                        obj_span.end = pkg_tok.span.end;
-                    }
-                } else if obj_tok.lexeme(p.source).eq_ignore_ascii_case("MANAGED") {
-                    // Two-word compound DROP MANAGED ACCOUNT.
-                    if p.peek_non_trivia()
-                        .is_some_and(|t| t.lexeme(p.source).eq_ignore_ascii_case("ACCOUNT"))
-                    {
-                        let acct_tok = p.advance().expect_invariant("ACCOUNT consumed after peek");
-                        obj_span.end = acct_tok.span.end;
-                    }
-                } else if obj_tok.lexeme(p.source).eq_ignore_ascii_case("REPLICATION")
-                    || obj_tok.lexeme(p.source).eq_ignore_ascii_case("FAILOVER")
-                {
-                    // Two-word compound DROP {REPLICATION|FAILOVER} GROUP.
-                    if p.peek_non_trivia()
-                        .is_some_and(|t| t.lexeme(p.source).eq_ignore_ascii_case("GROUP"))
-                    {
-                        let group_tok = p.advance().expect_invariant("GROUP consumed after peek");
-                        obj_span.end = group_tok.span.end;
-                    }
-                } else if obj_tok.lexeme(p.source).eq_ignore_ascii_case("DATA") {
-                    // Three-word compound DROP DATA METRIC FUNCTION: extend the
-                    // object-type span past METRIC FUNCTION so the downstream
-                    // gate matches.
-                    if p.peek_non_trivia()
-                        .is_some_and(|t| t.lexeme(p.source).eq_ignore_ascii_case("METRIC"))
-                    {
-                        let metric_tok = p.advance().expect_invariant("METRIC consumed after peek");
-                        obj_span.end = metric_tok.span.end;
-                        if p.peek_non_trivia()
-                            .is_some_and(|t| t.lexeme(p.source).eq_ignore_ascii_case("FUNCTION"))
-                        {
-                            let function_tok =
-                                p.advance().expect_invariant("FUNCTION consumed after peek");
-                            obj_span.end = function_tok.span.end;
-                        }
-                    }
-                }
-
-                // T-SQL's object types of more than one word.
-                if let Some(end) = p
-                    .any_words_end(obj_idx, TSQL_COMPOUND_OBJECT_TYPES)
-                    .filter(|&end| end > p.idx)
-                {
-                    p.idx = end;
-                    obj_span.end = p.tokens[end - 1].span.end;
-                }
-
-                object_type_span = Some(obj_span);
-                span.end = obj_span.end;
-            }
-            _ => {}
-        }
+    // The object words, read as the kind they name.
+    let mut object_kind = AstObjectKind::Other {
+        lexemes: Vec::new(),
+    };
+    let mut temporary = false;
+    if let Some((is_temporary, kind, end)) = drop_object_at(p, p.idx) {
+        let obj_span = Span {
+            start: p.tokens[p.idx].span.start,
+            end: p.tokens[end - 1].span.end,
+        };
+        p.idx = end;
+        object_kind = kind;
+        temporary = is_temporary;
+        object_type_span = Some(obj_span);
+        span.end = obj_span.end;
     }
 
     // Parse IF EXISTS
@@ -1232,6 +1036,8 @@ pub(crate) fn try_parse_drop_stmt_with_parser(
         span,
         keyword_span,
         object_type_span,
+        object_kind,
+        temporary,
         if_exists_span,
         target_name,
         targets,
@@ -1253,15 +1059,13 @@ pub(crate) fn try_parse_show_stmt_with_parser(
     let mut terse_span: Option<Span> = None;
     let mut history_span: Option<Span> = None;
     let mut object_span: Option<Span> = None;
+    let mut like_span: Option<Span> = None;
     let mut like_pattern_span: Option<Span> = None;
     let mut in_span: Option<Span> = None;
     let mut in_scope_span: Option<Span> = None;
     let mut starts_with_span: Option<Span> = None;
     let mut limit_span: Option<Span> = None;
     let mut limit_from_span: Option<Span> = None;
-    // Token index range [start, end) of the IN-scope tokens (scope-kind
-    // keyword + optional qualified name), for typed classification.
-    let mut scope_token_range: Option<(usize, usize)> = None;
 
     // Check for TERSE modifier
     if let Some(tok) = p.peek_non_trivia() {
@@ -1295,17 +1099,37 @@ pub(crate) fn try_parse_show_stmt_with_parser(
     // each advance keeps the terminator out of the range, matching the
     // `;`-terminated case (which breaks on `Semi`).
     let mut end_idx = start_idx;
+    // Where the dialect writes a pattern without `LIKE`, a string after the
+    // class, outside parentheses, is the pattern (`SHOW USERS 'a*'`; not
+    // the key of `SHOW TBLPROPERTIES t ('k')`).
+    let bare_pattern = p.dialect.show_pattern_may_omit_like();
+    let mut depth = 0usize;
     while let Some(tok) = p.peek_non_trivia() {
         match tok.kind {
             TokenKind::Keyword(crate::lexer::Keyword::Like)
             | TokenKind::Keyword(crate::lexer::Keyword::In)
+            | TokenKind::Keyword(crate::lexer::Keyword::From)
             | TokenKind::Keyword(crate::lexer::Keyword::Limit) => break,
             TokenKind::Eof
             | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
             | TokenKind::Operator(crate::lexer::Operator::Pipe) => break,
+            TokenKind::Literal(crate::lexer::LiteralKind::String)
+                if bare_pattern && depth == 0 && end_idx > start_idx =>
+            {
+                break
+            }
             _ => {
-                if tok.lexeme(p.source).eq_ignore_ascii_case("STARTS") {
-                    // STARTS WITH encountered, don't consume - handle below
+                if tok.kind == TokenKind::Punctuation(crate::lexer::Punctuation::LParen) {
+                    depth += 1;
+                } else if tok.kind == TokenKind::Punctuation(crate::lexer::Punctuation::RParen) {
+                    depth = depth.saturating_sub(1);
+                }
+                let lexeme = tok.lexeme(p.source);
+                // `STARTS WITH`, and Snowflake's `HISTORY` after the class:
+                // read below.
+                if lexeme.eq_ignore_ascii_case("STARTS")
+                    || (lexeme.eq_ignore_ascii_case("HISTORY") && end_idx > start_idx && depth == 0)
+                {
                     break;
                 } else {
                     let _ = p.advance();
@@ -1323,9 +1147,22 @@ pub(crate) fn try_parse_show_stmt_with_parser(
         });
         span.end = last.span.end;
     }
+    let phrase = show_phrase(p, start_idx, end_idx);
+
+    if history_span.is_none()
+        && p.peek_non_trivia()
+            .is_some_and(|t| t.lexeme(p.source).eq_ignore_ascii_case("HISTORY"))
+    {
+        let h = p
+            .advance()
+            .expect_invariant("SHOW: HISTORY confirmed by peek");
+        history_span = Some(h.span);
+        span.end = h.span.end;
+    }
 
     if let Some(tok) = p.peek_non_trivia() {
         if matches!(tok.kind, TokenKind::Keyword(crate::lexer::Keyword::Like)) {
+            like_span = Some(tok.span);
             let _ = p.advance();
             if let Some(pat) = p.advance() {
                 like_pattern_span = Some(pat.span);
@@ -1334,43 +1171,86 @@ pub(crate) fn try_parse_show_stmt_with_parser(
         }
     }
 
+    let mut scope = None;
     if let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Keyword(crate::lexer::Keyword::In)) {
+        if matches!(
+            tok.kind,
+            TokenKind::Keyword(crate::lexer::Keyword::In)
+                | TokenKind::Keyword(crate::lexer::Keyword::From)
+        ) {
             let in_tok = p
                 .advance()
-                .expect_invariant("SHOW: IN keyword confirmed by peek");
+                .expect_invariant("SHOW: IN or FROM keyword confirmed by peek");
             in_span = Some(in_tok.span); // Store the IN keyword span
-            let scope_first_idx = p.idx;
-            if let Some(first_scope) = p.peek_non_trivia() {
-                use crate::parser::core::NamePosition;
-                let scope_start = first_scope.span.start;
-                // `IN name`, or `IN kind name` (`IN SCHEMA mydb.myschema`):
-                // a name of one part may be a kind word, the name after it.
-                // `scope_tok_end` is past the last scope token (see the
-                // object-phrase note above).
-                let (scope_tok_end, scope_end) =
-                    match p.name_span_at(scope_first_idx, NamePosition::Object) {
-                        Some((next, name)) if next > scope_first_idx + 1 => (next, name.end),
-                        _ => {
-                            let after = scope_first_idx + 1;
-                            p.tokens
-                                .get(after)
-                                .filter(|t| matches!(t.kind, TokenKind::Identifier { .. }))
-                                .and_then(|_| p.name_span_at(after, NamePosition::Object))
-                                .map_or((after, first_scope.span.end), |(next, name)| {
-                                    (next, name.end)
-                                })
-                        }
-                    };
-                p.idx = scope_tok_end;
-
-                in_scope_span = Some(Span {
-                    start: scope_start,
-                    end: scope_end,
-                });
-                span.end = scope_end;
-                scope_token_range = Some((scope_first_idx, scope_tok_end));
+            if p.peek_non_trivia().is_some() {
+                let scope_first_idx = p.idx;
+                if let Some(read) = read_show_scope(p, phrase.scope_of) {
+                    let scope_end = p.tokens[p.idx - 1].span.end;
+                    in_scope_span = Some(Span {
+                        start: p.tokens[scope_first_idx].span.start,
+                        end: scope_end,
+                    });
+                    span.end = scope_end;
+                    scope = Some(read);
+                }
             }
+        }
+    }
+
+    // `{ IN | FROM } <table> { IN | FROM } <schema>` (Databricks, MySQL).
+    let mut table_schema_span = None;
+    let mut table_schema = None;
+    if in_span.is_some()
+        && p.any_words_end(p.idx, &[&["IN"], &["FROM"]]).is_some()
+        && p.is_word_at(p.idx + 1)
+    {
+        use crate::parser::core::NamePosition;
+        let keyword = p.idx;
+        p.idx = keyword + 1;
+        match p.parse_object_ref_with_argument(NamePosition::Object) {
+            Some(name) => {
+                let clause = Span {
+                    start: p.tokens[keyword].span.start,
+                    end: name.span.end,
+                };
+                table_schema_span = Some(clause);
+                table_schema = Some(name);
+                span.end = clause.end;
+            }
+            None => p.idx = keyword,
+        }
+    }
+
+    // Databricks writes the pattern after the scope, with or without
+    // `LIKE`: `SHOW TABLES IN s LIKE 'ord*'`, `SHOW TABLES IN s 'ord*'`,
+    // and after a class with no scope: `SHOW USERS 'a*'`.
+    if let Some(tok) = p.peek_non_trivia().filter(|_| like_pattern_span.is_none()) {
+        let is_string = |t: &Token| t.kind.is_string_literal();
+        if matches!(tok.kind, TokenKind::Keyword(crate::lexer::Keyword::Like)) {
+            like_span = Some(tok.span);
+            let _ = p.advance();
+            if let Some(pat) = p.advance() {
+                like_pattern_span = Some(pat.span);
+                span.end = pat.span.end;
+            }
+        } else if (in_span.is_some() || bare_pattern) && is_string(tok) {
+            let _ = p.advance();
+            like_pattern_span = Some(tok.span);
+            span.end = tok.span.end;
+        }
+    }
+
+    // Databricks' `SHOW TABLE EXTENDED … PARTITION (…)`.
+    let mut partition_span = None;
+    if p.word_at(p.idx, "PARTITION") {
+        if let Some(past) = p.parens_end(p.idx + 1) {
+            let clause = Span {
+                start: p.tokens[p.idx].span.start,
+                end: p.tokens[past - 1].span.end,
+            };
+            p.idx = past;
+            partition_span = Some(clause);
+            span.end = clause.end;
         }
     }
 
@@ -1425,19 +1305,26 @@ pub(crate) fn try_parse_show_stmt_with_parser(
         ));
     }
 
-    // Typed recognition over the object-phrase / IN-scope token ranges
-    // captured above (`end_idx` / `scope_token_range` exclude the
-    // statement terminator). Purely additive — spans are unchanged.
-    let phrase_slice: &[Token] = if end_idx <= p.tokens.len() && start_idx <= end_idx {
-        &p.tokens[start_idx..end_idx]
-    } else {
-        &[]
+    let (kind, scope) = match phrase.class {
+        ShowClass::Grants {
+            future,
+            principal,
+            relation,
+        } => {
+            let relation = relation.unwrap_or_else(|| {
+                scope.map_or(ShowGrantsRelation::CurrentUser, ShowGrantsRelation::In)
+            });
+            (
+                AstShowKind::Grants(ShowGrantsSpec {
+                    future,
+                    principal,
+                    relation,
+                }),
+                None,
+            )
+        }
+        ShowClass::Objects(kind) => (kind, scope),
     };
-    let scope_slice: &[Token] = match scope_token_range {
-        Some((s, e)) if e <= p.tokens.len() && s <= e => &p.tokens[s..e],
-        _ => &[],
-    };
-    let (kind, scope) = classify_show(phrase_slice, scope_slice, p.source);
 
     let stmt = crate::parser::sql_stmt::build_show(
         p.id_gen.next(),
@@ -1446,19 +1333,25 @@ pub(crate) fn try_parse_show_stmt_with_parser(
         terse_span,
         history_span,
         object_span,
+        like_span,
         like_pattern_span,
         in_span,
         in_scope_span,
         starts_with_span,
         limit_span,
         limit_from_span,
+        table_schema_span,
+        partition_span,
         kind,
         scope,
+        phrase.subject,
+        table_schema,
     );
     Ok(AstStmt::Show(Box::new(stmt)))
 }
 
-/// Parse a USE statement (USE ROLE, USE DATABASE, USE SCHEMA, USE WAREHOUSE, USE SECONDARY ROLES)
+/// Parse a USE statement (USE ROLE, USE DATABASE, USE SCHEMA, USE WAREHOUSE, USE SECONDARY ROLES),
+/// and Databricks' `SET CATALOG c`, read from its `SET` as `USE CATALOG c`.
 pub(crate) fn try_parse_use_stmt_with_parser(
     p: &mut Parser<'_>,
 ) -> crate::error::ParseResult<AstStmt> {
@@ -1574,6 +1467,25 @@ pub(crate) fn try_parse_use_stmt_with_parser(
         }));
     }
 
+    // Databricks names a catalog or schema with a string as well
+    // (`USE CATALOG 'hive_metastore'`).
+    let string_name = p
+        .peek_non_trivia()
+        .filter(|t| t.kind.is_string_literal())
+        .map(|t| t.span);
+    if let Some(string_span) = string_name {
+        p.advance();
+        span.end = string_span.end;
+        return Ok(AstStmt::Use(AstUse {
+            node_id: p.id_gen.next(),
+            span,
+            kind,
+            use_keyword_span,
+            kind_keyword_span,
+            object_span: string_span,
+        }));
+    }
+
     let Some(object_span) = p.take_name_span(crate::parser::core::NamePosition::Object) else {
         return Err(ParseError::new(
             p.current_span(),
@@ -1606,99 +1518,42 @@ pub(crate) fn try_parse_use_stmt_with_parser(
 
 /// The object words a `DESCRIBE` takes. A phrase that starts another
 /// (`CATALOG INTEGRATION`, `CATALOG`) comes before it.
-const DESCRIBE_OBJECTS: &[(&[&str], AstDescribeKind)] = &[
-    (&["MATERIALIZED", "VIEW"], AstDescribeKind::MaterializedView),
-    (&["DYNAMIC", "TABLE"], AstDescribeKind::DynamicTable),
-    (&["EXTERNAL", "TABLE"], AstDescribeKind::ExternalTable),
-    (&["EXTERNAL", "LOCATION"], AstDescribeKind::ExternalLocation),
-    (&["EVENT", "TABLE"], AstDescribeKind::EventTable),
-    (&["ICEBERG", "TABLE"], AstDescribeKind::IcebergTable),
-    (&["MASKING", "POLICY"], AstDescribeKind::MaskingPolicy),
-    (
-        &["ROW", "ACCESS", "POLICY"],
-        AstDescribeKind::RowAccessPolicy,
-    ),
-    (
-        &["AGGREGATION", "POLICY"],
-        AstDescribeKind::AggregationPolicy,
-    ),
-    (&["PROJECTION", "POLICY"], AstDescribeKind::ProjectionPolicy),
-    (&["JOIN", "POLICY"], AstDescribeKind::JoinPolicy),
-    (&["NETWORK", "POLICY"], AstDescribeKind::NetworkPolicy),
-    (&["NETWORK", "RULE"], AstDescribeKind::NetworkRule),
-    (&["PASSWORD", "POLICY"], AstDescribeKind::PasswordPolicy),
-    (&["SESSION", "POLICY"], AstDescribeKind::SessionPolicy),
-    (
-        &["AUTHENTICATION", "POLICY"],
-        AstDescribeKind::AuthenticationPolicy,
-    ),
-    (&["PACKAGES", "POLICY"], AstDescribeKind::PackagesPolicy),
-    (&["FILE", "FORMAT"], AstDescribeKind::FileFormat),
-    (&["API", "INTEGRATION"], AstDescribeKind::Integration),
-    (
-        &["NOTIFICATION", "INTEGRATION"],
-        AstDescribeKind::Integration,
-    ),
-    (&["STORAGE", "INTEGRATION"], AstDescribeKind::Integration),
-    (&["SECURITY", "INTEGRATION"], AstDescribeKind::Integration),
-    (&["CATALOG", "INTEGRATION"], AstDescribeKind::Integration),
-    (&["STORAGE", "CREDENTIAL"], AstDescribeKind::Credential),
+/// The forms of `DESCRIBE` that describe no object of a kind, by their
+/// words.
+const DESCRIBE_FORMS: &[(&[&str], AstDescribeKind)] = &[
+    (&["DETAIL"], AstDescribeKind::Detail),
     (
         &["SEARCH", "OPTIMIZATION"],
         AstDescribeKind::SearchOptimization,
     ),
-    (&["TABLE"], AstDescribeKind::Table),
-    (&["VIEW"], AstDescribeKind::View),
-    (&["FUNCTION"], AstDescribeKind::Function),
-    (&["PROCEDURE"], AstDescribeKind::Procedure),
-    (&["STAGE"], AstDescribeKind::Stage),
-    (&["STREAM"], AstDescribeKind::Stream),
-    (&["PIPE"], AstDescribeKind::Pipe),
-    (&["TASK"], AstDescribeKind::Task),
-    (&["ALERT"], AstDescribeKind::Alert),
-    (&["SEQUENCE"], AstDescribeKind::Sequence),
-    (&["SCHEMA"], AstDescribeKind::Schema),
-    (&["DATABASE"], AstDescribeKind::Database),
-    (&["CATALOG"], AstDescribeKind::Catalog),
-    (&["WAREHOUSE"], AstDescribeKind::Warehouse),
-    (&["USER"], AstDescribeKind::User),
-    (&["SHARE"], AstDescribeKind::Share),
-    (&["INTEGRATION"], AstDescribeKind::Integration),
-    (&["SECRET"], AstDescribeKind::Secret),
-    (&["STREAMLIT"], AstDescribeKind::Streamlit),
-    (&["SERVICE"], AstDescribeKind::Service),
-    (&["CONNECTION"], AstDescribeKind::Connection),
-    (&["CREDENTIAL"], AstDescribeKind::Credential),
-    (&["VOLUME"], AstDescribeKind::Volume),
-    (&["PROVIDER"], AstDescribeKind::Provider),
-    (&["RECIPIENT"], AstDescribeKind::Recipient),
-    (&["DETAIL"], AstDescribeKind::Detail),
     (&["RESULT"], AstDescribeKind::Result),
     (&["TRANSACTION"], AstDescribeKind::Transaction),
     (&["QUERY"], AstDescribeKind::Query),
 ];
 
-/// What the tokens `start..end` after `DESCRIBE` describe: the kind their
-/// leading object words say, and the object's name after them (and after
-/// `EXTENDED` / `FORMATTED`, or `SEARCH OPTIMIZATION`'s `ON`).
-fn describe_object(
-    p: &mut Parser<'_>,
-    start: usize,
-    end: usize,
-) -> (AstDescribeKind, Option<AstObjectRef>) {
-    let (kind, mut at) = DESCRIBE_OBJECTS
+/// The kind the leading object words of the tokens `start..end` after
+/// `DESCRIBE` say, and the index past them (and past `EXTENDED` /
+/// `FORMATTED`, or `SEARCH OPTIMIZATION`'s `ON`), where what they describe
+/// is named.
+fn describe_kind(p: &Parser<'_>, start: usize, end: usize) -> (AstDescribeKind, usize) {
+    let (kind, mut at) = DESCRIBE_FORMS
         .iter()
         .find_map(|(words, kind)| {
             p.words_end(start, words)
                 .filter(|after| *after <= end)
-                .map(|after| (*kind, after))
+                .map(|after| (kind.clone(), after))
+        })
+        .or_else(|| {
+            p.object_kind_at(start)
+                .filter(|(_, after)| *after <= end)
+                .map(|(kind, after)| (AstDescribeKind::Object(kind), after))
         })
         .unwrap_or((AstDescribeKind::Other, start));
     if matches!(
         kind,
         AstDescribeKind::Result | AstDescribeKind::Transaction | AstDescribeKind::Query
     ) {
-        return (kind, None);
+        return (kind, at);
     }
     if kind == AstDescribeKind::SearchOptimization && p.word_at(at, "ON") {
         at += 1;
@@ -1706,7 +1561,23 @@ fn describe_object(
     if at + 1 < end && (p.word_at(at, "EXTENDED") || p.word_at(at, "FORMATTED")) {
         at += 1;
     }
-    if at >= end {
+    (kind, at)
+}
+
+/// What the tokens `start..end` after `DESCRIBE` describe: their kind
+/// ([`describe_kind`]) and the object's name.
+fn describe_object(
+    p: &mut Parser<'_>,
+    start: usize,
+    end: usize,
+) -> (AstDescribeKind, Option<AstObjectRef>) {
+    let (kind, at) = describe_kind(p, start, end);
+    if at >= end
+        || matches!(
+            kind,
+            AstDescribeKind::Result | AstDescribeKind::Transaction | AstDescribeKind::Query
+        )
+    {
         return (kind, None);
     }
     let saved = p.idx;
@@ -1716,6 +1587,209 @@ fn describe_object(
         .filter(|_| p.idx <= end);
     p.idx = saved;
     (kind, object)
+}
+
+/// The object words of `DESCRIBE` forms that name no kind
+/// ([`Parser::object_kind_at`]) or a longer one than it reads.
+const DESCRIBE_OBJECTS: &[&[&str]] = &[
+    &["BACKUP", "POLICY"],
+    &["BACKUP", "SET"],
+    &["CODE", "BUNDLE"],
+    &["COMMITTED", "TASK"],
+    &["CONFIGURATION"],
+    &["DATA", "MOVEMENT", "POLICY"],
+    &["DATA", "MOVEMENT", "RULE"],
+    &["DATASHARE"],
+    &["EXTERNAL", "AGENT"],
+    &["FEATURE", "POLICY"],
+    &["IDENTITY", "PROVIDER"],
+    &["INGRESS", "POLICY"],
+    &["OPENFLOW", "DATA", "PLANE", "INTEGRATION"],
+    &["POLICY"],
+    &["POSTGRES", "INSTANCE"],
+    &["SPECIFICATION"],
+    &["TASK", "GRAPH"],
+];
+
+/// The index past what a `DESCRIBE` whose next token is `start` describes,
+/// its `TYPE` clause left out: a query or statement, or what is named. A
+/// query or statement that does not read is left to be read on its own; one
+/// led by `VALUES` or `FROM`, whose forms do not all read, is the rest of
+/// the statement.
+fn describe_end(p: &mut Parser<'_>, start: usize) -> usize {
+    // MySQL's options, written before a statement or `FOR CONNECTION`.
+    let option = |at: usize| {
+        let word = p.any_words_end(at, &[&["ANALYZE"], &["EXTENDED"], &["PARTITIONS"]]);
+        let format = || {
+            p.words_end(at, &["FORMAT"])
+                .and_then(|eq| p.eq_value_end(eq))
+        };
+        let named = || {
+            p.any_words_end(at, &[&["INTO"], &["FOR", "SCHEMA"], &["FOR", "DATABASE"]])
+                .and_then(|name| p.object_name_end(name))
+        };
+        word.or_else(format).or_else(named)
+    };
+    let mut at = start;
+    while let Some(next) = option(at) {
+        at = next;
+    }
+    let connection = p.words_end(at, &["FOR", "CONNECTION"]).filter(|&id| {
+        p.tokens.get(id).is_some_and(|t| {
+            matches!(
+                t.kind,
+                TokenKind::Literal(crate::lexer::LiteralKind::Number)
+            )
+        })
+    });
+    if let Some(id) = connection {
+        return id + 1;
+    }
+    let query = p.words_end(at, &["QUERY"]);
+    let first = query.unwrap_or(at);
+    let written = p
+        .tokens
+        .get(first + 1)
+        .is_some_and(|next| !crate::parser::core::ends_statement(next));
+    // A `TABLE` statement names its table, with no alias, before its clauses.
+    let table = p
+        .words_end(first, &["TABLE"])
+        .filter(|_| query.is_some() || p.dialect.supports_table_query_statement())
+        .and_then(|name| p.object_name_end(name));
+    let table_clause = table.is_some_and(|end| {
+        let clauses: &[&[&str]] = &[
+            &["ORDER", "BY"],
+            &["LIMIT"],
+            &["OFFSET"],
+            &["UNION"],
+            &["INTERSECT"],
+            &["EXCEPT"],
+        ];
+        p.any_words_end(end, clauses).is_some()
+    });
+    if let Some(end) = table.filter(|_| query.is_some() && !table_clause) {
+        return end;
+    }
+    let reads = written
+        && (table_clause
+            || p.any_words_end(first, &[&["VALUES"], &["REPLACE"]])
+                .is_some()
+            || p.tokens.get(first).is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Keyword(
+                        Keyword::Select
+                            | Keyword::With
+                            | Keyword::From
+                            | Keyword::Insert
+                            | Keyword::Update
+                            | Keyword::Delete
+                    ) | TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+                )
+            }));
+    if !reads {
+        return describe_named_end(p, start);
+    }
+    // The query reader does not read all of these queries' forms whole.
+    if p.any_words_end(first, &[&["VALUES"], &["FROM"]]).is_some() {
+        return p.next_terminator(first);
+    }
+    p.read_end(first, |reader| reader.parse_statement())
+        .unwrap_or(first)
+}
+
+/// The index past what is named after a `DESCRIBE` whose next token is
+/// `start` ([`describe_kind`]), and the clauses after the name; past the
+/// object words alone, or `start`, where nothing is named.
+fn describe_named_end(p: &Parser<'_>, start: usize) -> usize {
+    let text = |at: usize| p.literal_end(at);
+    // A name a SnowSQL variable writes part of (`&{db}.t`), where the
+    // variable is not yet replaced: the words, dots, braces and `&` written
+    // against each other.
+    let variable = |at: usize| {
+        let mut end = at;
+        let mut written = false;
+        while let Some(tok) = p.tokens.get(end) {
+            let apart = end > at && p.tokens[end - 1].span.end != tok.span.start;
+            let amp = matches!(tok.kind, TokenKind::Operator(crate::lexer::Operator::Amp));
+            let part = matches!(
+                tok.kind,
+                TokenKind::Identifier { .. }
+                    | TokenKind::Keyword(_)
+                    | TokenKind::Punctuation(
+                        crate::lexer::Punctuation::Dot
+                            | crate::lexer::Punctuation::LCurly
+                            | crate::lexer::Punctuation::RCurly
+                    )
+            );
+            if apart || !(amp || part) {
+                break;
+            }
+            written |= amp;
+            end += 1;
+        }
+        (written && p.dialect.supports_snowsql_substitution()).then_some(end)
+    };
+    let name = |at: usize| {
+        text(at)
+            .or_else(|| variable(at))
+            .or_else(|| p.object_name_end(at))
+    };
+    let clause = |at: usize| {
+        if let Some(end) = p.words_end(at, &["AS", "JSON"]) {
+            return Some(end);
+        }
+        if let Some(app) = p.words_end(at, &["IN", "APPLICATION"]) {
+            return p.object_name_end(app);
+        }
+        if let Some(value) = p.words_end(at, &["REVISION"]) {
+            return p.eq_value_end(value);
+        }
+        if let Some(spec) = p.words_end(at, &["PARTITION"]) {
+            return p.parens_end(spec);
+        }
+        // A policy's object, and a datashare's namespace.
+        if let Some(on) = p.words_end(at, &["ON"]) {
+            let object = p.object_kind_at(on).map_or(on, |(_, past)| past);
+            return p
+                .words_end(on, &["METASTORE"])
+                .or_else(|| p.object_name_end(object));
+        }
+        let of = p.words_end(at, &["OF"])?;
+        let account = p.words_end(of, &["ACCOUNT"]).and_then(text).unwrap_or(of);
+        p.words_end(account, &["NAMESPACE"]).and_then(text)
+    };
+    let (kind, at) = describe_kind(p, start, p.tokens.len());
+    let at = p
+        .any_words_end(start, DESCRIBE_OBJECTS)
+        .filter(|&object| name(object).is_some())
+        .map_or(at, |object| object.max(at));
+    let number = p.tokens.get(at).filter(|t| {
+        matches!(
+            t.kind,
+            TokenKind::Literal(crate::lexer::LiteralKind::Number)
+        )
+    });
+    let Some(named) = number.map(|_| at + 1).or_else(|| name(at)) else {
+        return at;
+    };
+    // A function's argument types, or a call's arguments.
+    let mut end = p.parens_end(named).unwrap_or(named);
+    let takes_column = end == named
+        && p.dialect.describe_takes_column()
+        && matches!(
+            kind,
+            AstDescribeKind::Other | AstDescribeKind::Object(AstObjectKind::Table)
+        );
+    if takes_column && clause(end).is_none() {
+        end = text(end)
+            .or_else(|| p.optional_name_end(end))
+            .unwrap_or(end);
+    }
+    while let Some(next) = clause(end) {
+        end = next;
+    }
+    end
 }
 
 /// Parse a DESCRIBE statement with Result-based error handling.
@@ -1732,20 +1806,13 @@ pub(crate) fn try_parse_describe_stmt_with_parser(
     let mut object_span: Option<Span> = None;
     let mut type_clause_span: Option<Span> = None;
 
+    p.skip_trivia();
     let start_idx = p.idx;
-    while let Some(tok) = p.peek_non_trivia() {
-        match tok.kind {
-            TokenKind::Eof | TokenKind::Punctuation(crate::lexer::Punctuation::Semi) => break,
-            _ => {
-                // Check for TYPE keyword
-                if tok.lexeme(p.source).eq_ignore_ascii_case("TYPE") {
-                    break;
-                }
-                let _ = p.advance();
-            }
-        }
-    }
-    let end_idx = p.idx;
+    let described = describe_end(p, start_idx);
+    let end_idx = (start_idx..described)
+        .find(|&at| p.word_at(at, "TYPE"))
+        .unwrap_or(described);
+    p.idx = end_idx;
     let (kind, object) = describe_object(p, start_idx, end_idx);
     if end_idx > start_idx {
         let first = &p.tokens[start_idx];
@@ -1901,8 +1968,8 @@ pub(crate) fn parse_update_set_assignments(
         }
 
         let assignment_span = crate::lexer::Span {
-            start: crate::parser::scripting::expr_span_start(&column),
-            end: crate::parser::scripting::expr_span_end(&value),
+            start: column.span().start,
+            end: value.span().end,
         };
 
         set_assignments.push(crate::ast::AstSetAssignment {
@@ -1940,7 +2007,9 @@ pub(crate) fn parse_update_set_assignments(
 /// Parse SET assignments naturally using the current parser position.
 /// Parses "col1 = expr1, col2 = expr2, ..." into individual AstSetAssignment structs.
 /// Stops at WHEN, semicolon, or EOF (natural descent).
-fn parse_set_assignments_natural(p: &mut Parser<'_>) -> Vec<crate::ast::AstSetAssignment> {
+pub(crate) fn parse_set_assignments_natural(
+    p: &mut Parser<'_>,
+) -> Vec<crate::ast::AstSetAssignment> {
     let mut assignments = Vec::new();
 
     // Skip SET keyword if present
@@ -1991,8 +2060,8 @@ fn parse_set_assignments_natural(p: &mut Parser<'_>) -> Vec<crate::ast::AstSetAs
 
         // Calculate assignment span
         let assignment_span = crate::lexer::Span {
-            start: crate::parser::scripting::expr_span_start(&column),
-            end: crate::parser::scripting::expr_span_end(&value),
+            start: column.span().start,
+            end: value.span().end,
         };
 
         assignments.push(crate::ast::AstSetAssignment {
@@ -2098,14 +2167,7 @@ fn parse_delete_target(
     Ok(Box::new(build_table_ref(
         p.id_gen.next(),
         full,
-        name,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        crate::ast::AstTableSource::Named(Box::new(name)),
         None,
         None,
         None,
@@ -2125,7 +2187,7 @@ fn parse_delete_target(
 pub(crate) fn try_parse_update_stmt_with_parser(
     p: &mut Parser<'_>,
 ) -> crate::error::ParseResult<AstStmt> {
-    use crate::error::{ParseError, ParseErrorKind, ParseResultExt};
+    use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResultExt};
 
     // Consume UPDATE keyword
     let kw = p
@@ -2240,8 +2302,9 @@ pub(crate) fn try_parse_update_stmt_with_parser(
     let where_clause = if let Some(tok) = p.peek() {
         if matches!(tok.kind, TokenKind::Keyword(crate::lexer::Keyword::Where)) {
             where_keyword_span = Some(tok.span);
-            p.advance();
-            p.parse_expr().ok()
+            p.advance().expect_invariant("WHERE after peek");
+            // A filter that does not parse leaves the statement unparsed.
+            Some(p.parse_expr()?)
         } else {
             None
         }
@@ -2264,9 +2327,7 @@ pub(crate) fn try_parse_update_stmt_with_parser(
     // ends the statement.
     let mut end_pos = [
         returning.as_ref().map(|ret| ret.span.end),
-        where_clause
-            .as_ref()
-            .map(crate::parser::scripting::expr_span_end),
+        where_clause.as_ref().map(|e| e.span().end),
         // Include joins in the span calculation
         from.last().map(|last_from| last_from.span.end),
         output.as_ref().map(|out| out.span.end),
@@ -2276,12 +2337,12 @@ pub(crate) fn try_parse_update_stmt_with_parser(
     .flatten()
     .max()
     // Fallback to target table span if both FROM and SET are empty
-    .unwrap_or(target_table.name.span.end);
+    .unwrap_or(target_table.source.span().end);
     if let Some(ref ob) = order_by {
         end_pos = end_pos.max(ob.span.end);
     }
     if let Some(ref lim) = limit {
-        end_pos = end_pos.max(crate::parser::scripting::expr_span_end(lim));
+        end_pos = end_pos.max(lim.span().end);
     }
     if let Some(last) = option_clauses.last() {
         end_pos = end_pos.max(last.span.end);
@@ -2292,7 +2353,7 @@ pub(crate) fn try_parse_update_stmt_with_parser(
         end: end_pos,
     };
 
-    let body_start = target_table.name.span.start;
+    let body_start = target_table.source.span().start;
     let body_span = Some(crate::lexer::Span {
         start: body_start,
         end: end_pos,
@@ -2446,7 +2507,8 @@ pub(crate) fn try_parse_delete_stmt_with_parser(
             .peek()
             .filter(|t| matches!(t.kind, TokenKind::Keyword(crate::lexer::Keyword::Using)))
             .map(|t| t.span);
-        let starred = |target: &crate::ast::AstTableRef| target.span.end != target.name.span.end;
+        let starred =
+            |target: &crate::ast::AstTableRef| target.span.end != target.source.span().end;
         match using {
             Some(using) if listed.len() > 1 || listed.iter().any(|t| starred(t)) => {
                 p.advance(); // consume USING
@@ -2511,7 +2573,7 @@ pub(crate) fn try_parse_delete_stmt_with_parser(
         }) {
             use crate::error::ExpectInvariant;
             let comma_span = p.advance().expect_invariant("comma after peek").span;
-            let mut item = p.parse_table_factor(comma_span)?.ok_or_else(|| {
+            let item = p.parse_table_factor(comma_span)?.ok_or_else(|| {
                 ParseError::new(
                     p.current_span(),
                     crate::error::ParseErrorKind::InvalidSyntax {
@@ -2519,8 +2581,7 @@ pub(crate) fn try_parse_delete_stmt_with_parser(
                     },
                 )
             })?;
-            p.parse_join_chain(&mut item)?;
-            from_rest.push(item);
+            from_rest.push(p.parse_wrapped_join_chain(item)?);
         }
     }
 
@@ -2545,9 +2606,8 @@ pub(crate) fn try_parse_delete_stmt_with_parser(
             // Parse comma-separated table references, each allowing a JOIN
             // chain (`USING t1 JOIN t2 ON ...`).
             loop {
-                if let Some(mut table_ref) = p.parse_table_factor(using_span)? {
-                    p.parse_join_chain(&mut table_ref)?;
-                    using.push(*table_ref);
+                if let Some(table_ref) = p.parse_table_factor(using_span)? {
+                    using.push(*p.parse_wrapped_join_chain(table_ref)?);
 
                     // Check for comma
                     if let Some(comma_tok) = p.peek() {
@@ -2596,9 +2656,7 @@ pub(crate) fn try_parse_delete_stmt_with_parser(
     // written ends the statement.
     let mut end_pos = [
         returning.as_ref().map(|ret| ret.span.end),
-        where_clause
-            .as_ref()
-            .map(crate::parser::scripting::expr_span_end),
+        where_clause.as_ref().map(|e| e.span().end),
         using.last().map(|last_using| last_using.span.end),
         output.as_ref().map(|out| out.span.end),
         from_rest.last().map(|last| last.span.end),
@@ -2612,7 +2670,7 @@ pub(crate) fn try_parse_delete_stmt_with_parser(
         end_pos = end_pos.max(ob.span.end);
     }
     if let Some(ref lim) = limit {
-        end_pos = end_pos.max(crate::parser::scripting::expr_span_end(lim));
+        end_pos = end_pos.max(lim.span().end);
     }
     if let Some(last) = option_clauses.last() {
         end_pos = end_pos.max(last.span.end);
@@ -2819,21 +2877,24 @@ pub(crate) fn try_parse_merge_stmt_with_parser(
                     );
                     let subquery_start = lparen_tok.span.start;
 
-                    // Check if it's a SELECT or WITH (subquery) vs just a parenthesized table ref
+                    // Check if it's a SELECT, WITH or VALUES (subquery) vs just a parenthesized table ref
                     p.skip_trivia();
                     if let Some(inner) = p.peek_non_trivia() {
                         if matches!(
                             inner.kind,
                             TokenKind::Keyword(crate::lexer::Keyword::Select)
                                 | TokenKind::Keyword(crate::lexer::Keyword::With)
+                                | TokenKind::Keyword(crate::lexer::Keyword::Values)
                         ) {
-                            // Parse the SELECT/WITH statement
+                            // Parse the SELECT/WITH/VALUES statement
                             match p.parse_statement() {
                                 Ok(stmt) => {
                                     if matches!(
                                         stmt,
                                         crate::ast::AstStmt::Select(_)
                                             | crate::ast::AstStmt::SetSelect(_)
+                                            | crate::ast::AstStmt::PipeQuery(_)
+                                            | crate::ast::AstStmt::ValuesQuery(_)
                                     ) {
                                         using_subquery = Some(Box::new(stmt));
                                     }
@@ -3202,11 +3263,13 @@ pub(crate) fn try_parse_merge_stmt_with_parser(
                                         let star = p.advance().expect_invariant(
                                             "MERGE: star token confirmed by peek",
                                         );
+                                        let (except, end) = p.merge_star_except(star.span.end);
                                         action = crate::ast::AstMergeActionKind::UpdateSetStar {
                                             update_span: Span {
                                                 start: update_tok.span.start,
-                                                end: star.span.end,
+                                                end,
                                             },
+                                            except,
                                         };
                                     }
                                 }
@@ -3299,11 +3362,13 @@ pub(crate) fn try_parse_merge_stmt_with_parser(
                                 let star = p
                                     .advance()
                                     .expect_invariant("MERGE: star token confirmed by peek");
+                                let (except, end) = p.merge_star_except(star.span.end);
                                 action = crate::ast::AstMergeActionKind::InsertStar {
                                     insert_span: Span {
                                         start: insert_start,
-                                        end: star.span.end,
+                                        end,
                                     },
+                                    except,
                                 };
                             }
                         }
@@ -3625,6 +3690,7 @@ pub fn build_set_select(
         op: op_kind,
         modifier,
         right: Box::new(right_stmt),
+        pairing: None,
         set_op_syntax_id,
         semicolon_token: None,
         paren_syntax_id: None,
@@ -3652,7 +3718,7 @@ pub fn build_set_quantifier_distinct() -> crate::ast::AstSetQuantifier {
 pub fn build_select_item(
     node_id: crate::ast::NodeId,
     expr: crate::ast::AstExpr,
-    alias: Option<crate::ast::AstIdentifierWithAs>,
+    alias: Option<crate::ast::AstSelectAlias>,
     span: crate::lexer::Span,
 ) -> crate::ast::AstSelectItem {
     crate::ast::AstSelectItem {
@@ -3662,12 +3728,11 @@ pub fn build_select_item(
         // The T-SQL projection-assignment peek-ahead is the sole
         // populator; default constructors leave this None.
         assign_target: None,
-        alias_first: None,
         span,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // one argument per field of the node it builds
 pub fn build_insert(
     node_id: crate::ast::NodeId,
     span: crate::lexer::Span,
@@ -3699,6 +3764,7 @@ pub fn build_insert(
         target_alias_span,
         columns_span,
         columns: Vec::new(),
+        by_name_span: None,
         body_span,
         source_kind,
         values_node_id,
@@ -3732,6 +3798,12 @@ pub fn build_insert(
         set_clause_span: None,
         set_assignments: Vec::new(),
         on_duplicate_key_update: None,
+        // Databricks extensions
+        with_schema_evolution_span: None,
+        once_span: None,
+        replace: None,
+        source_alias_span: None,
+        source_alias_name_span: None,
     }
 }
 
@@ -3880,57 +3952,357 @@ pub fn build_merge(
     }
 }
 
-/// Build a [`ShowName`] from a contiguous token range (the qualified
-/// name as written), or `None` if the range is empty.
-fn show_name_from(toks: &[Token], source: &str) -> Option<ShowName> {
-    let first = toks.first()?;
-    let last = toks.last()?;
-    let span = Span {
-        start: first.span.start,
-        end: last.span.end,
-    };
-    let text = source
-        .get(span.start as usize..span.end as usize)
-        .map(str::to_string)
-        .unwrap_or_default();
-    Some(ShowName { text, span })
+/// What a `SHOW`'s object phrase, tokens `start..end`, reads: its class or
+/// grants clause, the object it names after its class words, and the kind
+/// a scope written as a name alone names.
+struct ShowPhrase {
+    class: ShowClass,
+    subject: Option<ShowSubject>,
+    scope_of: ShowScopeOf,
 }
 
-/// Classify the `IN <scope>` token range (scope-kind keyword followed
-/// by an optional qualified name). `None` when no IN clause was present.
-fn classify_show_scope(scope: &[Token], source: &str) -> Option<ShowScope> {
-    let kind_tok = scope.first()?;
-    let kind = kind_tok.lexeme(source);
-    let name = show_name_from(&scope[1..], source);
-    let typed = if kind.eq_ignore_ascii_case("ACCOUNT") {
-        ShowScope::Account
-    } else if kind.eq_ignore_ascii_case("DATABASE") {
-        ShowScope::Database(name)
-    } else if kind.eq_ignore_ascii_case("SCHEMA") {
-        ShowScope::Schema(name)
-    } else if kind.eq_ignore_ascii_case("TABLE") {
-        match name {
-            Some(n) => ShowScope::Table(n),
-            None => ShowScope::Other {
-                kind: "TABLE".to_string(),
-                name: None,
+/// The class of a `SHOW`: a grants clause, read before its scope (where
+/// it writes no relation, the scope is its relation), or the objects it
+/// lists.
+enum ShowClass {
+    Grants {
+        future: bool,
+        principal: Option<ShowName>,
+        relation: Option<ShowGrantsRelation>,
+    },
+    Objects(AstShowKind),
+}
+
+/// What a scope written as a name alone names, by the class: a table for a
+/// table's parts (`SHOW COLUMNS IN t`), a database for its schemas (`SHOW
+/// SCHEMAS IN db`), a schema for the objects in it (`SHOW TABLES IN s`).
+#[derive(Clone, Copy)]
+enum ShowScopeOf {
+    Table,
+    Database,
+    Schema,
+}
+
+/// The class words after which a `SHOW` names the object it shows, the kind
+/// of that object, and the words after the class that make it a class that
+/// names none (`SHOW TABLE EXTENDED`, MySQL's `SHOW PROCEDURE STATUS`).
+/// `SHOW CREATE <kind>` names an object of the kind it writes.
+const SHOW_SUBJECTS: &[(&[&str], AstObjectKind, &[&str])] = &[
+    (&["TBLPROPERTIES"], AstObjectKind::Table, &[]),
+    (&["PARTITIONS"], AstObjectKind::Table, &[]),
+    (&["EXTERNAL", "TABLE"], AstObjectKind::ExternalTable, &[]),
+    (&["TABLE"], AstObjectKind::Table, &["EXTENDED", "STATUS"]),
+    (&["VIEW"], AstObjectKind::View, &[]),
+    (
+        &["PROCEDURE"],
+        AstObjectKind::Procedure,
+        &["STATUS", "CODE"],
+    ),
+];
+
+/// The phrase of a `SHOW` at tokens `start..end` ([`ShowPhrase`]). Names
+/// are read by the shared name reader; the parser's position is kept.
+fn show_phrase(p: &mut Parser<'_>, start: usize, end: usize) -> ShowPhrase {
+    use crate::parser::core::NamePosition;
+    let grants = if p.word_at(start, "GRANTS") {
+        Some((false, start + 1))
+    } else if p.word_at(start, "FUTURE") && p.word_at(start + 1, "GRANTS") {
+        Some((true, start + 2))
+    } else {
+        None
+    };
+    if let Some((future, at)) = grants.filter(|(_, at)| *at <= end) {
+        let (principal, relation) = show_grants_clause(p, at, end);
+        return ShowPhrase {
+            class: ShowClass::Grants {
+                future,
+                principal,
+                relation,
             },
+            subject: None,
+            scope_of: ShowScopeOf::Schema,
+        };
+    }
+    let subject_at = match p.word_at(start, "CREATE") {
+        true => p.object_kind_at(start + 1),
+        false => SHOW_SUBJECTS.iter().find_map(|(words, kind, not)| {
+            let after = p.words_end(start, words)?;
+            (!not.iter().any(|word| p.word_at(after, word))).then(|| (kind.clone(), after))
+        }),
+    };
+    let saved = p.idx;
+    let subject = subject_at
+        .filter(|(_, after)| *after < end)
+        .and_then(|(kind, after)| {
+            p.idx = after;
+            let name = p
+                .parse_object_ref_with_argument(NamePosition::Object)
+                .filter(|_| p.idx <= end)?;
+            Some((after, ShowSubject { kind, name }))
+        });
+    p.idx = saved;
+    // The class words: those before the subject's name, else the words
+    // that lead the phrase, up to a `WHERE` or `WITH` clause.
+    let class_end = match &subject {
+        Some((after, _)) => *after,
+        None => (start..end)
+            .find(|&i| !p.is_word_at(i) || p.word_at(i, "WHERE") || p.word_at(i, "WITH"))
+            .unwrap_or(end),
+    };
+    let class = p.tokens.get(start..class_end).unwrap_or(&[]);
+    let last = class
+        .last()
+        .map(|t| t.lexeme(p.source).to_ascii_uppercase());
+    let scope_of = match last.as_deref() {
+        Some("COLUMNS" | "COLUMN" | "INDEX" | "INDEXES" | "KEYS" | "PARTITIONS") => {
+            ShowScopeOf::Table
         }
-    } else if kind.eq_ignore_ascii_case("VIEW") {
-        match name {
-            Some(n) => ShowScope::View(n),
-            None => ShowScope::Other {
-                kind: "VIEW".to_string(),
-                name: None,
-            },
+        Some("SCHEMAS" | "DATABASES") => ShowScopeOf::Database,
+        Some(_) | None => ShowScopeOf::Schema,
+    };
+    // A class that names its object is its words (`CREATE TABLE`, Redshift's
+    // `TABLE`), never the class of objects it lists.
+    let kind = match subject {
+        Some(_) => AstShowKind::Other(
+            class
+                .iter()
+                .map(|t| t.lexeme(p.source).to_ascii_uppercase())
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        None => classify_show_object_class(class, p.source),
+    };
+    ShowPhrase {
+        class: ShowClass::Objects(kind),
+        subject: subject.map(|(_, subject)| subject),
+        scope_of,
+    }
+}
+
+/// A principal's name at `span`, as written.
+fn show_name(p: &Parser<'_>, span: Span) -> ShowName {
+    ShowName {
+        text: p
+            .source
+            .get(span.start as usize..span.end as usize)
+            .unwrap_or_default()
+            .to_string(),
+        span,
+    }
+}
+
+/// The clause after `[FUTURE] GRANTS`, tokens `at..end`: Databricks'
+/// principal before `ON`, and the relation: `ON ACCOUNT`, `ON <class>
+/// <name>`, `TO` or `OF` a principal, MySQL's `FOR <account>`. The relation
+/// is `None` where none is written.
+fn show_grants_clause(
+    p: &mut Parser<'_>,
+    at: usize,
+    end: usize,
+) -> (Option<ShowName>, Option<ShowGrantsRelation>) {
+    use crate::parser::core::NamePosition;
+    let relation_at = |i: usize| ["ON", "TO", "OF", "FOR"].iter().any(|w| p.word_at(i, w));
+    let mut i = at;
+    let mut principal = None;
+    if i < end && !relation_at(i) {
+        if let Some((next, name)) = p.principal_span_at(i).filter(|(next, _)| *next <= end) {
+            principal = Some(show_name(p, name));
+            i = next;
+        }
+    }
+    if i >= end {
+        return (principal, None);
+    }
+    let relation = if p.word_at(i, "ON") {
+        if p.word_at(i + 1, "ACCOUNT") {
+            Some(ShowGrantsRelation::On(ShowGrantsObject::Account))
+        } else {
+            let (kind, name_at) = match p.object_kind_at(i + 1).filter(|(_, after)| *after < end) {
+                Some((kind, after)) => (Some(kind), after),
+                None => (None, i + 2),
+            };
+            let object_class = p
+                .tokens
+                .get(i + 1..name_at)
+                .unwrap_or(&[])
+                .iter()
+                .map(|t| t.lexeme(p.source).to_ascii_uppercase())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let saved = p.idx;
+            p.idx = name_at;
+            let name = p
+                .parse_object_ref_with_argument(NamePosition::Object)
+                .filter(|_| p.idx <= end);
+            p.idx = saved;
+            name.map(|name| {
+                ShowGrantsRelation::On(ShowGrantsObject::Named {
+                    object_class,
+                    kind,
+                    name,
+                })
+            })
         }
     } else {
-        ShowScope::Other {
-            kind: kind.to_ascii_uppercase(),
-            name,
-        }
+        let (kind, name_at) = match p.word_at(i, "FOR") {
+            true => (ShowPrincipalKind::User, i + 1),
+            false => show_principal_kind(p, i + 1),
+        };
+        // A MySQL account's name runs through its `@host`.
+        let name = p
+            .principal_span_at(name_at)
+            .map(|(next, name)| match p.mysql_account_host_at(next) {
+                Some((past, _)) => (
+                    past,
+                    Span {
+                        start: name.start,
+                        end: p.tokens[past - 1].span.end,
+                    },
+                ),
+                None => (next, name),
+            })
+            .filter(|(next, _)| *next <= end)
+            .map(|(_, name)| show_name(p, name));
+        name.map(|name| {
+            let principal = ShowPrincipal { kind, name };
+            match p.word_at(i, "OF") {
+                true => ShowGrantsRelation::Of(principal),
+                false => ShowGrantsRelation::To(principal),
+            }
+        })
     };
-    Some(typed)
+    (principal, relation)
+}
+
+/// The principal kind written at `i` after `TO` or `OF`, and the index past
+/// its words.
+fn show_principal_kind(p: &Parser<'_>, i: usize) -> (ShowPrincipalKind, usize) {
+    let kinds: [(&[&str], ShowPrincipalKind); 6] = [
+        (&["DATABASE", "ROLE"], ShowPrincipalKind::DatabaseRole),
+        (&["APPLICATION", "ROLE"], ShowPrincipalKind::ApplicationRole),
+        (&["APPLICATION"], ShowPrincipalKind::Application),
+        (&["ROLE"], ShowPrincipalKind::Role),
+        (&["USER"], ShowPrincipalKind::User),
+        (&["SHARE"], ShowPrincipalKind::Share),
+    ];
+    for (words, kind) in kinds {
+        if let Some(after) = p.words_end(i, words) {
+            return (kind, after);
+        }
+    }
+    match p.tokens.get(i) {
+        Some(t) => (
+            ShowPrincipalKind::Other(t.lexeme(p.source).to_ascii_uppercase()),
+            i + 1,
+        ),
+        None => (ShowPrincipalKind::Other(String::new()), i),
+    }
+}
+
+/// The scope after a `SHOW`'s `IN` or `FROM`, at the current token,
+/// consumed: `ACCOUNT`, `SESSION`, a kind word (`DATABASE`, `SCHEMA`,
+/// `TABLE`, `VIEW`, another kind of object) with the name after it where
+/// one is written, or a name alone, naming what `scope_of` says. `None`,
+/// consuming nothing, where neither is written.
+fn read_show_scope(p: &mut Parser<'_>, scope_of: ShowScopeOf) -> Option<ShowScope> {
+    use crate::parser::core::NamePosition;
+    let at = p.idx;
+    // Where a clause of the statement starts, no name does.
+    let clause_at = |p: &Parser<'_>, i: usize| {
+        p.any_words_end(
+            i,
+            &[
+                &["STARTS", "WITH"],
+                &["PARTITION"],
+                &["LIKE"],
+                &["LIMIT"],
+                &["IN"],
+                &["FROM"],
+                &["WITH"],
+                &["WHERE"],
+            ],
+        )
+        .is_some()
+    };
+    // The name at `i`, consumed; where none is written there, the
+    // position is `i`.
+    let name_at = |p: &mut Parser<'_>, i: usize| -> Option<AstObjectRef> {
+        p.idx = i;
+        if clause_at(&*p, i) {
+            return None;
+        }
+        let name = p.parse_object_ref_with_argument(NamePosition::Object);
+        if name.is_none() {
+            p.idx = i;
+        }
+        name
+    };
+    for (word, scope) in [
+        ("ACCOUNT", ShowScope::Account),
+        (
+            "SESSION",
+            ShowScope::Other {
+                kind: "SESSION".to_string(),
+                object: None,
+                name: None,
+            },
+        ),
+    ] {
+        if p.word_at(at, word) {
+            p.idx = at + 1;
+            return Some(scope);
+        }
+    }
+    if p.word_at(at, "DATABASE") {
+        let name = name_at(p, at + 1);
+        return Some(ShowScope::Database(name));
+    }
+    if p.word_at(at, "SCHEMA") {
+        let name = name_at(p, at + 1);
+        return Some(ShowScope::Schema(name));
+    }
+    if p.word_at(at, "TABLE") {
+        return Some(match name_at(p, at + 1) {
+            Some(name) => ShowScope::Table(name),
+            None => ShowScope::Other {
+                kind: "TABLE".to_string(),
+                object: Some(AstObjectKind::Table),
+                name: None,
+            },
+        });
+    }
+    if p.word_at(at, "VIEW") {
+        return Some(match name_at(p, at + 1) {
+            Some(name) => ShowScope::View(name),
+            None => ShowScope::Other {
+                kind: "VIEW".to_string(),
+                object: Some(AstObjectKind::View),
+                name: None,
+            },
+        });
+    }
+    if let Some((kind, after)) = p.object_kind_at(at) {
+        let words = p
+            .tokens
+            .get(at..after)
+            .unwrap_or(&[])
+            .iter()
+            .map(|t| t.lexeme(p.source).to_ascii_uppercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let name = name_at(p, after);
+        return Some(ShowScope::Other {
+            kind: words,
+            object: Some(kind),
+            name,
+        });
+    }
+    let name = name_at(p, at)?;
+    Some(match scope_of {
+        ShowScopeOf::Table => ShowScope::Table(name),
+        ShowScopeOf::Database => ShowScope::Database(Some(name)),
+        ShowScopeOf::Schema => ShowScope::Schema(Some(name)),
+    })
 }
 
 /// Classify a non-grants object phrase (class nouns only) into a typed
@@ -3997,119 +4369,7 @@ fn classify_show_object_class(phrase: &[Token], source: &str) -> AstShowKind {
     }
 }
 
-/// Parse the principal side of `SHOW GRANTS TO/OF …`.
-fn classify_show_principal(toks: &[Token], source: &str) -> ShowPrincipal {
-    let (kind, name_start) = match toks.first().map(|t| t.lexeme(source)) {
-        Some(l) if l.eq_ignore_ascii_case("ROLE") => (ShowPrincipalKind::Role, 1),
-        Some(l) if l.eq_ignore_ascii_case("USER") => (ShowPrincipalKind::User, 1),
-        Some(l) if l.eq_ignore_ascii_case("SHARE") => (ShowPrincipalKind::Share, 1),
-        Some(l) if l.eq_ignore_ascii_case("DATABASE") => {
-            if toks
-                .get(1)
-                .is_some_and(|t| t.lexeme(source).eq_ignore_ascii_case("ROLE"))
-            {
-                (ShowPrincipalKind::DatabaseRole, 2)
-            } else {
-                (ShowPrincipalKind::Other("DATABASE".to_string()), 1)
-            }
-        }
-        Some(l) if l.eq_ignore_ascii_case("APPLICATION") => {
-            if toks
-                .get(1)
-                .is_some_and(|t| t.lexeme(source).eq_ignore_ascii_case("ROLE"))
-            {
-                (ShowPrincipalKind::ApplicationRole, 2)
-            } else {
-                (ShowPrincipalKind::Application, 1)
-            }
-        }
-        Some(l) => (ShowPrincipalKind::Other(l.to_ascii_uppercase()), 1),
-        None => (ShowPrincipalKind::Other(String::new()), 0),
-    };
-    let name = show_name_from(toks.get(name_start..).unwrap_or(&[]), source).unwrap_or(ShowName {
-        text: String::new(),
-        span: toks
-            .first()
-            .map(|t| t.span)
-            .unwrap_or(Span { start: 0, end: 0 }),
-    });
-    ShowPrincipal { kind, name }
-}
-
-/// Parse the object side of `SHOW GRANTS ON …`.
-fn classify_show_grants_object(toks: &[Token], source: &str) -> ShowGrantsObject {
-    match toks.first().map(|t| t.lexeme(source)) {
-        Some(l) if l.eq_ignore_ascii_case("ACCOUNT") => ShowGrantsObject::Account,
-        Some(l) => {
-            let object_class = l.to_ascii_uppercase();
-            let name = show_name_from(&toks[1..], source).unwrap_or(ShowName {
-                text: String::new(),
-                span: toks[0].span,
-            });
-            ShowGrantsObject::Named { object_class, name }
-        }
-        None => ShowGrantsObject::Account,
-    }
-}
-
-/// Parse the grant relation following `[FUTURE] GRANTS`. `scope`
-/// carries the typed `IN <container>` (for `FUTURE GRANTS IN SCHEMA …`).
-fn classify_show_grants_relation(
-    clause: &[Token],
-    scope: Option<ShowScope>,
-    source: &str,
-) -> ShowGrantsRelation {
-    match clause.first().map(|t| t.lexeme(source)) {
-        None => match scope {
-            Some(s) => ShowGrantsRelation::In(s),
-            None => ShowGrantsRelation::CurrentUser,
-        },
-        Some(l) if l.eq_ignore_ascii_case("ON") => {
-            ShowGrantsRelation::On(classify_show_grants_object(&clause[1..], source))
-        }
-        Some(l) if l.eq_ignore_ascii_case("TO") => {
-            ShowGrantsRelation::To(classify_show_principal(&clause[1..], source))
-        }
-        Some(l) if l.eq_ignore_ascii_case("OF") => {
-            ShowGrantsRelation::Of(classify_show_principal(&clause[1..], source))
-        }
-        _ => ShowGrantsRelation::CurrentUser,
-    }
-}
-
-/// Classify a SHOW statement's object-phrase + IN-scope token ranges
-/// into typed recognition. Token-only — no source re-parse downstream.
-fn classify_show(
-    phrase: &[Token],
-    scope: &[Token],
-    source: &str,
-) -> (AstShowKind, Option<ShowScope>) {
-    let scope_typed = classify_show_scope(scope, source);
-
-    let (future, rest_start) = match phrase.first().map(|t| t.lexeme(source)) {
-        Some(l) if l.eq_ignore_ascii_case("FUTURE") => {
-            if phrase
-                .get(1)
-                .is_some_and(|t| t.lexeme(source).eq_ignore_ascii_case("GRANTS"))
-            {
-                (true, 2)
-            } else {
-                return (classify_show_object_class(phrase, source), scope_typed);
-            }
-        }
-        Some(l) if l.eq_ignore_ascii_case("GRANTS") => (false, 1),
-        _ => return (classify_show_object_class(phrase, source), scope_typed),
-    };
-
-    let clause = phrase.get(rest_start..).unwrap_or(&[]);
-    let relation = classify_show_grants_relation(clause, scope_typed, source);
-    (
-        AstShowKind::Grants(ShowGrantsSpec { future, relation }),
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // one argument per field of the node it builds
 pub fn build_show(
     node_id: crate::ast::NodeId,
     span: crate::lexer::Span,
@@ -4117,30 +4377,40 @@ pub fn build_show(
     terse_span: Option<crate::lexer::Span>,
     history_span: Option<crate::lexer::Span>,
     object_span: Option<crate::lexer::Span>,
+    like_span: Option<crate::lexer::Span>,
     like_pattern_span: Option<crate::lexer::Span>,
     in_span: Option<crate::lexer::Span>,
     in_scope_span: Option<crate::lexer::Span>,
     starts_with_span: Option<crate::lexer::Span>,
     limit_span: Option<crate::lexer::Span>,
     limit_from_span: Option<crate::lexer::Span>,
+    table_schema_span: Option<crate::lexer::Span>,
+    partition_span: Option<crate::lexer::Span>,
     kind: crate::ast::AstShowKind,
     scope: Option<crate::ast::ShowScope>,
+    subject: Option<crate::ast::ShowSubject>,
+    table_schema: Option<crate::ast::AstObjectRef>,
 ) -> crate::ast::AstShow {
     crate::ast::AstShow {
         node_id,
         span,
         kind,
         scope,
+        subject,
+        table_schema,
         keyword_span,
         terse_span,
         history_span,
         object_span,
+        like_span,
         like_pattern_span,
         in_span,
         in_scope_span,
         starts_with_span,
         limit_span,
         limit_from_span,
+        table_schema_span,
+        partition_span,
     }
 }
 
@@ -4314,22 +4584,15 @@ pub fn calculate_table_ref_span(
 pub fn build_table_ref(
     node_id: crate::ast::NodeId,
     span: crate::lexer::Span,
-    name: crate::ast::AstObjectRef,
+    source: crate::ast::AstTableSource,
     alias: Option<crate::ast::AstIdentifier>,
     alias_columns: Option<Vec<crate::ast::AstIdentifier>>,
     result_alias: Option<crate::ast::AstIdentifier>,
     result_alias_columns: Option<Vec<crate::ast::AstIdentifier>>,
-    subquery: Option<Box<AstStmt>>,
-    subquery_lparen_span: Option<crate::lexer::Span>,
-    subquery_rparen_span: Option<crate::lexer::Span>,
-    values: Option<Box<crate::ast::AstValues>>,
     lateral_keyword_span: Option<crate::lexer::Span>,
     time_travel: Option<Box<crate::ast::AstTimeTravelClause>>,
     sample: Option<Box<crate::ast::AstSampleClause>>,
     changes: Option<Box<crate::ast::AstChangesClause>>,
-    stage_options: Option<crate::ast::AstStageOptions>,
-    table_function: Option<Box<crate::ast::AstExpr>>,
-    with_offset: Option<Box<crate::ast::AstWithOffset>>,
     pivot: Option<Box<crate::ast::AstPivotClause>>,
     unpivot: Option<Box<crate::ast::AstUnpivotClause>>,
     match_recognize: Option<Box<crate::ast::AstMatchRecognize>>,
@@ -4339,31 +4602,18 @@ pub fn build_table_ref(
     crate::ast::AstTableRef {
         node_id,
         span,
-        name: Box::new(name),
+        source,
         prefix_inline_fragments: Box::new(Vec::new()),
         alias: alias.map(Box::new),
         alias_columns: alias_columns.map(Box::new),
         result_alias: result_alias.map(Box::new),
         result_alias_columns: result_alias_columns.map(Box::new),
-        subquery,
-        subquery_lparen_span,
-        subquery_rparen_span,
-        paren_group: None,
-        values,
         lateral_keyword_span,
         only_span: None,
         stream_span: None,
         time_travel,
         sample,
         changes,
-        stage_options: stage_options.map(Box::new),
-        stage: None,
-        table_function,
-        tvf_schema_span: None,
-        table_function_columns: None,
-        column_definitions_span: None,
-        with_ordinality_span: None,
-        with_offset,
         pivot,
         unpivot,
         match_recognize,
@@ -4372,13 +4622,16 @@ pub fn build_table_ref(
         // place MySQL index hints are grammatical).
         index_hints: None,
         partition_selection: None,
+        for_path: None,
+        watermark: None,
+        options: None,
         syntax_id,
         suffix_inline_fragments: Box::new(Vec::new()),
         joins: Box::new(Vec::new()),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // one argument per field of the node it builds
 pub fn build_select(
     node_id: crate::ast::NodeId,
     span: crate::lexer::Span,

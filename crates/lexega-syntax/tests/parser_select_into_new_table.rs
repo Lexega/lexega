@@ -265,9 +265,16 @@ fn body_selects(sql: &str, dialect_name: &str) -> (usize, Vec<AstSelect>) {
         } else if let AstStmt::DoBlock(d) = stmt {
             d.body_stmt.iter().for_each(|s| walk(s, out));
         } else if let AstStmt::CreateFunction(f) = stmt {
-            f.body_stmt.iter().for_each(|s| walk(s, out));
+            f.body()
+                .and_then(|b| b.stmt.as_deref())
+                .into_iter()
+                .for_each(|s| walk(s, out));
         } else if let AstStmt::CreateProcedure(p) = stmt {
-            p.body_stmt.iter().for_each(|s| walk(s, out));
+            p.code
+                .body()
+                .and_then(|b| b.stmt.as_deref())
+                .into_iter()
+                .for_each(|s| walk(s, out));
         }
     }
     let dialect =

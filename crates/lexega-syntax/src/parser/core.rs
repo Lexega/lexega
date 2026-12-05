@@ -28,8 +28,8 @@
 use std::rc::Rc;
 
 use crate::ast::{
-    AstScript, AstStmt, JinjaInlineBlock, JinjaInlineComment, JinjaInlineFragment,
-    JinjaInlineFragmentKind, JinjaInlinePunctuation,
+    AstOrClause, AstOrWord, AstScript, AstStmt, JinjaInlineBlock, JinjaInlineComment,
+    JinjaInlineFragment, JinjaInlineFragmentKind, JinjaInlinePunctuation,
 };
 use crate::dialect::{Dialect, LabelPosition, SnowflakeDialect};
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
@@ -115,6 +115,7 @@ pub fn is_credential_value_property(name_upper: &str) -> bool {
             | "OAUTH_CLIENT_SECRET"
             | "OAUTH_ACCESS_TOKEN"
             | "OAUTH_REFRESH_TOKEN"
+            | "BEARER_TOKEN"
             | "API_KEY"
             | "CLIENT_SECRET"
             | "REFRESH_TOKEN"
@@ -122,6 +123,15 @@ pub fn is_credential_value_property(name_upper: &str) -> bool {
             | "PRIVATE_KEY"
             | "PRIVATE_KEY_PASSPHRASE"
     )
+}
+
+/// An expression `parse_expr_with_recovery` could not parse and kept as an
+/// `AstExpr::Error`: why, and its tokens.
+#[derive(Debug, Clone)]
+pub(crate) struct Recovery {
+    pub(crate) error: ParseError,
+    /// The index of its first token and the index past its last.
+    pub(crate) tokens: (usize, usize),
 }
 
 pub struct Parser<'a> {
@@ -132,9 +142,10 @@ pub struct Parser<'a> {
     #[allow(dead_code)] // Used in dialect-specific parsing but not all methods
     pub(crate) dialect: &'a dyn Dialect,
     pub(crate) idx: usize,
-    /// Errors from `parse_expr_with_recovery` — tracks that error-recovery
-    /// nodes (`AstExpr::Error`) were created during parsing.
-    pub(crate) recovery_errors: Vec<ParseError>,
+    /// The expressions `parse_expr_with_recovery` kept as `AstExpr::Error`,
+    /// each with its tokens. A read undone truncates it to the length it had
+    /// before.
+    pub(crate) recovery_errors: Vec<Recovery>,
     /// Byte-spans of secret values (passwords, credential keys, secret strings)
     /// seen while parsing, so consumers that quote source text can mask
     /// them and a credential value never reaches an output.
@@ -146,13 +157,9 @@ pub struct Parser<'a> {
     /// Each dollar-quoted routine body read as the statements of a routine
     /// whose language is SQL ([`AstScript::read_bodies`]).
     pub(crate) read_bodies: Vec<crate::lexer::token::Span>,
-    /// The values the statements read give settings and session variables
-    /// ([`AstScript::setting_values`]).
-    pub(crate) setting_values: Vec<crate::ast::SettingValue>,
-    /// The options bulk loads name ([`AstScript::bulk_options`]).
-    pub(crate) bulk_options: Vec<crate::ast::BulkOption>,
-    /// The variables statements take names from ([`AstScript::held_names`]).
-    pub(crate) held_names: Vec<Span>,
+    /// Each dollar-quoted body of a routine in another language than SQL:
+    /// it holds no secret the parser records.
+    pub(crate) foreign_bodies: Vec<crate::lexer::token::Span>,
     /// Statements read up to a token the parser does not bind, each with
     /// the text after it that the recovery skipped.
     pub(crate) cut_statements: Vec<crate::ast::CutStatement>,
@@ -164,7 +171,17 @@ pub struct Parser<'a> {
     /// span is still redacted). An object-name part holding one is a part a
     /// template writes. Empty unless a caller installs them.
     pub(crate) placeholder_spans: Vec<crate::lexer::token::Span>,
+    /// Text that stands for what a script writes there when it runs. It may
+    /// hold a comma or a sort direction (`ORDER BY total <text>`), and says
+    /// nothing of a name or a value. Empty unless a caller installs them.
+    pub(crate) unknown_text: Vec<crate::lexer::token::Span>,
     pub(crate) id_gen: Rc<crate::ast::NodeIdGenerator>,
+    /// Whether the statement `parse_statement` reads next is the first of a
+    /// batch: set by the script loop for its top-level statement, and taken
+    /// as `parse_statement` starts, so no statement it holds reads it.
+    pub(crate) batch_start: bool,
+    /// A `GO` was read: the statement after it starts a batch.
+    pub(crate) batch_ended: bool,
     /// Current parsing mode (SQL, Scripting, or Expression)
     pub(crate) mode: ParserMode,
     /// Typed syntax arena - stores syntax nodes with explicit token ownership
@@ -202,11 +219,30 @@ pub struct Parser<'a> {
     /// The index of the last `END` keyword of `tokens`, found once
     /// ([`Self::end_written_after`]).
     last_end: std::cell::OnceCell<Option<usize>>,
+    /// The indexes of the tokens that end a statement ([`ends_statement`]),
+    /// found once ([`Self::next_terminator`]).
+    terminators: std::cell::OnceCell<Vec<usize>>,
     /// The reads of block bodies and statements that failed, by the tokens
     /// they stood at.
     pub(crate) failed_reads: crate::parser::scripting::FailedReads,
     /// The tokens of text no reader parsed already read for secrets.
     pub(crate) unparsed_secrets_read: crate::parser::principal::UnparsedSecretsRead,
+    /// The index past the text after a `CREATE TABLE`'s options already read
+    /// for secrets: the statements in it do not read it again.
+    pub(crate) table_text_read_to: usize,
+    /// The last text an `ALTER TABLE` action went over.
+    pub(crate) action_text: crate::parser::alter_table::ActionText,
+    /// The index past the text an added column was last read over for
+    /// secrets: a column that ends in it does not read it again.
+    pub(crate) action_text_read_to: usize,
+    /// The index past the text an `ALTER VIEW` action was last read over for
+    /// secrets: an action that ends in it does not read it again.
+    pub(crate) view_text_read_to: usize,
+    /// Whether the table factor being read leaves a `PIVOT`, `UNPIVOT` or
+    /// `MATCH_RECOGNIZE` written after it to the join it is the right side
+    /// of ([`crate::dialect::Dialect::wrapper_after_right_table`]). Each
+    /// factor sets it for its own reading and restores the one around it.
+    pub(crate) factor_leaves_wrapper: bool,
 }
 
 std::thread_local! {
@@ -512,7 +548,7 @@ pub(crate) fn split_last_part(
             end,
         },
         parts: Some(parts),
-        identifier_arg: None,
+        identifier: None,
         name_kind: if templated {
             crate::ast::AstTableNameKind::Templated
         } else {
@@ -531,12 +567,85 @@ pub(crate) enum PropertyValue {
     Name,
 }
 
+/// An `OR <word>` clause as [`Parser::parse_or_clause`] read it; empty
+/// where none is written.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OrClause {
+    word: Option<AstOrWord>,
+    /// From `OR` through its word.
+    pub(crate) span: Option<Span>,
+    pub(crate) or_token: Option<crate::cst::TokenId>,
+    pub(crate) word_token: Option<crate::cst::TokenId>,
+}
+
+impl OrClause {
+    /// The clause as the AST records it.
+    pub(crate) fn clause(&self) -> Option<AstOrClause> {
+        Some(AstOrClause {
+            word: self.word?,
+            span: self.span?,
+        })
+    }
+
+    fn span_of(&self, word: AstOrWord) -> Option<Span> {
+        self.span.filter(|_| self.word == Some(word))
+    }
+
+    pub(crate) fn or_replace(&self) -> Option<Span> {
+        self.span_of(AstOrWord::Replace)
+    }
+
+    pub(crate) fn or_alter(&self) -> Option<Span> {
+        self.span_of(AstOrWord::Alter)
+    }
+
+    /// The `OR` and `REPLACE` tokens of `OR REPLACE`.
+    pub(crate) fn replace_tokens(
+        &self,
+    ) -> (Option<crate::cst::TokenId>, Option<crate::cst::TokenId>) {
+        match self.word {
+            Some(AstOrWord::Replace) => (self.or_token, self.word_token),
+            Some(AstOrWord::Alter | AstOrWord::Refresh) | None => (None, None),
+        }
+    }
+}
+
 /// A property clause read by [`Parser::parse_property`].
 pub(crate) struct PropertyClause {
     /// From the key through the value.
     pub(crate) span: Span,
     /// The value, where it was read as a name.
     pub(crate) name: Option<Span>,
+}
+
+/// Whether `tok` ends the statement it is in: its `;` or the end of the
+/// input.
+pub(crate) fn ends_statement(tok: &Token) -> bool {
+    matches!(
+        tok.kind,
+        TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
+    )
+}
+
+/// One entry of a parenthesised property list, by token index
+/// ([`Parser::property_list_items`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PropertyListItem {
+    /// The entry's first token, its key's.
+    pub(crate) first: usize,
+    /// The index past the key: one token, and each `.part` written after it.
+    pub(crate) key_end: usize,
+    /// The value's first token, past the `=` where one is written.
+    pub(crate) value_at: usize,
+    /// The index past the entry: its `,` or the list's `)`.
+    pub(crate) end: usize,
+}
+
+impl PropertyListItem {
+    /// Whether a value is written after the key.
+    pub(crate) fn has_value(&self) -> bool {
+        self.value_at < self.end
+    }
 }
 
 /// The span of the `KEY [= value]` property at the current token,
@@ -567,8 +676,32 @@ struct ObjectNameRead {
     /// The kind the last part's token says, or `Templated` where a template
     /// writes some part.
     kind: crate::ast::AstTableNameKind,
-    /// The indices of the `(` and `)` of a first part `IDENTIFIER(…)`.
-    identifier_call: Option<(usize, usize)>,
+    /// Every part as written, where one is `IDENTIFIER(…)`.
+    identifier: Option<Vec<WrittenRead>>,
+}
+
+/// A part of a name as the shared reader reads it ([`ObjectNameRead`]).
+enum WrittenRead {
+    /// A part as [`ObjectNameRead::parts`] holds one.
+    Part(Option<crate::ast::AstNamePart>),
+    /// `IDENTIFIER(…)`: the indices of its `(` and `)`, and its span.
+    Call {
+        open: usize,
+        close: usize,
+        span: Span,
+    },
+}
+
+impl WrittenRead {
+    /// The part as the tree holds it, a call with `argument`.
+    fn written(self, argument: Option<crate::ast::AstExpr>) -> crate::ast::AstWrittenPart {
+        match self {
+            WrittenRead::Part(part) => crate::ast::AstWrittenPart::Name(part),
+            WrittenRead::Call { span, .. } => {
+                crate::ast::AstWrittenPart::Identifier { span, argument }
+            }
+        }
+    }
 }
 
 /// The first part of a name, read with its dashed segments
@@ -667,14 +800,15 @@ impl<'a> Parser<'a> {
             idx: 0,
             recovery_errors: Vec::new(),
             redaction_spans: Vec::new(),
+            foreign_bodies: Vec::new(),
             dollar_bodies: Vec::new(),
             read_bodies: Vec::new(),
-            setting_values: Vec::new(),
-            bulk_options: Vec::new(),
-            held_names: Vec::new(),
             cut_statements: Vec::new(),
             placeholder_spans: Vec::new(),
+            unknown_text: Vec::new(),
             id_gen: Rc::new(crate::ast::NodeIdGenerator::new()),
+            batch_start: false,
+            batch_ended: false,
             mode: ParserMode::Sql,
             syntax_arena: crate::syntax::SyntaxArena::new(),
             odbc_depth: 0,
@@ -685,8 +819,14 @@ impl<'a> Parser<'a> {
             declared_columns: std::collections::HashMap::new(),
             token_id_base: 0,
             last_end: std::cell::OnceCell::new(),
+            terminators: std::cell::OnceCell::new(),
             failed_reads: crate::parser::scripting::FailedReads::default(),
             unparsed_secrets_read: crate::parser::principal::UnparsedSecretsRead::default(),
+            table_text_read_to: 0,
+            action_text: crate::parser::alter_table::ActionText::default(),
+            action_text_read_to: 0,
+            view_text_read_to: 0,
+            factor_leaves_wrapper: false,
         }
     }
 
@@ -734,20 +874,13 @@ impl<'a> Parser<'a> {
                     pieces: vec![crate::ast::AstNamePiece::Rendered(span)],
                 },
             })]),
-            identifier_arg: None,
+            identifier: None,
             name_kind: crate::ast::AstTableNameKind::Templated,
         };
         crate::parser::sql_stmt::build_table_ref(
             self.id_gen.next(),
             span,
-            name,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            crate::ast::AstTableSource::Named(Box::new(name)),
             None,
             None,
             None,
@@ -786,10 +919,7 @@ impl<'a> Parser<'a> {
         // argument nor a prefix written apart.
         let first = &self.tokens[literal.first];
         let recorded = literal.first == idx
-            && matches!(
-                first.kind,
-                TokenKind::Literal(crate::lexer::LiteralKind::String)
-            )
+            && first.kind.is_string_literal()
             && !self.span_overlaps_placeholder(first.span);
         recorded.then_some(first.span)
     }
@@ -831,8 +961,8 @@ impl<'a> Parser<'a> {
 
     /// Check whether any error-recovery nodes were created during parsing.
     /// Returns the accumulated errors from `parse_expr_with_recovery` calls.
-    pub fn get_recovery_errors(&self) -> &[ParseError] {
-        &self.recovery_errors
+    pub fn get_recovery_errors(&self) -> Vec<&ParseError> {
+        self.recovery_errors.iter().map(|r| &r.error).collect()
     }
 
     // ========== Token ID Helpers ==========
@@ -864,14 +994,19 @@ impl<'a> Parser<'a> {
         crate::cst::TokenId(self.token_id_base + idx as u32)
     }
 
-    /// Whether `tok` opens or closes a dollar quote: a dollar-quote delimiter
-    /// where the dialect's lexer types them (it reads dollar quotes, or
-    /// writes a `$$` string as words), else an unquoted word written `$$` or
-    /// `$tag$`.
-    pub(crate) fn delimits_dollar_quote(&self, tok: &Token) -> bool {
-        if self.dialect.supports_dollar_quoted_strings()
+    /// Whether the dialect's lexer types dollar-quote delimiters: it reads
+    /// dollar quotes, or writes a `$$` string as words.
+    pub(crate) fn writes_dollar_quoted_strings(&self) -> bool {
+        self.dialect.supports_dollar_quoted_strings()
             || self.dialect.dollar_strings_written_as_words()
-        {
+    }
+
+    /// Whether `tok` opens or closes a dollar quote: a dollar-quote delimiter
+    /// where the dialect's lexer types them
+    /// ([`Self::writes_dollar_quoted_strings`]), else an unquoted word written
+    /// `$$` or `$tag$`.
+    pub(crate) fn delimits_dollar_quote(&self, tok: &Token) -> bool {
+        if self.writes_dollar_quoted_strings() {
             return is_dollar_quote_delimiter(&tok.kind);
         }
         matches!(
@@ -1480,6 +1615,8 @@ impl<'a> Parser<'a> {
         // The statement last read, until a `;` ends it: text after it that
         // starts no statement and does not parse is its unread tail.
         let mut unterminated: Option<crate::ast::NodeId> = None;
+        // The script's first statement starts a batch, as does each after `GO`.
+        let mut first_of_batch = true;
         loop {
             loop_count += 1;
             if loop_count > max_loops {
@@ -1561,10 +1698,13 @@ impl<'a> Parser<'a> {
                 }
                 // All other statements - parse_flow_statement handles both regular and pipe chain cases
                 _ => {
+                    self.batch_start = first_of_batch;
                     let result = self.parse_flow_statement();
+                    self.batch_start = false;
                     self.stmt_or_opaque(result, saved_idx, stmt_start)
                 }
             };
+            first_of_batch = std::mem::take(&mut self.batch_ended);
             // Advance parser position to after the parsed statement
             // For DECLARE blocks, we need to update our position
             if matches!(&stmt, AstStmt::Block { .. })
@@ -1606,9 +1746,6 @@ impl<'a> Parser<'a> {
             template_blocks: self.template_blocks(),
             comment_spans: self.comment_spans(),
             read_bodies: self.take_read_bodies(),
-            setting_values: std::mem::take(&mut self.setting_values),
-            bulk_options: std::mem::take(&mut self.bulk_options),
-            held_names: std::mem::take(&mut self.held_names),
         })
     }
 
@@ -1698,40 +1835,52 @@ impl<'a> Parser<'a> {
 
     /// The secrets recorded, apart from the places a secret is written as
     /// a variable or a placeholder ([`AstScript::secret_places`]): a span
-    /// that is one such token, or a `:` bind marker and the name after it.
+    /// that is one such token, or a `:` bind marker and the name or number
+    /// after it. None inside a body in another language than SQL.
     fn take_secrets(&mut self) -> (Vec<Span>, Vec<Span>) {
+        use crate::parser::principal::{is_bind_reference, is_placeholder_token};
+        // An expression kept as not parsed is text no statement read. Only
+        // those the parse kept are here: a read undone dropped its own.
+        let recovered: Vec<(usize, usize)> =
+            self.recovery_errors.iter().map(|r| r.tokens).collect();
+        for (from, to) in recovered {
+            self.record_unparsed_secrets(from, to);
+        }
         let tokens = self.tokens;
         let place = |span: &Span| {
             let at = tokens.partition_point(|t| t.span.start < span.start);
             match tokens.get(at..) {
                 Some([first, rest @ ..]) if first.span.start == span.start => {
-                    let one = first.span.end == span.end
-                        && matches!(
-                            first.kind,
-                            TokenKind::Placeholder
-                                | TokenKind::Identifier {
-                                    kind: crate::lexer::IdentifierKind::AtVariable,
-                                    ..
-                                }
-                        );
-                    let bound = matches!(first.kind, TokenKind::Punctuation(Punctuation::Colon))
-                        && rest.first().is_some_and(|name| {
-                            name.span.start == first.span.end
-                                && name.span.end == span.end
-                                && matches!(name.kind, TokenKind::Identifier { .. })
-                        });
+                    let one = first.span.end == span.end && is_placeholder_token(first);
+                    let bound = rest.first().is_some_and(|name| {
+                        name.span.end == span.end && is_bind_reference(first, name)
+                    });
                     one || bound
                 }
                 Some(_) | None => false,
             }
         };
+        let foreign = std::mem::take(&mut self.foreign_bodies);
         let (secrets, mut places): (Vec<Span>, Vec<Span>) =
             std::mem::take(&mut self.redaction_spans)
                 .into_iter()
+                .filter(|span| {
+                    !foreign
+                        .iter()
+                        .any(|body| body.start <= span.start && span.end <= body.end)
+                })
                 .partition(|span| !place(span));
         places.sort_by_key(|span| (span.start, span.end));
         places.dedup();
         (secrets, places)
+    }
+
+    /// Runs `read`, keeping none of the secrets it records.
+    pub(crate) fn without_recording_secrets<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        let recorded = self.redaction_spans.len();
+        let value = read(self);
+        self.redaction_spans.truncate(recorded);
+        value
     }
 
     /// The routine bodies read as SQL statements, in source order, each
@@ -1746,17 +1895,23 @@ impl<'a> Parser<'a> {
     /// Notes the dollar-quoted body at `span`, delimiters included, of a
     /// routine in `language`, which the parser read as `body`: the body is
     /// read where the language is SQL and `body` is statements that parse.
+    /// A body in another language holds no secret the parser records
+    /// ([`Self::foreign_bodies`]).
     pub(crate) fn note_routine_body(
         &mut self,
         span: Span,
         language: &crate::ast::AstRoutineLanguage,
         body: Option<&AstStmt>,
     ) {
+        let sql = *language == crate::ast::AstRoutineLanguage::Sql;
         let statements = body.is_some_and(|body| {
             !matches!(body, AstStmt::Error { .. } | AstStmt::OpaqueContent { .. })
         });
-        if statements && *language == crate::ast::AstRoutineLanguage::Sql {
+        if statements && sql {
             self.read_bodies.push(span);
+        }
+        if !sql {
+            self.foreign_bodies.push(span);
         }
     }
 
@@ -1942,7 +2097,8 @@ impl<'a> Parser<'a> {
     }
 
     /// The statement a `BEGIN` begins: a transaction (`BEGIN`, `BEGIN WORK`,
-    /// `BEGIN TRANSACTION`, `BEGIN NAME t`, T-SQL's `BEGIN TRAN`), T-SQL's
+    /// `BEGIN TRANSACTION`, `BEGIN NAME t`, T-SQL's `BEGIN TRAN`,
+    /// PostgreSQL's `BEGIN READ ONLY`), T-SQL's
     /// `BEGIN TRY … END CATCH`, or a `BEGIN … END` block.
     pub(crate) fn parse_begin_statement(&mut self) -> crate::error::ParseResult<AstStmt> {
         let saved_idx = self.idx;
@@ -1976,6 +2132,12 @@ impl<'a> Parser<'a> {
             None => true,
         };
 
+        // PostgreSQL's `BEGIN READ ONLY`, `BEGIN ISOLATION LEVEL …`.
+        let is_transaction = is_transaction
+            || self
+                .any_words_end(self.idx, crate::parser::scripting::TRANSACTION_MODES)
+                .is_some();
+
         let is_try = if let Some(next_tok) = self.peek_non_trivia() {
             matches!(next_tok.kind, TokenKind::Keyword(Keyword::Try))
         } else {
@@ -1999,6 +2161,7 @@ impl<'a> Parser<'a> {
 
         // Guard against deep recursion
         let _depth = self.track_depth("parse_statement")?;
+        let first_of_batch = std::mem::take(&mut self.batch_start);
 
         self.skip_trivia();
         let first = self.peek_non_trivia().ok_or_else(|| {
@@ -2006,7 +2169,25 @@ impl<'a> Parser<'a> {
         })?;
 
         let result = match &first.kind {
+            // A Databricks command read whole, by its leading words.
+            TokenKind::Keyword(_) | TokenKind::Identifier { .. }
+                if self.dbx_command_at(self.idx) =>
+            {
+                self.try_parse_dbx_command()
+            }
             // Jinja expression at statement level: {{ config(...) }}
+            // A batch's first statement calling a procedure by a name a
+            // template writes a part of (`{{ target.schema }}.p_load`).
+            TokenKind::JinjaExprOpen
+                if first_of_batch
+                    && self.dialect.calls_procedure_by_name_at_batch_start()
+                    && self
+                        .read_object_name(self.idx, NamePosition::Object)
+                        .and_then(|name| name.parts)
+                        .is_some_and(|parts| parts.len() > 1) =>
+            {
+                self.parse_mssql_bare_procedure_call()
+            }
             TokenKind::JinjaExprOpen => {
                 let start_tok = self.advance().ok_or_else(|| {
                     ParseError::unexpected_eof(
@@ -2225,6 +2406,7 @@ impl<'a> Parser<'a> {
                         )
                     })?;
                 self.idx = line.past;
+                self.redaction_spans.extend(line.credentials);
                 Ok(AstStmt::SqlcmdCommand {
                     node_id: self.id_gen.next(),
                     span: Span {
@@ -2268,6 +2450,7 @@ impl<'a> Parser<'a> {
                     }
                 }
 
+                self.batch_ended = true;
                 Ok(AstStmt::GoBatchSeparator {
                     node_id: self.id_gen.next(),
                     span: Span {
@@ -2276,6 +2459,22 @@ impl<'a> Parser<'a> {
                     },
                     count_span,
                 })
+            }
+            // `GET [CURRENT | STACKED] DIAGNOSTICS` (Databricks' statement form
+            // stands at the top level), never a client file `GET`.
+            TokenKind::Identifier { .. }
+                if self
+                    .any_words_end(
+                        self.idx,
+                        &[
+                            &["GET", "DIAGNOSTICS"],
+                            &["GET", "CURRENT", "DIAGNOSTICS"],
+                            &["GET", "STACKED", "DIAGNOSTICS"],
+                        ],
+                    )
+                    .is_some() =>
+            {
+                crate::parser::scripting::try_parse_get_diagnostics_stmt(self)
             }
             // Snowflake client file commands: PUT / GET / REMOVE / RM / LIST / LS.
             // Top-level statements (not CREATE/ALTER/DROP), keyed on the verb.
@@ -2297,7 +2496,9 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::Set) => {
                 let after_set =
                     crate::parser::principal::next_non_trivia_idx(self.tokens, self.idx + 1);
-                if after_set
+                if self.sets_catalog_at(self.idx) {
+                    self.try_parse_use_stmt_with_parser()
+                } else if after_set
                     .is_some_and(|i| crate::parser::scripting::set_variable_keyword_at(self, i))
                 {
                     // `SET VAR x = …` assigns in every dialect.
@@ -2370,19 +2571,37 @@ impl<'a> Parser<'a> {
                     self.idx = probe;
                     yes
                 };
+                // MySQL `ALTER [ALGORITHM = …] [DEFINER = …] [SQL SECURITY …]
+                // VIEW …`.
+                let is_alter_view_prelude =
+                    crate::parser::create_view::view_after_prelude(self, self.idx).is_some();
 
+                // The kind the object words name, read as every statement
+                // that names an object reads it.
+                use crate::ast::AstObjectKind as K;
+                let alter_kind = self.object_kind_at(self.idx).map(|(kind, _)| kind);
+                let kind_is =
+                    |kinds: &[K]| alter_kind.as_ref().is_some_and(|kind| kinds.contains(kind));
                 if let Some(tok) = self.peek_non_trivia() {
-                    let result = if is_alter_event {
+                    let result = if is_alter_view_prelude {
                         self.idx = saved_idx;
-                        self.try_parse_alter_event()
+                        self.try_parse_alter_view()
+                    } else if is_alter_event {
+                        // T-SQL `ALTER EVENT SESSION <name> ON …`, else MySQL's.
+                        self.idx = saved_idx;
+                        match self.try_parse_mssql_event_ddl(
+                            crate::ast::types::AstMssqlAuditAction::Alter,
+                        ) {
+                            Ok(Some(event)) => Ok(event),
+                            Ok(None) => self.try_parse_alter_event(),
+                            Err(e) => Err(e),
+                        }
                     } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Default)) {
                         // PostgreSQL `ALTER DEFAULT PRIVILEGES …`. Dispatched on
                         // DEFAULT (unambiguous: no other `ALTER DEFAULT` form).
                         self.idx = saved_idx;
                         self.try_parse_alter_default_privileges()
-                    } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Stage))
-                        || tok.lexeme(self.source).eq_ignore_ascii_case("STAGE")
-                    {
+                    } else if kind_is(&[K::Stage]) {
                         self.idx = saved_idx;
                         self.try_parse_alter_stage_stmt_with_parser()
                     } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Row))
@@ -2409,9 +2628,7 @@ impl<'a> Parser<'a> {
                             self.idx = saved_idx;
                             self.try_parse_alter_table_stmt_with_parser()
                         }
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("MASKING")
-                    {
+                    } else if kind_is(&[K::MaskingPolicy]) {
                         // ALTER MASKING POLICY
                         self.idx = saved_idx;
                         self.try_parse_alter_masking_policy()
@@ -2434,63 +2651,49 @@ impl<'a> Parser<'a> {
                         } else {
                             self.try_parse_alter_network_policy()
                         }
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("ALERT")
-                    {
+                    } else if kind_is(&[K::Alert]) {
                         // ALTER ALERT (Snowflake)
                         self.idx = saved_idx;
                         self.try_parse_alter_alert()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("RESOURCE")
-                    {
+                    } else if kind_is(&[K::ResourceMonitor]) {
                         // ALTER RESOURCE MONITOR (Snowflake)
                         self.idx = saved_idx;
                         self.try_parse_alter_resource_monitor()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("COMPUTE")
-                    {
+                    } else if kind_is(&[K::ComputePool]) {
                         // ALTER COMPUTE POOL (Snowflake)
                         self.idx = saved_idx;
                         self.try_parse_alter_compute_pool()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("GIT")
-                    {
+                    } else if kind_is(&[K::GitRepository]) {
                         // ALTER GIT REPOSITORY (Snowflake)
                         self.idx = saved_idx;
                         self.try_parse_alter_git_repository()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("IMAGE")
-                    {
+                    } else if kind_is(&[K::ImageRepository]) {
                         // ALTER IMAGE REPOSITORY (Snowflake)
                         self.idx = saved_idx;
                         self.try_parse_alter_image_repository()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("STREAMLIT")
-                    {
+                    } else if kind_is(&[K::Streamlit]) {
                         // ALTER STREAMLIT (Snowflake)
                         self.idx = saved_idx;
                         self.try_parse_alter_streamlit()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("NOTEBOOK")
-                    {
+                    } else if kind_is(&[K::Notebook]) {
                         // ALTER NOTEBOOK (Snowflake)
                         self.idx = saved_idx;
                         self.try_parse_alter_notebook()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("SEMANTIC")
-                    {
+                    } else if let Some(object) = alter_kind.as_ref().and_then(|kind| {
+                        crate::parser::snowflake_account_ddl::NamedObject::try_from(kind).ok()
+                    }) {
+                        // ALTER SNAPSHOT, ALTER CONTACT (Snowflake)
+                        self.idx = saved_idx;
+                        self.try_parse_alter_named_object(object)
+                    } else if kind_is(&[K::SemanticView]) {
                         // ALTER SEMANTIC VIEW (Snowflake)
                         self.idx = saved_idx;
                         self.try_parse_alter_semantic_view()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("CORTEX")
-                    {
+                    } else if kind_is(&[K::CortexSearchService]) {
                         // ALTER CORTEX SEARCH SERVICE (Snowflake)
                         self.idx = saved_idx;
                         self.try_parse_alter_cortex_search_service()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("LISTING")
-                    {
+                    } else if kind_is(&[K::Listing]) {
                         // ALTER LISTING (Snowflake Marketplace)
                         self.idx = saved_idx;
                         self.try_parse_alter_listing()
@@ -2516,17 +2719,11 @@ impl<'a> Parser<'a> {
                         } else {
                             self.try_parse_alter_session_policy()
                         }
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("PASSWORD")
-                    {
+                    } else if kind_is(&[K::PasswordPolicy]) {
                         // ALTER PASSWORD POLICY
                         self.idx = saved_idx;
                         self.try_parse_alter_password_policy()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok
-                            .lexeme(self.source)
-                            .eq_ignore_ascii_case("AUTHENTICATION")
-                    {
+                    } else if kind_is(&[K::AuthenticationPolicy]) {
                         // ALTER AUTHENTICATION POLICY
                         self.idx = saved_idx;
                         self.try_parse_alter_authentication_policy()
@@ -2567,9 +2764,15 @@ impl<'a> Parser<'a> {
                                     && t.lexeme(self.source).eq_ignore_ascii_case("MODEL")
                             })
                             .unwrap_or(false);
+                        let is_table = after_external
+                            .is_some_and(|t| matches!(t.kind, TokenKind::Keyword(Keyword::Table)));
                         self.idx = saved_external;
 
-                        if is_data {
+                        if is_table {
+                            // ALTER EXTERNAL TABLE (Snowflake)
+                            self.idx = saved_idx;
+                            self.try_parse_alter_table_stmt_with_parser()
+                        } else if is_data {
                             // ALTER EXTERNAL DATA SOURCE (T-SQL / PolyBase)
                             self.idx = saved_idx;
                             self.try_parse_mssql_alter_external_data_source()
@@ -2586,39 +2789,31 @@ impl<'a> Parser<'a> {
                             self.idx = saved_idx;
                             self.try_parse_alter_external_access_integration()
                         }
-                    } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Tag)) {
+                    } else if kind_is(&[K::Tag]) {
                         // ALTER TAG (Snowflake)
                         self.idx = saved_idx;
                         self.try_parse_alter_tag()
-                    } else if matches!(tok.kind, TokenKind::Keyword(Keyword::File)) {
+                    } else if kind_is(&[K::FileFormat]) {
                         // ALTER FILE FORMAT (Snowflake)
                         self.idx = saved_idx;
                         self.try_parse_alter_file_format()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("SECRET")
-                    {
+                    } else if kind_is(&[K::Secret]) {
                         // ALTER SECRET (Snowflake)
                         self.idx = saved_idx;
                         self.try_parse_alter_secret()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("AGGREGATION")
-                    {
+                    } else if kind_is(&[K::AggregationPolicy]) {
                         // ALTER AGGREGATION POLICY
                         self.idx = saved_idx;
                         self.try_parse_alter_aggregation_policy()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("PROJECTION")
-                    {
+                    } else if kind_is(&[K::ProjectionPolicy]) {
                         // ALTER PROJECTION POLICY
                         self.idx = saved_idx;
                         self.try_parse_alter_projection_policy()
-                    } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Join)) {
+                    } else if kind_is(&[K::JoinPolicy]) {
                         // ALTER JOIN POLICY (JOIN lexes as a keyword)
                         self.idx = saved_idx;
                         self.try_parse_alter_join_policy()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("SCHEMA")
-                    {
+                    } else if kind_is(&[K::Schema]) {
                         // ALTER SCHEMA
                         self.idx = saved_idx;
                         self.try_parse_alter_schema()
@@ -2664,12 +2859,15 @@ impl<'a> Parser<'a> {
                         // guard leaves `ALTER DATABASE <db-named-role>` to it.
                         self.idx = saved_idx;
                         self.try_parse_alter_principal_stmt()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("DATABASE")
-                    {
-                        // ALTER DATABASE
+                    } else if kind_is(&[K::Database]) {
+                        // ALTER DATABASE, an ALTER SCHEMA where the dialect
+                        // reads DATABASE as SCHEMA
                         self.idx = saved_idx;
-                        self.try_parse_alter_database()
+                        if self.dialect.database_is_schema() {
+                            self.try_parse_alter_schema()
+                        } else {
+                            self.try_parse_alter_database()
+                        }
                     } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Storage)) {
                         // ALTER STORAGE — peek next: CREDENTIAL vs INTEGRATION
                         let saved_storage = self.idx;
@@ -2699,19 +2897,19 @@ impl<'a> Parser<'a> {
                         // ALTER INTEGRATION
                         self.idx = saved_idx;
                         self.try_parse_alter_storage_integration()
-                    } else if tok.lexeme(self.source).eq_ignore_ascii_case("TASK") {
+                    } else if kind_is(&[K::Task]) {
                         // ALTER TASK
                         self.idx = saved_idx;
                         crate::parser::task::try_parse_alter_task(self)
-                    } else if tok.lexeme(self.source).eq_ignore_ascii_case("WAREHOUSE") {
+                    } else if kind_is(&[K::Warehouse]) {
                         // ALTER WAREHOUSE
                         self.idx = saved_idx;
                         crate::parser::warehouse::try_parse_alter_warehouse(self)
-                    } else if tok.lexeme(self.source).eq_ignore_ascii_case("PIPE") {
+                    } else if kind_is(&[K::Pipe]) {
                         // ALTER PIPE
                         self.idx = saved_idx;
                         crate::parser::pipe::try_parse_alter_pipe(self)
-                    } else if tok.lexeme(self.source).eq_ignore_ascii_case("STREAM") {
+                    } else if kind_is(&[K::Stream]) {
                         // ALTER STREAM
                         self.idx = saved_idx;
                         crate::parser::stream::try_parse_alter_stream(self)
@@ -2732,6 +2930,11 @@ impl<'a> Parser<'a> {
                         } else {
                             crate::parser::alter_function::try_parse_alter_function(self)
                         }
+                    } else if tok.lexeme(self.source).eq_ignore_ascii_case("ROUTINE") {
+                        // PostgreSQL's ALTER ROUTINE: a function's or a
+                        // procedure's actions.
+                        self.idx = saved_idx;
+                        crate::parser::alter_function::try_parse_alter_function(self)
                     } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Procedure))
                         || tok.lexeme(self.source).eq_ignore_ascii_case("PROC")
                     {
@@ -2747,13 +2950,11 @@ impl<'a> Parser<'a> {
                         } else {
                             crate::parser::alter_procedure::try_parse_alter_procedure(self)
                         }
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("SEQUENCE")
-                    {
+                    } else if kind_is(&[K::Sequence]) {
                         // ALTER SEQUENCE (PostgreSQL)
                         self.idx = saved_idx;
                         self.try_parse_alter_sequence_stmt()
-                    } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Trigger)) {
+                    } else if kind_is(&[K::Trigger]) {
                         self.idx = saved_idx;
                         // The same justified gate as CREATE TRIGGER: T-SQL's
                         // ALTER TRIGGER restates the definition and is read as
@@ -2763,13 +2964,11 @@ impl<'a> Parser<'a> {
                         } else {
                             self.try_parse_alter_pg_trigger_stmt()
                         }
-                    } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Type)) {
+                    } else if kind_is(&[K::Type]) {
                         // ALTER TYPE (PostgreSQL)
                         self.idx = saved_idx;
                         self.try_parse_alter_type_stmt()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("DOMAIN")
-                    {
+                    } else if kind_is(&[K::Domain]) {
                         // ALTER DOMAIN (PostgreSQL)
                         self.idx = saved_idx;
                         self.try_parse_alter_domain_stmt()
@@ -2777,9 +2976,7 @@ impl<'a> Parser<'a> {
                         // ALTER POLICY (PostgreSQL RLS)
                         self.idx = saved_idx;
                         self.try_parse_alter_pg_policy_stmt()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("INDEX")
-                    {
+                    } else if kind_is(&[K::Index]) {
                         // ALTER INDEX (PostgreSQL)
                         self.idx = saved_idx;
                         self.try_parse_alter_index_stmt()
@@ -2789,21 +2986,15 @@ impl<'a> Parser<'a> {
                         // ALTER SYSTEM (PostgreSQL runtime config)
                         self.idx = saved_idx;
                         self.try_parse_pg_alter_system_stmt()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("PUBLICATION")
-                    {
+                    } else if kind_is(&[K::Publication]) {
                         // ALTER PUBLICATION (PostgreSQL logical replication)
                         self.idx = saved_idx;
                         self.try_parse_pg_publication_stmt()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("SUBSCRIPTION")
-                    {
+                    } else if kind_is(&[K::Subscription]) {
                         // ALTER SUBSCRIPTION (PostgreSQL logical replication)
                         self.idx = saved_idx;
                         self.try_parse_pg_subscription_stmt()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("TABLESPACE")
-                    {
+                    } else if kind_is(&[K::Tablespace]) {
                         // ALTER TABLESPACE (PostgreSQL storage management)
                         self.idx = saved_idx;
                         self.try_parse_pg_alter_tablespace_stmt()
@@ -2817,9 +3008,7 @@ impl<'a> Parser<'a> {
                         // mislabel it as a role change.
                         self.idx = saved_idx;
                         self.try_parse_alter_user_mapping()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("USER")
-                    {
+                    } else if kind_is(&[K::User]) {
                         // ALTER USER — peek for the AUTHENTICATION POLICY
                         // attachment slice; otherwise fall through to the
                         // dialect-neutral principal substrate.
@@ -2829,9 +3018,7 @@ impl<'a> Parser<'a> {
                         } else {
                             self.try_parse_alter_principal_stmt()
                         }
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("ROLE")
-                    {
+                    } else if kind_is(&[K::Role]) {
                         // ALTER ROLE — dialect-neutral principal substrate.
                         self.idx = saved_idx;
                         self.try_parse_alter_principal_stmt()
@@ -2891,18 +3078,12 @@ impl<'a> Parser<'a> {
                         // ALTER APPLICATION ROLE (T-SQL) — principal substrate.
                         self.idx = saved_idx;
                         self.try_parse_alter_principal_stmt()
-                    } else if tok.lexeme(self.source).eq_ignore_ascii_case("APPLICATION")
-                        && self
-                            .tokens
-                            .get(self.idx + 1)
-                            .map(|t| t.lexeme(self.source).eq_ignore_ascii_case("PACKAGE"))
-                            .unwrap_or(false)
-                    {
+                    } else if kind_is(&[K::ApplicationPackage]) {
                         // ALTER APPLICATION PACKAGE (Snowflake Native Apps).
                         // Must follow the APPLICATION ROLE arm above.
                         self.idx = saved_idx;
                         self.try_parse_alter_application_package()
-                    } else if tok.lexeme(self.source).eq_ignore_ascii_case("APPLICATION") {
+                    } else if kind_is(&[K::Application]) {
                         // ALTER APPLICATION (Snowflake Native Apps consumer install).
                         self.idx = saved_idx;
                         self.try_parse_alter_application()
@@ -2925,9 +3106,7 @@ impl<'a> Parser<'a> {
                         // ADD/DROP USER / RENAME TO ride the principal options body.
                         self.idx = saved_idx;
                         self.try_parse_alter_principal_stmt()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("ACCOUNT")
-                    {
+                    } else if kind_is(&[K::Account]) {
                         // ALTER ACCOUNT — peek for the AUTHENTICATION POLICY
                         // attachment slice; otherwise route to the generic
                         // ALTER ACCOUNT SET/UNSET property parser.
@@ -2937,9 +3116,7 @@ impl<'a> Parser<'a> {
                         } else {
                             self.try_parse_alter_account_generic()
                         }
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("SHARE")
-                    {
+                    } else if kind_is(&[K::Share]) {
                         // ALTER SHARE (Snowflake data sharing)
                         self.idx = saved_idx;
                         self.try_parse_alter_share()
@@ -2960,37 +3137,27 @@ impl<'a> Parser<'a> {
                         // ALTER SECURITY POLICY (T-SQL Row-Level Security)
                         self.idx = saved_idx;
                         self.try_parse_alter_mssql_security_policy()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("SECURITY")
-                    {
+                    } else if kind_is(&[K::SecurityIntegration]) {
                         // ALTER SECURITY INTEGRATION (Snowflake)
                         self.idx = saved_idx;
                         self.try_parse_alter_security_integration()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("REPLICATION")
-                    {
+                    } else if kind_is(&[K::ReplicationGroup]) {
                         // ALTER REPLICATION GROUP (Snowflake DR)
                         self.idx = saved_idx;
                         self.try_parse_alter_replication_group()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("FAILOVER")
-                    {
+                    } else if kind_is(&[K::FailoverGroup]) {
                         // ALTER FAILOVER GROUP (Snowflake DR)
                         self.idx = saved_idx;
                         self.try_parse_alter_failover_group()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("MATERIALIZED")
-                    {
+                    } else if kind_is(&[K::MaterializedView]) {
                         // ALTER MATERIALIZED VIEW (BigQuery)
                         self.idx = saved_idx;
                         self.try_parse_alter_materialized_view()
-                    } else if matches!(tok.kind, TokenKind::Keyword(Keyword::View)) {
+                    } else if kind_is(&[K::View]) {
                         // ALTER VIEW (BigQuery / Snowflake / PostgreSQL — permissive)
                         self.idx = saved_idx;
                         self.try_parse_alter_view()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("RULE")
-                    {
+                    } else if kind_is(&[K::Rule]) {
                         // ALTER RULE (PostgreSQL)
                         self.idx = saved_idx;
                         self.try_parse_pg_alter_rule_stmt()
@@ -3000,21 +3167,19 @@ impl<'a> Parser<'a> {
                         // ALTER VECTOR INDEX (BigQuery)
                         self.idx = saved_idx;
                         self.try_parse_bq_alter_vector_index()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("MODEL")
-                    {
+                    } else if kind_is(&[K::Model]) {
                         // ALTER MODEL (BigQuery BQML)
                         self.idx = saved_idx;
                         self.try_parse_bq_alter_model()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("CATALOG")
-                    {
+                    } else if kind_is(&[K::CatalogIntegration]) {
+                        // ALTER CATALOG INTEGRATION (Snowflake)
+                        self.idx = saved_idx;
+                        self.try_parse_alter_catalog_integration()
+                    } else if kind_is(&[K::Catalog]) {
                         // ALTER CATALOG (Databricks Unity Catalog)
                         self.idx = saved_idx;
                         self.try_parse_alter_catalog()
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("VOLUME")
-                    {
+                    } else if kind_is(&[K::Volume]) {
                         // ALTER VOLUME (Databricks Unity Catalog)
                         self.idx = saved_idx;
                         self.try_parse_alter_volume()
@@ -3065,9 +3230,7 @@ impl<'a> Parser<'a> {
                             self.idx = saved_idx;
                             self.try_parse_alter_service()
                         }
-                    } else if matches!(tok.kind, TokenKind::Identifier { .. })
-                        && tok.lexeme(self.source).eq_ignore_ascii_case("CONNECTION")
-                    {
+                    } else if kind_is(&[K::Connection]) {
                         // ALTER CONNECTION (Databricks Unity Catalog)
                         self.idx = saved_idx;
                         self.try_parse_alter_connection()
@@ -3191,12 +3354,7 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::Cluster) if self.dialect.supports_cluster_statement() => {
                 self.try_parse_pg_cluster_stmt()
             }
-            // PostgreSQL: REFRESH MATERIALIZED VIEW
-            TokenKind::Keyword(Keyword::Refresh)
-                if self.dialect.supports_refresh_materialized_view() =>
-            {
-                self.try_parse_pg_refresh_matview_stmt()
-            }
+            TokenKind::Keyword(Keyword::Refresh) => self.try_parse_refresh_stmt(),
             TokenKind::Keyword(Keyword::Insert) => {
                 // Route to unified INSERT parser that auto-detects multi-insert
                 self.try_parse_insert_stmt_in_mode()
@@ -3264,13 +3422,18 @@ impl<'a> Parser<'a> {
                 crate::dialect::GrantGrammar::ClassQualifiedSecurable => {
                     crate::parser::mssql_revoke::parse_revoke_mssql(self)
                 }
-                crate::dialect::GrantGrammar::ObjectTypePrivilegeLevel
-                | crate::dialect::GrantGrammar::IamRole
-                | crate::dialect::GrantGrammar::Standard => self.try_parse_revoke_stmt(),
+                crate::dialect::GrantGrammar::ObjectTypePrivilegeLevel => {
+                    crate::parser::mysql_grant::parse_revoke_mysql(self)
+                }
+                crate::dialect::GrantGrammar::IamRole | crate::dialect::GrantGrammar::Standard => {
+                    self.try_parse_revoke_stmt()
+                }
             },
             TokenKind::Keyword(Keyword::Deny) => self.try_parse_deny_stmt(),
-            // PostgreSQL: COMMENT ON
-            TokenKind::Keyword(Keyword::Comment) => self.try_parse_comment_on_stmt(),
+            // COMMENT [IF EXISTS] ON; the word alone is a name.
+            TokenKind::Keyword(Keyword::Comment) if self.comment_on_end(self.idx).is_some() => {
+                self.try_parse_comment_on_stmt()
+            }
             // PostgreSQL: DO $$ ... $$
             // PostgreSQL's anonymous block takes a body string or LANGUAGE;
             // any other DO is MySQL's expression list. A `$tag$` word is a
@@ -3295,140 +3458,10 @@ impl<'a> Parser<'a> {
                 let saved_idx = self.idx;
                 self.advance(); // Skip CREATE
 
-                // Skip optional OR REPLACE / OR ALTER
-                self.skip_trivia();
-                if let Some(tok) = self.peek() {
-                    if tok.lexeme(self.source).eq_ignore_ascii_case("OR") {
-                        self.advance(); // OR
-                        self.skip_trivia();
-                        if let Some(tok) = self.peek() {
-                            if tok.lexeme(self.source).eq_ignore_ascii_case("REPLACE")
-                                || tok.lexeme(self.source).eq_ignore_ascii_case("ALTER")
-                                || tok.lexeme(self.source).eq_ignore_ascii_case("REFRESH")
-                            {
-                                self.advance(); // REPLACE or ALTER or REFRESH
-                                self.skip_trivia();
-                            }
-                        }
-                    }
-                }
-
-                // Skip optional MySQL view `ALGORITHM = { … }` clause (precedes
-                // DEFINER / SQL SECURITY / VIEW) so the dispatch lookahead
-                // reaches VIEW. Lookahead only — the view parser rewinds and
-                // re-consumes it. Require the `=` to avoid eating a view named
-                // ALGORITHM.
-                if let Some(tok) = self.peek() {
-                    if tok.lexeme(self.source).eq_ignore_ascii_case("ALGORITHM")
-                        && self
-                            .peek_ahead(1)
-                            .map(|t| matches!(t.kind, TokenKind::Operator(Operator::Eq)))
-                            .unwrap_or(false)
-                    {
-                        self.advance(); // ALGORITHM
-                        self.skip_trivia();
-                        self.advance(); // =
-                        self.skip_trivia();
-                        self.advance(); // kind
-                        self.skip_trivia();
-                    }
-                }
-
-                // Skip optional MySQL `DEFINER = user` clause (precedes
-                // EVENT / PROCEDURE / FUNCTION / TRIGGER / VIEW) so the
-                // dispatch lookahead sees the real object keyword. Each
-                // sub-parser rewinds to CREATE and re-consumes it.
-                self.parse_definer_clause();
-
-                // Skip optional MySQL view `SQL SECURITY { DEFINER | INVOKER }`
-                // clause (precedes VIEW). Lookahead only — re-consumed by the
-                // view parser.
-                if let Some(tok) = self.peek() {
-                    if tok.lexeme(self.source).eq_ignore_ascii_case("SQL")
-                        && self
-                            .peek_ahead(1)
-                            .map(|t| t.lexeme(self.source).eq_ignore_ascii_case("SECURITY"))
-                            .unwrap_or(false)
-                    {
-                        self.advance(); // SQL
-                        self.skip_trivia();
-                        self.advance(); // SECURITY
-                        self.skip_trivia();
-                        self.advance(); // DEFINER | INVOKER
-                        self.skip_trivia();
-                    }
-                }
-
-                // Databricks DLT: optional LIVE keyword before TABLE
-                if let Some(tok) = self.peek() {
-                    if tok.lexeme(self.source).eq_ignore_ascii_case("LIVE") {
-                        self.advance();
-                        self.skip_trivia();
-                    }
-                }
-
-                // Skip optional SECURE keyword (for views)
-                if let Some(tok) = self.peek() {
-                    if tok.lexeme(self.source).eq_ignore_ascii_case("SECURE") {
-                        self.advance();
-                        self.skip_trivia();
-                    }
-                }
-
-                // Skip temp modifiers: LOCAL/GLOBAL TEMP/TEMPORARY/VOLATILE/TRANSIENT
-                if let Some(tok) = self.peek() {
-                    if tok.lexeme(self.source).eq_ignore_ascii_case("LOCAL")
-                        || tok.lexeme(self.source).eq_ignore_ascii_case("GLOBAL")
-                    {
-                        self.advance();
-                        self.skip_trivia();
-                    }
-                    if let Some(tok) = self.peek() {
-                        if tok.lexeme(self.source).eq_ignore_ascii_case("TEMP")
-                            || tok.lexeme(self.source).eq_ignore_ascii_case("TEMPORARY")
-                            || tok.lexeme(self.source).eq_ignore_ascii_case("VOLATILE")
-                            || tok.lexeme(self.source).eq_ignore_ascii_case("TRANSIENT")
-                            || tok.lexeme(self.source).eq_ignore_ascii_case("UNLOGGED")
-                        {
-                            self.advance();
-                            self.skip_trivia();
-                        }
-                    }
-                }
-
-                // Skip optional RECURSIVE keyword (for views)
-                if let Some(tok) = self.peek() {
-                    if tok.lexeme(self.source).eq_ignore_ascii_case("RECURSIVE") {
-                        self.advance();
-                        self.skip_trivia();
-                    }
-                }
-
-                // Skip AGGREGATE modifier only when followed by FUNCTION (BigQuery UDAF)
-                // This distinguishes CREATE AGGREGATE FUNCTION (BigQuery) from
-                // CREATE AGGREGATE name(...) (PostgreSQL)
-                if let Some(tok) = self.peek() {
-                    if tok.lexeme(self.source).eq_ignore_ascii_case("AGGREGATE") {
-                        // Peek one more token ahead to check for FUNCTION
-                        let agg_idx = self.idx;
-                        self.advance();
-                        self.skip_trivia();
-                        if let Some(next_tok) = self.peek() {
-                            if next_tok
-                                .lexeme(self.source)
-                                .eq_ignore_ascii_case("FUNCTION")
-                            {
-                                // AGGREGATE FUNCTION → skip AGGREGATE, leave cursor on FUNCTION
-                                // (don't advance past FUNCTION — it becomes create_type_lexeme)
-                            } else {
-                                // Not followed by FUNCTION → restore (PostgreSQL CREATE AGGREGATE)
-                                self.idx = agg_idx;
-                            }
-                        } else {
-                            self.idx = agg_idx;
-                        }
-                    }
-                }
+                // The object word, past CREATE's modifiers. Lookahead only:
+                // each parser rewinds to CREATE and reads them itself.
+                self.idx = self.create_modifiers_end(self.idx);
+                let type_at = self.idx;
 
                 // Check what follows to determine statement type
                 let create_type_lexeme = self.peek().map(|t| t.lexeme(self.source) as &str);
@@ -3454,6 +3487,16 @@ impl<'a> Parser<'a> {
                     })
                     .unwrap_or(false);
 
+                // The kind the object words name, read as every statement
+                // that names an object reads it.
+                use crate::ast::AstObjectKind as K;
+                let create_kind = self.object_kind_at(type_at).map(|(kind, _)| kind);
+                let kind_is = |kinds: &[K]| {
+                    create_kind
+                        .as_ref()
+                        .is_some_and(|kind| kinds.contains(kind))
+                };
+
                 // Restore position
                 self.idx = saved_idx;
 
@@ -3464,17 +3507,7 @@ impl<'a> Parser<'a> {
                 {
                     // CREATE DYNAMIC TABLE
                     crate::parser::dynamic_table::try_parse_create_dynamic_table(self)
-                } else if create_type_lexeme
-                    .map(|s| {
-                        s.eq_ignore_ascii_case("ICEBERG")
-                            || s.eq_ignore_ascii_case("HYBRID")
-                            || s.eq_ignore_ascii_case("EVENT")
-                    })
-                    .unwrap_or(false)
-                    && create_type_next_lexeme
-                        .map(|s| s.eq_ignore_ascii_case("TABLE"))
-                        .unwrap_or(false)
-                {
+                } else if kind_is(&[K::IcebergTable, K::HybridTable, K::EventTable]) {
                     // CREATE { ICEBERG | HYBRID | EVENT } TABLE — Snowflake table
                     // variants. The kind keyword is captured by the table parser;
                     // routing only needs to reach it. These are treated as
@@ -3505,96 +3538,25 @@ impl<'a> Parser<'a> {
                     .map(|s| s.eq_ignore_ascii_case("EVENT"))
                     .unwrap_or(false)
                 {
-                    // CREATE [DEFINER = user] EVENT <name> … (MySQL scheduled
-                    // job). The EVENT TABLE arm above already claimed the
-                    // `EVENT TABLE` form, so this is the bare scheduled event.
-                    self.try_parse_create_event()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("FILE"))
-                    .unwrap_or(false)
-                    && create_type_next_lexeme
-                        .map(|s| s.eq_ignore_ascii_case("FORMAT"))
-                        .unwrap_or(false)
-                {
+                    // T-SQL `CREATE EVENT { SESSION | NOTIFICATION } <name> ON …`,
+                    // else CREATE [DEFINER = user] EVENT <name> … (MySQL
+                    // scheduled job). The EVENT TABLE arm above already
+                    // claimed the `EVENT TABLE` form.
+                    match self
+                        .try_parse_mssql_event_ddl(crate::ast::types::AstMssqlAuditAction::Create)
+                    {
+                        Ok(Some(event)) => Ok(event),
+                        Ok(None) => self.try_parse_create_event(),
+                        Err(e) => Err(e),
+                    }
+                } else if kind_is(&[K::FileFormat]) {
                     // CREATE [OR REPLACE] [{TEMP|TEMPORARY|VOLATILE}] FILE FORMAT
                     // (Snowflake). `FILE FORMAT` is two keywords; the single
                     // `FILE_FORMAT=` token in COPY/stage is unrelated.
                     self.try_parse_create_file_format()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("TABLE"))
-                    .unwrap_or(false)
-                {
-                    // Peek one more token ahead to distinguish CREATE TABLE vs CREATE TABLE FUNCTION
-                    // We're at saved_idx, so we need to re-skip modifiers + TABLE and peek for FUNCTION
-                    let saved_idx2 = self.idx;
-                    // Re-skip to where create_type_lexeme was found (after modifiers)
-                    // Skip CREATE
-                    self.advance();
-                    self.skip_trivia();
-                    // Skip OR REPLACE
-                    if let Some(tok) = self.peek() {
-                        if tok.lexeme(self.source).eq_ignore_ascii_case("OR") {
-                            self.advance();
-                            self.skip_trivia();
-                            if let Some(tok) = self.peek() {
-                                if tok.lexeme(self.source).eq_ignore_ascii_case("REPLACE")
-                                    || tok.lexeme(self.source).eq_ignore_ascii_case("ALTER")
-                                    || tok.lexeme(self.source).eq_ignore_ascii_case("REFRESH")
-                                {
-                                    self.advance();
-                                    self.skip_trivia();
-                                }
-                            }
-                        }
-                    }
-                    // Optional LIVE before TABLE (Databricks DLT)
-                    if let Some(tok) = self.peek() {
-                        if tok.lexeme(self.source).eq_ignore_ascii_case("LIVE") {
-                            self.advance();
-                            self.skip_trivia();
-                        }
-                    }
-                    // Skip SECURE, temp modifiers, RECURSIVE (same as above)
-                    if let Some(tok) = self.peek() {
-                        if tok.lexeme(self.source).eq_ignore_ascii_case("SECURE") {
-                            self.advance();
-                            self.skip_trivia();
-                        }
-                    }
-                    if let Some(tok) = self.peek() {
-                        if tok.lexeme(self.source).eq_ignore_ascii_case("LOCAL")
-                            || tok.lexeme(self.source).eq_ignore_ascii_case("GLOBAL")
-                        {
-                            self.advance();
-                            self.skip_trivia();
-                        }
-                        if let Some(tok) = self.peek() {
-                            if tok.lexeme(self.source).eq_ignore_ascii_case("TEMP")
-                                || tok.lexeme(self.source).eq_ignore_ascii_case("TEMPORARY")
-                                || tok.lexeme(self.source).eq_ignore_ascii_case("VOLATILE")
-                                || tok.lexeme(self.source).eq_ignore_ascii_case("TRANSIENT")
-                                || tok.lexeme(self.source).eq_ignore_ascii_case("UNLOGGED")
-                            {
-                                self.advance();
-                                self.skip_trivia();
-                            }
-                        }
-                    }
-                    if let Some(tok) = self.peek() {
-                        if tok.lexeme(self.source).eq_ignore_ascii_case("RECURSIVE") {
-                            self.advance();
-                            self.skip_trivia();
-                        }
-                    }
-                    // Now we should be at TABLE — skip it
-                    self.advance();
-                    self.skip_trivia();
-                    // Check if next token is FUNCTION
-                    let is_table_function = self
-                        .peek()
-                        .map(|t| t.lexeme(self.source).eq_ignore_ascii_case("FUNCTION"))
-                        .unwrap_or(false);
-                    self.idx = saved_idx2;
+                } else if kind_is(&[K::Table, K::TableFunction]) {
+                    // CREATE TABLE vs CREATE TABLE FUNCTION
+                    let is_table_function = kind_is(&[K::TableFunction]);
 
                     if is_table_function {
                         // CREATE TABLE FUNCTION (BigQuery TVF)
@@ -3602,138 +3564,68 @@ impl<'a> Parser<'a> {
                     } else {
                         self.try_parse_create_table_stmt()
                     }
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("VIEW"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::View]) {
                     self.try_parse_create_view_stmt_with_parser()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("MATERIALIZED"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::MaterializedView]) {
                     // CREATE [OR REPLACE] [SECURE] MATERIALIZED VIEW ...
                     // The view parser handles the MATERIALIZED keyword internally
                     self.try_parse_create_view_stmt_with_parser()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("STAGE"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Stage]) {
                     self.try_parse_create_stage_stmt_with_parser()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("ROW"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::RowAccessPolicy]) {
                     // CREATE ROW ACCESS POLICY
                     self.try_parse_create_row_access_policy()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("MASKING"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::MaskingPolicy]) {
                     // CREATE MASKING POLICY
                     self.try_parse_create_masking_policy()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("ALERT"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Alert]) {
                     // CREATE ALERT (Snowflake)
                     self.try_parse_create_alert()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("RESOURCE"))
-                    .unwrap_or(false)
-                    && create_type_next_lexeme
-                        .map(|s| s.eq_ignore_ascii_case("MONITOR"))
-                        .unwrap_or(false)
-                {
+                } else if kind_is(&[K::ResourceMonitor]) {
                     // CREATE RESOURCE MONITOR (Snowflake)
                     self.try_parse_create_resource_monitor()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("COMPUTE"))
-                    .unwrap_or(false)
-                    && create_type_next_lexeme
-                        .map(|s| s.eq_ignore_ascii_case("POOL"))
-                        .unwrap_or(false)
-                {
+                } else if kind_is(&[K::ComputePool]) {
                     // CREATE COMPUTE POOL (Snowflake / Snowpark Container Services)
                     self.try_parse_create_compute_pool()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("GIT"))
-                    .unwrap_or(false)
-                    && create_type_next_lexeme
-                        .map(|s| s.eq_ignore_ascii_case("REPOSITORY"))
-                        .unwrap_or(false)
-                {
+                } else if kind_is(&[K::GitRepository]) {
                     // CREATE GIT REPOSITORY (Snowflake)
                     self.try_parse_create_git_repository()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("IMAGE"))
-                    .unwrap_or(false)
-                    && create_type_next_lexeme
-                        .map(|s| s.eq_ignore_ascii_case("REPOSITORY"))
-                        .unwrap_or(false)
-                {
+                } else if kind_is(&[K::ImageRepository]) {
                     // CREATE IMAGE REPOSITORY (Snowflake / Snowpark Container Services)
                     self.try_parse_create_image_repository()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("STREAMLIT"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Streamlit]) {
                     // CREATE STREAMLIT (Snowflake)
                     self.try_parse_create_streamlit()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("NOTEBOOK"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Notebook]) {
                     // CREATE NOTEBOOK (Snowflake)
                     self.try_parse_create_notebook()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("SEMANTIC"))
-                    .unwrap_or(false)
-                    && create_type_next_lexeme
-                        .map(|s| s.eq_ignore_ascii_case("VIEW"))
-                        .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Snapshot]) && !self.word_at(type_at + 1, "TABLE") {
+                    // CREATE SNAPSHOT (Snowflake)
+                    self.idx = saved_idx;
+                    self.try_parse_create_snapshot()
+                } else if kind_is(&[K::Contact]) {
+                    // CREATE CONTACT (Snowflake)
+                    self.idx = saved_idx;
+                    self.try_parse_create_contact()
+                } else if kind_is(&[K::SemanticView]) {
                     // CREATE SEMANTIC VIEW (Snowflake)
                     self.try_parse_create_semantic_view()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("CORTEX"))
-                    .unwrap_or(false)
-                    && create_type_next_lexeme
-                        .map(|s| s.eq_ignore_ascii_case("SEARCH"))
-                        .unwrap_or(false)
-                {
+                } else if kind_is(&[K::CortexSearchService]) {
                     // CREATE CORTEX SEARCH SERVICE (Snowflake)
                     self.try_parse_create_cortex_search_service()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("NETWORK"))
-                    .unwrap_or(false)
-                    && create_type_next_lexeme
-                        .map(|s| s.eq_ignore_ascii_case("RULE"))
-                        .unwrap_or(false)
-                {
+                } else if kind_is(&[K::NetworkRule]) {
                     // CREATE NETWORK RULE (Snowflake)
                     self.try_parse_create_network_rule()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("NETWORK"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::NetworkPolicy]) {
                     // CREATE NETWORK POLICY
                     self.try_parse_create_network_policy()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("SESSION"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::SessionPolicy]) {
                     // CREATE SESSION POLICY
                     self.try_parse_create_session_policy()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("PASSWORD"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::PasswordPolicy]) {
                     // CREATE PASSWORD POLICY
                     self.try_parse_create_password_policy()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("AUTHENTICATION"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::AuthenticationPolicy]) {
                     // CREATE AUTHENTICATION POLICY
                     self.try_parse_create_authentication_policy()
                 } else if create_type_lexeme
@@ -3748,10 +3640,7 @@ impl<'a> Parser<'a> {
                 {
                     // CREATE NOTIFICATION INTEGRATION
                     self.try_parse_create_notification_integration()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("SHARE"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Share]) {
                     // CREATE SHARE (Snowflake data sharing)
                     self.try_parse_create_share()
                 } else if create_type_lexeme
@@ -3760,6 +3649,10 @@ impl<'a> Parser<'a> {
                 {
                     // CREATE DATASHARE (Redshift cross-account data sharing)
                     self.try_parse_create_datashare()
+                } else if kind_is(&[K::McpServer, K::ExternalMcpServer]) {
+                    // CREATE [EXTERNAL] MCP SERVER (Snowflake)
+                    self.idx = saved_idx;
+                    self.try_parse_create_mcp_server()
                 } else if create_type_lexeme
                     .map(|s| s.eq_ignore_ascii_case("ASSEMBLY"))
                     .unwrap_or(false)
@@ -3775,10 +3668,7 @@ impl<'a> Parser<'a> {
                 {
                     // CREATE SECURITY POLICY (T-SQL Row-Level Security)
                     self.try_parse_create_mssql_security_policy()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("SECURITY"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::SecurityIntegration]) {
                     // CREATE SECURITY INTEGRATION (Snowflake)
                     self.try_parse_create_security_integration()
                 } else if create_type_lexeme
@@ -3786,40 +3676,8 @@ impl<'a> Parser<'a> {
                     .unwrap_or(false)
                 {
                     // Disambiguate: CREATE EXTERNAL TABLE vs CREATE EXTERNAL ACCESS INTEGRATION vs CREATE EXTERNAL VOLUME
-                    // Peek past modifiers and EXTERNAL to see what follows
-                    let saved_idx2 = self.idx;
-                    // Re-skip to where create_type_lexeme was found
-                    self.advance(); // CREATE
-                    self.skip_trivia();
-                    // Skip optional OR { REPLACE | ALTER | REFRESH }
-                    if let Some(tok) = self.peek() {
-                        if tok.lexeme(self.source).eq_ignore_ascii_case("OR") {
-                            self.advance();
-                            self.skip_trivia();
-                            if let Some(tok) = self.peek() {
-                                if tok.lexeme(self.source).eq_ignore_ascii_case("REPLACE")
-                                    || tok.lexeme(self.source).eq_ignore_ascii_case("ALTER")
-                                    || tok.lexeme(self.source).eq_ignore_ascii_case("REFRESH")
-                                {
-                                    self.advance();
-                                    self.skip_trivia();
-                                }
-                            }
-                        }
-                    }
-                    // Skip optional SECURE (Snowflake `CREATE SECURE EXTERNAL
-                    // FUNCTION`) so the token after EXTERNAL is peeked correctly.
-                    if let Some(tok) = self.peek() {
-                        if tok.lexeme(self.source).eq_ignore_ascii_case("SECURE") {
-                            self.advance();
-                            self.skip_trivia();
-                        }
-                    }
-                    // Now at EXTERNAL — skip it
-                    self.advance();
-                    self.skip_trivia();
-                    // Check what follows: TABLE → BQ external table, VOLUME → Databricks volume, else → SF integration
-                    let next_after_external = self.peek();
+                    // The word after EXTERNAL decides.
+                    let next_after_external = self.tokens.get(type_at + 1);
                     let is_external_table = next_after_external
                         .map(|t| matches!(t.kind, TokenKind::Keyword(Keyword::Table)))
                         .unwrap_or(false);
@@ -3866,12 +3724,18 @@ impl<'a> Parser<'a> {
                     let is_external_function = next_after_external
                         .map(|t| matches!(t.kind, TokenKind::Keyword(Keyword::Function)))
                         .unwrap_or(false);
-                    self.idx = saved_idx2;
 
                     if is_external_table {
-                        // CREATE [OR REPLACE] EXTERNAL TABLE (BigQuery / Snowflake)
+                        // CREATE [OR REPLACE] EXTERNAL TABLE: Spark's form
+                        // (Databricks `… USING <data source>`) is its CREATE
+                        // TABLE; BigQuery, Snowflake, Redshift Spectrum and
+                        // PolyBase forms have their own.
                         self.idx = saved_idx;
-                        self.try_parse_create_external_table()
+                        if self.spark_external_table_at(type_at + 1) {
+                            self.try_parse_create_table_stmt()
+                        } else {
+                            self.try_parse_create_external_table()
+                        }
                     } else if is_external_schema {
                         // CREATE EXTERNAL SCHEMA (Redshift Spectrum / federated)
                         self.idx = saved_idx;
@@ -3904,76 +3768,34 @@ impl<'a> Parser<'a> {
                         // CREATE EXTERNAL ACCESS INTEGRATION (Snowflake)
                         self.try_parse_create_external_access_integration()
                     }
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("LISTING"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Listing]) {
                     // CREATE LISTING (Snowflake — internal data exchange listing)
                     self.try_parse_create_listing()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("MANAGED"))
-                    .unwrap_or(false)
-                    && create_type_next_lexeme
-                        .map(|s| s.eq_ignore_ascii_case("ACCOUNT"))
-                        .unwrap_or(false)
-                {
+                } else if kind_is(&[K::ManagedAccount]) {
                     // CREATE MANAGED ACCOUNT (Snowflake reader account)
                     self.try_parse_create_managed_account()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("ACCOUNT"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Account]) {
                     // CREATE ACCOUNT (Snowflake org-level account provisioning)
                     self.try_parse_create_account()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("TAG"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Tag]) {
                     // CREATE TAG (Snowflake)
                     self.try_parse_create_tag()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("SECRET"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Secret]) {
                     // CREATE SECRET (Snowflake)
                     self.try_parse_create_secret()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("AGGREGATION"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::AggregationPolicy]) {
                     // CREATE AGGREGATION POLICY
                     self.try_parse_create_aggregation_policy()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("PROJECTION"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::ProjectionPolicy]) {
                     // CREATE PROJECTION POLICY
                     self.try_parse_create_projection_policy()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("JOIN"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::JoinPolicy]) {
                     // CREATE JOIN POLICY (Snowflake)
                     self.try_parse_create_join_policy()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("DATA"))
-                    .unwrap_or(false)
-                    && create_type_next_lexeme
-                        .map(|s| s.eq_ignore_ascii_case("METRIC"))
-                        .unwrap_or(false)
-                {
+                } else if kind_is(&[K::DataMetricFunction]) {
                     // CREATE DATA METRIC FUNCTION (Snowflake)
                     self.try_parse_create_data_metric_function()
-                } else if (create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("REPLICATION"))
-                    .unwrap_or(false)
-                    || create_type_lexeme
-                        .map(|s| s.eq_ignore_ascii_case("FAILOVER"))
-                        .unwrap_or(false))
-                    && create_type_next_lexeme
-                        .map(|s| s.eq_ignore_ascii_case("GROUP"))
-                        .unwrap_or(false)
-                {
+                } else if kind_is(&[K::ReplicationGroup, K::FailoverGroup]) {
                     // CREATE REPLICATION GROUP / CREATE FAILOVER GROUP (Snowflake)
                     self.try_parse_create_replication_failover_group()
                 } else if create_type_lexeme
@@ -3981,40 +3803,13 @@ impl<'a> Parser<'a> {
                     .unwrap_or(false)
                 {
                     // CREATE STORAGE — peek next: CREDENTIAL vs INTEGRATION
-                    // Position is at saved_idx (before CREATE).
-                    // We need to skip past CREATE [modifiers] STORAGE to peek the next token.
-                    let saved_storage = self.idx;
-                    self.advance(); // skip CREATE
-                    self.skip_trivia();
-                    // Skip modifiers (OR REPLACE, SECURE, temp, etc.) if any
-                    while let Some(t) = self.peek_non_trivia() {
-                        let lex = t.lexeme(self.source);
-                        if lex.eq_ignore_ascii_case("OR")
-                            || lex.eq_ignore_ascii_case("REPLACE")
-                            || lex.eq_ignore_ascii_case("ALTER")
-                            || lex.eq_ignore_ascii_case("SECURE")
-                        {
-                            self.advance();
-                            self.skip_trivia();
-                        } else {
-                            break;
-                        }
-                    }
-                    // Now should be at STORAGE
-                    if let Some(t) = self.peek_non_trivia() {
-                        if t.lexeme(self.source).eq_ignore_ascii_case("STORAGE") {
-                            self.advance(); // skip STORAGE
-                            self.skip_trivia();
-                        }
-                    }
-                    let after_storage = self.peek_non_trivia();
+                    let after_storage = self.tokens.get(type_at + 1);
                     let is_credential = after_storage
                         .map(|t| {
                             matches!(t.kind, TokenKind::Identifier { .. })
                                 && t.lexeme(self.source).eq_ignore_ascii_case("CREDENTIAL")
                         })
                         .unwrap_or(false);
-                    self.idx = saved_storage;
 
                     if is_credential {
                         // CREATE STORAGE CREDENTIAL (Databricks Unity Catalog)
@@ -4044,39 +3839,13 @@ impl<'a> Parser<'a> {
                     .unwrap_or(false)
                 {
                     // CREATE SERVICE — peek next: CREDENTIAL?
-                    // Position is saved_idx (before CREATE). Need to skip past CREATE [modifiers] SERVICE.
-                    let saved_svc = self.idx;
-                    self.advance(); // skip CREATE
-                    self.skip_trivia();
-                    // Skip modifiers
-                    while let Some(t) = self.peek_non_trivia() {
-                        let lex = t.lexeme(self.source);
-                        if lex.eq_ignore_ascii_case("OR")
-                            || lex.eq_ignore_ascii_case("REPLACE")
-                            || lex.eq_ignore_ascii_case("ALTER")
-                            || lex.eq_ignore_ascii_case("SECURE")
-                        {
-                            self.advance();
-                            self.skip_trivia();
-                        } else {
-                            break;
-                        }
-                    }
-                    // Now at SERVICE
-                    if let Some(t) = self.peek_non_trivia() {
-                        if t.lexeme(self.source).eq_ignore_ascii_case("SERVICE") {
-                            self.advance(); // skip SERVICE
-                            self.skip_trivia();
-                        }
-                    }
-                    let after_svc = self.peek_non_trivia();
+                    let after_svc = self.tokens.get(type_at + 1);
                     let is_svc_credential = after_svc
                         .map(|t| {
                             matches!(t.kind, TokenKind::Identifier { .. })
                                 && t.lexeme(self.source).eq_ignore_ascii_case("CREDENTIAL")
                         })
                         .unwrap_or(false);
-                    self.idx = saved_svc;
 
                     if is_svc_credential {
                         // CREATE SERVICE CREDENTIAL (Databricks Unity Catalog)
@@ -4141,20 +3910,11 @@ impl<'a> Parser<'a> {
                     // to that arm.
                     self.idx = saved_idx;
                     self.try_parse_create_principal_stmt()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("APPLICATION"))
-                    .unwrap_or(false)
-                    && create_type_next_lexeme
-                        .map(|s| s.eq_ignore_ascii_case("PACKAGE"))
-                        .unwrap_or(false)
-                {
+                } else if kind_is(&[K::ApplicationPackage]) {
                     // CREATE APPLICATION PACKAGE (Snowflake Native Apps).
                     // Must follow the APPLICATION ROLE arm above (next-word peek).
                     self.try_parse_create_application_package()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("APPLICATION"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Application]) {
                     // CREATE APPLICATION (Snowflake Native Apps consumer install).
                     self.try_parse_create_application()
                 } else if create_type_lexeme
@@ -4202,24 +3962,23 @@ impl<'a> Parser<'a> {
                     .map(|s| s.eq_ignore_ascii_case("FUNCTION"))
                     .unwrap_or(false)
                 {
-                    if crate::parser::scripting::loadable_function_at(self) {
+                    if crate::parser::scripting::loadable_function_at(self, self.idx) {
                         // MySQL's function from a shared library.
                         crate::parser::scripting::try_parse_mysql_loadable_function(self)
                     } else {
                         // Use the scripting parser's CREATE FUNCTION parser
                         crate::parser::scripting::parse_create_function(self)
                     }
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("DATABASE"))
-                    .unwrap_or(false)
-                {
-                    // CREATE DATABASE
+                } else if kind_is(&[K::Database]) {
+                    // CREATE DATABASE, a CREATE SCHEMA where the dialect
+                    // reads DATABASE as SCHEMA
                     self.idx = saved_idx;
-                    self.try_parse_create_database()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("SCHEMA"))
-                    .unwrap_or(false)
-                {
+                    if self.dialect.database_is_schema() {
+                        self.try_parse_create_schema()
+                    } else {
+                        self.try_parse_create_database()
+                    }
+                } else if kind_is(&[K::Schema]) {
                     // CREATE SCHEMA
                     self.idx = saved_idx;
                     self.try_parse_create_schema()
@@ -4230,16 +3989,10 @@ impl<'a> Parser<'a> {
                     // CREATE FLOW ... AS AUTO CDC INTO / APPLY CHANGES INTO (Databricks Lakeflow)
                     self.idx = saved_idx;
                     self.try_parse_create_flow_stmt()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("TASK"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Task]) {
                     // CREATE TASK
                     crate::parser::task::try_parse_create_task(self)
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("STREAM"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Stream]) {
                     // CREATE STREAM
                     crate::parser::stream::try_parse_create_stream(self)
                 } else if create_type_lexeme
@@ -4264,29 +4017,17 @@ impl<'a> Parser<'a> {
                 {
                     // CREATE SYNONYM name FOR object (T-SQL)
                     self.try_parse_create_synonym_stmt()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("TYPE"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Type]) {
                     // CREATE TYPE (PostgreSQL)
                     self.try_parse_create_type_stmt()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("EXTENSION"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Extension]) {
                     // CREATE EXTENSION (PostgreSQL)
                     self.try_parse_create_extension_stmt()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("SEQUENCE"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Sequence]) {
                     // CREATE SEQUENCE (PostgreSQL)
                     self.idx = saved_idx;
                     self.try_parse_create_sequence_stmt()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("TRIGGER"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Trigger]) {
                     self.idx = saved_idx;
                     // Dialect gate (justified): MSSQL CREATE TRIGGER uses ON table AFTER/FOR
                     // while PG CREATE TRIGGER uses BEFORE/AFTER/INSTEAD OF ... ON table.
@@ -4311,10 +4052,7 @@ impl<'a> Parser<'a> {
                     // CREATE [OR REPLACE] CONSTRAINT TRIGGER (PostgreSQL)
                     self.idx = saved_idx;
                     self.try_parse_create_pg_trigger_stmt()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("DOMAIN"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Domain]) {
                     // CREATE DOMAIN (PostgreSQL)
                     self.idx = saved_idx;
                     self.try_parse_create_domain_stmt()
@@ -4325,10 +4063,7 @@ impl<'a> Parser<'a> {
                     // CREATE POLICY (PostgreSQL RLS)
                     self.idx = saved_idx;
                     self.try_parse_create_pg_policy_stmt()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("RULE"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Rule]) {
                     // CREATE [OR REPLACE] RULE: PostgreSQL's `AS ON <event>`,
                     // or T-SQL's `AS <condition>`.
                     self.idx = saved_idx;
@@ -4351,24 +4086,15 @@ impl<'a> Parser<'a> {
                     // CREATE OPERATOR (PostgreSQL)
                     self.idx = saved_idx;
                     self.try_parse_pg_create_operator_stmt()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("PUBLICATION"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Publication]) {
                     // CREATE PUBLICATION (PostgreSQL logical replication)
                     self.idx = saved_idx;
                     self.try_parse_pg_publication_stmt()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("SUBSCRIPTION"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Subscription]) {
                     // CREATE SUBSCRIPTION (PostgreSQL logical replication)
                     self.idx = saved_idx;
                     self.try_parse_pg_subscription_stmt()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("TABLESPACE"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Tablespace]) {
                     // CREATE TABLESPACE (PostgreSQL storage)
                     self.idx = saved_idx;
                     self.try_parse_pg_create_tablespace_stmt()
@@ -4422,10 +4148,7 @@ impl<'a> Parser<'a> {
                         self.idx = saved_idx;
                         self.try_parse_bq_create_vector_index()
                     }
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("MODEL"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Model]) {
                     // CREATE [OR REPLACE] MODEL [IF NOT EXISTS] (BigQuery BQML)
                     self.idx = saved_idx;
                     self.try_parse_bq_create_model()
@@ -4436,41 +4159,27 @@ impl<'a> Parser<'a> {
                     // CREATE LOGIN — dialect-neutral principal substrate.
                     self.idx = saved_idx;
                     self.try_parse_create_principal_stmt()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("FOREIGN"))
-                    .unwrap_or(false)
-                    && create_type_next_lexeme
-                        .map(|s| s.eq_ignore_ascii_case("TABLE"))
-                        .unwrap_or(false)
-                {
+                } else if kind_is(&[K::ForeignTable]) {
                     // CREATE FOREIGN TABLE (SQL/MED / PostgreSQL FDW) — must win
                     // over the Databricks CREATE FOREIGN CATALOG arm below.
                     self.idx = saved_idx;
                     self.try_parse_create_foreign_table()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("CATALOG") || s.eq_ignore_ascii_case("FOREIGN"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::CatalogIntegration]) {
+                    // CREATE CATALOG INTEGRATION (Snowflake)
+                    self.idx = saved_idx;
+                    self.try_parse_create_catalog_integration()
+                } else if kind_is(&[K::Catalog, K::ForeignCatalog]) {
                     // CREATE [FOREIGN] CATALOG (Databricks Unity Catalog)
                     self.idx = saved_idx;
                     self.try_parse_create_catalog()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("VOLUME"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Volume]) {
                     // CREATE VOLUME (Databricks Unity Catalog)
                     self.idx = saved_idx;
                     self.try_parse_create_volume()
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("WAREHOUSE"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Warehouse]) {
                     // CREATE WAREHOUSE
                     crate::parser::warehouse::try_parse_create_warehouse(self)
-                } else if create_type_lexeme
-                    .map(|s| s.eq_ignore_ascii_case("PIPE"))
-                    .unwrap_or(false)
-                {
+                } else if kind_is(&[K::Pipe]) {
                     // CREATE PIPE
                     crate::parser::pipe::try_parse_create_pipe(self)
                 } else if create_type_lexeme
@@ -4928,8 +4637,8 @@ impl<'a> Parser<'a> {
             {
                 crate::parser::scripting::try_parse_mssql_goto(self)
             }
-            // Handle MSSQL label declaration: identifier followed by colon at statement level
-            TokenKind::Identifier { .. }
+            // Handle MSSQL label declaration: a name followed by colon at statement level
+            TokenKind::Identifier { .. } | TokenKind::Keyword(_)
                 if self.dialect.supports_statement_labels()
                     && crate::parser::scripting::is_mssql_label_at(self, self.idx) =>
             {
@@ -4955,8 +4664,8 @@ impl<'a> Parser<'a> {
                 })?;
                 let mut end = ctrl_tok.span.end;
 
-                // Optional label identifier
-                let mut label_token = None;
+                // Optional label
+                let mut label_span = None;
                 if let Some(label_tok) = self.peek_non_trivia() {
                     if self.can_be_identifier_token(label_tok)
                         && !matches!(
@@ -4964,9 +4673,10 @@ impl<'a> Parser<'a> {
                             TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
                         )
                     {
-                        label_token = Some(self.current_token_id());
-                        let lbl = self.advance().expect_invariant("label after LEAVE/ITERATE");
-                        end = lbl.span.end;
+                        let (past, label) = crate::parser::scripting::label_at(self, self.idx);
+                        self.idx = past;
+                        label_span = Some(label);
+                        end = label.end;
                     }
                 }
 
@@ -4996,7 +4706,7 @@ impl<'a> Parser<'a> {
                         span,
                         break_span: ctrl_tok.span,
                         break_token: Some(ctrl_token_id),
-                        label_token,
+                        label_span,
                         when_span: None,
                         condition: None,
                         semicolon_token,
@@ -5007,7 +4717,7 @@ impl<'a> Parser<'a> {
                         span,
                         continue_span: ctrl_tok.span,
                         continue_token: Some(ctrl_token_id),
-                        label_token,
+                        label_span,
                         when_span: None,
                         condition: None,
                         semicolon_token,
@@ -5050,7 +4760,10 @@ impl<'a> Parser<'a> {
                     {
                         self.idx = saved_idx;
                         self.try_parse_undrop_schema()
-                    } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Table)) {
+                    } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Table))
+                        || tok.lexeme(self.source).eq_ignore_ascii_case("MATERIALIZED")
+                        || tok.lexeme(self.source).eq_ignore_ascii_case("VOLUME")
+                    {
                         self.idx = saved_idx;
                         self.try_parse_undrop_table()
                     } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Type)) {
@@ -5066,7 +4779,7 @@ impl<'a> Parser<'a> {
                         Err(ParseError::new(
                             first.span,
                             ParseErrorKind::InvalidStatement {
-                                message: "UNDROP requires DATABASE, SCHEMA, TABLE, TYPE, or TAG"
+                                message: "UNDROP requires DATABASE, SCHEMA, TABLE, MATERIALIZED VIEW, VOLUME, TYPE, or TAG"
                                     .to_string(),
                             },
                         ))
@@ -5076,7 +4789,7 @@ impl<'a> Parser<'a> {
                     Err(ParseError::new(
                         first.span,
                         ParseErrorKind::InvalidStatement {
-                            message: "UNDROP requires DATABASE, SCHEMA, TABLE, TYPE, or TAG"
+                            message: "UNDROP requires DATABASE, SCHEMA, TABLE, MATERIALIZED VIEW, VOLUME, TYPE, or TAG"
                                 .to_string(),
                         },
                     ))
@@ -5145,6 +4858,13 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::Raise) => {
                 crate::parser::scripting::try_parse_raise_stmt_in_block(self)
             }
+            // A pipe query written from its FROM list (`FROM t |> WHERE …`).
+            TokenKind::Keyword(Keyword::From) if self.dialect.supports_pipe_syntax() => {
+                match self.try_parse_pipe_from_query()? {
+                    Some(pipe) => Ok(pipe),
+                    None => self.try_parse_clause_fragment_as_stmt(),
+                }
+            }
             // SQL clause keywords that appear inside Jinja blocks
             // These are fragments that belong in SELECT statements, wrapped as ClauseFragment
             TokenKind::Keyword(Keyword::From) => self.try_parse_clause_fragment_as_stmt(),
@@ -5159,21 +4879,45 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::And) | TokenKind::Keyword(Keyword::Or) => {
                 self.try_parse_clause_fragment_as_stmt()
             }
-            _ => {
-                // Unrecognized statement start
-                let tok = first;
-                Err(ParseError::new(
-                    tok.span,
-                    ParseErrorKind::InvalidStatement {
-                        message: format!(
-                            "Unexpected token '{}' at start of statement. Expected a SQL keyword (SELECT, INSERT, UPDATE, CREATE, etc.)",
-                            tok.lexeme(self.source)
-                        ),
-                    },
-                ))
-            }
+            // No statement starts with the word. A batch's first statement
+            // may call a procedure by its name alone, where the dialect
+            // allows it; text standing for what the script writes when it
+            // runs names no procedure.
+            _ => match first_of_batch
+                && self.dialect.calls_procedure_by_name_at_batch_start()
+                && !self.unknown_text.iter().any(|u| u.overlaps(first.span))
+                && self
+                    .read_object_name(self.idx, NamePosition::Object)
+                    .is_some()
+                && self
+                    .dialect
+                    .keyword_can_be_unquoted_identifier(first.lexeme(self.source))
+            {
+                true => self.parse_mssql_bare_procedure_call(),
+                false => {
+                    let tok = first;
+                    Err(ParseError::new(
+                        tok.span,
+                        ParseErrorKind::InvalidStatement {
+                            message: format!(
+                                "Unexpected token '{}' at start of statement. Expected a SQL keyword (SELECT, INSERT, UPDATE, CREATE, etc.)",
+                                tok.lexeme(self.source)
+                            ),
+                        },
+                    ))
+                }
+            },
         };
-        result
+        // A query may be followed by pipe operators (`SELECT … |> WHERE …`).
+        let stmt = result?;
+        let query = matches!(
+            stmt,
+            AstStmt::Select(_) | AstStmt::SetSelect(_) | AstStmt::ValuesQuery(_)
+        );
+        match query {
+            true => self.continue_pipe_query(stmt),
+            false => Ok(stmt),
+        }
     }
 
     /// Parse a flow statement (with pipe operators), returning a Result.
@@ -5254,7 +4998,11 @@ impl<'a> Parser<'a> {
         // Construct PipeChain with correct span
         let chain_span = Span {
             start: chain_start_span.start,
-            end: stmts.last().unwrap().span().end,
+            end: stmts
+                .last()
+                .expect_invariant("the chain starts with a statement")
+                .span()
+                .end,
         };
         Ok(AstStmt::PipeChain {
             node_id: self.id_gen.next(),
@@ -6069,9 +5817,6 @@ impl<'a> Parser<'a> {
             template_blocks: self.template_blocks(),
             comment_spans: self.comment_spans(),
             read_bodies: self.take_read_bodies(),
-            setting_values: std::mem::take(&mut self.setting_values),
-            bulk_options: std::mem::take(&mut self.bulk_options),
-            held_names: std::mem::take(&mut self.held_names),
         };
 
         if errors.is_empty() {
@@ -6284,6 +6029,17 @@ impl<'a> Parser<'a> {
         self.leader_at(at).is_some()
     }
 
+    /// Whether the word at `at` starts a statement with the `TABLE` after it
+    /// (`TRUNCATE TABLE t`), though the dialect may allow the word as a name:
+    /// `TABLE` follows no name there but as its label.
+    pub(crate) fn leads_table_ddl(&self, at: usize) -> bool {
+        matches!(self.leader_at(at), Some(Leader::Ddl | Leader::Alter))
+            && crate::parser::principal::next_non_trivia_idx(self.tokens, at + 1).is_some_and(|n| {
+                matches!(self.tokens[n].kind, TokenKind::Keyword(Keyword::Table))
+                    && !self.can_be_label(n, LabelPosition::ColumnLabel { after_as: false })
+            })
+    }
+
     /// Whether `tok` is the dialect's batch separator ([`is_batch_separator`]).
     pub(crate) fn is_batch_separator(&self, tok: &Token) -> bool {
         is_batch_separator(self.source, self.tokens, tok, self.dialect)
@@ -6338,11 +6094,14 @@ impl<'a> Parser<'a> {
                 .parenthesised_query_leads_at(at)
                 .then_some(Leader::Select);
         }
+        let label = self.dialect.supports_statement_labels()
+            && crate::parser::scripting::is_mssql_label_at(self, at);
         if let TokenKind::Keyword(kw) = tok.kind {
             return STATEMENT_LEADERS
                 .iter()
                 .find(|(keyword, _)| *keyword == kw)
-                .map(|(_, leader)| *leader);
+                .map(|(_, leader)| *leader)
+                .or(label.then_some(Leader::TsqlWord));
         }
         if self.is_sqlcmd_command(tok) {
             return Some(Leader::TsqlWord);
@@ -6355,8 +6114,6 @@ impl<'a> Parser<'a> {
         let bulk_insert = is("BULK")
             && self.dialect.supports_bulk_insert_statement()
             && crate::parser::scripting::is_mssql_bulk_insert_at(self.tokens, at);
-        let label = self.dialect.supports_statement_labels()
-            && crate::parser::scripting::is_mssql_label_at(self, at);
         if self.is_batch_separator(tok)
             || is("PRINT")
             || is("EXEC")
@@ -6552,19 +6309,49 @@ impl<'a> Parser<'a> {
             || (matches!(tok.kind, TokenKind::Identifier { .. }) && ends(next))
     }
 
-    /// The name at the current token ([`Self::read_object_name`]), or one
-    /// string literal standing for it (`FROM SHARE 'provider.share1'`),
+    /// A principal's name written from `i` (a user, role, group or other
+    /// grantee, owner or member): a name ([`Self::name_span_at`]), or one
+    /// string where the dialect names principals with strings
+    /// ([`crate::dialect::Dialect::principal_as_string`]); the index past it
+    /// and its span. `None` where no principal's name starts there.
+    pub(crate) fn principal_span_at(&self, i: usize) -> Option<(usize, Span)> {
+        let at = crate::parser::principal::next_non_trivia_idx(self.tokens, i)?;
+        let token = self.tokens.get(at)?;
+        if token.kind.is_string_literal() {
+            return self
+                .dialect
+                .principal_as_string()
+                .then_some((at + 1, token.span));
+        }
+        self.name_span_at(at, NamePosition::Object)
+    }
+
+    /// The principal's name at the current token ([`Self::principal_span_at`]),
+    /// consumed; its span. Where none starts there, an error naming the
+    /// token, a string the dialect does not name principals with included.
+    pub(crate) fn parse_principal_span(&mut self) -> ParseResult<Span> {
+        if let Some((next, span)) = self.principal_span_at(self.idx) {
+            self.idx = next;
+            return Ok(span);
+        }
+        self.skip_trivia();
+        match self.peek_non_trivia() {
+            Some(token) if token.kind.is_string_literal() => Err(ParseError::new(
+                token.span,
+                ParseErrorKind::InvalidStatement {
+                    message: format!(
+                        "A principal is named by a name, not a string: {}",
+                        token.lexeme(self.source)
+                    ),
+                },
+            )),
+            Some(_) | None => Err(self.missing_name_error()),
+        }
+    }
+
+    /// The name at the current token ([`Self::read_object_name`]),
     /// consumed; its span.
     pub(crate) fn parse_qualified_name_span(&mut self) -> ParseResult<Span> {
-        if let Some(literal) = self.peek_non_trivia().filter(|t| {
-            matches!(
-                t.kind,
-                TokenKind::Literal(crate::lexer::LiteralKind::String)
-            )
-        }) {
-            self.advance();
-            return Ok(literal.span);
-        }
         self.parse_object_name_span()
     }
 
@@ -6700,7 +6487,11 @@ impl<'a> Parser<'a> {
             },
             name_kind: read.kind,
             parts: read.parts,
-            identifier_arg: None,
+            identifier: read.identifier.map(|written| {
+                Box::new(crate::ast::AstIdentifierName {
+                    parts: written.into_iter().map(|part| part.written(None)).collect(),
+                })
+            }),
         };
         Some((read.next, name))
     }
@@ -6732,6 +6523,14 @@ impl<'a> Parser<'a> {
         i: usize,
     ) -> Option<(usize, Span, crate::ast::AstTemplatedName)> {
         self.template_part_at(i, TemplateBlock::Ends)
+    }
+
+    /// The index past the word at `i` a template writes some of, as it is
+    /// written ([`Self::templated_part_at`]) or as rendered.
+    pub(crate) fn template_word_end(&self, i: usize) -> Option<usize> {
+        self.templated_part_at(i)
+            .map(|(end, ..)| end)
+            .or_else(|| self.rendered_template_part(i).map(|_| i + 1))
     }
 
     /// [`Self::templated_part_at`], where `blocks` says whether an
@@ -6854,7 +6653,7 @@ impl<'a> Parser<'a> {
     /// The index just past the `{% if %}…{% endif %}` or `{% for %}…{%
     /// endfor %}` block whose `{%` is token `at`, the blocks nested in it
     /// included; `None` where no such block opens there or it never closes.
-    fn template_block_end(&self, at: usize) -> Option<usize> {
+    pub(crate) fn template_block_end(&self, at: usize) -> Option<usize> {
         let keyword = |i: usize| self.tokens.get(i + 1).map(|t| &t.kind);
         let opens = |i: usize| matches!(keyword(i), Some(TokenKind::JinjaIf | TokenKind::JinjaFor));
         let closes = |i: usize| {
@@ -7007,6 +6806,7 @@ impl<'a> Parser<'a> {
                         params = crate::parser::procedure_params::parse_dropped_routine_args(
                             span,
                             self.source,
+                            self.tokens,
                             &self.id_gen,
                         );
                         signature = Some(span);
@@ -7037,6 +6837,189 @@ impl<'a> Parser<'a> {
             end: self.tokens[next - 1].span.end,
         };
         Some((span, targets))
+    }
+
+    /// The index of the token that ends the statement written from token
+    /// `i`: the first `;` from `i` not inside a `(…)` that opens and closes
+    /// after `i`, or the end of the input. A `(` that never closes is an
+    /// ordinary token.
+    pub(crate) fn statement_end(&self, i: usize) -> usize {
+        self.statement_end_where(i, false)
+    }
+
+    /// [`Self::statement_end`] of a statement written inside a
+    /// parenthesised list (a PostgreSQL rule's `DO ( … ; … )`): it also
+    /// ends at the `)` that closes the list.
+    pub(crate) fn nested_statement_end(&self, i: usize) -> usize {
+        self.statement_end_where(i, true)
+    }
+
+    fn statement_end_where(&self, i: usize, ends_at_close: bool) -> usize {
+        let mut at = i;
+        while let Some(tok) = self.tokens.get(at) {
+            let closes =
+                ends_at_close && matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen));
+            if ends_statement(tok) || closes {
+                return at;
+            }
+            at = self.next_at_statement_level(at);
+        }
+        self.tokens.len()
+    }
+
+    /// The index of the token after the one at `at` at the statement's own
+    /// level: past the `(…)` that opens at `at`, with any `;` in it, else
+    /// the next token.
+    pub(crate) fn next_at_statement_level(&self, at: usize) -> usize {
+        let opens = self
+            .tokens
+            .get(at)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)));
+        let close = opens.then(|| self.closing_paren_before(at, |_, _| false));
+        close.flatten().unwrap_or(at) + 1
+    }
+
+    /// The index of the first token from `at` that ends a statement, in
+    /// parentheses or not; past the last token where none does.
+    pub(crate) fn next_terminator(&self, at: usize) -> usize {
+        let ends = self.terminators.get_or_init(|| {
+            let tokens = self.tokens.iter().enumerate();
+            tokens
+                .filter(|(_, tok)| ends_statement(tok))
+                .map(|(i, _)| i)
+                .collect()
+        });
+        let next = ends.partition_point(|&end| end < at);
+        ends.get(next).copied().unwrap_or(self.tokens.len())
+    }
+
+    /// The index past what `read` reads from token `from`, no further than
+    /// the end of its statement ([`Self::next_terminator`]): a parser of its
+    /// own reads it, so nothing the read records (errors, secrets, routine
+    /// bodies) is this parser's. `None` where it does not read without an
+    /// error.
+    pub(crate) fn read_end<T>(
+        &mut self,
+        from: usize,
+        read: impl FnOnce(&mut Parser<'_>) -> crate::error::ParseResult<T>,
+    ) -> Option<usize> {
+        let bound = self.next_terminator(from);
+        let past = (bound + 1).min(self.tokens.len());
+        let rest = self.tokens.get(from..past).unwrap_or_default();
+        let mut reader = Parser::with_dialect(self.source, rest, self.dialect);
+        reader.mode = self.mode;
+        reader.while_body_depth = self.while_body_depth;
+        reader.dollar_body_block_depth = self.dollar_body_block_depth;
+        reader.in_end_closed_body = self.in_end_closed_body;
+        reader.placeholder_spans = std::mem::take(&mut self.placeholder_spans);
+        let value = read(&mut reader);
+        self.placeholder_spans = std::mem::take(&mut reader.placeholder_spans);
+        (value.is_ok() && reader.recovery_errors.is_empty()).then(|| (from + reader.idx).min(bound))
+    }
+
+    /// Whether `word` is written in the statement from token `i`
+    /// ([`Self::statement_end`]), outside parentheses.
+    pub(crate) fn word_in_statement(&self, i: usize, word: &str) -> bool {
+        let end = self.statement_end(i);
+        let mut at = i;
+        while at < end {
+            if self.word_at(at, word) {
+                return true;
+            }
+            at = self.next_at_statement_level(at);
+        }
+        false
+    }
+
+    /// Consumes the rest of the statement at the current token: up to its
+    /// end ([`Self::statement_end`]) or the index `bound`, whichever comes
+    /// first. The span of what it consumed; `None` where nothing is left.
+    /// Nothing is recorded of the text: a caller that leaves it unread
+    /// records its secrets ([`Self::record_unparsed_secrets_of`]).
+    pub(crate) fn consume_statement_rest_before(&mut self, bound: usize) -> Option<Span> {
+        self.skip_trivia();
+        let start = self.idx;
+        let end = self.statement_end(start).min(bound).max(start);
+        self.idx = end;
+        self.tokens_span(start, end)
+    }
+
+    /// [`Self::consume_statement_rest_before`] with no bound.
+    pub(crate) fn consume_statement_rest(&mut self) -> Option<Span> {
+        self.consume_statement_rest_before(usize::MAX)
+    }
+
+    /// The rest of the statement at the current token
+    /// ([`Self::consume_statement_rest`]) as one statement not parsed, its
+    /// secrets recorded; `None` where nothing is left.
+    pub(crate) fn unparsed_statement_rest(&mut self) -> Option<AstStmt> {
+        let span = self.record_unparsed_secrets_of(Self::consume_statement_rest)?;
+        Some(AstStmt::OpaqueContent {
+            node_id: self.id_gen.next(),
+            span,
+        })
+    }
+
+    /// [`Self::consume_statement_rest`] of a statement written inside a
+    /// parenthesised list ([`Self::nested_statement_end`]).
+    pub(crate) fn consume_nested_statement_rest(&mut self) -> Option<Span> {
+        self.skip_trivia();
+        let end = self.nested_statement_end(self.idx);
+        self.consume_statement_rest_before(end)
+    }
+
+    /// [`Self::consume_statement_rest`], as the span from `start` to the end
+    /// of what it consumed; empty at `start` where nothing is left.
+    pub(crate) fn consume_to_statement_end(&mut self, start: u32) -> Span {
+        Span {
+            start,
+            end: self.consume_statement_rest().map_or(start, |rest| rest.end),
+        }
+    }
+
+    /// [`Self::consume_statement_rest_before`], as a span: where nothing is
+    /// left, empty where the token consumed before ends.
+    pub(crate) fn consume_statement_text_before(&mut self, bound: usize) -> Span {
+        let before = self.last_consumed_span().map_or(0, |last| last.end);
+        self.consume_statement_rest_before(bound).unwrap_or(Span {
+            start: before,
+            end: before,
+        })
+    }
+
+    /// [`Self::consume_statement_text_before`] with no bound.
+    pub(crate) fn consume_statement_text(&mut self) -> Span {
+        self.consume_statement_text_before(usize::MAX)
+    }
+
+    /// Consumes the rest of the parenthesised list the parser stands in, up
+    /// to the `)` that closes it (left unconsumed) or the end, as text no
+    /// reader parsed ([`Self::record_unparsed_secrets_of`]). Returns its
+    /// span; `None` where nothing is written before the `)`.
+    pub(crate) fn consume_unread_list_rest(&mut self) -> Option<Span> {
+        self.record_unparsed_secrets_of(|p| {
+            let mut text: Option<Span> = None;
+            let mut depth = 0u32;
+            while let Some(tok) = p.peek_non_trivia() {
+                let closes = matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen));
+                if closes && depth == 0 {
+                    break;
+                }
+                if closes {
+                    depth -= 1;
+                } else if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
+                    depth += 1;
+                }
+                let tok = p
+                    .advance()
+                    .expect_invariant("token consumed in a list's unread text");
+                text = Some(Span {
+                    start: text.map_or(tok.span.start, |text| text.start),
+                    end: tok.span.end,
+                });
+            }
+            text
+        })
     }
 
     /// Consumes what follows a statement's parsed clauses up to its
@@ -7080,6 +7063,122 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The index of the object word of a `CREATE` whose modifiers start at
+    /// `i`: past `OR <word>`, MySQL's `ALGORITHM = <kind>`, `DEFINER = …`
+    /// and `SQL SECURITY <mode>`, Databricks' `LIVE` and `PRIVATE` (before
+    /// `MATERIALIZED` or `STREAMING`), `SECURE`, `INTERACTIVE`, `RECURSIVE`,
+    /// `LOCAL` / `GLOBAL`, `TEMP` / `TEMPORARY` / `VOLATILE` / `TRANSIENT` /
+    /// `UNLOGGED`, and `AGGREGATE` before `FUNCTION`, in any order. The
+    /// cursor is where it was.
+    pub(crate) fn create_modifiers_end(&mut self, i: usize) -> usize {
+        const WORDS: &[&str] = &[
+            "LIVE",
+            "SECURE",
+            "INTERACTIVE",
+            "RECURSIVE",
+            "LOCAL",
+            "GLOBAL",
+            "TEMP",
+            "TEMPORARY",
+            "VOLATILE",
+            "TRANSIENT",
+            "UNLOGGED",
+        ];
+        let equals = |p: &Self, at: usize| {
+            p.tokens
+                .get(at)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Operator(Operator::Eq)))
+        };
+        let mut at = i;
+        loop {
+            if let Some((past, _)) = self.or_clause_at(at) {
+                at = past;
+            } else if WORDS.iter().any(|word| self.word_at(at, word))
+                || (self.word_at(at, "PRIVATE")
+                    && (self.word_at(at + 1, "MATERIALIZED") || self.word_at(at + 1, "STREAMING")))
+                || (self.word_at(at, "AGGREGATE") && self.word_at(at + 1, "FUNCTION"))
+            {
+                at += 1;
+            } else if (self.word_at(at, "ALGORITHM") && equals(self, at + 1))
+                || self.words_end(at, &["SQL", "SECURITY"]).is_some()
+            {
+                at += 3;
+            } else if self.word_at(at, "DEFINER") && equals(self, at + 1) {
+                let saved = self.idx;
+                self.idx = at;
+                self.parse_definer_clause();
+                let past = self.idx;
+                self.idx = saved;
+                if past == at {
+                    return at;
+                }
+                at = past;
+            } else {
+                return at;
+            }
+        }
+    }
+
+    /// `OR` and the word after it at token `i` ([`AstOrWord`]): the index past
+    /// them and the word. `None` where `i` holds no `OR` followed by one.
+    pub(crate) fn or_clause_at(&self, i: usize) -> Option<(usize, AstOrWord)> {
+        self.tokens
+            .get(i)
+            .filter(|t| matches!(t.kind, TokenKind::Keyword(Keyword::Or)))?;
+        let word = AstOrWord::ALL
+            .into_iter()
+            .find(|word| self.word_at(i + 1, word.written()))?;
+        Some((i + 2, word))
+    }
+
+    /// The `OR <word>` clause at the current token, consumed. Empty where no
+    /// `OR` is there; an error where the word after it is not in `accepts`,
+    /// the words the statement takes.
+    pub(crate) fn parse_or_clause(&mut self, accepts: &[AstOrWord]) -> ParseResult<OrClause> {
+        if !self
+            .tokens
+            .get(self.idx)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Keyword(Keyword::Or)))
+        {
+            return Ok(OrClause::default());
+        }
+        let expected = || {
+            accepts
+                .iter()
+                .map(|word| word.written())
+                .collect::<Vec<_>>()
+                .join(" or ")
+        };
+        let word = self
+            .or_clause_at(self.idx)
+            .map(|(_, word)| word)
+            .filter(|word| accepts.contains(word));
+        let Some(word) = word else {
+            let at = self
+                .tokens
+                .get(self.idx + 1)
+                .map_or_else(|| self.current_span(), |t| t.span);
+            return Err(ParseError::new(
+                at,
+                ParseErrorKind::InvalidStatement {
+                    message: format!("Expected {} after OR", expected()),
+                },
+            ));
+        };
+        let or_tok = self.advance().expect_invariant("OR at the current token");
+        let or_token = self.last_token_id();
+        let word_tok = self.advance().expect_invariant("the word after OR");
+        Ok(OrClause {
+            word: Some(word),
+            span: Some(Span {
+                start: or_tok.span.start,
+                end: word_tok.span.end,
+            }),
+            or_token: Some(or_token),
+            word_token: Some(self.last_token_id()),
+        })
+    }
+
     /// Whether the token at `i` is the word `word`, in any case.
     pub(crate) fn word_at(&self, i: usize, word: &str) -> bool {
         self.tokens
@@ -7094,6 +7193,66 @@ impl<'a> Parser<'a> {
             .enumerate()
             .all(|(k, word)| self.word_at(i + k, word))
             .then_some(i + words.len())
+    }
+
+    /// `[SET] OWNER TO <owner>` written from `i`: the index past it and the
+    /// owner's span ([`Self::owner_span_at`]). Databricks allows the `SET`.
+    pub(crate) fn owner_to_at(&self, i: usize) -> Option<(usize, Span)> {
+        let after = self.any_words_end(i, &[&["SET", "OWNER", "TO"], &["OWNER", "TO"]])?;
+        self.owner_span_at(after)
+    }
+
+    /// The new owner at the current token ([`Self::owner_span_at`]),
+    /// consumed; its span. Where none starts there, the error
+    /// [`Self::parse_principal_span`] gives.
+    pub(crate) fn parse_owner_span(&mut self) -> ParseResult<Span> {
+        match self.owner_span_at(self.idx) {
+            Some((next, span)) => {
+                self.idx = next;
+                Ok(span)
+            }
+            None => self.parse_principal_span(),
+        }
+    }
+
+    /// The new owner written from `i`: a principal ([`Self::principal_span_at`])
+    /// or PostgreSQL's `CURRENT_ROLE`, `CURRENT_USER` or `SESSION_USER`; the
+    /// index past it and its span.
+    pub(crate) fn owner_span_at(&self, i: usize) -> Option<(usize, Span)> {
+        let at = crate::parser::principal::next_non_trivia_idx(self.tokens, i)?;
+        for word in ["CURRENT_ROLE", "CURRENT_USER", "SESSION_USER"] {
+            if let Some(past) = self.words_end(at, &[word]) {
+                return Some((past, self.tokens_span(at, past)?));
+            }
+        }
+        self.principal_span_at(at)
+    }
+
+    /// Whether the `EXTERNAL TABLE` whose `TABLE` is at `table_at` is
+    /// written as Spark's `CREATE TABLE` is: `[IF NOT EXISTS] <name>
+    /// [(<columns>)] USING <data source>`, the data source any word but
+    /// `TEMPLATE` (Snowflake's `USING TEMPLATE (<query>)`).
+    pub(crate) fn spark_external_table_at(&self, table_at: usize) -> bool {
+        let name_at = self
+            .words_end(table_at + 1, &["IF", "NOT", "EXISTS"])
+            .unwrap_or(table_at + 1);
+        let Some((after_name, _)) = self.name_span_at(name_at, NamePosition::Object) else {
+            return false;
+        };
+        let using_at = match self.tokens.get(after_name).map(|t| &t.kind) {
+            Some(TokenKind::Punctuation(Punctuation::LParen)) => {
+                match self.closing_paren_index(after_name) {
+                    Some(close) => close + 1,
+                    None => return false,
+                }
+            }
+            Some(_) | None => after_name,
+        };
+        self.word_at(using_at, "USING")
+            && !self.word_at(using_at + 1, "TEMPLATE")
+            && self.tokens.get(using_at + 1).is_some_and(|t| {
+                matches!(t.kind, TokenKind::Identifier { .. } | TokenKind::Keyword(_))
+            })
     }
 
     /// The index past whichever of `alternatives` is written at `i`.
@@ -7124,11 +7283,14 @@ impl<'a> Parser<'a> {
 
     /// The index past an option's value at `i`: a literal with its sign (a
     /// number with the word or `%` written against it, `5MB`, `0x1F`,
-    /// `10%`, is one value), a string a template writes into (its fragments
-    /// and templates are one value, [`Self::one_literal_at`]), a name, a
-    /// word, or a parenthesised list.
+    /// `10%`, is one value), a literal of several tokens (`$$…$$`, `N'…'`, a
+    /// string a template writes into, [`Self::literal_end`]), a bind
+    /// placeholder (`?`), a name, a word, or a parenthesised list.
     pub(crate) fn option_value_end(&self, i: usize) -> Option<usize> {
         let tok = self.tokens.get(i)?;
+        if let Some(literal) = self.one_literal_at(i).filter(|read| read.past > i + 1) {
+            return self.literal_ends(&literal).then_some(literal.past);
+        }
         let signed = matches!(
             tok.kind,
             TokenKind::Operator(Operator::Plus | Operator::Minus)
@@ -7152,13 +7314,7 @@ impl<'a> Parser<'a> {
         if signed {
             return None;
         }
-        if matches!(
-            tok.kind,
-            TokenKind::Literal(crate::lexer::LiteralKind::StringFragment)
-        ) {
-            return Some(self.one_literal_at(i).map_or(i + 1, |literal| literal.past));
-        }
-        if matches!(tok.kind, TokenKind::Literal(_)) {
+        if matches!(tok.kind, TokenKind::Literal(_) | TokenKind::Placeholder) {
             return Some(i + 1);
         }
         if let Some(end) = self.parens_end(i) {
@@ -7168,6 +7324,33 @@ impl<'a> Parser<'a> {
             return Some(self.object_name_end(i).unwrap_or(i + 1));
         }
         None
+    }
+
+    /// The index past a number at `i`, its sign included, or past what
+    /// stands for one there: a placeholder, a bind variable or a templated
+    /// word. No other word is one.
+    pub(crate) fn number_end(&self, i: usize) -> Option<usize> {
+        let signed = matches!(
+            self.tokens.get(i)?.kind,
+            TokenKind::Operator(Operator::Plus | Operator::Minus)
+        );
+        let at = i + usize::from(signed);
+        let first = self.tokens.get(at)?;
+        let written = matches!(
+            first.kind,
+            TokenKind::Literal(crate::lexer::LiteralKind::Number) | TokenKind::Placeholder
+        );
+        if written {
+            return Some(at + 1);
+        }
+        let bound = self
+            .tokens
+            .get(at + 1)
+            .is_some_and(|name| crate::parser::principal::is_bind_reference(first, name));
+        if bound {
+            return Some(at + 2);
+        }
+        self.template_word_end(at)
     }
 
     /// The index past `= value` at `i`.
@@ -7181,6 +7364,115 @@ impl<'a> Parser<'a> {
         } else {
             None
         }
+    }
+
+    /// The columns of the `EXCEPT (c [, …])` list at the current token,
+    /// consumed, and the offset the list ends at: none and `otherwise`
+    /// where no list is written there.
+    pub(crate) fn merge_star_except(&mut self, otherwise: u32) -> (Vec<Span>, u32) {
+        let Some(close) = self
+            .words_end(self.idx, &["EXCEPT"])
+            .and_then(|open| self.parens_end(open))
+        else {
+            return (Vec::new(), otherwise);
+        };
+        let columns = self.tokens[self.idx + 2..close - 1]
+            .iter()
+            .filter(|t| matches!(t.kind, TokenKind::Identifier { .. } | TokenKind::Keyword(_)))
+            .map(|t| t.span)
+            .collect();
+        let end = self.tokens[close - 1].span.end;
+        self.idx = close;
+        (columns, end)
+    }
+
+    /// The entries of the property list whose `(` is the token at `open`,
+    /// each `key [=] value` or key alone between its commas, and the index
+    /// past its `)`. `None` where no list opens there.
+    pub(crate) fn property_list_items(
+        &self,
+        open: usize,
+    ) -> Option<(Vec<PropertyListItem>, usize)> {
+        let past = self.parens_end(open)?;
+        let close = past - 1;
+        let mut bounds = Vec::new();
+        let (mut from, mut depth) = (open + 1, 0usize);
+        for (at, token) in self.tokens.iter().enumerate().take(close).skip(open + 1) {
+            let kind = &token.kind;
+            if matches!(
+                kind,
+                TokenKind::Punctuation(Punctuation::LParen | Punctuation::LBracket)
+            ) {
+                depth += 1;
+            } else if matches!(
+                kind,
+                TokenKind::Punctuation(Punctuation::RParen | Punctuation::RBracket)
+            ) {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && matches!(kind, TokenKind::Punctuation(Punctuation::Comma)) {
+                bounds.push((from, at));
+                from = at + 1;
+            }
+        }
+        bounds.push((from, close));
+        let dot = |t: &Token| matches!(t.kind, TokenKind::Punctuation(Punctuation::Dot));
+        let items = bounds
+            .into_iter()
+            .filter(|(first, end)| first < end)
+            .map(|(first, end)| {
+                // The key: one token, and each `.part` written after it.
+                let mut key_end = first + 1;
+                while key_end + 1 < end && dot(&self.tokens[key_end]) {
+                    key_end += 2;
+                }
+                let assigned = self
+                    .tokens
+                    .get(key_end)
+                    .is_some_and(|t| matches!(t.kind, TokenKind::Operator(Operator::Eq)));
+                PropertyListItem {
+                    first,
+                    key_end,
+                    value_at: if assigned { key_end + 1 } else { key_end },
+                    end,
+                }
+            })
+            .collect();
+        Some((items, past))
+    }
+
+    /// The span of the tokens `first..past`; `None` where there are none.
+    pub(crate) fn tokens_span(&self, first: usize, past: usize) -> Option<Span> {
+        let last = self.tokens.get(past.checked_sub(1)?)?;
+        (first < past).then(|| Span {
+            start: self.tokens[first].span.start,
+            end: last.span.end,
+        })
+    }
+
+    /// The entries of the property list whose `(` is the token at `open`
+    /// ([`Self::property_list_items`]), each value read as an expression.
+    /// Empty where no list opens there. The current token is left where it
+    /// is.
+    pub(crate) fn property_list_entries(
+        &mut self,
+        open: usize,
+    ) -> Vec<crate::ast::AstTableProperty> {
+        let Some((items, _)) = self.property_list_items(open) else {
+            return Vec::new();
+        };
+        items
+            .into_iter()
+            .filter_map(|item| {
+                Some(crate::ast::AstTableProperty {
+                    span: self.tokens_span(item.first, item.end)?,
+                    key_span: self.tokens_span(item.first, item.key_end)?,
+                    value: item
+                        .has_value()
+                        .then(|| self.expr_of_tokens(item.value_at, item.end))
+                        .flatten(),
+                })
+            })
+            .collect()
     }
 
     /// The index past `item (, item)*` at `i`, each item read by `item`.
@@ -7228,11 +7520,55 @@ impl<'a> Parser<'a> {
         (!self.word_at(end, "AS")).then_some(end)
     }
 
+    /// The index past what the token at `i` adds to the name region that
+    /// starts at `name_start`, where it goes on the name: it opens the
+    /// name, follows a `.`, or is written against the token before it with
+    /// nothing between (`${env}_db`). A template expression (`{{ … }}`) is
+    /// taken whole. `None` for a word after whitespace, which starts what
+    /// follows the name.
+    pub(crate) fn name_region_step(&self, name_start: usize, i: usize) -> Option<usize> {
+        let tok = self.tokens.get(i)?;
+        let goes_on = i <= name_start
+            || matches!(
+                self.tokens[i - 1].kind,
+                TokenKind::Punctuation(Punctuation::Dot)
+            )
+            || self.tokens[i - 1].span.end == tok.span.start;
+        if !goes_on {
+            return None;
+        }
+        if !matches!(tok.kind, TokenKind::JinjaExprOpen) {
+            return Some(i + 1);
+        }
+        Some(
+            self.tokens[i..]
+                .iter()
+                .position(|t| matches!(t.kind, TokenKind::JinjaExprClose))
+                .map_or(self.tokens.len(), |close| i + close + 1),
+        )
+    }
+
     /// The index just past the object name at `start`
-    /// ([`Self::object_ref_at`]); `None` where no name starts there.
+    /// ([`Self::object_ref_at`]); `None` where no name starts there. A `$$`
+    /// the lexer reads as a quote opens a string.
     pub(crate) fn object_name_end(&self, start: usize) -> Option<usize> {
+        if is_dollar_quote_delimiter(&self.tokens.get(start)?.kind) {
+            return None;
+        }
         self.read_object_name(start, NamePosition::Object)
             .map(|read| read.next)
+    }
+
+    /// The index just past the object name at `start`, written where a
+    /// statement need name nothing: a word the dialect reserves is none, and
+    /// another keyword is one only where the statement ends after it.
+    pub(crate) fn optional_name_end(&self, start: usize) -> Option<usize> {
+        let end = self.object_name_end(start)?;
+        let first = self.tokens.get(start)?;
+        let word = first.lexeme(self.source);
+        let keyword = matches!(first.kind, TokenKind::Keyword(_)) || self.dialect.is_keyword(word);
+        let ends = self.tokens.get(end).is_none_or(ends_statement);
+        (!self.dialect.is_reserved_keyword(word) && (ends || !keyword)).then_some(end)
     }
 
     /// The name part that starts at `first`: an unquoted word, with any
@@ -7308,10 +7644,9 @@ impl<'a> Parser<'a> {
     fn read_object_name(&self, start: usize, position: NamePosition) -> Option<ObjectNameRead> {
         let object = matches!(position, NamePosition::Object | NamePosition::TableWord);
         let mut i = start;
-        let mut parts: Option<Vec<Option<crate::ast::AstNamePart>>> = Some(Vec::new());
+        let mut written: Vec<WrittenRead> = Vec::new();
         let mut kind = crate::ast::AstTableNameKind::Catalog;
         let mut templated = false;
-        let mut identifier_call = None;
         let mut after_dot = false;
         // Blocks are template pieces only of a name a block begins.
         let blocks = match self.template_block_end(start) {
@@ -7325,9 +7660,7 @@ impl<'a> Parser<'a> {
                 let mut dot_taken = false;
                 if after_dot && matches!(tok.kind, TokenKind::Punctuation(Punctuation::Dot)) {
                     // Omitted part: the dot that follows is read next round.
-                    if let Some(p) = parts.as_mut() {
-                        p.push(None);
-                    }
+                    written.push(WrittenRead::Part(None));
                     i += 1;
                     continue;
                 }
@@ -7340,23 +7673,27 @@ impl<'a> Parser<'a> {
                 // `TABLE` leading a FROM clause's name stands for a part.
                 let table_word = position == NamePosition::TableWord && i == start;
                 if let Some((next, part)) = templated_part {
-                    if let Some(p) = parts.as_mut() {
-                        p.push(Some(part));
-                    }
+                    written.push(WrittenRead::Part(Some(part)));
                     templated = true;
                     // The part's last token.
                     i = next - 1;
                 } else if object
-                    && !after_dot
                     && tok.lexeme(self.source).eq_ignore_ascii_case("IDENTIFIER")
                     && self.tokens.get(i + 1).is_some_and(|t| {
                         matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen))
                     })
                 {
+                    // `IDENTIFIER(…)` as any part of the name.
                     let close = self.closing_paren_index(i + 1)?;
-                    identifier_call = Some((i + 1, close));
+                    written.push(WrittenRead::Call {
+                        open: i + 1,
+                        close,
+                        span: Span {
+                            start: tok.span.start,
+                            end: self.tokens[close].span.end,
+                        },
+                    });
                     i = close;
-                    parts = None;
                 } else if ((after_dot || table_word) && self.can_be_identifier_after_dot_token(tok))
                     || (!after_dot && self.can_be_identifier_token(tok))
                 {
@@ -7371,9 +7708,7 @@ impl<'a> Parser<'a> {
                         dot_taken = part.dot.is_some();
                         part.span
                     };
-                    if let Some(p) = parts.as_mut() {
-                        p.push(Some(crate::ast::AstNamePart::Word(span)));
-                    }
+                    written.push(WrittenRead::Part(Some(crate::ast::AstNamePart::Word(span))));
                     kind = self.table_name_kind(tok);
                 } else {
                     return None;
@@ -7396,7 +7731,26 @@ impl<'a> Parser<'a> {
                 }
                 after_dot = true;
             };
-        if identifier_call.is_some() {
+        // A name with a part `IDENTIFIER(…)` has no parts of its own.
+        let calls = written
+            .iter()
+            .any(|part| matches!(part, WrittenRead::Call { .. }));
+        let (mut parts, identifier) = match calls {
+            true => (None, Some(written)),
+            false => (
+                Some(
+                    written
+                        .into_iter()
+                        .filter_map(|part| match part {
+                            WrittenRead::Part(part) => Some(part),
+                            WrittenRead::Call { .. } => None,
+                        })
+                        .collect(),
+                ),
+                None,
+            ),
+        };
+        if identifier.is_some() {
             kind = crate::ast::AstTableNameKind::Catalog;
         } else if templated {
             kind = crate::ast::AstTableNameKind::Templated;
@@ -7423,7 +7777,7 @@ impl<'a> Parser<'a> {
             end,
             parts,
             kind,
-            identifier_call,
+            identifier,
         })
     }
 
@@ -7445,7 +7799,7 @@ impl<'a> Parser<'a> {
                     end: self.tokens[end - 1].span.end,
                 },
                 parts: None,
-                identifier_arg: None,
+                identifier: None,
                 name_kind: crate::ast::AstTableNameKind::Catalog,
             },
         }
@@ -7570,7 +7924,7 @@ impl<'a> Parser<'a> {
                     node_id: self.id_gen.next(),
                     span: value.span,
                     parts: None,
-                    identifier_arg: None,
+                    identifier: None,
                     name_kind: crate::ast::AstTableNameKind::Catalog,
                 });
             }
@@ -7581,10 +7935,56 @@ impl<'a> Parser<'a> {
         None
     }
 
-    /// Index of the `)` that closes the `(` at `open`.
+    /// [`Self::closing_paren_index`] of the `(` at `open`, or an error at
+    /// that `(` where it does not close before its statement or batch ends.
+    pub(crate) fn closing_paren_or_err(&self, open: usize) -> ParseResult<usize> {
+        self.closing_paren_index(open).ok_or_else(|| {
+            ParseError::new(
+                self.tokens
+                    .get(open)
+                    .map_or(self.current_span(), |t| t.span),
+                ParseErrorKind::InvalidStatement {
+                    message: "Unmatched parenthesis".to_string(),
+                },
+            )
+        })
+    }
+
+    /// Index of the `)` that closes the `(` at `open`. `None` where its
+    /// statement or batch ends first (`;`, `GO`): a `)` after that is
+    /// another statement's. A `;` between strings ends nothing
+    /// ([`Self::separates_strings`]).
     pub(crate) fn closing_paren_index(&self, open: usize) -> Option<usize> {
+        self.closing_paren_before(open, |i, t| {
+            (ends_statement(t) && !self.separates_strings(i)) || self.is_batch_separator(t)
+        })
+    }
+
+    /// Whether the token at `i` is between two strings, as the `;`s of T-SQL
+    /// `OPENROWSET`'s `'data source';'user';'password'` are. A `;` there ends
+    /// no statement: none starts with a string.
+    fn separates_strings(&self, i: usize) -> bool {
+        use crate::lexer::LiteralKind::{String, StringFragment};
+        let string = |at: usize| {
+            self.tokens
+                .get(at)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Literal(String | StringFragment)))
+        };
+        i.checked_sub(1).is_some_and(string) && string(i + 1)
+    }
+
+    /// Index of the `)` that closes the `(` at `open`, before any token
+    /// `stops` holds for, given with its index.
+    fn closing_paren_before(
+        &self,
+        open: usize,
+        stops: impl Fn(usize, &Token) -> bool,
+    ) -> Option<usize> {
         let mut depth: usize = 0;
         for (i, t) in self.tokens.iter().enumerate().skip(open) {
+            if stops(i, t) {
+                return None;
+            }
             if matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)) {
                 depth += 1;
             } else if matches!(t.kind, TokenKind::Punctuation(Punctuation::RParen)) {
@@ -7624,10 +8024,21 @@ impl<'a> Parser<'a> {
     ) -> Option<crate::ast::AstObjectRef> {
         let start = self.idx;
         let read = self.read_object_name(start, position)?;
-        let identifier_arg = read
-            .identifier_call
-            .and_then(|call| self.call_argument(call))
-            .map(Box::new);
+        let identifier = read.identifier.map(|written| {
+            let parts = written
+                .into_iter()
+                .map(|part| {
+                    let argument = match &part {
+                        WrittenRead::Call { open, close, .. } => {
+                            self.call_argument((*open, *close))
+                        }
+                        WrittenRead::Part(_) => None,
+                    };
+                    part.written(argument)
+                })
+                .collect();
+            Box::new(crate::ast::AstIdentifierName { parts })
+        });
         self.idx = read.next;
         Some(crate::ast::AstObjectRef {
             node_id: self.id_gen.next(),
@@ -7637,7 +8048,7 @@ impl<'a> Parser<'a> {
             },
             name_kind: read.kind,
             parts: read.parts,
-            identifier_arg,
+            identifier,
         })
     }
 
@@ -7669,9 +8080,8 @@ impl<'a> Parser<'a> {
                 if matches!(val.kind, TokenKind::Punctuation(Punctuation::LParen)) {
                     let open = self.idx;
                     let Some(close) = self.closing_paren_index(open) else {
-                        while self.advance().is_some() {}
                         return Err(ParseError::new(
-                            self.current_span(),
+                            val.span,
                             ParseErrorKind::InvalidStatement {
                                 message: "Unmatched parenthesis".to_string(),
                             },
@@ -7696,19 +8106,108 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// The `IDENTIFIER(…)` that is the first part of the object name at
-    /// token `start` ([`Self::object_ref_at`]): the index just past its `)`
-    /// and its argument. `None` where no such name starts there or the
-    /// argument is not one expression.
-    pub(crate) fn identifier_argument_at(
+    /// Whether the `SET` at token `set` is Databricks' `SET CATALOG c`,
+    /// which changes the current catalog as `USE CATALOG c` does; a
+    /// variable named catalog is set with `=` or `TO`.
+    pub(crate) fn sets_catalog_at(&self, set: usize) -> bool {
+        let next = |i: usize| crate::parser::principal::next_non_trivia_idx(self.tokens, i + 1);
+        next(set).is_some_and(|i| {
+            self.word_at(i, "CATALOG")
+                && next(i).is_some_and(|name| !self.word_at(name, "=") && !self.word_at(name, "TO"))
+        })
+    }
+
+    /// The expression at the current token where it is a name one or more
+    /// of whose parts is `IDENTIFIER(…)` ([`Self::read_object_name`]),
+    /// consumed: the call of the function it names where `(` follows the
+    /// name, the name's tokens the call's name; else an
+    /// [`crate::ast::AstExpr::IdentifierName`], each call with its argument
+    /// where that is one expression. `None`, consuming nothing, for any
+    /// other expression.
+    pub(crate) fn identifier_name_expression(
+        &mut self,
+    ) -> ParseResult<Option<crate::ast::AstExpr>> {
+        let punctuation_at = |i: usize, kind: Punctuation| {
+            self.tokens
+                .get(i)
+                .is_some_and(|t| t.kind == TokenKind::Punctuation(kind))
+        };
+        // Only `IDENTIFIER(` or the first part of a name of several starts
+        // one.
+        let starts = (self.word_at(self.idx, "IDENTIFIER")
+            && punctuation_at(self.idx + 1, Punctuation::LParen))
+            || punctuation_at(self.idx + 1, Punctuation::Dot);
+        if !starts {
+            return Ok(None);
+        }
+        let Some(read) = self.read_object_name(self.idx, NamePosition::Object) else {
+            return Ok(None);
+        };
+        let Some(written) = read.identifier else {
+            return Ok(None);
+        };
+        let Some(first) = self.tokens.get(self.idx) else {
+            return Ok(None);
+        };
+        let span = Span {
+            start: first.span.start,
+            end: read.end,
+        };
+        let called = self
+            .tokens
+            .get(read.next)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)));
+        if called {
+            self.idx = read.next;
+            return self
+                .parse_function_call_from_lparen(
+                    span,
+                    None,
+                    crate::parser::expr_functions::CallSite::Expression,
+                )
+                .map(Some);
+        }
+        let parts = written
+            .into_iter()
+            .map(|part| {
+                let argument = match &part {
+                    WrittenRead::Call { open, close, .. } => self.call_argument((*open, *close)),
+                    WrittenRead::Part(_) => None,
+                };
+                part.written(argument)
+            })
+            .collect();
+        self.idx = read.next;
+        Ok(Some(crate::ast::AstExpr::IdentifierName {
+            node_id: self.id_gen.next(),
+            name: Box::new(crate::ast::AstIdentifierName { parts }),
+            span,
+        }))
+    }
+
+    /// The arguments of the `IDENTIFIER(…)` parts of the object name at
+    /// token `start` ([`Self::object_ref_at`]), in order, and the index just
+    /// past the name. `None` where no name with such a part starts there, or
+    /// a part's parentheses hold no one expression (`identifier (id INT)`
+    /// names a table `identifier` before its column list).
+    pub(crate) fn identifier_arguments_at(
         &mut self,
         start: usize,
-    ) -> Option<(usize, crate::ast::AstExpr)> {
-        let call = self
-            .read_object_name(start, NamePosition::Object)?
-            .identifier_call?;
-        let argument = self.call_argument(call)?;
-        Some((call.1 + 1, argument))
+    ) -> Option<(usize, Vec<Option<crate::ast::AstExpr>>)> {
+        let read = self.read_object_name(start, NamePosition::Object)?;
+        let calls: Vec<(usize, usize)> = read
+            .identifier?
+            .iter()
+            .filter_map(|part| match part {
+                WrittenRead::Call { open, close, .. } => Some((*open, *close)),
+                WrittenRead::Part(_) => None,
+            })
+            .collect();
+        let arguments = calls
+            .into_iter()
+            .map(|call| self.call_argument(call).map(Some))
+            .collect::<Option<Vec<_>>>()?;
+        Some((read.next, arguments))
     }
 
     /// The expression between the `(` and `)` at `open` and `close`, where
@@ -7720,12 +8219,6 @@ impl<'a> Parser<'a> {
         let whole = self.idx == close;
         self.idx = saved;
         let argument = argument.filter(|_| whole)?;
-        // A name taken from a variable is the variable's value.
-        if let crate::ast::AstExpr::SessionVarRef { span, .. }
-        | crate::ast::AstExpr::ScriptingVarRef { span, .. } = &argument
-        {
-            self.held_names.push(*span);
-        }
         Some(argument)
     }
 }
@@ -7870,7 +8363,7 @@ enum SqlcmdNames {
 }
 
 /// A sqlcmd command line ([`sqlcmd_command_line`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct SqlcmdLine {
     /// The index past the last token that starts on the line.
     pub(crate) past: usize,
@@ -7879,6 +8372,11 @@ pub(crate) struct SqlcmdLine {
     /// The command's name, `!!` for an operating-system command.
     pub(crate) name_span: Span,
     pub(crate) action: crate::ast::SqlcmdAction,
+    /// Whether the name is one sqlcmd knows, or `!!`.
+    pub(crate) known: bool,
+    /// The spans of the credentials its arguments write
+    /// ([`sqlcmd_credentials`]).
+    pub(crate) credentials: Vec<Span>,
 }
 
 /// The line of a sqlcmd command that `tok` starts, where the dialect's
@@ -7895,18 +8393,29 @@ pub(crate) fn sqlcmd_command_line(
     tok: &Token,
     dialect: &dyn Dialect,
 ) -> Option<SqlcmdLine> {
-    use crate::ast::SqlcmdAction;
-    let bang = |t: &Token| matches!(t.kind, TokenKind::Operator(Operator::Bang));
-    let colon = matches!(tok.kind, TokenKind::Punctuation(Punctuation::Colon));
-    if !(colon || bang(tok)) || !dialect.supports_go_batch_separator() {
+    if !dialect.supports_go_batch_separator() {
         return None;
     }
     let at = line_start_index(source, tokens, tok)?;
+    sqlcmd_command_at(source, tokens, at)
+}
+
+/// The sqlcmd command written from the token at `at`, a `:` or the first
+/// `!` of `!!`, to the end of its line, wherever the line has it
+/// ([`sqlcmd_command_line`]).
+pub(crate) fn sqlcmd_command_at(source: &str, tokens: &[Token], at: usize) -> Option<SqlcmdLine> {
+    use crate::ast::SqlcmdAction;
+    let bang = |t: &Token| matches!(t.kind, TokenKind::Operator(Operator::Bang));
+    let tok = tokens.get(at)?;
+    let colon = matches!(tok.kind, TokenKind::Punctuation(Punctuation::Colon));
+    if !(colon || bang(tok)) {
+        return None;
+    }
     let name_at = at + usize::from(colon);
     let first = tokens
         .get(name_at)
         .filter(|name| !colon || name.span.start == tok.span.end)?;
-    let (name_span, args_at, verb) = if bang(first) {
+    let (name_span, args_at, verb, known) = if bang(first) {
         let second = tokens
             .get(name_at + 1)
             .filter(|t| bang(t) && t.span.start == first.span.end)?;
@@ -7914,21 +8423,21 @@ pub(crate) fn sqlcmd_command_line(
             start: first.span.start,
             end: second.span.end,
         };
-        (span, name_at + 2, None)
+        (span, name_at + 2, None, true)
     } else if colon {
         // A name sqlcmd does not know is a line it rejects: it names nothing.
-        let verb = SQLCMD_COMMANDS
+        let named = SQLCMD_COMMANDS
             .iter()
             .find(|(name, _)| first.lexeme(source).eq_ignore_ascii_case(name))
-            .map(|(_, verb)| *verb)
-            .or_else(|| {
-                matches!(
-                    first.kind,
-                    TokenKind::Identifier { .. } | TokenKind::Keyword(_)
-                )
-                .then_some(SqlcmdVerb::Client(SqlcmdNames::Nothing))
-            })?;
-        (first.span, name_at + 1, Some(verb))
+            .map(|(_, verb)| *verb);
+        let verb = named.or_else(|| {
+            matches!(
+                first.kind,
+                TokenKind::Identifier { .. } | TokenKind::Keyword(_)
+            )
+            .then_some(SqlcmdVerb::Client(SqlcmdNames::Nothing))
+        })?;
+        (first.span, name_at + 1, Some(verb), named.is_some())
     } else {
         return None;
     };
@@ -8042,12 +8551,172 @@ pub(crate) fn sqlcmd_command_line(
             }
         }
     };
+    let credentials = spanning(args)
+        .map(|written| sqlcmd_credentials(source, written, verb))
+        .unwrap_or_default();
     Some(SqlcmdLine {
         past,
         end: args.last().map_or(name_span.end, |t| t.span.end),
         name_span,
         action,
+        known,
+        credentials,
     })
+}
+
+/// The spans of the credentials the arguments of a sqlcmd line, written at
+/// `written`, give, the command being `verb` (`None` for `!!`): the password
+/// of `:connect`'s `-P` and of the `-P` of a client its operating-system
+/// command runs (`sqlcmd`, `bcp`, `osql`, `isql`); the value `:setvar`
+/// gives a variable whose name says secret; and, in any argument, the value
+/// of a `key=value` whose key names a secret, of a connection string
+/// ([`crate::secrets::written_connection_string_secret_values`]) or of a
+/// URL's password ([`crate::secrets::url_password_ranges`]). The query of
+/// `:exit(query)` is SQL, read as SQL. No other text is a credential.
+fn sqlcmd_credentials(source: &str, written: Span, verb: Option<SqlcmdVerb>) -> Vec<Span> {
+    let Some(text) = source.get(written.start as usize..written.end as usize) else {
+        return Vec::new();
+    };
+    let at = |range: std::ops::Range<usize>| Span {
+        start: written.start + range.start as u32,
+        end: written.start + range.end as u32,
+    };
+    let os_command = verb.is_none();
+    let words = sqlcmd_words(text, os_command);
+    let mut found: Vec<std::ops::Range<usize>> = Vec::new();
+    match verb {
+        Some(SqlcmdVerb::Exit) => return Vec::new(),
+        Some(SqlcmdVerb::Connect) => found.extend(password_options(text, &words)),
+        Some(SqlcmdVerb::Client(SqlcmdNames::Variable)) => {
+            if let Some((name, values)) = words.split_first() {
+                if let (Some(first), Some(last)) = (values.first(), values.last()) {
+                    if crate::secrets::is_secret_name(&text[name.clone()]) {
+                        found.push(unquoted(text, first.start..last.end));
+                    }
+                }
+            }
+        }
+        // Each command of the line, written apart by `&` or `|`, runs the
+        // program its first word names.
+        None => {
+            let mut command: Vec<std::ops::Range<usize>> = Vec::new();
+            let mut read_to = 0;
+            for word in &words {
+                if text[read_to..word.start].contains(['&', '|']) {
+                    found.extend(client_password_options(text, &command));
+                    command.clear();
+                }
+                read_to = word.end;
+                command.push(word.clone());
+            }
+            found.extend(client_password_options(text, &command));
+        }
+        Some(
+            SqlcmdVerb::Client(SqlcmdNames::Nothing | SqlcmdNames::File | SqlcmdNames::Choice(_))
+            | SqlcmdVerb::Include
+            | SqlcmdVerb::Edit,
+        ) => {}
+    }
+    for word in &words {
+        let inner = unquoted(text, word.clone());
+        let value = &text[inner.clone()];
+        found.extend(
+            crate::secrets::written_connection_string_secret_values(value)
+                .into_iter()
+                .chain(crate::secrets::url_password_ranges(value))
+                .map(|secret| inner.start + secret.start..inner.start + secret.end),
+        );
+    }
+    found
+        .into_iter()
+        .filter(|range| range.start < range.end && !is_sqlcmd_variable(&text[range.clone()]))
+        .map(at)
+        .collect()
+}
+
+/// The words of `text`, a sqlcmd line's arguments, as byte ranges: written
+/// apart by white space outside double quotes, and, in an operating-system
+/// command, by the shell's `&`, `|`, `<` and `>`.
+fn sqlcmd_words(text: &str, os_command: bool) -> Vec<std::ops::Range<usize>> {
+    let mut words = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut quoted = false;
+    for (at, c) in text.char_indices() {
+        let apart =
+            !quoted && (c.is_whitespace() || (os_command && matches!(c, '&' | '|' | '<' | '>')));
+        if apart {
+            if let Some(from) = start.take() {
+                words.push(from..at);
+            }
+            continue;
+        }
+        if c == '"' {
+            quoted = !quoted;
+        }
+        start.get_or_insert(at);
+    }
+    if let Some(from) = start {
+        words.push(from..text.len());
+    }
+    words
+}
+
+/// `range` of `text` inside the double quotes written around it, where they
+/// are.
+fn unquoted(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let written = &text[range.clone()];
+    match written.len() >= 2 && written.starts_with('"') && written.ends_with('"') {
+        true => range.start + 1..range.end - 1,
+        false => range,
+    }
+}
+
+/// Whether `text` is a sqlcmd variable's reference written alone
+/// (`$(name)`): a name, not a value.
+fn is_sqlcmd_variable(text: &str) -> bool {
+    text.strip_prefix("$(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .is_some_and(|name| !name.contains(['(', ')']))
+}
+
+/// The value of each `-P` option among `words` of `text`: written against
+/// it (`-Ppw`) or as the word after it (`-P pw`). sqlcmd reads options in
+/// their case: `-p` is another option.
+fn password_options(text: &str, words: &[std::ops::Range<usize>]) -> Vec<std::ops::Range<usize>> {
+    let mut found = Vec::new();
+    for (k, word) in words.iter().enumerate() {
+        let written = &text[word.clone()];
+        if written == "-P" {
+            found.extend(words.get(k + 1).map(|value| unquoted(text, value.clone())));
+        } else if written.starts_with("-P") {
+            found.push(unquoted(text, word.start + 2..word.end));
+        }
+    }
+    found
+}
+
+/// [`password_options`] of `command`, the words of one operating-system
+/// command written in `text`, where the program its first word names takes
+/// its password after `-P`: `sqlcmd`, `bcp`, `osql`, `isql`, by its file
+/// name, with a path or `.exe` or not.
+fn client_password_options(
+    text: &str,
+    command: &[std::ops::Range<usize>],
+) -> Vec<std::ops::Range<usize>> {
+    let Some(program) = command.first() else {
+        return Vec::new();
+    };
+    let program = &text[unquoted(text, program.clone())];
+    let file = program
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let file = file.strip_suffix(".exe").unwrap_or(&file);
+    match ["sqlcmd", "bcp", "osql", "isql"].contains(&file) {
+        true => password_options(text, &command[1..]),
+        false => Vec::new(),
+    }
 }
 
 /// Whether `tok` holds source text: not the end of input, nor a token the
@@ -8175,7 +8844,8 @@ mod recovery_fragmentation_tests {
                 };
                 for item in &select.from {
                     if let crate::ast::FromItemKind::TableRef(table) = &item.kind {
-                        names.push((table.name.name_kind, table.name.parts.clone()));
+                        let name = table.source.named().expect("a named table");
+                        names.push((name.name_kind, name.parts.clone()));
                     }
                 }
             }

@@ -15,13 +15,18 @@ fn test_identifier_with_string_literal() {
         if let Some(table_ref) = select.from.first() {
             // Check that identifier_arg is populated
             assert!(
-                table_ref.name.identifier_arg.is_some(),
+                table_ref
+                    .source
+                    .named()
+                    .expect("a table")
+                    .identifier_arg()
+                    .is_some(),
                 "identifier_arg should be Some for IDENTIFIER() with string literal"
             );
 
             println!(
                 "Successfully parsed IDENTIFIER() with string literal: {:?}",
-                table_ref.name.identifier_arg
+                table_ref.source.named().expect("a table").identifier_arg()
             );
         } else {
             panic!("Should have a table reference");
@@ -40,13 +45,18 @@ fn test_identifier_with_session_variable() {
     if let AstStmt::Select(select) = &stmt {
         if let Some(table_ref) = select.from.first() {
             assert!(
-                table_ref.name.identifier_arg.is_some(),
+                table_ref
+                    .source
+                    .named()
+                    .expect("a table")
+                    .identifier_arg()
+                    .is_some(),
                 "identifier_arg should be Some for IDENTIFIER() with session var"
             );
 
             println!(
                 "Successfully parsed IDENTIFIER() with session var: {:?}",
-                table_ref.name.identifier_arg
+                table_ref.source.named().expect("a table").identifier_arg()
             );
         } else {
             panic!("Should have a table reference");
@@ -65,10 +75,16 @@ fn test_identifier_with_scripting_variable() {
     if let AstStmt::Select(select) = &stmt {
         if let Some(table_ref) = select.from.first() {
             // Check if parsed or fell back to span
-            if table_ref.name.identifier_arg.is_some() {
+            if table_ref
+                .source
+                .named()
+                .expect("a table")
+                .identifier_arg()
+                .is_some()
+            {
                 println!(
                     "Successfully parsed IDENTIFIER() with scripting var: {:?}",
-                    table_ref.name.identifier_arg
+                    table_ref.source.named().expect("a table").identifier_arg()
                 );
             } else {
                 println!("IDENTIFIER(:var) fell back to span collection (expected in SQL mode)");
@@ -91,10 +107,16 @@ fn test_identifier_with_bind_variable() {
     if let AstStmt::Select(select) = &stmt {
         if let Some(table_ref) = select.from.first() {
             // Check if parsed or fell back to span
-            if table_ref.name.identifier_arg.is_some() {
+            if table_ref
+                .source
+                .named()
+                .expect("a table")
+                .identifier_arg()
+                .is_some()
+            {
                 println!(
                     "Successfully parsed IDENTIFIER() with bind var: {:?}",
-                    table_ref.name.identifier_arg
+                    table_ref.source.named().expect("a table").identifier_arg()
                 );
             } else {
                 println!(
@@ -129,13 +151,18 @@ fn test_identifier_qualified_name() {
     if let AstStmt::Select(select) = &stmt {
         if let Some(table_ref) = select.from.first() {
             assert!(
-                table_ref.name.identifier_arg.is_some(),
+                table_ref
+                    .source
+                    .named()
+                    .expect("a table")
+                    .identifier_arg()
+                    .is_some(),
                 "identifier_arg should be Some for qualified IDENTIFIER()"
             );
 
             println!(
                 "Successfully parsed IDENTIFIER() with qualified name: {:?}",
-                table_ref.name.identifier_arg
+                table_ref.source.named().expect("a table").identifier_arg()
             );
         } else {
             panic!("Should have a table reference");
@@ -156,7 +183,13 @@ fn test_identifier_with_alias() {
             // Alias should always be preserved regardless of argument parsing
             assert!(table_ref.alias.is_some(), "alias should be preserved");
 
-            if table_ref.name.identifier_arg.is_some() {
+            if table_ref
+                .source
+                .named()
+                .expect("a table")
+                .identifier_arg()
+                .is_some()
+            {
                 println!("Successfully parsed IDENTIFIER() with alias and parsed arg");
             } else {
                 println!("IDENTIFIER() with alias - arg fell back to span (OK)");
@@ -179,13 +212,14 @@ fn test_identifier_span_still_valid() {
         if let Some(table_ref) = select.from.first() {
             // Span should be valid
             assert!(
-                table_ref.name.span.end > table_ref.name.span.start,
+                table_ref.source.named().expect("a table").span.end
+                    > table_ref.source.named().expect("a table").span.start,
                 "Span should be valid"
             );
 
             // Extract the text to verify
-            let span_text =
-                &sql[table_ref.name.span.start as usize..table_ref.name.span.end as usize];
+            let span_text = &sql[table_ref.source.named().expect("a table").span.start as usize
+                ..table_ref.source.named().expect("a table").span.end as usize];
             assert!(
                 span_text.contains("IDENTIFIER"),
                 "Span should cover IDENTIFIER construct"
@@ -230,8 +264,8 @@ fn a_view_named_by_identifier_is_named_by_the_whole_call() {
         };
         let span = view.name.span;
         assert_eq!(&sql[span.start as usize..span.end as usize], name, "{sql}");
-        assert!(view.name.identifier_arg.is_some(), "{sql}");
+        assert!(view.name.identifier_arg().is_some(), "{sql}");
         assert_eq!(view.columns.len(), columns, "{sql}");
-        assert!(view.query.is_ok(), "{sql}");
+        assert!(matches!(view.query, Some(Ok(_))), "{sql}");
     }
 }

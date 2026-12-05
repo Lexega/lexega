@@ -112,6 +112,70 @@ fn test_throw_rethrow_standalone() {
     format_verify_and_assert_variant("THROW;", "MssqlThrow");
 }
 
+/// The statements of a CATCH block `sql` parses to, its one statement a
+/// TRY/CATCH.
+fn catch_body(sql: &str) -> Vec<AstStmt> {
+    let stmts = parse_mssql(sql);
+    assert_eq!(stmts.len(), 1, "{stmts:#?}");
+    match stmts.into_iter().next() {
+        Some(AstStmt::MssqlTryCatch(try_catch)) => try_catch.catch_body,
+        other => panic!("expected a TRY/CATCH, got {other:#?}"),
+    }
+}
+
+/// A re-throw needs no semicolon: T-SQL requires one only on the
+/// statement before `THROW`. What follows a bare `THROW` (`END CATCH`, a
+/// statement) is none of its arguments.
+#[test]
+fn test_throw_rethrow_without_semicolon() {
+    let body = catch_body("BEGIN TRY SELECT 1 END TRY BEGIN CATCH THROW END CATCH");
+    assert!(
+        matches!(body.as_slice(), [AstStmt::MssqlThrow(throw)] if throw.args_span.is_none()),
+        "{body:#?}"
+    );
+    let body = catch_body(
+        "BEGIN TRY\n  UPDATE t SET a = 1\nEND TRY\nBEGIN CATCH\n  IF @@TRANCOUNT > 0 ROLLBACK;\n  THROW\n  RETURN\nEND CATCH",
+    );
+    assert!(
+        matches!(
+            body.as_slice(),
+            [_, AstStmt::MssqlThrow(throw), AstStmt::Return { .. }] if throw.args_span.is_none()
+        ),
+        "{body:#?}"
+    );
+    for sql in [
+        "BEGIN TRY SELECT 1 END TRY BEGIN CATCH THROW END CATCH",
+        "BEGIN TRY\n  SELECT 1\nEND TRY\nBEGIN CATCH\n  THROW\nEND CATCH;\n",
+    ] {
+        let config = mssql_config();
+        let formatted = format_sql_with_config(sql, &config)
+            .unwrap_or_else(|e| panic!("Format failed: {}\nSQL: {}", e, sql));
+        lexega_syntax::verify_formatting_safe_with_dialect(
+            sql,
+            &formatted,
+            config.dialect.as_ref(),
+        )
+        .unwrap_or_else(|e| {
+            panic!("Verification failed: {e}\nOriginal: {sql}\nFormatted: {formatted}")
+        });
+    }
+}
+
+/// `THROW` takes arguments only where its first is a number or a variable.
+#[test]
+fn test_throw_arguments_start_with_a_number_or_a_variable() {
+    for sql in [
+        "BEGIN TRY SELECT 1 END TRY BEGIN CATCH THROW 50001, 'failed', 1 END CATCH",
+        "BEGIN TRY SELECT 1 END TRY BEGIN CATCH THROW @n, @m, @s END CATCH",
+    ] {
+        let body = catch_body(sql);
+        assert!(
+            matches!(body.as_slice(), [AstStmt::MssqlThrow(throw)] if throw.args_span.is_some()),
+            "{sql}: {body:#?}"
+        );
+    }
+}
+
 // ============================================================================
 // RAISERROR — basic forms
 // ============================================================================

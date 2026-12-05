@@ -424,6 +424,59 @@ rules:
     }
 }
 
+// A custom rule may not answer to an id the built-in rules already use,
+// as a rule id or as a former id: a policy naming it would mean either.
+#[test]
+fn a_custom_former_id_that_a_built_in_rule_answers_to_is_rejected_at_merge() {
+    let builtin = all_builtin_rules().expect("built-in corpus");
+    let builtin_former = builtin
+        .iter()
+        .find_map(|rule| rule.former_ids.first())
+        .expect("a built-in rule with a former id")
+        .clone();
+    for (claimed, live) in [("SCHEMA-DROP", true), (builtin_former.as_str(), false)] {
+        let yaml = format!(
+            r#"
+rules:
+  - id: ORG-RENAMED
+    former_ids: [{claimed}]
+    risk_level: high
+    message: "Org rule"
+    triggers:
+      kind: drop_schema
+"#
+        );
+        let loaded = load_v1_rules(&yaml).expect("the file alone is valid");
+        let err = build_v1_rule_corpus(loaded, true)
+            .expect_err("the merged corpus answers to the id twice");
+        let MergeError::AmbiguousRuleId(inner) = &err else {
+            panic!("expected AmbiguousRuleId, got {err:?}");
+        };
+        let text = err.to_string();
+        assert!(text.contains(claimed), "{text}");
+        assert!(text.contains("give your rule the built-in's id"), "{text}");
+        assert_eq!(
+            matches!(
+                inner,
+                lexega_core::rules::LoadError::FormerIdCollidesWithLiveId { .. }
+            ),
+            live,
+            "{inner:?}"
+        );
+    }
+    // Replacing a built-in under its own id stays allowed.
+    let replace = r#"
+rules:
+  - id: SCHEMA-DROP
+    risk_level: high
+    message: "Org schema drop"
+    triggers:
+      kind: drop_schema
+"#;
+    let loaded = load_v1_rules(replace).expect("valid");
+    build_v1_rule_corpus(loaded, true).expect("an override by id merges");
+}
+
 // ────────────────────────────────────────────────────────────────────
 // 11. Partial overrides cannot change `triggers` / `emission` / `per_statement`
 //
@@ -890,6 +943,71 @@ rules:
         "CALL refresh_orders();",
     ] {
         assert!(fires(sql), "{sql}");
+    }
+}
+
+/// A custom rule reads Snowflake's `COPY GRANTS` in `ddl.options.copy_grants`
+/// on each object a replacement writes it on: a table (with columns, as a
+/// query, as a clone), a view, a materialized view, a dynamic table, a
+/// stream and an external table.
+#[test]
+fn a_custom_rule_reads_copy_grants_on_each_replaced_object() {
+    const RULES: &str = r#"
+rules:
+  - id: ORG-COPY-GRANTS
+    risk_level: low
+    message: "A replaced object keeps its grants."
+    triggers:
+      ddl.options.copy_grants: true
+"#;
+    let fires = |sql: &str| {
+        custom_rule_fires(
+            RULES,
+            lexega_core::dialect::snowflake(),
+            "ORG-COPY-GRANTS",
+            sql,
+        )
+    };
+    for (with, without) in [
+        (
+            "CREATE OR REPLACE TABLE crm.orders (id INT) COPY GRANTS;",
+            "CREATE OR REPLACE TABLE crm.orders (id INT);",
+        ),
+        (
+            "CREATE OR REPLACE TABLE crm.orders COPY GRANTS AS SELECT id FROM crm.raw;",
+            "CREATE OR REPLACE TABLE crm.orders AS SELECT id FROM crm.raw;",
+        ),
+        (
+            "CREATE OR REPLACE TABLE crm.orders CLONE crm.orders_bak COPY GRANTS;",
+            "CREATE OR REPLACE TABLE crm.orders CLONE crm.orders_bak;",
+        ),
+        (
+            "CREATE OR REPLACE VIEW crm.v_orders COPY GRANTS AS SELECT id FROM crm.orders;",
+            "CREATE OR REPLACE VIEW crm.v_orders AS SELECT id FROM crm.orders;",
+        ),
+        (
+            "CREATE OR REPLACE MATERIALIZED VIEW crm.mv COPY GRANTS AS SELECT id FROM crm.orders;",
+            "CREATE OR REPLACE MATERIALIZED VIEW crm.mv AS SELECT id FROM crm.orders;",
+        ),
+        (
+            "CREATE OR REPLACE DYNAMIC TABLE crm.d TARGET_LAG = '1 minute' WAREHOUSE = wh \
+             COPY GRANTS AS SELECT id FROM crm.orders;",
+            "CREATE OR REPLACE DYNAMIC TABLE crm.d TARGET_LAG = '1 minute' WAREHOUSE = wh \
+             AS SELECT id FROM crm.orders;",
+        ),
+        (
+            "CREATE OR REPLACE STREAM crm.s COPY GRANTS ON TABLE crm.orders;",
+            "CREATE OR REPLACE STREAM crm.s ON TABLE crm.orders;",
+        ),
+        (
+            "CREATE OR REPLACE EXTERNAL TABLE crm.e LOCATION = @crm.stage \
+             FILE_FORMAT = (TYPE = CSV) COPY GRANTS;",
+            "CREATE OR REPLACE EXTERNAL TABLE crm.e LOCATION = @crm.stage \
+             FILE_FORMAT = (TYPE = CSV);",
+        ),
+    ] {
+        assert!(fires(with), "{with}");
+        assert!(!fires(without), "{without}");
     }
 }
 

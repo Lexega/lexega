@@ -17,6 +17,7 @@
 //! spelling round-trips but no aggregate / window / null-strictness inference
 //! is attempted.
 
+use crate::error::ExpectInvariant;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -537,10 +538,9 @@ impl FunctionCatalog {
         if let Some(existing) = self.by_name.get(&key) {
             return *existing;
         }
-        let id = FunctionId(
-            u32::try_from(self.signatures.len())
-                .expect("function catalog overflow: more than u32::MAX entries is not supported"),
-        );
+        let id = FunctionId(u32::try_from(self.signatures.len()).expect_invariant(
+            "function catalog overflow: more than u32::MAX entries is not supported",
+        ));
         self.signatures.push(sig);
         self.by_name.insert(key, id);
         id

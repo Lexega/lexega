@@ -11,6 +11,7 @@
 //! - ENCRYPTION, DIRECTORY, COMMENT, TAG, CLONE clauses
 
 use crate::ast::AstCreateStage;
+use crate::ast::AstOrWord;
 use crate::formatter::config::CreateStageClauseStyle;
 use crate::formatter::printer::Printer;
 use crate::formatter::FormatterError;
@@ -38,9 +39,12 @@ pub fn format_create_stage(
     printer.push_span(stage.create_span);
 
     // OR REPLACE (if present) - use push_span for trivia preservation
-    if let Some(or_replace_span) = stage.or_replace_span {
+    if let Some(or_clause) = stage.or_clause {
         printer.space();
-        printer.push_span(or_replace_span);
+        match or_clause.word {
+            AstOrWord::Replace => printer.push_span(or_clause.span),
+            AstOrWord::Alter | AstOrWord::Refresh => printer.push_keywords_span(or_clause.span),
+        }
     }
 
     // TEMP/TEMPORARY (if present) - use push_span for trivia preservation
@@ -96,7 +100,7 @@ pub fn format_create_stage(
 
     // Add unknown clauses (defensive design pattern)
     for unknown in &stage.extras {
-        clauses.push((unknown.span.start, unknown.span));
+        clauses.push((unknown.text.span.start, unknown.text.span));
     }
 
     // Sort by source position to preserve original order

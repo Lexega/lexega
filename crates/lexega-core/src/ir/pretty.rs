@@ -206,7 +206,7 @@ fn write_plan(f: &mut fmt::Formatter<'_>, plan: &RelPlan, depth: usize) -> fmt::
             using,
             natural,
             lateral,
-            implicit,
+            origin,
             ..
         } => {
             f.write_str("Join")?;
@@ -220,9 +220,13 @@ fn write_plan(f: &mut fmt::Formatter<'_>, plan: &RelPlan, depth: usize) -> fmt::
                 f.write_str(" ")?;
                 f.write_str("lateral")?;
             }
-            if *implicit {
+            if let Some(origin) = match origin {
+                crate::ir::JoinOrigin::Keyword => None,
+                crate::ir::JoinOrigin::Comma => Some("implicit"),
+                crate::ir::JoinOrigin::SelectListGenerator => Some("generator"),
+            } {
                 f.write_str(" ")?;
-                f.write_str("implicit")?;
+                f.write_str(origin)?;
             }
             if !using.is_empty() {
                 write!(f, " <using {} cols>", using.len())?;
@@ -239,18 +243,13 @@ fn write_plan(f: &mut fmt::Formatter<'_>, plan: &RelPlan, depth: usize) -> fmt::
         RelPlan::SetOp {
             op,
             inputs,
-            output_columns,
+            columns,
             ..
         } => {
             f.write_str("SetOp")?;
             f.write_str(" ")?;
             write_setop_kind(f, *op)?;
-            write!(
-                f,
-                " <{} branches, {} out>",
-                inputs.len(),
-                output_columns.len()
-            )?;
+            write!(f, " <{} branches, {} out>", inputs.len(), columns.len())?;
             writeln!(f)?;
             for branch in inputs {
                 write_plan(f, branch, depth + 1)?;
@@ -443,8 +442,7 @@ fn write_plan(f: &mut fmt::Formatter<'_>, plan: &RelPlan, depth: usize) -> fmt::
             target,
             kind,
             body,
-            or_replace,
-            or_alter,
+            disposition,
             side_options,
             ..
         } => {
@@ -468,13 +466,16 @@ fn write_plan(f: &mut fmt::Formatter<'_>, plan: &RelPlan, depth: usize) -> fmt::
                 }
             }
             write!(f, "[{}]", target.name)?;
-            if *or_replace {
+            if disposition.or_replace() {
                 f.write_str(" ")?;
                 f.write_str("replace")?;
             }
-            if *or_alter {
+            if disposition.or_alter() {
                 f.write_str(" ")?;
                 f.write_str("alter")?;
+            }
+            if *disposition == crate::ir::CreateDisposition::Alter {
+                f.write_str(" restated")?;
             }
             if !side_options.is_empty() {
                 write!(f, " <{} opts>", side_options.len())?;
@@ -494,18 +495,17 @@ fn write_plan(f: &mut fmt::Formatter<'_>, plan: &RelPlan, depth: usize) -> fmt::
         RelPlan::CreateTableForm {
             target,
             kind,
-            or_replace,
-            if_not_exists,
+            disposition,
             ..
         } => {
             f.write_str("CreateTableForm")?;
             write!(f, "/{}", kind.as_str())?;
             write!(f, "[{}]", target.name)?;
-            if *or_replace {
+            if disposition.or_replace() {
                 f.write_str(" ")?;
                 f.write_str("replace")?;
             }
-            if *if_not_exists {
+            if disposition.if_not_exists() {
                 f.write_str(" ")?;
                 f.write_str("ifnotexists")?;
             }
@@ -557,6 +557,7 @@ fn write_plan(f: &mut fmt::Formatter<'_>, plan: &RelPlan, depth: usize) -> fmt::
 
         RelPlan::TableFunction {
             output_columns,
+            ordinality,
             lateral,
             modifier,
             ..
@@ -567,6 +568,10 @@ fn write_plan(f: &mut fmt::Formatter<'_>, plan: &RelPlan, depth: usize) -> fmt::
                 f.write_str("lateral")?;
             }
             write!(f, " <{} out>", output_columns.len())?;
+            if ordinality.is_some() {
+                f.write_str(" ")?;
+                f.write_str("+ordinality")?;
+            }
             if modifier.with_offset.is_some() {
                 f.write_str(" ")?;
                 f.write_str("+with_offset")?;
@@ -586,16 +591,34 @@ fn write_plan(f: &mut fmt::Formatter<'_>, plan: &RelPlan, depth: usize) -> fmt::
             writeln!(f)
         }
 
+        RelPlan::Lockstep {
+            functions,
+            ordinality,
+            ..
+        } => {
+            f.write_str("Lockstep")?;
+            write!(f, " <{} functions>", functions.len())?;
+            if ordinality.is_some() {
+                f.write_str(" ")?;
+                f.write_str("+ordinality")?;
+            }
+            writeln!(f)?;
+            for function in functions {
+                write_plan(f, function, depth + 1)?;
+            }
+            Ok(())
+        }
+
         // ── Dialect-exotic ──────────────────────────────────────────────
         RelPlan::Unnest {
             input,
-            ordinality_column,
+            ordinality,
             with_offset,
             preserve_nulls,
             ..
         } => {
             f.write_str("Unnest")?;
-            if ordinality_column.is_some() {
+            if ordinality.is_some() {
                 f.write_str(" ")?;
                 f.write_str("ordinality")?;
             }
@@ -795,6 +818,7 @@ fn write_scalar(f: &mut fmt::Formatter<'_>, expr: &ScalarExpr) -> fmt::Result {
                     f.write_str("subq")
                 }
                 QuantifiedRhs::List(items) => write!(f, " /{}", items.len()),
+                QuantifiedRhs::Array(_) => f.write_str(" array"),
             }
         }
         ScalarExpr::RowCmp {
@@ -1018,14 +1042,17 @@ mod tests {
             RelPlan::Project {
                 input: Box::new(scan(&mut alloc, "p", 1)),
                 items: vec![ProjectItem::Expr(ProjectExpr {
+                    generated: Vec::new(),
                     output: alloc.fresh_test(),
                     expr: lit(0),
                     alias: None,
+                    alias_span: None,
                     span: sp(),
                 })],
                 distinct: true,
                 distinct_on: Vec::new(),
                 node_id: nid(),
+                select_span: sp(),
                 span: sp(),
                 hints: Vec::new(),
             },

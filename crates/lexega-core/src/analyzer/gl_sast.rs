@@ -308,6 +308,8 @@ mod tests {
                 rule_id: "".to_string(),
                 line_number: Some(line),
                 column_number: None,
+                rendered_line_number: None,
+                rendered_column_number: None,
                 template_line_number: None,
                 is_generated: None,
                 macro_name: None,
@@ -315,7 +317,9 @@ mod tests {
                 source_file: None,
                 location: None,
                 position: None,
+                subject: None,
                 assumed_role: None,
+                message: None,
             }],
             scan_type: None,
             affected_tables: None,
@@ -324,6 +328,11 @@ mod tests {
             statement_cross_database: None,
             unbounded_write: None,
             assumed_role: None,
+            origin: crate::analyzer::FindingOrigin::Source,
+            folded_message: None,
+            statements: None,
+            flagged: None,
+            merged: Vec::new(),
         })
     }
 

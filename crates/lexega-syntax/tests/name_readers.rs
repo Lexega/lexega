@@ -11,9 +11,7 @@
 //! `#[cfg(test)]` is not counted. A function that starts to read a name
 //! by hand, or stops, fails the test until the list says so.
 
-mod parser_source;
-
-use parser_source::{code_of, functions, is_ident_char, parser_functions};
+use crate::parser_source::{code_of, functions, is_ident_char, parser_functions};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;

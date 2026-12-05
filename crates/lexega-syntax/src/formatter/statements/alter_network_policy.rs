@@ -72,7 +72,7 @@ pub fn format_alter_network_policy(
                 printer.newline();
             }
             for extra in extras {
-                printer.push_span(extra.span);
+                printer.push_span(extra.text.span);
             }
             printer.indent_down();
         }

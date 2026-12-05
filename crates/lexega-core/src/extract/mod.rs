@@ -13,14 +13,16 @@
 //! |---------|--------|--------|
 //! | `.py` files with `spark.sql()` | ruff_python_parser (full AST) | [`python`] |
 //! | `.ipynb` Jupyter notebooks | serde_json (JSON schema) | [`notebook`] |
-//! | Databricks `.py` notebooks | File format spec parser | [`databricks_notebook`] |
+//! | Databricks `.py` and `.sql` notebooks | File format spec parser | [`databricks_notebook`] |
 //!
 //! # Architecture
 //!
 //! The extraction layer sits **before** the Lexer → Parser → Analyzer
-//! pipeline. Each extractor produces `Vec<ExtractedSql>` — self-contained SQL
-//! fragments with source-location metadata — which are then fed individually
-//! through the normal analysis pipeline.
+//! pipeline. Each extractor produces an [`Extraction`]: self-contained SQL
+//! fragments with source-location metadata, which are then fed individually
+//! through the normal analysis pipeline, and each place that runs SQL the
+//! extractor could not read. A notebook of any format is read as cells
+//! (`cells`).
 //!
 //! ```text
 //! Source File (.py, .ipynb)
@@ -40,6 +42,7 @@
 
 pub mod python;
 
+mod cells;
 pub mod databricks_notebook;
 pub mod notebook;
 
@@ -65,6 +68,78 @@ pub struct ExtractedSql {
     /// Whether the SQL contains interpolation placeholders
     /// (f-strings, s-strings) that couldn't be resolved statically.
     pub has_interpolation: bool,
+}
+
+/// What an extractor read from a file: the SQL it found, and each place
+/// that runs SQL it could not read.
+#[derive(Debug, Clone, Default)]
+pub struct Extraction {
+    /// The SQL found, in file order.
+    pub fragments: Vec<ExtractedSql>,
+    /// The places that run SQL, or may, whose SQL was not read, in file
+    /// order.
+    pub unread: Vec<UnreadSql>,
+}
+
+impl Extraction {
+    /// Whether the file holds no SQL and no place that runs SQL.
+    pub fn is_empty(&self) -> bool {
+        self.fragments.is_empty() && self.unread.is_empty()
+    }
+
+    /// Add what `other` read.
+    pub(crate) fn extend(&mut self, other: Extraction) {
+        self.fragments.extend(other.fragments);
+        self.unread.extend(other.unread);
+    }
+
+    /// Put the fragments and the unread places in file order.
+    pub(crate) fn in_file_order(mut self) -> Self {
+        self.fragments
+            .sort_by_key(|fragment| (fragment.origin.line, fragment.origin.column));
+        self.unread
+            .sort_by_key(|unread| (unread.at.line, unread.at.column));
+        self
+    }
+}
+
+/// A place in a file that runs SQL, or may, whose SQL Lexega could not
+/// read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadSql {
+    /// Original file path.
+    pub origin_file: PathBuf,
+    /// Where the place is in the file.
+    pub at: TextPosition,
+    /// Why its SQL was not read.
+    pub cause: UnreadCause,
+}
+
+/// Why the SQL of a place in a file was not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnreadCause {
+    /// Python that does not parse, with the parser's reason: none of the
+    /// SQL calls in it were read.
+    PythonSyntax(String),
+    /// A SQL call, `call` as written, whose SQL is not a string written in
+    /// the file: built while the program runs, a parameter, another call's
+    /// result.
+    SqlNotWritten { call: String },
+}
+
+impl std::fmt::Display for UnreadCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UnreadCause::PythonSyntax(reason) => write!(
+                f,
+                "Python that does not parse ({reason}), so its SQL calls were not read"
+            ),
+            UnreadCause::SqlNotWritten { call } => write!(
+                f,
+                "`{call}(…)` runs SQL that is not a string written in the file"
+            ),
+        }
+    }
 }
 
 /// A byte of a fragment's SQL placed in its origin file. The SQL from it up
@@ -181,7 +256,8 @@ pub enum SqlEmbedding {
     ExecuteCall,
     /// `%sql` magic cell in a Jupyter notebook.
     NotebookMagicSql,
-    /// `# MAGIC %sql` in a Databricks `.py` notebook.
+    /// A SQL magic cell of a Databricks source notebook: `# MAGIC %sql` in a
+    /// `.py` notebook, `-- MAGIC %sql` in a `.sql` one.
     DatabricksMagicSql,
 }
 
@@ -267,10 +343,11 @@ impl std::fmt::Display for ExtractError {
 
 impl std::error::Error for ExtractError {}
 
-/// Extract SQL fragments from a file, auto-detecting the file type.
+/// Extract SQL from a file, auto-detecting the file type.
 ///
-/// For `.sql` files, returns `None` (caller should use the normal pipeline).
-/// For unsupported extensions, returns `None`.
+/// A `.sql` file's SQL is read as SQL: for one that is a Databricks source
+/// notebook, this extracts the SQL calls of its Python cells, and for any
+/// other it returns `None`, as for an unsupported extension.
 ///
 /// The `patterns` parameter controls which method calls are recognized as
 /// SQL execution APIs.
@@ -278,7 +355,10 @@ pub fn extract_sql_from_file(
     path: &Path,
     source: &str,
     patterns: &[SqlCallPattern],
-) -> Option<Result<Vec<ExtractedSql>, ExtractError>> {
+) -> Option<Result<Extraction, ExtractError>> {
+    if path.extension().and_then(|ext| ext.to_str()) == Some("sql") {
+        return databricks_notebook::extract_python_of_sql_notebook(source, path, patterns).map(Ok);
+    }
     match extractor_for_file(path)? {
         FileKind::Python => {
             // Check for Databricks notebook header first

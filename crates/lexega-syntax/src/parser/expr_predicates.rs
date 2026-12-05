@@ -15,10 +15,13 @@
 //!
 //! Reference: <https://docs.snowflake.com/en/sql-reference/operators>
 
-use crate::ast::{AstExpr, AstIsPredicate};
+use crate::ast::{
+    AstExpr, AstGraphDirection, AstGraphNode, AstGraphPath, AstGraphPattern, AstGraphQuantifier,
+    AstGraphStep, AstIdentifier, AstIdentifierKind, AstIsPredicate,
+};
 use crate::dialect::WordOperator;
 use crate::error::{ExpectInvariant, ParseError, ParseResult};
-use crate::lexer::{Keyword, Span, TokenKind};
+use crate::lexer::{Keyword, LiteralKind, Operator, Punctuation, Span, TokenKind};
 use crate::parser::core::Parser;
 
 /// Parsed LIKE/SIMILAR TO escape clause (native `ESCAPE <expr>` or the ODBC
@@ -119,6 +122,56 @@ impl<'a> Parser<'a> {
             }),
         }))
     }
+    /// Whether `UNNEST (` is at the current token. `UNNEST` is no keyword.
+    pub(crate) fn at_unnest(&self) -> bool {
+        self.peek().is_some_and(|word| {
+            self.can_be_identifier_token(word)
+                && word.lexeme(self.source).eq_ignore_ascii_case("UNNEST")
+        }) && self.opens_paren_at(self.idx + 1)
+    }
+
+    /// `expr [NOT] IN UNNEST ( <array> )`, from `UNNEST`
+    /// ([`Self::at_unnest`]) on: the parentheses hold one expression.
+    pub(crate) fn parse_in_unnest(
+        &mut self,
+        expr: AstExpr,
+        not_span: Option<Span>,
+        in_span: Span,
+    ) -> ParseResult<AstExpr> {
+        let unnest = self.advance().expect_invariant("UNNEST found by at_unnest");
+        self.advance().expect_invariant("( found by at_unnest");
+        let array = self.parse_expr()?;
+        let close = self.advance().ok_or_else(|| {
+            ParseError::unexpected_eof(self.current_span(), vec![")".to_string()])
+        })?;
+        if !matches!(
+            close.kind,
+            TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
+        ) {
+            return Err(ParseError::unexpected_token(
+                close.span,
+                vec![")".to_string()],
+                Parser::token_description(close, self.source),
+            ));
+        }
+        let end = close.span.end;
+        Ok(AstExpr::InUnnest {
+            node_id: self.id_gen.next(),
+            span: Span {
+                start: expr.span().start,
+                end,
+            },
+            expr: Box::new(expr),
+            not_span,
+            in_span,
+            unnest_span: Span {
+                start: unnest.span.start,
+                end,
+            },
+            array: Box::new(array),
+        })
+    }
+
     /// Parse a compound predicate (IS, IN, BETWEEN, LIKE) with a pre-parsed left-hand side.
     /// This is called from parse_expr_bp when it encounters these predicates.
     pub(crate) fn parse_cmp_predicate_with_lhs(&mut self, expr: AstExpr) -> ParseResult<AstExpr> {
@@ -163,7 +216,7 @@ impl<'a> Parser<'a> {
             return Ok(AstExpr::IsNull {
                 node_id: self.id_gen.next(),
                 span: Span {
-                    start: crate::parser::scripting::expr_span_start(&expr),
+                    start: expr.span().start,
                     end: word.span.end,
                 },
                 expr: Box::new(expr),
@@ -196,7 +249,7 @@ impl<'a> Parser<'a> {
                 return Ok(AstExpr::IsNull {
                     node_id: self.id_gen.next(),
                     span: Span {
-                        start: crate::parser::scripting::expr_span_start(&expr),
+                        start: expr.span().start,
                         end: unknown_tok.span.end,
                     },
                     expr: Box::new(expr),
@@ -210,7 +263,7 @@ impl<'a> Parser<'a> {
                 return Ok(AstExpr::IsPredicate {
                     node_id: self.id_gen.next(),
                     span: Span {
-                        start: crate::parser::scripting::expr_span_start(&expr),
+                        start: expr.span().start,
                         end: predicate_span.end,
                     },
                     expr: Box::new(expr),
@@ -235,7 +288,7 @@ impl<'a> Parser<'a> {
                     })?;
 
                     let span = Span {
-                        start: crate::parser::scripting::expr_span_start(&expr),
+                        start: expr.span().start,
                         end: null_tok.span.end,
                     };
 
@@ -280,7 +333,7 @@ impl<'a> Parser<'a> {
                     let right_expr = self.parse_cmp_expr_in_mode()?;
 
                     let span = Span {
-                        start: crate::parser::scripting::expr_span_start(&expr),
+                        start: expr.span().start,
                         end: right_expr.span().end,
                     };
 
@@ -345,79 +398,8 @@ impl<'a> Parser<'a> {
                 first_token_id
             };
 
-            // Check for UNNEST(...) — BigQuery's IN UNNEST(array_expr) syntax.
-            // UNNEST is tokenized as Identifier, not a keyword.
-            if let Some(next_tok) = self.peek_non_trivia() {
-                if self.can_be_identifier_token(next_tok)
-                    && next_tok.lexeme(self.source).eq_ignore_ascii_case("UNNEST")
-                {
-                    // Consume UNNEST identifier
-                    let unnest_tok = self.advance().unwrap();
-                    let unnest_start = unnest_tok.span.start;
-
-                    // Consume opening paren
-                    let lp = self.advance().ok_or_else(|| {
-                        ParseError::unexpected_eof(
-                            self.current_span(),
-                            vec!["( after UNNEST".to_string()],
-                        )
-                    })?;
-                    if !matches!(
-                        lp.kind,
-                        TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                    ) {
-                        return Err(ParseError::unexpected_token(
-                            lp.span,
-                            vec!["(".to_string()],
-                            Parser::token_description(lp, self.source),
-                        ));
-                    }
-
-                    // Consume everything inside balanced parens
-                    let mut depth: u32 = 1;
-                    let mut last_end = lp.span.end;
-                    while depth > 0 {
-                        let t = self.advance().ok_or_else(|| {
-                            ParseError::unexpected_eof(
-                                self.current_span(),
-                                vec![") to close UNNEST".to_string()],
-                            )
-                        })?;
-                        match &t.kind {
-                            TokenKind::Punctuation(crate::lexer::Punctuation::LParen) => {
-                                depth += 1;
-                            }
-                            TokenKind::Punctuation(crate::lexer::Punctuation::RParen) => {
-                                depth -= 1;
-                            }
-                            _ => {}
-                        }
-                        last_end = t.span.end;
-                    }
-
-                    let list_span = Span {
-                        start: unnest_start,
-                        end: last_end,
-                    };
-
-                    let left_start = crate::parser::scripting::expr_span_start(&expr);
-                    let span = Span {
-                        start: match not_span {
-                            Some(s) => s.start.min(left_start),
-                            None => left_start,
-                        },
-                        end: last_end,
-                    };
-
-                    return Ok(AstExpr::InListOpaque {
-                        node_id: self.id_gen.next(),
-                        expr: Box::new(expr),
-                        not_span,
-                        in_span: in_tok.span,
-                        list_span,
-                        span,
-                    });
-                }
+            if self.at_unnest() {
+                return self.parse_in_unnest(expr, not_span, in_tok.span);
             }
 
             // Expect opening parenthesis
@@ -456,7 +438,7 @@ impl<'a> Parser<'a> {
                 }
                 let rparen_token_id = self.last_token_id();
 
-                let left_start = crate::parser::scripting::expr_span_start(&expr);
+                let left_start = expr.span().start;
                 let span = Span {
                     start: match not_span {
                         Some(s) => s.start.min(left_start),
@@ -505,7 +487,7 @@ impl<'a> Parser<'a> {
                         vec![") after IN list".to_string()],
                     )
                 })?;
-                let left_start = crate::parser::scripting::expr_span_start(&expr);
+                let left_start = expr.span().start;
                 let span = Span {
                     start: match not_span {
                         Some(s) => s.start.min(left_start),
@@ -567,7 +549,7 @@ impl<'a> Parser<'a> {
                 ));
             }
 
-            let left_start = crate::parser::scripting::expr_span_start(&expr);
+            let left_start = expr.span().start;
             let span = Span {
                 start: match not_span {
                     Some(s) => s.start.min(left_start),
@@ -671,8 +653,8 @@ impl<'a> Parser<'a> {
             let upper = self.parse_expr_bp(40)?;
 
             let span = Span {
-                start: crate::parser::scripting::expr_span_start(&expr),
-                end: crate::parser::scripting::expr_span_end(&upper),
+                start: expr.span().start,
+                end: upper.span().end,
             };
 
             let syntax_between = crate::syntax::SyntaxBetweenExpr {
@@ -682,7 +664,7 @@ impl<'a> Parser<'a> {
                 and_keyword: and_token_id,
                 span: Span {
                     start: not_span.unwrap_or(between_tok.span).start,
-                    end: crate::parser::scripting::expr_span_end(&upper),
+                    end: upper.span().end,
                 },
             };
             let syntax_id = self.syntax_arena.alloc_between_expr(syntax_between);
@@ -756,13 +738,13 @@ impl<'a> Parser<'a> {
             let end_pos = if let Some(sp) = odbc_escape_span {
                 sp.end
             } else if let Some(esc) = &escape_clause {
-                crate::parser::scripting::expr_span_end(esc)
+                esc.span().end
             } else {
-                crate::parser::scripting::expr_span_end(&pattern)
+                pattern.span().end
             };
 
             let span = Span {
-                start: crate::parser::scripting::expr_span_start(&expr),
+                start: expr.span().start,
                 end: end_pos,
             };
 
@@ -856,13 +838,13 @@ impl<'a> Parser<'a> {
             let end_pos = if let Some(sp) = odbc_escape_span {
                 sp.end
             } else if let Some(esc) = &escape_clause {
-                crate::parser::scripting::expr_span_end(esc)
+                esc.span().end
             } else {
-                crate::parser::scripting::expr_span_end(&pattern)
+                pattern.span().end
             };
 
             let span = Span {
-                start: crate::parser::scripting::expr_span_start(&expr),
+                start: expr.span().start,
                 end: end_pos,
             };
 
@@ -880,5 +862,356 @@ impl<'a> Parser<'a> {
 
         // No compound predicate found
         Ok(expr)
+    }
+}
+
+impl Parser<'_> {
+    /// Whether SQL Server's graph `MATCH (` starts at the current token.
+    pub(crate) fn at_graph_match(&self) -> bool {
+        self.dialect.supports_graph_match()
+            && self.word_at(self.idx, "MATCH")
+            && self
+                .peek_ahead(1)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)))
+    }
+
+    /// SQL Server's graph predicate, `MATCH` next:
+    /// `MATCH (<pattern> [{AND | ,} <pattern>]…)`.
+    pub(crate) fn parse_graph_match(&mut self) -> ParseResult<AstExpr> {
+        let match_span = self
+            .advance()
+            .expect_invariant("MATCH checked by at_graph_match")
+            .span;
+        let open = self.expect_punct(Punctuation::LParen, "(")?;
+        let mut patterns = vec![self.parse_graph_pattern()?];
+        while self.take_graph_separator() {
+            patterns.push(self.parse_graph_pattern()?);
+        }
+        let close = self.expect_punct(Punctuation::RParen, ")")?;
+        Ok(AstExpr::GraphMatch {
+            node_id: self.id_gen.next(),
+            match_span,
+            pattern_span: Span {
+                start: open.start,
+                end: close.end,
+            },
+            patterns,
+            span: Span {
+                start: match_span.start,
+                end: close.end,
+            },
+        })
+    }
+
+    /// `AND` or `,` between two patterns or two paths, consumed.
+    fn take_graph_separator(&mut self) -> bool {
+        let separates = self.peek().is_some_and(|t| {
+            matches!(
+                t.kind,
+                TokenKind::Keyword(Keyword::And) | TokenKind::Punctuation(Punctuation::Comma)
+            )
+        });
+        if separates {
+            self.advance().expect_invariant("separator checked by peek");
+        }
+        separates
+    }
+
+    /// One pattern of a graph `MATCH`: `SHORTEST_PATH(…)`,
+    /// `LAST_NODE(a) = LAST_NODE(b)`, or a node and its fixed steps.
+    fn parse_graph_pattern(&mut self) -> ParseResult<AstGraphPattern> {
+        let opens_call = |p: &Self| {
+            p.peek_ahead(1)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)))
+        };
+        if self.word_at(self.idx, "SHORTEST_PATH") && opens_call(self) {
+            let keyword_span = self
+                .advance()
+                .expect_invariant("SHORTEST_PATH checked by word_at")
+                .span;
+            self.expect_punct(Punctuation::LParen, "(")?;
+            let mut paths = vec![self.parse_graph_path()?];
+            while self.take_graph_separator() {
+                paths.push(self.parse_graph_path()?);
+            }
+            let close = self.expect_punct(Punctuation::RParen, ")")?;
+            return Ok(AstGraphPattern::ShortestPath {
+                keyword_span,
+                paths,
+                span: Span {
+                    start: keyword_span.start,
+                    end: close.end,
+                },
+            });
+        }
+        let first = self.parse_graph_node()?;
+        let equals = first.last_node_span.is_some()
+            && self
+                .peek()
+                .is_some_and(|t| matches!(t.kind, TokenKind::Operator(Operator::Eq)));
+        if equals {
+            self.advance().expect_invariant("= checked by peek");
+            let right = self.parse_graph_node()?;
+            let span = Span {
+                start: first.span.start,
+                end: right.span.end,
+            };
+            return Ok(AstGraphPattern::LastNodesEqual {
+                left: first,
+                right,
+                span,
+            });
+        }
+        let mut steps = Vec::new();
+        while let Some((direction, edge, edge_span)) = self.parse_graph_edge()? {
+            let node = self.parse_graph_node()?;
+            let span = Span {
+                start: edge_span.start,
+                end: node.span.end,
+            };
+            steps.push(AstGraphStep {
+                direction,
+                edge,
+                node,
+                span,
+            });
+        }
+        let Some(last) = steps.last() else {
+            return Err(ParseError::unexpected_token(
+                self.current_span(),
+                vec!["-(".to_string(), "<-(".to_string()],
+                self.peek()
+                    .map_or_else(String::new, |t| Parser::token_description(t, self.source)),
+            ));
+        };
+        let span = Span {
+            start: first.span.start,
+            end: last.span.end,
+        };
+        Ok(AstGraphPattern::Steps { first, steps, span })
+    }
+
+    /// A node of a graph pattern: `LAST_NODE(alias)` or an alias.
+    fn parse_graph_node(&mut self) -> ParseResult<AstGraphNode> {
+        let last_node = self.word_at(self.idx, "LAST_NODE")
+            && self
+                .peek_ahead(1)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)));
+        if !last_node {
+            let alias = self.parse_graph_alias()?;
+            return Ok(AstGraphNode {
+                span: alias.span,
+                alias,
+                last_node_span: None,
+            });
+        }
+        let keyword = self
+            .advance()
+            .expect_invariant("LAST_NODE checked by word_at")
+            .span;
+        self.expect_punct(Punctuation::LParen, "(")?;
+        let alias = self.parse_graph_alias()?;
+        let close = self.expect_punct(Punctuation::RParen, ")")?;
+        Ok(AstGraphNode {
+            alias,
+            last_node_span: Some(keyword),
+            span: Span {
+                start: keyword.start,
+                end: close.end,
+            },
+        })
+    }
+
+    /// A node's or an edge's table name or alias.
+    fn parse_graph_alias(&mut self) -> ParseResult<AstIdentifier> {
+        let tok = self.advance().ok_or_else(|| {
+            ParseError::unexpected_eof(self.current_span(), vec!["name".to_string()])
+        })?;
+        if !self.can_be_identifier_token(tok) {
+            return Err(ParseError::unexpected_token(
+                tok.span,
+                vec!["name".to_string()],
+                Parser::token_description(tok, self.source),
+            ));
+        }
+        Ok(AstIdentifier {
+            node_id: self.id_gen.next(),
+            span: tok.span,
+            kind: AstIdentifierKind::Name,
+            templated: None,
+        })
+    }
+
+    /// An edge at the current token, `-(edge)->` or `<-(edge)-`, consumed
+    /// with its direction and span; `None`, consuming nothing, where no
+    /// arrow starts here.
+    fn parse_graph_edge(
+        &mut self,
+    ) -> ParseResult<Option<(AstGraphDirection, AstIdentifier, Span)>> {
+        let at = |p: &Self, n: usize, of: fn(&TokenKind) -> bool| {
+            p.peek_ahead(n).is_some_and(|t| of(&t.kind))
+        };
+        let lt = |k: &TokenKind| matches!(k, TokenKind::Operator(Operator::Lt));
+        let minus = |k: &TokenKind| matches!(k, TokenKind::Operator(Operator::Minus));
+        let open = |k: &TokenKind| matches!(k, TokenKind::Punctuation(Punctuation::LParen));
+        let direction = if at(self, 0, lt) && at(self, 1, minus) {
+            AstGraphDirection::Incoming
+        } else if at(self, 0, minus) && at(self, 1, open) {
+            AstGraphDirection::Outgoing
+        } else {
+            return Ok(None);
+        };
+        let start = self.current_span().start;
+        if direction == AstGraphDirection::Incoming {
+            self.expect_operator(Operator::Lt, "<")?;
+        }
+        self.expect_operator(Operator::Minus, "-")?;
+        self.expect_punct(Punctuation::LParen, "(")?;
+        let edge = self.parse_graph_alias()?;
+        self.expect_punct(Punctuation::RParen, ")")?;
+        let end = match direction {
+            AstGraphDirection::Outgoing => self.expect_operator(Operator::RightArrow, "->")?,
+            AstGraphDirection::Incoming => self.expect_operator(Operator::Minus, "-")?,
+        };
+        Ok(Some((
+            direction,
+            edge,
+            Span {
+                start,
+                end: end.end,
+            },
+        )))
+    }
+
+    /// A path of any length inside `SHORTEST_PATH`: `node(<edge> <node>…)`
+    /// then its quantifier, or `(<node> <edge>…)`, its quantifier, then a
+    /// node.
+    fn parse_graph_path(&mut self) -> ParseResult<AstGraphPath> {
+        let start = self.current_span().start;
+        let anchor_first = !self
+            .peek()
+            .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)));
+        let leading = match anchor_first {
+            true => Some(self.parse_graph_node()?),
+            false => None,
+        };
+        self.expect_punct(Punctuation::LParen, "(")?;
+        let mut repeated = Vec::new();
+        loop {
+            let closes = self
+                .peek()
+                .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::RParen)));
+            if closes && !repeated.is_empty() {
+                break;
+            }
+            let step = match anchor_first {
+                true => {
+                    let Some((direction, edge, edge_span)) = self.parse_graph_edge()? else {
+                        return Err(ParseError::unexpected_token(
+                            self.current_span(),
+                            vec!["-(".to_string(), "<-(".to_string()],
+                            self.peek().map_or_else(String::new, |t| {
+                                Parser::token_description(t, self.source)
+                            }),
+                        ));
+                    };
+                    let node = self.parse_graph_node()?;
+                    let span = Span {
+                        start: edge_span.start,
+                        end: node.span.end,
+                    };
+                    AstGraphStep {
+                        direction,
+                        edge,
+                        node,
+                        span,
+                    }
+                }
+                false => {
+                    let node = self.parse_graph_node()?;
+                    let Some((direction, edge, edge_span)) = self.parse_graph_edge()? else {
+                        return Err(ParseError::unexpected_token(
+                            self.current_span(),
+                            vec!["-(".to_string(), "<-(".to_string()],
+                            self.peek().map_or_else(String::new, |t| {
+                                Parser::token_description(t, self.source)
+                            }),
+                        ));
+                    };
+                    let span = Span {
+                        start: node.span.start,
+                        end: edge_span.end,
+                    };
+                    AstGraphStep {
+                        direction,
+                        edge,
+                        node,
+                        span,
+                    }
+                }
+            };
+            repeated.push(step);
+        }
+        self.expect_punct(Punctuation::RParen, ")")?;
+        let quantifier = self.parse_graph_quantifier()?;
+        let anchor = match leading {
+            Some(node) => node,
+            None => self.parse_graph_node()?,
+        };
+        let end = match anchor_first {
+            true => self.last_consumed_end(),
+            false => anchor.span.end,
+        };
+        Ok(AstGraphPath {
+            anchor,
+            anchor_first,
+            repeated,
+            quantifier,
+            span: Span { start, end },
+        })
+    }
+
+    /// The end of the token consumed last.
+    fn last_consumed_end(&self) -> u32 {
+        self.idx
+            .checked_sub(1)
+            .and_then(|at| self.tokens.get(at))
+            .map_or(0, |t| t.span.end)
+    }
+
+    /// A path's quantifier: `+`, or `{1, n}`.
+    fn parse_graph_quantifier(&mut self) -> ParseResult<AstGraphQuantifier> {
+        let plus = self
+            .peek()
+            .is_some_and(|t| matches!(t.kind, TokenKind::Operator(Operator::Plus)));
+        if plus {
+            let span = self.advance().expect_invariant("+ checked by peek").span;
+            return Ok(AstGraphQuantifier::OnceOrMore(span));
+        }
+        let open = self.expect_punct(Punctuation::LCurly, "{")?;
+        let number = |p: &mut Self| -> ParseResult<Span> {
+            let tok = p.advance().ok_or_else(|| {
+                ParseError::unexpected_eof(p.current_span(), vec!["number".to_string()])
+            })?;
+            if !matches!(tok.kind, TokenKind::Literal(LiteralKind::Number)) {
+                return Err(ParseError::unexpected_token(
+                    tok.span,
+                    vec!["number".to_string()],
+                    Parser::token_description(tok, p.source),
+                ));
+            }
+            Ok(tok.span)
+        };
+        number(self)?;
+        self.expect_punct(Punctuation::Comma, ",")?;
+        let most = number(self)?;
+        let close = self.expect_punct(Punctuation::RCurly, "}")?;
+        Ok(AstGraphQuantifier::UpTo {
+            span: Span {
+                start: open.start,
+                end: close.end,
+            },
+            most,
+        })
     }
 }

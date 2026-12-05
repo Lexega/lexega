@@ -24,6 +24,7 @@
 //! typed flag, the same way [`super::stage_plan`] decodes
 //! `ENCRYPTION = (TYPE = 'NONE')`.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     AstAlterSchema, AstAlterSchemaActionKind, AstCreateSchema, AstDropSchema, NodeId,
 };
@@ -31,6 +32,8 @@ use crate::lexer::token::Span;
 
 #[derive(Debug, Clone)]
 pub struct SchemaPlan {
+    /// What a `CLONE` copies and when; `None` for anything else.
+    pub clone_origin: Option<super::CloneOrigin>,
     pub action: SchemaAction,
     pub target: Option<SchemaTarget>,
     pub options: SchemaOptions,
@@ -57,10 +60,9 @@ pub struct SchemaPlan {
     /// True for `ALTER SCHEMA … SWAP WITH …`. Always `false` on
     /// `Create` and `Drop` actions.
     pub swapped: bool,
-    /// True for `CREATE SCHEMA … MANAGED LOCATION '…'` (Databricks
-    /// Unity Catalog). Always `false` on `Alter` and `Drop`. The
-    /// rule (DBX-SCHEMA-MGLOC) composes this with `kind: create_schema`
-    /// in YAML; the name describes the SQL clause's presence.
+    /// True for `CREATE SCHEMA … MANAGED LOCATION '…'` and `ALTER SCHEMA
+    /// … SET MANAGED LOCATION '…'` (Databricks Unity Catalog). Always
+    /// `false` on `Drop`.
     pub managed_location_present: bool,
     /// True for `CREATE SCHEMA … LOCATION '…'` (Databricks Hive
     /// metastore). Always `false` on `Alter` and `Drop`. Names the
@@ -79,8 +81,35 @@ pub struct SchemaPlan {
     /// closed enum; future expansion (e.g. clone source name, time
     /// travel) is additive on either side.
     pub(crate) create_origin: Option<IrSchemaCreateOrigin>,
+    /// The name `CREATE SCHEMA … AUTHORIZATION <owner>` gives the schema's
+    /// owner; `None` where the statement names none.
+    pub owner: Option<Span>,
+    /// The principal `ALTER SCHEMA … [SET] OWNER TO <principal>` makes the
+    /// schema's owner, read as the dialect reads a grantee written with no
+    /// keyword; `None` for any other statement.
+    pub(crate) new_owner: Option<super::privilege_plan::PrivilegeGrantee>,
+    /// What a T-SQL `ALTER SCHEMA … TRANSFER` moves into the schema;
+    /// `None` for any other statement.
+    pub transferred: Option<SchemaTransfer>,
     pub node_id: NodeId,
     pub span: Span,
+}
+
+/// The securable a T-SQL `ALTER SCHEMA … TRANSFER` moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaTransfer {
+    /// The entity type written before `::`; an object where none is.
+    pub entity: SchemaTransferEntity,
+    /// The securable's name as written, with the schema it leaves.
+    pub securable: Span,
+}
+
+/// The class of securable a T-SQL `ALTER SCHEMA … TRANSFER` moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaTransferEntity {
+    Object,
+    Type,
+    XmlSchemaCollection,
 }
 
 /// IR-internal mirror of the origin variants on `AstCreateSchemaVariant`.
@@ -129,6 +158,8 @@ pub(crate) enum IrSchemaAlterAction {
     SetProperties,
     UnsetProperties,
     SetDbProperties,
+    /// Databricks `SET MANAGED LOCATION '<path>'`.
+    SetManagedLocation,
     OwnerTo,
     PredictiveOptimization,
     DefaultCollation,
@@ -139,6 +170,8 @@ pub(crate) enum IrSchemaAlterAction {
     UnsetComment,
     SetTags,
     UnsetTags,
+    /// T-SQL `TRANSFER`; what it moves is [`SchemaPlan::transferred`].
+    Transfer,
     /// `Unknown` variant from the AST — clause the parser preserved but
     /// did not structurally recognize.
     Opaque,
@@ -164,8 +197,10 @@ pub struct SchemaTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct SchemaOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
+    /// `CREATE TRANSIENT SCHEMA`.
+    pub transient: bool,
     pub if_exists: bool,
     /// `DROP SCHEMA … CASCADE` was written.
     pub cascade: bool,
@@ -180,23 +215,43 @@ pub fn lower_create_schema_to_schema_plan(s: &AstCreateSchema, source: &str) -> 
         crate::ast::AstCreateSchemaVariant::Clone { .. } => IrSchemaCreateOrigin::Clone,
     });
     SchemaPlan {
+        clone_origin: if let crate::ast::AstCreateSchemaVariant::Clone {
+            source_span,
+            time_travel,
+            ..
+        } = &s.variant
+        {
+            Some(super::CloneOrigin::of(
+                *source_span,
+                time_travel.as_deref(),
+                source,
+            ))
+        } else {
+            None
+        },
         action: SchemaAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: SchemaOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
+            transient: s.transient_span.is_some(),
             if_exists: false,
             ..SchemaOptions::default()
         },
         managed_access_enabled: s.with_managed_access_span.is_some(),
         managed_access_disabled: false,
         retention_changed: false,
-        data_retention_days: None,
+        data_retention_days: s
+            .properties
+            .iter()
+            .find_map(|span| super::table_plan::resolve_data_retention_days(source, *span)),
         swapped: false,
         managed_location_present: s.managed_location_span.is_some(),
         location_present: s.location_span.is_some(),
         actions: Vec::new(),
         create_origin,
+        owner: s.authorization,
+        new_owner: None,
+        transferred: None,
         node_id: s.node_id,
         span: s.span,
     }
@@ -235,24 +290,89 @@ pub fn lower_alter_schema_to_schema_plan(s: &AstAlterSchema, source: &str) -> Sc
         | AstAlterSchemaActionKind::SetComment { .. }
         | AstAlterSchemaActionKind::UnsetComment { .. }
         | AstAlterSchemaActionKind::SetDbProperties { .. }
+        | AstAlterSchemaActionKind::SetManagedLocation { .. }
         | AstAlterSchemaActionKind::OwnerTo { .. }
         | AstAlterSchemaActionKind::PredictiveOptimization { .. }
         | AstAlterSchemaActionKind::DefaultCollation { .. }
         | AstAlterSchemaActionKind::SetTags { .. }
         | AstAlterSchemaActionKind::UnsetTags { .. }
         | AstAlterSchemaActionKind::RenameTo { .. }
+        | AstAlterSchemaActionKind::Transfer { .. }
         | AstAlterSchemaActionKind::Unknown(_) => (false, None),
+    };
+    let transferred = match &s.action.kind {
+        AstAlterSchemaActionKind::Transfer {
+            entity,
+            securable_span,
+            ..
+        } => Some(SchemaTransfer {
+            entity: match entity.map(|entity| entity.kind) {
+                None | Some(crate::ast::AstSchemaTransferEntityKind::Object) => {
+                    SchemaTransferEntity::Object
+                }
+                Some(crate::ast::AstSchemaTransferEntityKind::Type) => SchemaTransferEntity::Type,
+                Some(crate::ast::AstSchemaTransferEntityKind::XmlSchemaCollection) => {
+                    SchemaTransferEntity::XmlSchemaCollection
+                }
+            },
+            securable: *securable_span,
+        }),
+        AstAlterSchemaActionKind::EnableManagedAccess { .. }
+        | AstAlterSchemaActionKind::DisableManagedAccess { .. }
+        | AstAlterSchemaActionKind::SetManagedAccess { .. }
+        | AstAlterSchemaActionKind::UnsetManagedAccess { .. }
+        | AstAlterSchemaActionKind::SwapWith { .. }
+        | AstAlterSchemaActionKind::SetProperties { .. }
+        | AstAlterSchemaActionKind::UnsetProperties { .. }
+        | AstAlterSchemaActionKind::SetTag { .. }
+        | AstAlterSchemaActionKind::UnsetTag { .. }
+        | AstAlterSchemaActionKind::SetComment { .. }
+        | AstAlterSchemaActionKind::UnsetComment { .. }
+        | AstAlterSchemaActionKind::SetDbProperties { .. }
+        | AstAlterSchemaActionKind::SetManagedLocation { .. }
+        | AstAlterSchemaActionKind::OwnerTo { .. }
+        | AstAlterSchemaActionKind::PredictiveOptimization { .. }
+        | AstAlterSchemaActionKind::DefaultCollation { .. }
+        | AstAlterSchemaActionKind::SetTags { .. }
+        | AstAlterSchemaActionKind::UnsetTags { .. }
+        | AstAlterSchemaActionKind::RenameTo { .. }
+        | AstAlterSchemaActionKind::Unknown(_) => None,
+    };
+    let new_owner = match &s.action.kind {
+        AstAlterSchemaActionKind::OwnerTo { principal_span, .. } => {
+            Some(super::privilege_plan::unqualified_grantee(*principal_span))
+        }
+        AstAlterSchemaActionKind::EnableManagedAccess { .. }
+        | AstAlterSchemaActionKind::DisableManagedAccess { .. }
+        | AstAlterSchemaActionKind::SetManagedAccess { .. }
+        | AstAlterSchemaActionKind::UnsetManagedAccess { .. }
+        | AstAlterSchemaActionKind::SwapWith { .. }
+        | AstAlterSchemaActionKind::SetProperties { .. }
+        | AstAlterSchemaActionKind::UnsetProperties { .. }
+        | AstAlterSchemaActionKind::SetTag { .. }
+        | AstAlterSchemaActionKind::UnsetTag { .. }
+        | AstAlterSchemaActionKind::SetComment { .. }
+        | AstAlterSchemaActionKind::UnsetComment { .. }
+        | AstAlterSchemaActionKind::SetDbProperties { .. }
+        | AstAlterSchemaActionKind::SetManagedLocation { .. }
+        | AstAlterSchemaActionKind::PredictiveOptimization { .. }
+        | AstAlterSchemaActionKind::DefaultCollation { .. }
+        | AstAlterSchemaActionKind::SetTags { .. }
+        | AstAlterSchemaActionKind::UnsetTags { .. }
+        | AstAlterSchemaActionKind::RenameTo { .. }
+        | AstAlterSchemaActionKind::Transfer { .. }
+        | AstAlterSchemaActionKind::Unknown(_) => None,
     };
     let managed_access_enabled = matches!(action, IrSchemaAlterAction::EnableManagedAccess);
     let managed_access_disabled = matches!(action, IrSchemaAlterAction::DisableManagedAccess);
     let swapped = matches!(action, IrSchemaAlterAction::SwapWith);
 
     SchemaPlan {
+        clone_origin: None,
         action: SchemaAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: SchemaOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
             ..SchemaOptions::default()
         },
@@ -261,10 +381,13 @@ pub fn lower_alter_schema_to_schema_plan(s: &AstAlterSchema, source: &str) -> Sc
         retention_changed,
         data_retention_days,
         swapped,
-        managed_location_present: false,
+        managed_location_present: action == IrSchemaAlterAction::SetManagedLocation,
         location_present: false,
         actions: vec![action],
         create_origin: None,
+        owner: None,
+        new_owner,
+        transferred,
         node_id: s.node_id,
         span: s.span,
     }
@@ -279,11 +402,12 @@ pub fn lower_drop_schema_to_schema_plan(s: &AstDropSchema, source: &str) -> Sche
             .is_some_and(|text| text.trim().eq_ignore_ascii_case(keyword))
     };
     SchemaPlan {
+        clone_origin: None,
         action: SchemaAction::Drop,
         target: Some(target_from_span(source, s.name_span)),
         options: SchemaOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
+            transient: false,
             if_exists: s.if_exists_span.is_some(),
             cascade: written("CASCADE"),
             restrict: written("RESTRICT"),
@@ -297,6 +421,9 @@ pub fn lower_drop_schema_to_schema_plan(s: &AstDropSchema, source: &str) -> Sche
         location_present: false,
         actions: Vec::new(),
         create_origin: None,
+        owner: None,
+        new_owner: None,
+        transferred: None,
         node_id: s.node_id,
         span: s.span,
     }
@@ -316,6 +443,7 @@ fn classify_alter_action(kind: &AstAlterSchemaActionKind) -> IrSchemaAlterAction
         K::SetProperties { .. } => A::SetProperties,
         K::UnsetProperties { .. } => A::UnsetProperties,
         K::SetDbProperties { .. } => A::SetDbProperties,
+        K::SetManagedLocation { .. } => A::SetManagedLocation,
         K::OwnerTo { .. } => A::OwnerTo,
         K::PredictiveOptimization { .. } => A::PredictiveOptimization,
         K::DefaultCollation { .. } => A::DefaultCollation,
@@ -326,6 +454,7 @@ fn classify_alter_action(kind: &AstAlterSchemaActionKind) -> IrSchemaAlterAction
         K::UnsetComment { .. } => A::UnsetComment,
         K::SetTags { .. } => A::SetTags,
         K::UnsetTags { .. } => A::UnsetTags,
+        K::Transfer { .. } => A::Transfer,
         K::Unknown(_) => A::Opaque,
     }
 }

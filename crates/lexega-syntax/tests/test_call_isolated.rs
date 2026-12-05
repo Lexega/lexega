@@ -82,9 +82,9 @@ fn a_call_argument_written_name_arrow_value_names_its_parameter() {
     for dialect in [dialect::postgres(), dialect::snowflake()] {
         let script = parse_sql_with_dialect(sql, dialect.as_ref())
             .unwrap_or_else(|e| panic!("{}: {e:?}", dialect.name()));
-        let [AstStmt::Call { args, .. }] = script.stmts.as_slice() else {
+        let [AstStmt::Call { args: Ok(args), .. }] = script.stmts.as_slice() else {
             panic!(
-                "{}: expected one CALL, got {:?}",
+                "{}: expected one CALL with its arguments read, got {:?}",
                 dialect.name(),
                 script.stmts
             );
@@ -107,8 +107,11 @@ fn a_call_argument_written_name_colon_equals_value_names_its_parameter() {
     let sql = "CALL fill(s := NEW.status, 2, q := 3);";
     let postgres = dialect::postgres();
     let script = parse_sql_with_dialect(sql, postgres.as_ref()).unwrap_or_else(|e| panic!("{e:?}"));
-    let [AstStmt::Call { args, .. }] = script.stmts.as_slice() else {
-        panic!("expected one CALL, got {:?}", script.stmts);
+    let [AstStmt::Call { args: Ok(args), .. }] = script.stmts.as_slice() else {
+        panic!(
+            "expected one CALL with its arguments read, got {:?}",
+            script.stmts
+        );
     };
     let written = |span: lexega_syntax::Span| &sql[span.start as usize..span.end as usize];
     let names: Vec<Option<&str>> = args
@@ -135,6 +138,60 @@ fn a_call_argument_written_name_colon_equals_value_names_its_parameter() {
     let formatted = format_sql_with_config(sql, &config).unwrap_or_else(|e| panic!("{e}"));
     verify_formatting_safe_with_dialect(sql, &formatted, postgres.as_ref())
         .unwrap_or_else(|e| panic!("{sql} -> {formatted}: {e}"));
+}
+
+#[test]
+fn a_call_whose_argument_does_not_parse_holds_its_argument_list_unread() {
+    use lexega_syntax::{parse_sql, verify_formatting_safe, AstStmt};
+    for (sql, list) in [
+        ("CALL p(password => 'x', y => );", "password => 'x', y =>"),
+        ("CALL p(y => , password := 'x');", "y => , password := 'x'"),
+        ("CALL p(f(1, (2)), 1 + );", "f(1, (2)), 1 +"),
+        ("CALL p( /* c */ 1 + )", "1 +"),
+        ("CALL p(1 +", "1 +"),
+    ] {
+        let script = parse_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let [stmt @ AstStmt::Call {
+            span,
+            args: Err(text),
+            ..
+        }] = script.stmts.as_slice()
+        else {
+            panic!(
+                "{sql}: expected one CALL with its arguments unread, got {:?}",
+                script.stmts
+            );
+        };
+        let written = |span: lexega_syntax::Span| &sql[span.start as usize..span.end as usize];
+        assert_eq!(written(*span), sql.trim_end_matches(';'), "{sql}");
+        assert_eq!(written(text.span), list, "{sql}");
+        assert_eq!(stmt.unread(), [text.span], "{sql}");
+        let formatted = format_sql_with_config(sql, &FormatterConfig::default())
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        verify_formatting_safe(sql, &formatted)
+            .unwrap_or_else(|e| panic!("{sql} -> {formatted}: {e}"));
+    }
+    // A list that parses is read whole.
+    for sql in ["CALL p(a => 1, 2, b := 3);", "CALL p();", "CALL p"] {
+        let script = parse_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let [stmt @ AstStmt::Call { args: Ok(_), .. }] = script.stmts.as_slice() else {
+            panic!(
+                "{sql}: expected one CALL with its arguments read, got {:?}",
+                script.stmts
+            );
+        };
+        assert!(stmt.unread().is_empty(), "{sql}");
+    }
+    // The statement after the list is read on its own.
+    let script = parse_sql("CALL p(x => ); SELECT 1").unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        matches!(
+            script.stmts.as_slice(),
+            [AstStmt::Call { .. }, AstStmt::Select(_)]
+        ),
+        "{:?}",
+        script.stmts
+    );
 }
 
 #[test]

@@ -24,8 +24,6 @@
 
 use std::sync::Arc;
 
-use crate::ast::AstStmt;
-
 /// Stack-allocated ASCII uppercase copy of a word, for keyword matching
 /// without the heap allocation `str::to_uppercase()` costs on every call.
 ///
@@ -85,6 +83,46 @@ pub enum NonValueKind {
     NormalForm,
 }
 
+/// What a set operation's `BY NAME`, written with no mode, keeps
+/// ([`Dialect::set_by_name_mode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetByNameMode {
+    /// Every column: the columns every branch must have.
+    Every,
+    /// Every column of every branch, in the order first seen, NULL where a
+    /// branch lacks one, as `FULL` keeps.
+    Full,
+}
+
+/// How a select list runs a call of a function that yields rows
+/// ([`Dialect::select_list_generators`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectListGenerators {
+    /// As a value of the row it is computed for.
+    Computed,
+    /// Each over the rows the select list reads, as a lateral join:
+    /// Databricks `SELECT id, explode(tags) AS tag FROM t`.
+    LateralView,
+    /// Together, paired by position, as one lateral `ROWS FROM (…)` item:
+    /// PostgreSQL `SELECT unnest(a), generate_series(1, 3) FROM t`. Each
+    /// yields one column, its value.
+    RowsFrom,
+}
+
+/// What a `PIVOT`, `UNPIVOT` or `MATCH_RECOGNIZE` written directly after a
+/// join's right table, with no join condition after it, applies to
+/// ([`Dialect::wrapper_after_right_table`]): `a CROSS JOIN b PIVOT (…)`,
+/// `a NATURAL JOIN b UNPIVOT (…)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrapperTarget {
+    /// That table: Snowflake writes a wrapper after a table's name.
+    Table,
+    /// The join as a whole: Databricks reads a join's right side as a
+    /// table that carries no wrapper, so the wrapper extends the joined
+    /// relation.
+    Join,
+}
+
 /// What a routine the dialect defines does with an argument it takes
 /// ([`Dialect::system_routine`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +139,10 @@ pub enum ArgumentUse {
     RunsSql,
     /// SQL text it sends another server to run.
     RunsSqlRemotely,
-    /// An operating-system command, or text a job runs later.
+    /// SQL text a job runs later, in a session of its own: a SQL Server
+    /// Agent job step's T-SQL.
+    RunsSqlInJob,
+    /// An operating-system command, or a script or package a job runs.
     Command,
     /// A password.
     Credential,
@@ -115,7 +156,7 @@ impl ArgumentUse {
     /// another server.
     pub fn runs_sql(self) -> bool {
         match self {
-            ArgumentUse::RunsSql | ArgumentUse::RunsSqlRemotely => true,
+            ArgumentUse::RunsSql | ArgumentUse::RunsSqlRemotely | ArgumentUse::RunsSqlInJob => true,
             ArgumentUse::Value
             | ArgumentUse::Name
             | ArgumentUse::Flag
@@ -131,6 +172,33 @@ impl ArgumentUse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SystemParameter {
     pub name: &'static str,
+    /// What the routine does with the argument; where `chosen` is given,
+    /// what it does where the argument `chosen` names holds another text.
+    pub reads: ArgumentUse,
+    /// Where another argument of the call chooses what the routine does
+    /// with this one.
+    pub chosen: Option<ChosenUse>,
+}
+
+impl SystemParameter {
+    /// Each use the routine may make of the argument.
+    pub fn uses(&self) -> impl Iterator<Item = ArgumentUse> {
+        std::iter::once(self.reads).chain(self.chosen.map(|chosen| chosen.reads))
+    }
+}
+
+/// What a routine does with an argument another argument of the call
+/// chooses ([`SystemParameter::chosen`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChosenUse {
+    /// The parameter whose argument chooses.
+    pub by: &'static str,
+    /// The text, ASCII case and white space around it aside, that chooses
+    /// `reads`.
+    pub text: &'static str,
+    /// What the routine does with the argument where the argument given to
+    /// `by` holds `text`, is not given, or is not one string literal: the
+    /// call does not show it holds another text.
     pub reads: ArgumentUse,
 }
 
@@ -169,444 +237,6 @@ pub struct RenameRoutine {
     pub column_kind: &'static str,
 }
 
-/// A place in a statement's grammar whose string literal names a format, a
-/// setting or a description, and never a credential, a command or SQL
-/// text ([`Dialect::shown_slots`]): the literal written straight after
-/// `keyword`'s words, with an `=` or, for a call, a `(` between them, in a
-/// statement of the kinds `statement` names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ShownSlot {
-    /// The statements the slot is part of.
-    pub statement: SlotStatement,
-    /// The words before the literal, in order.
-    pub keyword: &'static [&'static str],
-    /// How the literal follows the words.
-    pub follows: SlotFollows,
-    /// What the literal holds.
-    pub holds: SlotHolds,
-}
-
-/// The statements a [`ShownSlot`] is part of.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SlotStatement {
-    /// Any statement: the slot is a call (`IDENTIFIER('…')`).
-    Any,
-    /// A statement that creates or alters an object.
-    Definition,
-    /// `COMMENT ON … IS`.
-    CommentOn,
-    /// A file format's, a stage's, an external table's, a pipe's, a load's
-    /// or an unload's options.
-    FileFormat,
-    /// A load or an unload: `COPY`, `UNLOAD`, a pipe's `COPY`.
-    Copy,
-    /// `CREATE | ALTER WAREHOUSE`.
-    Warehouse,
-    /// A task's or an alert's definition.
-    Schedule,
-    /// `CREATE | ALTER DYNAMIC TABLE`.
-    DynamicTable,
-    /// `CREATE | ALTER EXTERNAL VOLUME`.
-    Volume,
-    /// `CREATE | ALTER NETWORK POLICY`.
-    NetworkPolicy,
-    /// `CREATE | ALTER NETWORK RULE`.
-    NetworkRule,
-    /// A user's or a role's definition, or a change to one.
-    Principal,
-    /// A change to the session's, the account's or a user's parameters.
-    Parameters,
-    /// `CREATE | ALTER STAGE`.
-    Stage,
-    /// `CREATE | ALTER DATABASE`.
-    Database,
-    /// `CREATE | ALTER API INTEGRATION`.
-    ApiIntegration,
-    /// `CREATE | ALTER STORAGE INTEGRATION`.
-    StorageIntegration,
-    /// A grant or a revoke.
-    Grant,
-    /// `CREATE ROW ACCESS POLICY`.
-    RowAccessPolicy,
-    /// A statement naming an account written as a string (MySQL's
-    /// `'user'@'host'`): a user's or a role's definition, change or
-    /// removal or renaming, a grant, a revoke, a `SHOW GRANTS FOR`, a `SET ROLE`
-    /// or `SET PASSWORD FOR`.
-    NamedAccount,
-    /// A query that writes its rows to a file (`SELECT … INTO OUTFILE`).
-    Query,
-    /// `LOAD DATA`, or a query's `INTO OUTFILE` options.
-    LoadData,
-    /// A statement loading a shared library: MySQL's `CREATE FUNCTION …
-    /// SONAME`, `INSTALL PLUGIN … SONAME`.
-    Library,
-    /// `EXECUTE AS`, alone or as a routine's or a trigger's option.
-    ExecuteAs,
-    /// `SETUSER`.
-    Setuser,
-    /// BigQuery's `EXPORT DATA`, `LOAD DATA` and external tables.
-    Export,
-    /// `ALTER TABLE`.
-    AlterTable,
-    /// PostgreSQL's `SET`.
-    Set,
-}
-
-impl SlotStatement {
-    /// Whether `stmt` is one of the statements this names.
-    pub fn holds(self, stmt: &AstStmt) -> bool {
-        match self {
-            SlotStatement::Any => true,
-            SlotStatement::Definition => defines_an_object(stmt),
-            SlotStatement::CommentOn => matches!(stmt, AstStmt::CommentOn(_)),
-            SlotStatement::FileFormat => {
-                matches!(
-                    stmt,
-                    AstStmt::CreateFileFormat(_)
-                        | AstStmt::AlterFileFormat(_)
-                        | AstStmt::CreateStage(_)
-                        | AstStmt::AlterStage(_)
-                        | AstStmt::CreateExternalTable(_)
-                        | AstStmt::CreatePipe(_)
-                ) || SlotStatement::Copy.holds(stmt)
-            }
-            SlotStatement::Copy => matches!(
-                stmt,
-                AstStmt::CopyIntoTable { .. }
-                    | AstStmt::CopyIntoLocation { .. }
-                    | AstStmt::CreatePipe(_)
-                    | AstStmt::PgCopy(_)
-                    | AstStmt::RedshiftCopy { .. }
-                    | AstStmt::Unload { .. }
-            ),
-            SlotStatement::Warehouse => matches!(
-                stmt,
-                AstStmt::CreateWarehouse(_) | AstStmt::AlterWarehouse(_)
-            ),
-            SlotStatement::Schedule => matches!(
-                stmt,
-                AstStmt::CreateTask(_)
-                    | AstStmt::AlterTask(_)
-                    | AstStmt::CreateAlert(_)
-                    | AstStmt::AlterAlert(_)
-            ),
-            SlotStatement::DynamicTable => matches!(
-                stmt,
-                AstStmt::CreateDynamicTable(_) | AstStmt::AlterDynamicTable(_)
-            ),
-            SlotStatement::Volume => {
-                matches!(stmt, AstStmt::CreateVolume(_) | AstStmt::AlterVolume(_))
-            }
-            SlotStatement::NetworkPolicy => matches!(
-                stmt,
-                AstStmt::CreateNetworkPolicy(_) | AstStmt::AlterNetworkPolicy(_)
-            ),
-            SlotStatement::NetworkRule => matches!(
-                stmt,
-                AstStmt::CreateNetworkRule(_) | AstStmt::AlterNetworkRule(_)
-            ),
-            SlotStatement::Principal => matches!(
-                stmt,
-                AstStmt::CreatePrincipal(_) | AstStmt::AlterPrincipal(_) | AstStmt::AlterUser(_)
-            ),
-            SlotStatement::Parameters => {
-                matches!(stmt, AstStmt::AlterSession(_) | AstStmt::AlterAccount(_))
-                    || SlotStatement::Principal.holds(stmt)
-            }
-            SlotStatement::Stage => {
-                matches!(stmt, AstStmt::CreateStage(_) | AstStmt::AlterStage(_))
-            }
-            SlotStatement::Database => {
-                matches!(stmt, AstStmt::CreateDatabase(_) | AstStmt::AlterDatabase(_))
-            }
-            SlotStatement::ApiIntegration => matches!(
-                stmt,
-                AstStmt::CreateApiIntegration(_) | AstStmt::AlterApiIntegration(_)
-            ),
-            SlotStatement::StorageIntegration => matches!(
-                stmt,
-                AstStmt::CreateStorageIntegration(_) | AstStmt::AlterStorageIntegration(_)
-            ),
-            SlotStatement::Grant => matches!(stmt, AstStmt::Grant(_) | AstStmt::Revoke(_)),
-            SlotStatement::RowAccessPolicy => matches!(stmt, AstStmt::CreateRowAccessPolicy(_)),
-            SlotStatement::NamedAccount => {
-                matches!(
-                    stmt,
-                    AstStmt::DropPrincipal(_)
-                        | AstStmt::Drop(_)
-                        | AstStmt::MysqlSet(_)
-                        | AstStmt::MysqlAdmin(_)
-                        | AstStmt::Show(_)
-                ) || SlotStatement::Principal.holds(stmt)
-                    || SlotStatement::Grant.holds(stmt)
-            }
-            SlotStatement::Query => matches!(
-                stmt,
-                AstStmt::Select(_) | AstStmt::SetSelect(_) | AstStmt::ValuesQuery(_)
-            ),
-            SlotStatement::LoadData => {
-                matches!(stmt, AstStmt::MysqlLoadData(_)) || SlotStatement::Query.holds(stmt)
-            }
-            SlotStatement::Library => matches!(
-                stmt,
-                AstStmt::MysqlCreateLoadableFunction(_) | AstStmt::MysqlAdmin(_)
-            ),
-            SlotStatement::ExecuteAs => matches!(
-                stmt,
-                AstStmt::MssqlExecuteAs(_)
-                    | AstStmt::CreateProcedure(_)
-                    | AstStmt::CreateFunction(_)
-                    | AstStmt::CreateMssqlTrigger(_)
-            ),
-            SlotStatement::Setuser => matches!(stmt, AstStmt::MssqlSetuser(_)),
-            SlotStatement::Export => matches!(
-                stmt,
-                AstStmt::BqExportData(_) | AstStmt::BqLoadData(_) | AstStmt::CreateExternalTable(_)
-            ),
-            SlotStatement::AlterTable => matches!(stmt, AstStmt::AlterTable(_)),
-            SlotStatement::Set => matches!(stmt, AstStmt::PgSet(_)),
-        }
-    }
-}
-
-/// Whether `stmt` creates or alters an object.
-fn defines_an_object(stmt: &AstStmt) -> bool {
-    matches!(
-        stmt,
-        AstStmt::AlterAccount(_)
-            | AstStmt::AlterAggregationPolicy(_)
-            | AstStmt::AlterAlert(_)
-            | AstStmt::AlterApiIntegration(_)
-            | AstStmt::AlterApplication(_)
-            | AstStmt::AlterApplicationPackage(_)
-            | AstStmt::AlterAuthenticationPolicy(_)
-            | AstStmt::AlterCatalog(_)
-            | AstStmt::AlterComputePool(_)
-            | AstStmt::AlterConnection(_)
-            | AstStmt::AlterCortexSearchService(_)
-            | AstStmt::AlterDatabase(_)
-            | AstStmt::AlterDatashare(_)
-            | AstStmt::AlterDomain(_)
-            | AstStmt::AlterDynamicTable(_)
-            | AstStmt::AlterEvent(_)
-            | AstStmt::AlterExternalAccessIntegration(_)
-            | AstStmt::AlterExternalLocation(_)
-            | AstStmt::AlterFailoverGroup(_)
-            | AstStmt::AlterFileFormat(_)
-            | AstStmt::AlterForeignServer(_)
-            | AstStmt::AlterFunction(_)
-            | AstStmt::AlterGitRepository(_)
-            | AstStmt::AlterImageRepository(_)
-            | AstStmt::AlterIndex(_)
-            | AstStmt::AlterJoinPolicy(_)
-            | AstStmt::AlterListing(_)
-            | AstStmt::AlterMaskingPolicy(_)
-            | AstStmt::AlterMaterializedView(_)
-            | AstStmt::AlterNetworkPolicy(_)
-            | AstStmt::AlterNetworkRule(_)
-            | AstStmt::AlterNotebook(_)
-            | AstStmt::AlterNotificationIntegration(_)
-            | AstStmt::AlterPasswordPolicy(_)
-            | AstStmt::AlterPgPolicy(_)
-            | AstStmt::AlterPgTrigger(_)
-            | AstStmt::AlterPipe(_)
-            | AstStmt::AlterPrincipal(_)
-            | AstStmt::AlterProcedure(_)
-            | AstStmt::AlterProjectionPolicy(_)
-            | AstStmt::AlterReplicationGroup(_)
-            | AstStmt::AlterResourceMonitor(_)
-            | AstStmt::AlterRowAccessPolicy(_)
-            | AstStmt::AlterSchema(_)
-            | AstStmt::AlterSecret(_)
-            | AstStmt::AlterSecurityIntegration(_)
-            | AstStmt::AlterSemanticView(_)
-            | AstStmt::AlterSequence(_)
-            | AstStmt::AlterService(_)
-            | AstStmt::AlterSessionPolicy(_)
-            | AstStmt::AlterShare(_)
-            | AstStmt::AlterStage(_)
-            | AstStmt::AlterStorageCredential(_)
-            | AstStmt::AlterStorageIntegration(_)
-            | AstStmt::AlterStream(_)
-            | AstStmt::AlterStreamlit(_)
-            | AstStmt::AlterTable(_)
-            | AstStmt::AlterTag(_)
-            | AstStmt::AlterTask(_)
-            | AstStmt::AlterType(_)
-            | AstStmt::AlterUser(_)
-            | AstStmt::AlterUserMapping(_)
-            | AstStmt::AlterView(_)
-            | AstStmt::AlterVolume(_)
-            | AstStmt::AlterWarehouse(_)
-            | AstStmt::BqAlterModel(_)
-            | AstStmt::BqAlterVectorIndex(_)
-            | AstStmt::BqCreateModel(_)
-            | AstStmt::BqCreateSearchIndex(_)
-            | AstStmt::BqCreateSnapshotTable(_)
-            | AstStmt::BqCreateVectorIndex(_)
-            | AstStmt::CreateAccount(_)
-            | AstStmt::CreateAggregationPolicy(_)
-            | AstStmt::CreateAlert(_)
-            | AstStmt::CreateApiIntegration(_)
-            | AstStmt::CreateApplication(_)
-            | AstStmt::CreateApplicationPackage(_)
-            | AstStmt::CreateAuthenticationPolicy(_)
-            | AstStmt::CreateCatalog(_)
-            | AstStmt::CreateComputePool(_)
-            | AstStmt::CreateConnection(_)
-            | AstStmt::CreateCortexSearchService(_)
-            | AstStmt::CreateDataMetricFunction(_)
-            | AstStmt::CreateDatabase(_)
-            | AstStmt::CreateDatashare(_)
-            | AstStmt::CreateDomain(_)
-            | AstStmt::CreateDynamicTable(_)
-            | AstStmt::CreateEvent(_)
-            | AstStmt::CreateExtension(_)
-            | AstStmt::CreateExternalAccessIntegration(_)
-            | AstStmt::CreateExternalFunction(_)
-            | AstStmt::CreateExternalLocation(_)
-            | AstStmt::CreateExternalSchema(_)
-            | AstStmt::CreateExternalTable(_)
-            | AstStmt::CreateFileFormat(_)
-            | AstStmt::CreateFlow(_)
-            | AstStmt::CreateForeignServer(_)
-            | AstStmt::CreateForeignTable(_)
-            | AstStmt::CreateFunction(_)
-            | AstStmt::CreateGitRepository(_)
-            | AstStmt::CreateImageRepository(_)
-            | AstStmt::CreateIndex(_)
-            | AstStmt::CreateJoinPolicy(_)
-            | AstStmt::CreateListing(_)
-            | AstStmt::CreateManagedAccount(_)
-            | AstStmt::CreateMaskingPolicy(_)
-            | AstStmt::CreateMssqlTrigger(_)
-            | AstStmt::CreateMysqlTrigger(_)
-            | AstStmt::CreateNetworkPolicy(_)
-            | AstStmt::CreateNetworkRule(_)
-            | AstStmt::CreateNotebook(_)
-            | AstStmt::CreateNotificationIntegration(_)
-            | AstStmt::CreatePasswordPolicy(_)
-            | AstStmt::CreatePgPolicy(_)
-            | AstStmt::CreatePgTrigger(_)
-            | AstStmt::CreatePipe(_)
-            | AstStmt::CreatePrincipal(_)
-            | AstStmt::CreateProcedure(_)
-            | AstStmt::CreateProjectionPolicy(_)
-            | AstStmt::CreateReplicationFailoverGroup(_)
-            | AstStmt::CreateResourceMonitor(_)
-            | AstStmt::CreateRowAccessPolicy(_)
-            | AstStmt::CreateSchema(_)
-            | AstStmt::CreateSecret(_)
-            | AstStmt::CreateSecurityIntegration(_)
-            | AstStmt::CreateSemanticView(_)
-            | AstStmt::CreateSequence(_)
-            | AstStmt::CreateService(_)
-            | AstStmt::CreateSessionPolicy(_)
-            | AstStmt::CreateShare(_)
-            | AstStmt::CreateStage(_)
-            | AstStmt::CreateStorageCredential(_)
-            | AstStmt::CreateStorageIntegration(_)
-            | AstStmt::CreateStream(_)
-            | AstStmt::CreateStreamlit(_)
-            | AstStmt::CreateSynonym(_)
-            | AstStmt::CreateTable(_)
-            | AstStmt::CreateTableFunction(_)
-            | AstStmt::CreateTag(_)
-            | AstStmt::CreateTask(_)
-            | AstStmt::CreateType(_)
-            | AstStmt::CreateUserMapping(_)
-            | AstStmt::CreateView(_)
-            | AstStmt::CreateVolume(_)
-            | AstStmt::CreateWarehouse(_)
-            | AstStmt::MssqlAlterExternalDataSource(_)
-            | AstStmt::MssqlAlterExternalModel(_)
-            | AstStmt::MssqlCreateExternalDataSource(_)
-            | AstStmt::MssqlCreateExternalModel(_)
-            | AstStmt::MssqlCreateRule(_)
-            | AstStmt::MssqlCreateVectorIndex(_)
-            | AstStmt::MysqlCreateLoadableFunction(_)
-            | AstStmt::PgAlterRule(_)
-            | AstStmt::PgAlterTablespace(_)
-            | AstStmt::PgCreateAggregate(_)
-            | AstStmt::PgCreateOperator(_)
-            | AstStmt::PgCreateRule(_)
-            | AstStmt::PgCreateTablespace(_)
-            | AstStmt::PgPublication(_)
-    )
-}
-
-/// How a [`ShownSlot`]'s literal follows its words.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SlotFollows {
-    /// Straight after them, or after an `=`.
-    Option,
-    /// As a call's first argument, after a `(`.
-    Call,
-    /// As an item of the list after them, or after their `=`: the items
-    /// written apart by commas, in parentheses or brackets or bare.
-    List,
-    /// As a key of the `key = value` list in parentheses after them, or as
-    /// the value of a key that names no secret.
-    Properties,
-    /// As the value of a `name = value` pair of the list after them, in
-    /// parentheses or bare, the names written as names.
-    Assignments,
-    /// As the value the parser records for the option named by the words
-    /// in a bulk load's option list ([`crate::ast::AstScript::bulk_options`]).
-    BulkOption,
-}
-
-/// What a [`ShownSlot`]'s literal holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SlotHolds {
-    /// A name, a format or a description, shown whole.
-    Text,
-    /// A file path or a URL: shown, a URL's user information and query
-    /// masked (they may carry a password or a signature).
-    Location,
-}
-
-const fn option(statement: SlotStatement, keyword: &'static [&'static str]) -> ShownSlot {
-    ShownSlot {
-        statement,
-        keyword,
-        follows: SlotFollows::Option,
-        holds: SlotHolds::Text,
-    }
-}
-
-const fn list(statement: SlotStatement, keyword: &'static [&'static str]) -> ShownSlot {
-    ShownSlot {
-        statement,
-        keyword,
-        follows: SlotFollows::List,
-        holds: SlotHolds::Text,
-    }
-}
-
-/// A location written straight after `keyword`.
-const fn location(statement: SlotStatement, keyword: &'static [&'static str]) -> ShownSlot {
-    ShownSlot {
-        statement,
-        keyword,
-        follows: SlotFollows::Option,
-        holds: SlotHolds::Location,
-    }
-}
-
-/// The value of a bulk load's option named `keyword`.
-const fn bulk_option(keyword: &'static [&'static str]) -> ShownSlot {
-    ShownSlot {
-        statement: SlotStatement::Any,
-        keyword,
-        follows: SlotFollows::BulkOption,
-        holds: SlotHolds::Text,
-    }
-}
-
-/// `COMMENT ON … IS '…'`.
-const COMMENT_ON_IS: ShownSlot = option(SlotStatement::CommentOn, &["IS"]);
-
 /// What a dialect's `SET name = value` gives its value to
 /// ([`Dialect::set_assigns`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -620,8 +250,8 @@ pub enum SetAssigns {
 }
 
 /// A setting whose value the dialect's documentation gives as a name, a
-/// format, a number, a duration, a switch or a path, never a credential:
-/// a report may print the value a statement gives it
+/// format, a number, a duration, a switch, a path or a public key, never a
+/// credential: a report may print the value a statement gives it
 /// ([`Dialect::shown_settings`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShownSetting {
@@ -804,6 +434,7 @@ impl WrittenValue {
             | E::ExistsSubquery { .. }
             | E::InSubquery { .. }
             | E::QuantifiedSubquery { .. }
+            | E::QuantifiedArray { .. }
             | E::MatchAgainst { .. }
             | E::Spread { .. }
             | E::InList { .. }
@@ -824,8 +455,9 @@ impl WrittenValue {
             | E::DbtConfig { .. }
             | E::DbtThis { .. }
             | E::PositionRef { .. }
-            | E::InListOpaque { .. }
-            | E::ExplSnowIdent { .. }
+            | E::InUnnest { .. }
+            | E::GraphMatch { .. }
+            | E::IdentifierName { .. }
             | E::Object { .. }
             | E::WindowFn { .. }
             | E::WindowExpr { .. }
@@ -857,6 +489,9 @@ impl WrittenValue {
 pub struct WrittenArgument<'a> {
     pub name: Option<&'a str>,
     pub value: WrittenValue,
+    /// The value of the one string literal the argument is: `None` for
+    /// any other argument, and where the caller reads none.
+    pub text: Option<&'a str>,
 }
 
 impl SystemForm {
@@ -878,12 +513,12 @@ impl SystemForm {
                         self.parameters
                             .iter()
                             .find(|parameter| parameter.name.eq_ignore_ascii_case(name))
-                            .map(|parameter| parameter.reads)
+                            .map(|parameter| self.use_of(parameter, arguments))
                     }
                     None => self
                         .parameters
                         .get(position)
-                        .map(|parameter| parameter.reads)
+                        .map(|parameter| self.use_of(parameter, arguments))
                         .or(self.rest),
                 }?;
                 let fits = match argument.value {
@@ -897,6 +532,53 @@ impl SystemForm {
                 fits.then_some(reads)
             })
             .collect()
+    }
+
+    /// What the form does with the argument given to `parameter`, among
+    /// `arguments`: the use another argument chooses, where one does.
+    fn use_of(
+        &self,
+        parameter: &SystemParameter,
+        arguments: &[WrittenArgument<'_>],
+    ) -> ArgumentUse {
+        let Some(chosen) = parameter.chosen else {
+            return parameter.reads;
+        };
+        let other = self
+            .given_to(chosen.by, arguments)
+            .and_then(|argument| argument.text)
+            .is_some_and(|text| !text.trim().eq_ignore_ascii_case(chosen.text));
+        match other {
+            true => parameter.reads,
+            false => chosen.reads,
+        }
+    }
+
+    /// The argument among `arguments` given to the parameter `name`: the
+    /// one written to it by name, else the one at its position written by
+    /// none.
+    fn given_to<'w, 'a>(
+        &self,
+        name: &str,
+        arguments: &'w [WrittenArgument<'a>],
+    ) -> Option<&'w WrittenArgument<'a>> {
+        let at = self
+            .parameters
+            .iter()
+            .position(|parameter| parameter.name.eq_ignore_ascii_case(name))?;
+        arguments
+            .iter()
+            .enumerate()
+            .find_map(|(position, argument)| {
+                let given = match argument.name {
+                    Some(written) => written
+                        .trim()
+                        .trim_start_matches('@')
+                        .eq_ignore_ascii_case(name),
+                    None => position == at,
+                };
+                given.then_some(argument)
+            })
     }
 }
 
@@ -955,12 +637,13 @@ impl SystemRoutine {
     /// command, or the call fits no form.
     pub fn masking_uses(&self, arguments: &[WrittenArgument<'_>]) -> Vec<Option<ArgumentUse>> {
         use ArgumentUse::{
-            Command, ConnectionString, Credential, Flag, Name, RunsSql, RunsSqlRemotely, Value,
+            Command, ConnectionString, Credential, Flag, Name, RunsSql, RunsSqlInJob,
+            RunsSqlRemotely, Value,
         };
         let masks = |reads: ArgumentUse| match reads {
             Value | Name | Flag => Some(0),
             ConnectionString => Some(1),
-            RunsSql | RunsSqlRemotely => Some(2),
+            RunsSql | RunsSqlRemotely | RunsSqlInJob => Some(2),
             Command | Credential => None,
         };
         let mut most: Option<Vec<Option<ArgumentUse>>> = None;
@@ -987,12 +670,48 @@ impl SystemRoutine {
         most.unwrap_or_else(|| vec![None; arguments.len()])
     }
 
+    /// The documented parameter each of `arguments`, the arguments of a
+    /// call written in order, is given to: the one it is written to by
+    /// name, else the one at its position, in every form the call fits;
+    /// `None` where two such forms give it other parameters, or the call
+    /// fits none.
+    pub fn parameters_given(&self, arguments: &[WrittenArgument<'_>]) -> Vec<Option<&'static str>> {
+        let mut agreed: Option<Vec<Option<&'static str>>> = None;
+        for form in self
+            .forms
+            .iter()
+            .filter(|form| form.uses(arguments).is_some())
+        {
+            let given = arguments.iter().enumerate().map(|(position, argument)| {
+                let parameter = match argument.name {
+                    Some(name) => {
+                        let name = name.trim().trim_start_matches('@');
+                        form.parameters
+                            .iter()
+                            .find(|parameter| parameter.name.eq_ignore_ascii_case(name))
+                    }
+                    None => form.parameters.get(position),
+                };
+                parameter.map(|parameter| parameter.name)
+            });
+            match agreed.as_mut() {
+                None => agreed = Some(given.collect()),
+                Some(agreed) => {
+                    for (held, now) in agreed.iter_mut().zip(given) {
+                        *held = held.filter(|held| Some(*held) == now);
+                    }
+                }
+            }
+        }
+        agreed.unwrap_or_else(|| vec![None; arguments.len()])
+    }
+
     /// Whether some form of the routine runs an argument as SQL text.
     pub fn runs_sql(&self) -> bool {
         self.forms.iter().any(|form| {
             form.parameters
                 .iter()
-                .map(|parameter| parameter.reads)
+                .flat_map(SystemParameter::uses)
                 .chain(form.rest)
                 .any(ArgumentUse::runs_sql)
         })
@@ -2413,6 +2132,29 @@ pub enum TemporaryTables {
     NotStated,
 }
 
+/// The name of the column a `PIVOT` makes for a value of its `IN` list and
+/// an aggregate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PivotColumnNames {
+    /// A string value in its single quotes, its case kept (`'Q1'`), the
+    /// aggregate's alias, folded, appended inside them (`'Q1_TOTAL'`). A
+    /// value's alias replaces the value; the aggregate's alias after it is
+    /// not stated and is appended after `_`.
+    QuotedValue,
+    /// The value's alias, else the value; `_` and the aggregate's alias
+    /// appended where the pivot has more than one aggregate.
+    ValueThenAggregates,
+    /// The value's alias, `_` and the aggregate's alias appended; a value
+    /// with no alias is the value itself, nothing appended.
+    AliasedValueThenAggregate,
+    /// The aggregate's alias and `_`, then the value's alias, else the
+    /// value.
+    AggregateThenValue,
+    /// Not stated: the value's alias, else the value, a string value as a
+    /// quoted name; `_` and the aggregate's alias appended.
+    NotStated,
+}
+
 /// What an `UPDATE` or `DELETE` target writes where a CTE in scope has its
 /// name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2439,6 +2181,37 @@ pub enum DefaultSearchPath {
     /// BigQuery's default dataset.
     SessionSchema,
     /// Not stated: read as [`DefaultSearchPath::SessionSchema`].
+    NotStated,
+}
+
+/// What the current schema becomes where a statement sets the current
+/// catalog, the level above a schema (`USE CATALOG`, or `USE DATABASE` where
+/// a database is that level); a statement naming both sets both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaAfterCatalogChange {
+    /// The schema of this name: Databricks' `USE CATALOG` resets the current
+    /// schema to `default`.
+    Named(&'static str),
+    /// The new catalog's default schema, which the statement does not name:
+    /// Snowflake's `USE DATABASE` makes `PUBLIC` the current schema where the
+    /// database has one.
+    CatalogDefault,
+    /// Not stated: read as keeping the current schema.
+    NotStated,
+}
+
+/// Where a routine's body looks for a name written without a database or
+/// schema when the routine runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutineBodyNamespace {
+    /// In the database the routine is in: MySQL runs a procedure or a
+    /// function with an implicit `USE` of its database.
+    RoutineDatabase,
+    /// In the database and schema a procedure is in where it runs with its
+    /// owner's rights, as one with no `EXECUTE AS` does: Snowflake. A
+    /// procedure with its caller's rights looks in the caller's session.
+    OwnersRightsProcedure,
+    /// Not stated: read in the session the routine is created in.
     NotStated,
 }
 
@@ -2480,6 +2253,13 @@ pub struct SyntaxMeaning {
     /// Where a name written without a schema is looked for when the script
     /// sets no schema.
     pub default_search_path: DefaultSearchPath,
+    /// What the current schema becomes where a statement sets the catalog.
+    pub schema_after_catalog_change: SchemaAfterCatalogChange,
+    /// The names of the columns a `PIVOT` makes.
+    pub pivot_column_names: PivotColumnNames,
+    /// Where a routine's body looks for a name written without a database
+    /// or schema.
+    pub routine_body_namespace: RoutineBodyNamespace,
 }
 
 impl SyntaxMeaning {
@@ -2493,6 +2273,9 @@ impl SyntaxMeaning {
         cte_write_target: CteWriteTarget::NotStated,
         write_target_source: WriteTargetSource::NotStated,
         default_search_path: DefaultSearchPath::NotStated,
+        schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
+        pivot_column_names: PivotColumnNames::NotStated,
+        routine_body_namespace: RoutineBodyNamespace::NotStated,
     };
 }
 
@@ -2602,6 +2385,14 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether `R'…'` and `R"…"`, the prefix in either case, are raw strings
+    /// that end at their first closing quote: no backslash escapes and no
+    /// doubled quote inside (Databricks, as Spark's lexer reads them, where
+    /// `r'\'` is a string of one backslash). Where false, `R` is a word.
+    fn reads_raw_strings_to_first_quote(&self) -> bool {
+        false
+    }
+
     // ========================================================================
     // Comment Rules
     // ========================================================================
@@ -2625,6 +2416,22 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// MySQL: true (`--<space>` is required; bare `--` is NOT a comment).
     /// Snowflake/PostgreSQL: false (-- starts a comment regardless).
     fn requires_space_after_double_dash(&self) -> bool {
+        false
+    }
+
+    /// Whether a `--` comment whose line ends in a backslash runs on past the
+    /// line end: Databricks (Spark) reads `-- note \` and the line after as
+    /// one comment. Only a backslash followed by a line feed continues it.
+    fn dash_comment_continues_after_backslash(&self) -> bool {
+        false
+    }
+
+    /// Whether ``word.`path` `` may name the files at `path` read in the
+    /// data source `word`, not a table. Databricks (Spark) reads
+    /// ``delta.`s3://lake/orders` `` so: it looks `word` up as a data
+    /// source by short name or class name, and which resolve depends on the
+    /// cluster, so any `word` may.
+    fn reads_files_at_data_source_paths(&self) -> bool {
         false
     }
 
@@ -2789,9 +2596,19 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// BigQuery:  false — DECLARE, SET, IF, etc. are independent top-level statements.
     fn scripting_requires_begin(&self) -> bool;
 
+    /// Whether the first statement of a batch may call a procedure by its
+    /// name alone, with no `EXEC` (T-SQL: "You don't have to specify the
+    /// EXECUTE keyword when executing modules if the statement is the first
+    /// one in a batch").
+    fn calls_procedure_by_name_at_batch_start(&self) -> bool {
+        false
+    }
+
     /// Whether a top-level DECLARE keyword starts a multi-statement scripting block
     /// (DECLARE...BEGIN...END).
-    /// Snowflake/PG/MySQL: true  — DECLARE opens a block that must end with BEGIN...END.
+    /// Snowflake/MySQL: true  — DECLARE opens a block that must end with BEGIN...END.
+    /// PostgreSQL/Redshift: false — a top-level DECLARE is the SQL cursor
+    /// command; a PL/pgSQL body's DECLARE … BEGIN block is read with the body.
     /// BigQuery/Databricks: false — DECLARE is a standalone statement.
     /// MSSQL: false — DECLARE is standalone; BEGIN...END blocks are separate constructs.
     /// Defaults to `scripting_requires_begin()` which is correct for most dialects.
@@ -2821,6 +2638,31 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
 
     /// Whether the dialect supports the :: type cast operator (PostgreSQL style)
     fn supports_type_cast_operator(&self) -> bool;
+
+    /// Whether `[]`, `[n]` or `ARRAY` after a type makes it an array
+    /// (PostgreSQL). Elsewhere `[n]` after a cast is a subscript.
+    fn types_take_array_bounds(&self) -> bool {
+        false
+    }
+
+    /// Whether `ANY`, `SOME` and `ALL` after a comparison operator take an
+    /// array as well as a query (PostgreSQL `id = ANY (ids)`).
+    fn compares_array_elements(&self) -> bool {
+        false
+    }
+
+    /// Whether `CREATE TABLE` takes the table's query without an `AS` before
+    /// it (MySQL `CREATE TABLE t (id INT) SELECT …`). Elsewhere a query there
+    /// is the next statement.
+    fn takes_table_query_without_as(&self) -> bool {
+        false
+    }
+
+    /// Whether a view may be defined by YAML between two `$$`, each written
+    /// alone (Databricks `ALTER VIEW v AS $$ … $$`).
+    fn takes_yaml_view_definition(&self) -> bool {
+        false
+    }
 
     /// Whether the dialect supports DISTINCT ON (expr_list) syntax (PostgreSQL)
     fn supports_distinct_on(&self) -> bool;
@@ -2893,6 +2735,21 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether `DATABASE` in `CREATE`, `ALTER` and `DROP DATABASE` is
+    /// another word for `SCHEMA`, the statement read as the schema
+    /// statement it names (Databricks).
+    fn database_is_schema(&self) -> bool {
+        false
+    }
+
+    /// Whether a `SHOW` statement's pattern may be written without `LIKE`,
+    /// as a string after the class listed (`SHOW USERS 'a*'`, Databricks).
+    /// Where false, a string there is part of the object phrase (MySQL's
+    /// `SHOW GRANTS FOR 'u'@'h'`).
+    fn show_pattern_may_omit_like(&self) -> bool {
+        false
+    }
+
     /// Whether a select item's alias may be a string literal, after `AS`
     /// or bare (`SELECT c AS 'x'`, `SELECT c 'x'`; T-SQL, MySQL). A string
     /// after a string literal or a type name is never such an alias.
@@ -2953,6 +2810,20 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// Whether the dialect supports national string literals prefixed with `N`,
     /// e.g. `N'text'` (MSSQL/T-SQL).
     fn supports_national_string_literals(&self) -> bool {
+        false
+    }
+
+    /// Whether `MATCH (…)` in an expression is a graph predicate over node
+    /// and edge tables (SQL Server).
+    fn supports_graph_match(&self) -> bool {
+        false
+    }
+
+    /// Whether `SET <name> …` after `ALTER FUNCTION`, `PROCEDURE` or
+    /// `ROUTINE` sets a setting the routine runs with (PostgreSQL's `SET
+    /// work_mem = '64MB'`), not a property of the routine (Snowflake's `SET
+    /// COMMENT = 'x'`).
+    fn alter_routine_sets_settings(&self) -> bool {
         false
     }
 
@@ -3076,6 +2947,13 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether `SET name = …` inside a compound statement assigns a variable
+    /// even where `SET` outside one sets a configuration parameter
+    /// (Databricks, where `VAR` is not written inside a compound statement).
+    fn compound_set_assigns_variables(&self) -> bool {
+        false
+    }
+
     /// What `SET name = value`, written without `VAR` and read as an
     /// assignment, gives its value to.
     fn set_assigns(&self) -> SetAssigns {
@@ -3098,6 +2976,14 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// `IMMEDIATE` keyword and the `INTO STRICT` modifier.
     fn supports_plpgsql_dynamic_execute(&self) -> bool {
         false
+    }
+
+    /// Whether a `USE` or search-path change in the text a dynamic-SQL
+    /// statement runs lasts past that statement. SQL Server: false, a
+    /// database change in `EXEC` lasting only until the end of the `EXEC`.
+    /// Elsewhere true.
+    fn executed_namespace_change_lasts(&self) -> bool {
+        true
     }
 
     /// Severity-level keywords that may directly follow `RAISE` in this
@@ -3165,19 +3051,12 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         &[]
     }
 
-    /// The grammar places whose string literal the dialect's documentation
-    /// gives a format, a setting or a description, never a credential, a
-    /// command or SQL text: a report may print a literal written there.
-    /// Recognition only.
-    fn shown_slots(&self) -> &'static [ShownSlot] {
-        &[]
-    }
-
     /// The settings whose value the dialect's documentation gives as a
-    /// name, a format, a number or a switch, never a credential: a report
-    /// may print the value a `SET`, an `ALTER … SET` or a routine's `SET`
-    /// clause gives one. Every other setting's value is masked. Recognition
-    /// only.
+    /// name, a format, a number, a switch or a public key, never a
+    /// credential, though the setting's name has a secret's words
+    /// (`PASSWORD_MIN_LENGTH`, `RSA_PUBLIC_KEY`): the
+    /// value a `SET`, an `ALTER … SET` or a routine's `SET` clause gives one
+    /// is no secret. Recognition only.
     fn shown_settings(&self) -> &'static [ShownSetting] {
         &[]
     }
@@ -3343,11 +3222,6 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         false
     }
 
-    /// Whether `REFRESH MATERIALIZED VIEW` is a statement (PostgreSQL).
-    fn supports_refresh_materialized_view(&self) -> bool {
-        false
-    }
-
     /// Whether `CREATE TRIGGER` lists the target table (`ON table`) before the
     /// timing clause (`AFTER`/`FOR`) (MSSQL/T-SQL), rather than the
     /// `BEFORE/AFTER ... ON table` ordering (PostgreSQL).
@@ -3363,6 +3237,25 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// — this is a justified dialect gate (token disambiguation would need
     /// unbounded lookahead past the shared header).
     fn trigger_has_inline_body(&self) -> bool {
+        false
+    }
+
+    /// Whether a procedure's body follows its characteristics (`READS SQL
+    /// DATA`, `COMMENT '…'`) directly, with no `AS`, and may be one
+    /// statement with no block around it (MySQL). Elsewhere the words before
+    /// a body are options that may start as a statement does (`SET x = y`).
+    fn procedure_body_follows_characteristics(&self) -> bool {
+        false
+    }
+
+    /// Whether `DESCRIBE` names a column after its table (`DESCRIBE t c`).
+    fn describe_takes_column(&self) -> bool {
+        false
+    }
+
+    /// Whether `; <number>` after a procedure's name says which procedure of
+    /// the group sharing that name it is (T-SQL): that `;` ends no statement.
+    fn supports_procedure_numbers(&self) -> bool {
         false
     }
 
@@ -3388,6 +3281,71 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// (MSSQL/T-SQL).
     fn supports_table_hints(&self) -> bool {
         false
+    }
+
+    /// Whether a query may be followed by pipe operators, `FROM t |> WHERE
+    /// … |> SELECT …` (Databricks, BigQuery).
+    fn supports_pipe_syntax(&self) -> bool {
+        false
+    }
+
+    /// Whether `|` before a pipe operator stands for `|>`: Databricks
+    /// Runtime 18 `FROM t | WHERE x > 1`. Within an expression `|` is
+    /// still bitwise OR wherever an operand can follow it.
+    fn bare_pipe_arrow(&self) -> bool {
+        false
+    }
+
+    /// Whether a pipe `SET`'s assignments run in order, each reading the
+    /// columns the ones before it set (Databricks); otherwise each reads
+    /// the input's columns, as a star's `REPLACE` does.
+    fn pipe_set_sees_earlier_assignments(&self) -> bool {
+        false
+    }
+
+    /// Whether a select item may be aliased by a column list, `expr AS (a,
+    /// b)`: Databricks names the columns a generator yields so.
+    fn select_item_alias_lists(&self) -> bool {
+        false
+    }
+
+    /// How a select item calling a function that yields rows runs it.
+    fn select_list_generators(&self) -> SelectListGenerators {
+        SelectListGenerators::Computed
+    }
+
+    /// What a set operation's `BY NAME`, with no mode written, keeps.
+    fn set_by_name_mode(&self) -> SetByNameMode {
+        SetByNameMode::Every
+    }
+
+    /// Whether a `VALUES` row may be one expression written without
+    /// parentheses: Databricks `VALUES 1, 2, 3` is three rows of one
+    /// column.
+    fn values_rows_without_parentheses(&self) -> bool {
+        false
+    }
+
+    /// Whether a table reference takes `WITH ( <key> [=] <value>, … )`
+    /// options after its name (Databricks: `WITH (CREDENTIAL c)`, a JDBC
+    /// table's `WITH (fetchSize = 0)`).
+    fn supports_table_options(&self) -> bool {
+        false
+    }
+
+    /// Whether an alias of a named source may be followed by a list of the
+    /// source's column names, by position: `FROM t AS s(a, b)`.
+    fn table_alias_lists_columns(&self) -> bool {
+        true
+    }
+
+    /// What a `PIVOT`, `UNPIVOT` or `MATCH_RECOGNIZE` written directly after
+    /// a join's right side (a table or a parenthesized group), with no join
+    /// condition after it, applies to: that side, unless the dialect reads
+    /// it as extending the join. A wrapper written after a join's condition
+    /// applies to the join in every dialect.
+    fn wrapper_after_right_table(&self) -> WrapperTarget {
+        WrapperTarget::Table
     }
 
     /// Whether a trailing `OPTION (<query_hint>, ...)` clause is supported
@@ -3550,6 +3508,24 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// What a grantee written with no keyword (`TO bob`) names.
+    fn unqualified_grantee(&self) -> UnqualifiedGrantee {
+        UnqualifiedGrantee::Role
+    }
+
+    /// Whether a principal (a user, role, group or other grantee, owner or
+    /// member) may be named by a string (`TO 'bob'`, MySQL's `'bob'@'%'`).
+    /// Where it may not, a string naming one is no statement of the dialect.
+    fn principal_as_string(&self) -> bool {
+        false
+    }
+
+    /// The principals every database or server holds without a statement
+    /// creating them.
+    fn builtin_principals(&self) -> &'static [BuiltinPrincipal] {
+        &[]
+    }
+
     /// MySQL `SET` grammar: user/system variable assignment (`=` / `:=`,
     /// multi-assign, `GLOBAL`/`SESSION`/`LOCAL` scope, `@@scope.var`) plus
     /// the keyword-led forms (NAMES, CHARACTER SET/CHARSET, PASSWORD, ROLE,
@@ -3618,6 +3594,11 @@ impl Dialect for SnowflakeDialect {
     fn slash_slash_is_line_comment(&self) -> bool {
         true
     }
+    // "UNION [ ALL ] BY NAME": the inputs need not have the same columns; a
+    // column one lacks is filled with NULL.
+    fn set_by_name_mode(&self) -> SetByNameMode {
+        SetByNameMode::Full
+    }
 
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         SNOWFLAKE_TYPE_SYNONYMS
@@ -3640,9 +3621,6 @@ impl Dialect for SnowflakeDialect {
     fn user_functions_write(&self) -> bool {
         false // a UDF runs no DML; a procedure is called
     }
-    fn shown_slots(&self) -> &'static [ShownSlot] {
-        SNOWFLAKE_SHOWN_SLOTS
-    }
     fn shown_settings(&self) -> &'static [ShownSetting] {
         SNOWFLAKE_SHOWN_SETTINGS
     }
@@ -3662,6 +3640,9 @@ impl Dialect for SnowflakeDialect {
             cte_write_target: CteWriteTarget::NotStated,
             write_target_source: WriteTargetSource::BesideSources,
             default_search_path: DefaultSearchPath::SessionSchema,
+            schema_after_catalog_change: SchemaAfterCatalogChange::CatalogDefault,
+            pivot_column_names: PivotColumnNames::QuotedValue,
+            routine_body_namespace: RoutineBodyNamespace::OwnersRightsProcedure,
         }
     }
 
@@ -3882,6 +3863,83 @@ impl Dialect for SnowflakeDialect {
 ///
 /// This allows passing dialects around without generic parameters.
 pub type DialectRef = Arc<dyn Dialect>;
+
+/// What a grantee written with no keyword names in a dialect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnqualifiedGrantee {
+    /// A role (PostgreSQL, Snowflake, …).
+    Role,
+    /// A user (Redshift).
+    User,
+    /// A user, a group or a service principal, told apart by how the name
+    /// is written (Databricks, whose grants have no roles).
+    Principal,
+    /// A principal of a kind the statement does not say (SQL Server, whose
+    /// users, roles and application roles are written alike and share one
+    /// namespace).
+    Unstated,
+    /// An account, a user or a role, of a kind the statement does not say
+    /// (MySQL, whose users and roles are accounts of one namespace, each
+    /// written `'name'@'host'` or by its name).
+    Account,
+}
+
+/// What a principal every database or server of a dialect holds is
+/// ([`Dialect::builtin_principals`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinPrincipalKind {
+    /// A database user.
+    User,
+    /// A database role.
+    DatabaseRole,
+    /// A server role.
+    ServerRole,
+}
+
+/// A principal the dialect's documentation gives every database or server,
+/// which no statement creates ([`Dialect::builtin_principals`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinPrincipal {
+    /// Its name, as the documentation writes it; compared as the dialect
+    /// compares a principal's name.
+    pub name: &'static str,
+    pub kind: BuiltinPrincipalKind,
+}
+
+const fn builtin(name: &'static str, kind: BuiltinPrincipalKind) -> BuiltinPrincipal {
+    BuiltinPrincipal { name, kind }
+}
+
+/// SQL Server's built-in principals, as its documentation gives them:
+/// "Principals (Database Engine)" (the `public` server role and database
+/// role, the `dbo` and `guest` users, and `INFORMATION_SCHEMA` and `sys`,
+/// which appear as users in catalog views), "Database-level roles" (the
+/// fixed database roles) and "Server-level roles" (the fixed server roles).
+const MSSQL_BUILTIN_PRINCIPALS: &[BuiltinPrincipal] = &[
+    builtin("public", BuiltinPrincipalKind::DatabaseRole),
+    builtin("public", BuiltinPrincipalKind::ServerRole),
+    builtin("dbo", BuiltinPrincipalKind::User),
+    builtin("guest", BuiltinPrincipalKind::User),
+    builtin("INFORMATION_SCHEMA", BuiltinPrincipalKind::User),
+    builtin("sys", BuiltinPrincipalKind::User),
+    builtin("db_owner", BuiltinPrincipalKind::DatabaseRole),
+    builtin("db_securityadmin", BuiltinPrincipalKind::DatabaseRole),
+    builtin("db_accessadmin", BuiltinPrincipalKind::DatabaseRole),
+    builtin("db_backupoperator", BuiltinPrincipalKind::DatabaseRole),
+    builtin("db_ddladmin", BuiltinPrincipalKind::DatabaseRole),
+    builtin("db_datawriter", BuiltinPrincipalKind::DatabaseRole),
+    builtin("db_datareader", BuiltinPrincipalKind::DatabaseRole),
+    builtin("db_denydatawriter", BuiltinPrincipalKind::DatabaseRole),
+    builtin("db_denydatareader", BuiltinPrincipalKind::DatabaseRole),
+    builtin("sysadmin", BuiltinPrincipalKind::ServerRole),
+    builtin("serveradmin", BuiltinPrincipalKind::ServerRole),
+    builtin("securityadmin", BuiltinPrincipalKind::ServerRole),
+    builtin("processadmin", BuiltinPrincipalKind::ServerRole),
+    builtin("setupadmin", BuiltinPrincipalKind::ServerRole),
+    builtin("bulkadmin", BuiltinPrincipalKind::ServerRole),
+    builtin("diskadmin", BuiltinPrincipalKind::ServerRole),
+    builtin("dbcreator", BuiltinPrincipalKind::ServerRole),
+];
 
 /// Resolve a dialect name string to a DialectRef.
 ///
@@ -4456,6 +4514,14 @@ pub(crate) fn normalize_identifier_in(dialect: &dyn Dialect, name: &str) -> Stri
         .normalize(name, NameKind::Relation)
 }
 
+/// `name`, a name of `kind` as written, folded as the dialect called
+/// `dialect_name` compares names, whatever the thread's folding.
+pub fn normalize_name_as_dialect(dialect_name: &str, name: &str, kind: NameKind) -> String {
+    NormalizationConfig::from_dialect(dialect_name)
+        .with_env_overrides()
+        .normalize(name, kind)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4745,8 +4811,12 @@ mod tests {
 pub struct PostgresDialect;
 
 impl Dialect for PostgresDialect {
-    fn shown_slots(&self) -> &'static [ShownSlot] {
-        POSTGRES_SHOWN_SLOTS
+    fn declare_starts_block(&self) -> bool {
+        false // a top-level DECLARE is the SQL cursor command
+    }
+    // Select-list set-returning functions run in lockstep.
+    fn select_list_generators(&self) -> SelectListGenerators {
+        SelectListGenerators::RowsFrom
     }
     fn shown_settings(&self) -> &'static [ShownSetting] {
         POSTGRES_SHOWN_SETTINGS
@@ -4781,6 +4851,9 @@ impl Dialect for PostgresDialect {
             cte_write_target: CteWriteTarget::NotStated,
             write_target_source: WriteTargetSource::BesideSources,
             default_search_path: DefaultSearchPath::Schemas(&["public"]),
+            schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
+            pivot_column_names: PivotColumnNames::NotStated,
+            routine_body_namespace: RoutineBodyNamespace::NotStated,
         }
     }
 
@@ -4829,9 +4902,6 @@ impl Dialect for PostgresDialect {
         true
     }
     fn supports_cluster_statement(&self) -> bool {
-        true
-    }
-    fn supports_refresh_materialized_view(&self) -> bool {
         true
     }
     fn select_into_creates_table(&self) -> bool {
@@ -5042,6 +5112,18 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn types_take_array_bounds(&self) -> bool {
+        true
+    }
+
+    fn compares_array_elements(&self) -> bool {
+        true
+    }
+
+    fn alter_routine_sets_settings(&self) -> bool {
+        true
+    }
+
     fn supports_distinct_on(&self) -> bool {
         // PostgreSQL supports DISTINCT ON (expr_list)
         true
@@ -5149,6 +5231,12 @@ impl Dialect for MySqlDialect {
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         MYSQL_TYPE_SYNONYMS
     }
+    fn unqualified_grantee(&self) -> UnqualifiedGrantee {
+        UnqualifiedGrantee::Account // GRANT … TO 'name'@'host': a user or a role
+    }
+    fn principal_as_string(&self) -> bool {
+        true
+    }
     fn drop_schema_drops_contents(&self) -> bool {
         true
     }
@@ -5164,8 +5252,8 @@ impl Dialect for MySqlDialect {
     fn unnamed_index_takes_column_name(&self) -> bool {
         true
     }
-    fn shown_slots(&self) -> &'static [ShownSlot] {
-        MYSQL_SHOWN_SLOTS
+    fn takes_table_query_without_as(&self) -> bool {
+        true
     }
     fn shown_settings(&self) -> &'static [ShownSetting] {
         MYSQL_SHOWN_SETTINGS
@@ -5210,6 +5298,9 @@ impl Dialect for MySqlDialect {
             cte_write_target: CteWriteTarget::NotStated,
             write_target_source: WriteTargetSource::NamedBySource,
             default_search_path: DefaultSearchPath::SessionSchema,
+            schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
+            pivot_column_names: PivotColumnNames::NotStated,
+            routine_body_namespace: RoutineBodyNamespace::RoutineDatabase,
         }
     }
 
@@ -5224,6 +5315,12 @@ impl Dialect for MySqlDialect {
         true
     }
     fn trigger_has_inline_body(&self) -> bool {
+        true
+    }
+    fn procedure_body_follows_characteristics(&self) -> bool {
+        true
+    }
+    fn describe_takes_column(&self) -> bool {
         true
     }
     fn supports_insert_optional_into(&self) -> bool {
@@ -5600,7 +5697,14 @@ pub fn mysql() -> DialectRef {
 pub struct BigQueryDialect;
 
 impl Dialect for BigQueryDialect {
+    fn principal_as_string(&self) -> bool {
+        true // GRANT … TO 'user:a@example.com'
+    }
     fn delete_from_optional(&self) -> bool {
+        true
+    }
+    // "Pipe query syntax".
+    fn supports_pipe_syntax(&self) -> bool {
         true
     }
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
@@ -5614,9 +5718,6 @@ impl Dialect for BigQueryDialect {
     }
     fn user_functions_write(&self) -> bool {
         false // a UDF or table function runs no DML
-    }
-    fn shown_slots(&self) -> &'static [ShownSlot] {
-        BIGQUERY_SHOWN_SLOTS
     }
     fn four_part_names_name_a_server(&self) -> bool {
         false
@@ -5636,6 +5737,9 @@ impl Dialect for BigQueryDialect {
             cte_write_target: CteWriteTarget::NotStated,
             write_target_source: WriteTargetSource::BesideSources,
             default_search_path: DefaultSearchPath::SessionSchema,
+            schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
+            pivot_column_names: PivotColumnNames::AggregateThenValue,
+            routine_body_namespace: RoutineBodyNamespace::NotStated,
         }
     }
 
@@ -5908,6 +6012,59 @@ pub fn bigquery() -> DialectRef {
 pub struct DatabricksDialect;
 
 impl Dialect for DatabricksDialect {
+    fn reads_files_at_data_source_paths(&self) -> bool {
+        true
+    }
+
+    fn dash_comment_continues_after_backslash(&self) -> bool {
+        true
+    }
+
+    fn describe_takes_column(&self) -> bool {
+        true
+    }
+    // "Table reference": `WITH ( { CREDENTIAL credential_name | options } )`.
+    fn supports_table_options(&self) -> bool {
+        true
+    }
+    // "VALUES clause": `VALUES expression [, …]` is rows of one column.
+    fn values_rows_without_parentheses(&self) -> bool {
+        true
+    }
+    // "SELECT": `named_expression … [ [ AS ] alias | AS ( alias [, …] ) ]`.
+    fn select_item_alias_lists(&self) -> bool {
+        true
+    }
+    // "Table reference": `table_reference PIVOT clause`, where `table_reference
+    // JOIN clause` is a table reference and a join's right side carries no
+    // PIVOT, UNPIVOT or MATCH_RECOGNIZE.
+    fn wrapper_after_right_table(&self) -> WrapperTarget {
+        WrapperTarget::Join
+    }
+    // A generator in the select list is a `LATERAL VIEW` over its rows.
+    fn select_list_generators(&self) -> SelectListGenerators {
+        SelectListGenerators::LateralView
+    }
+    // "SQL Pipeline Syntax" (Databricks Runtime 16.2 and later).
+    fn supports_pipe_syntax(&self) -> bool {
+        true
+    }
+    // Runtime 18 accepts `|` for `|>`.
+    fn bare_pipe_arrow(&self) -> bool {
+        true
+    }
+    /// A pipe `SET` runs its assignments in written order.
+    fn pipe_set_sees_earlier_assignments(&self) -> bool {
+        true
+    }
+    /// `SET key = value` sets a configuration parameter; a variable is set
+    /// with `SET VAR`.
+    fn supports_session_config_set(&self) -> bool {
+        true
+    }
+    fn compound_set_assigns_variables(&self) -> bool {
+        true
+    }
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         DATABRICKS_TYPE_SYNONYMS
     }
@@ -5929,9 +6086,6 @@ impl Dialect for DatabricksDialect {
     fn supports_insert_table_keyword(&self) -> bool {
         true // INSERT { INTO | OVERWRITE } [TABLE] t
     }
-    fn shown_slots(&self) -> &'static [ShownSlot] {
-        DATABRICKS_SHOWN_SLOTS
-    }
     fn shown_settings(&self) -> &'static [ShownSetting] {
         DATABRICKS_SHOWN_SETTINGS
     }
@@ -5951,10 +6105,21 @@ impl Dialect for DatabricksDialect {
             cte_write_target: CteWriteTarget::NotStated,
             write_target_source: WriteTargetSource::BesideSources,
             default_search_path: DefaultSearchPath::Schemas(&["default"]),
+            schema_after_catalog_change: SchemaAfterCatalogChange::Named("default"),
+            pivot_column_names: PivotColumnNames::ValueThenAggregates,
+            routine_body_namespace: RoutineBodyNamespace::NotStated,
         }
     }
 
     // ---- Statement grammar shape (see trait docs) ----
+    fn supports_table_query_statement(&self) -> bool {
+        true
+    }
+
+    fn unqualified_grantee(&self) -> UnqualifiedGrantee {
+        UnqualifiedGrantee::Principal
+    }
+
     fn supports_distribute_sort_clauses(&self) -> bool {
         true
     }
@@ -5962,6 +6127,18 @@ impl Dialect for DatabricksDialect {
     // "Table reference": `STREAM table_name [ table_alias ] | STREAM (
     // table_name ) [ table_alias ]`.
     fn stream_reads_a_table(&self) -> bool {
+        true
+    }
+
+    // "CREATE DATABASE", "ALTER DATABASE", "DROP DATABASE": "An alias for
+    // CREATE SCHEMA" (ALTER SCHEMA, DROP SCHEMA).
+    fn database_is_schema(&self) -> bool {
+        true
+    }
+
+    // "SHOW USERS": `SHOW USERS [ [ LIKE ] pattern_expression ]`; SHOW
+    // GROUPS, SCHEMAS, TABLES, VIEWS and FUNCTIONS write `[ LIKE ]` alike.
+    fn show_pattern_may_omit_like(&self) -> bool {
         true
     }
 
@@ -6019,6 +6196,13 @@ impl Dialect for DatabricksDialect {
 
     fn backslash_escapes_in_single_quoted_strings(&self) -> bool {
         true // Databricks: backslash escapes are active in '...' strings
+    }
+
+    // Spark's STRING_LITERAL: `'R\'' (~'\'')* '\''` and `'R"' (~'"')* '"'`,
+    // its lexer case-insensitive; "If the string is prefixed with `r` there is
+    // no escape character" (string-type reference).
+    fn reads_raw_strings_to_first_quote(&self) -> bool {
+        true
     }
 
     // ========================================================================
@@ -6215,6 +6399,11 @@ impl Dialect for DatabricksDialect {
         false // Databricks doesn't support $$...$$ dollar-quoted strings
     }
 
+    // "ALTER VIEW": a metric view's `AS $$ yaml_string $$`.
+    fn takes_yaml_view_definition(&self) -> bool {
+        true
+    }
+
     // "Variables" (DECLARE VARIABLE): a session variable is named bare or
     // as `session.name` / `system.session.name`.
     fn dollar_name_is_session_variable(&self) -> bool {
@@ -6268,8 +6457,36 @@ pub fn databricks() -> DialectRef {
 pub struct MsSqlDialect;
 
 const fn reads(name: &'static str, reads: ArgumentUse) -> SystemParameter {
-    SystemParameter { name, reads }
+    SystemParameter {
+        name,
+        reads,
+        chosen: None,
+    }
 }
+
+/// A parameter whose use `chosen` chooses, `reads` where it does not.
+const fn chosen_by(name: &'static str, reads: ArgumentUse, chosen: ChosenUse) -> SystemParameter {
+    SystemParameter {
+        name,
+        reads,
+        chosen: Some(chosen),
+    }
+}
+
+/// A SQL Server Agent job step's command: T-SQL the job runs where the
+/// step's subsystem is `TSQL`, `sp_add_jobstep`'s default; an
+/// operating-system command, a script or a package where a string names
+/// another subsystem. `sp_update_jobstep` given no subsystem keeps one the
+/// call does not show, so the command it sets may be T-SQL.
+const JOB_STEP_COMMAND: SystemParameter = chosen_by(
+    "command",
+    ArgumentUse::Command,
+    ChosenUse {
+        by: "subsystem",
+        text: "TSQL",
+        reads: ArgumentUse::RunsSqlInJob,
+    },
+);
 
 const fn value(name: &'static str) -> SystemParameter {
     reads(name, ArgumentUse::Value)
@@ -6555,7 +6772,40 @@ const MSSQL_SYSTEM_ROUTINES: &[SystemRoutine] = &[
                 value("step_id"),
                 value("step_name"),
                 value("subsystem"),
-                reads("command", ArgumentUse::Command),
+                JOB_STEP_COMMAND,
+                reads("additional_parameters", ArgumentUse::Command),
+                value("cmdexec_success_code"),
+                value("on_success_action"),
+                value("on_success_step_id"),
+                value("on_fail_action"),
+                value("on_fail_step_id"),
+                value("server"),
+                value("database_name"),
+                value("database_user_name"),
+                value("retry_attempts"),
+                value("retry_interval"),
+                value("os_run_priority"),
+                value("output_file_name"),
+                value("flags"),
+                value("proxy_id"),
+                value("proxy_name"),
+                value("step_uid"),
+            ],
+            None,
+        )],
+    },
+    // sp_add_jobstep's parameters, in the same order, but `@step_uid`
+    // ("sp_update_jobstep").
+    SystemRoutine {
+        name: "sp_update_jobstep",
+        forms: &[procedure(
+            &[
+                value("job_id"),
+                value("job_name"),
+                value("step_id"),
+                value("step_name"),
+                value("subsystem"),
+                JOB_STEP_COMMAND,
                 reads("additional_parameters", ArgumentUse::Command),
                 value("cmdexec_success_code"),
                 value("on_success_action"),
@@ -7145,199 +7395,6 @@ const DATABRICKS_BUILTIN_ROUTINES: &[SystemRoutine] = &[
     },
 ];
 
-/// Snowflake SQL reference: an object's `COMMENT` and its tags' values
-/// (`WITH TAG (…)`, `SET TAG …`), `COMMENT ON … IS`, the format type
-/// options of `CREATE FILE FORMAT`, a stage, an external table and `COPY
-/// INTO`, `COPY`'s `ON_ERROR` and `PATTERN`, a warehouse's size and type, a
-/// task's and an alert's `SCHEDULE`, a dynamic table's `TARGET_LAG`, the
-/// `TIMEZONE` parameter, an external volume's and a storage integration's
-/// `STORAGE_PROVIDER`, the name
-/// `IDENTIFIER(…)` takes, and the IAM role an API or a storage integration
-/// assumes.
-const SNOWFLAKE_SHOWN_SLOTS: &[ShownSlot] = &[
-    option(SlotStatement::Definition, &["COMMENT"]),
-    COMMENT_ON_IS,
-    // `CREATE … WITH TAG (name = 'value', …)`, `ALTER … SET TAG name =
-    // 'value', …` ("Tag quotas"; a tag's value is a string of up to 256
-    // characters).
-    ShownSlot {
-        statement: SlotStatement::Definition,
-        keyword: &["TAG"],
-        follows: SlotFollows::Assignments,
-        holds: SlotHolds::Text,
-    },
-    option(SlotStatement::FileFormat, &["TYPE"]),
-    option(SlotStatement::FileFormat, &["COMPRESSION"]),
-    option(SlotStatement::FileFormat, &["RECORD_DELIMITER"]),
-    option(SlotStatement::FileFormat, &["FIELD_DELIMITER"]),
-    option(SlotStatement::FileFormat, &["FILE_EXTENSION"]),
-    option(SlotStatement::FileFormat, &["DATE_FORMAT"]),
-    option(SlotStatement::FileFormat, &["TIME_FORMAT"]),
-    option(SlotStatement::FileFormat, &["TIMESTAMP_FORMAT"]),
-    option(SlotStatement::FileFormat, &["BINARY_FORMAT"]),
-    option(SlotStatement::FileFormat, &["ESCAPE"]),
-    option(SlotStatement::FileFormat, &["ESCAPE_UNENCLOSED_FIELD"]),
-    option(SlotStatement::FileFormat, &["FIELD_OPTIONALLY_ENCLOSED_BY"]),
-    option(SlotStatement::FileFormat, &["ENCODING"]),
-    option(SlotStatement::Copy, &["ON_ERROR"]),
-    option(SlotStatement::Copy, &["PATTERN"]),
-    option(SlotStatement::Warehouse, &["WAREHOUSE_SIZE"]),
-    option(SlotStatement::Warehouse, &["WAREHOUSE_TYPE"]),
-    option(SlotStatement::Schedule, &["SCHEDULE"]),
-    option(SlotStatement::DynamicTable, &["TARGET_LAG"]),
-    option(SlotStatement::Parameters, &["TIMEZONE"]),
-    option(SlotStatement::Volume, &["STORAGE_PROVIDER"]),
-    option(SlotStatement::StorageIntegration, &["STORAGE_PROVIDER"]),
-    ShownSlot {
-        statement: SlotStatement::Any,
-        keyword: &["IDENTIFIER"],
-        follows: SlotFollows::Call,
-        holds: SlotHolds::Text,
-    },
-    // `CREATE | ALTER NETWORK POLICY`: the IPv4 addresses and ranges
-    // allowed and blocked; `ALTER ACCOUNT | USER SET NETWORK_POLICY`: the
-    // policy's name.
-    list(SlotStatement::NetworkPolicy, &["ALLOWED_IP_LIST"]),
-    list(SlotStatement::NetworkPolicy, &["BLOCKED_IP_LIST"]),
-    option(SlotStatement::Parameters, &["NETWORK_POLICY"]),
-    // `CREATE NETWORK RULE`: the hosts, ports and addresses it names.
-    list(SlotStatement::NetworkRule, &["VALUE_LIST"]),
-    // `CREATE | ALTER USER`: the role, warehouse and namespace a session
-    // starts with, and the secondary roles it activates.
-    option(SlotStatement::Principal, &["DEFAULT_ROLE"]),
-    option(SlotStatement::Principal, &["DEFAULT_WAREHOUSE"]),
-    option(SlotStatement::Principal, &["DEFAULT_NAMESPACE"]),
-    list(SlotStatement::Principal, &["DEFAULT_SECONDARY_ROLES"]),
-    // `COPY INTO <location>` unloads to, and loads from, a stage or a
-    // cloud storage URL; a stage's `URL`.
-    location(SlotStatement::Copy, &["INTO"]),
-    location(SlotStatement::Copy, &["FROM"]),
-    location(SlotStatement::Stage, &["URL"]),
-    // `CREATE | ALTER API INTEGRATION`'s `API_AWS_ROLE_ARN` and `CREATE |
-    // ALTER STORAGE INTEGRATION`'s `STORAGE_AWS_ROLE_ARN`: the Amazon
-    // Resource Name of the IAM role the integration assumes.
-    option(SlotStatement::ApiIntegration, &["API_AWS_ROLE_ARN"]),
-    option(SlotStatement::StorageIntegration, &["STORAGE_AWS_ROLE_ARN"]),
-];
-
-/// PostgreSQL documentation: `COMMENT ON … IS`, `COPY`'s `FORMAT`,
-/// `DELIMITER`, `NULL`, `QUOTE`, `ESCAPE` and `ENCODING`, `CREATE
-/// DATABASE`'s encoding and locale options, `SET TIME ZONE`, and the server
-/// file `COPY … TO | FROM` writes or reads.
-const POSTGRES_SHOWN_SLOTS: &[ShownSlot] = &[
-    location(SlotStatement::Copy, &["TO"]),
-    location(SlotStatement::Copy, &["FROM"]),
-    COMMENT_ON_IS,
-    option(SlotStatement::Copy, &["FORMAT"]),
-    option(SlotStatement::Copy, &["DELIMITER"]),
-    option(SlotStatement::Copy, &["NULL"]),
-    option(SlotStatement::Copy, &["QUOTE"]),
-    option(SlotStatement::Copy, &["ESCAPE"]),
-    option(SlotStatement::Copy, &["ENCODING"]),
-    option(SlotStatement::Database, &["ENCODING"]),
-    option(SlotStatement::Database, &["LOCALE"]),
-    option(SlotStatement::Database, &["LC_COLLATE"]),
-    option(SlotStatement::Database, &["LC_CTYPE"]),
-    option(SlotStatement::Set, &["TIME", "ZONE"]),
-];
-
-/// Amazon Redshift documentation: `COMMENT ON … IS`, the data format
-/// parameters of `COPY` and `UNLOAD` (`DELIMITER`, `DATEFORMAT`,
-/// `TIMEFORMAT`, `REGION`), the Amazon S3 path `UNLOAD … TO` writes to and
-/// `COPY … FROM` reads from, and the Amazon Resource Name of the IAM role
-/// `IAM_ROLE` names ("Authorization parameters").
-const REDSHIFT_SHOWN_SLOTS: &[ShownSlot] = &[
-    location(SlotStatement::Copy, &["TO"]),
-    location(SlotStatement::Copy, &["FROM"]),
-    COMMENT_ON_IS,
-    option(SlotStatement::Copy, &["DELIMITER"]),
-    option(SlotStatement::Copy, &["DATEFORMAT"]),
-    option(SlotStatement::Copy, &["TIMEFORMAT"]),
-    option(SlotStatement::Copy, &["REGION"]),
-    option(SlotStatement::Copy, &["IAM_ROLE"]),
-];
-
-/// MySQL reference: a table's, a column's and an index's `COMMENT`,
-/// `LOAD DATA`'s field and line terminators, an account or a role written
-/// as a string (`CREATE USER [IF NOT EXISTS] 'u'@'h'`, `DROP USER IF
-/// EXISTS 'u'`, `GRANT … TO 'u'`, `SET ROLE 'r'`), its host after the `@`,
-/// the server file `SELECT … INTO OUTFILE | DUMPFILE` writes and `LOAD DATA
-/// [LOCAL] INFILE` reads, and the shared library `CREATE FUNCTION … SONAME`
-/// and `INSTALL PLUGIN … SONAME` load.
-const MYSQL_SHOWN_SLOTS: &[ShownSlot] = &[
-    option(SlotStatement::Definition, &["COMMENT"]),
-    option(SlotStatement::NamedAccount, &["USER"]),
-    option(SlotStatement::NamedAccount, &["IF", "EXISTS"]),
-    option(SlotStatement::NamedAccount, &["IF", "NOT", "EXISTS"]),
-    location(SlotStatement::Query, &["OUTFILE"]),
-    location(SlotStatement::Query, &["DUMPFILE"]),
-    location(SlotStatement::LoadData, &["INFILE"]),
-    location(SlotStatement::Library, &["SONAME"]),
-    option(SlotStatement::NamedAccount, &["ROLE"]),
-    option(SlotStatement::NamedAccount, &["TO"]),
-    option(SlotStatement::NamedAccount, &["@"]),
-    option(SlotStatement::LoadData, &["TERMINATED", "BY"]),
-    option(SlotStatement::LoadData, &["ENCLOSED", "BY"]),
-    option(SlotStatement::LoadData, &["ESCAPED", "BY"]),
-    option(SlotStatement::LoadData, &["STARTING", "BY"]),
-];
-
-/// SQL Server documentation: `BULK INSERT`'s and `OPENROWSET(BULK …)`'s
-/// format options, and the principal `EXECUTE AS` and `SETUSER` name.
-const MSSQL_SHOWN_SLOTS: &[ShownSlot] = &[
-    option(SlotStatement::ExecuteAs, &["AS", "LOGIN"]),
-    option(SlotStatement::ExecuteAs, &["AS", "USER"]),
-    option(SlotStatement::Setuser, &["SETUSER"]),
-    bulk_option(&["FORMAT"]),
-    bulk_option(&["FIELDTERMINATOR"]),
-    bulk_option(&["ROWTERMINATOR"]),
-    bulk_option(&["FIELDQUOTE"]),
-    bulk_option(&["CODEPAGE"]),
-    bulk_option(&["DATAFILETYPE"]),
-];
-
-/// GoogleSQL reference: the `description` and `friendly_name` options, the
-/// `format` and `field_delimiter` of `EXPORT DATA`, `LOAD DATA` and
-/// external tables, the Cloud Storage `uri` `EXPORT DATA` writes to and the
-/// `uris` `LOAD DATA` and an external table read, the principals `GRANT`
-/// and `REVOKE` name (`'user:…'`, `'allUsers'`), and those a row access
-/// policy's `GRANT TO` lists.
-const BIGQUERY_SHOWN_SLOTS: &[ShownSlot] = &[
-    ShownSlot {
-        statement: SlotStatement::Export,
-        keyword: &["URI"],
-        follows: SlotFollows::Option,
-        holds: SlotHolds::Location,
-    },
-    ShownSlot {
-        statement: SlotStatement::Export,
-        keyword: &["URIS"],
-        follows: SlotFollows::List,
-        holds: SlotHolds::Location,
-    },
-    list(SlotStatement::Grant, &["TO"]),
-    list(SlotStatement::Grant, &["FROM"]),
-    list(SlotStatement::RowAccessPolicy, &["GRANT", "TO"]),
-    option(SlotStatement::Definition, &["DESCRIPTION"]),
-    option(SlotStatement::Definition, &["FRIENDLY_NAME"]),
-    option(SlotStatement::Export, &["FORMAT"]),
-    option(SlotStatement::Export, &["FIELD_DELIMITER"]),
-];
-
-/// Databricks SQL reference: an object's `COMMENT`, `COMMENT ON … IS`,
-/// and the keys `ALTER TABLE … SET TBLPROPERTIES` sets, with the value of
-/// each key that names no secret.
-const DATABRICKS_SHOWN_SLOTS: &[ShownSlot] = &[
-    option(SlotStatement::Definition, &["COMMENT"]),
-    COMMENT_ON_IS,
-    ShownSlot {
-        statement: SlotStatement::AlterTable,
-        keyword: &["TBLPROPERTIES"],
-        follows: SlotFollows::Properties,
-        holds: SlotHolds::Text,
-    },
-];
-
 /// Snowflake documentation, "String & binary functions": `LENGTH, LEN`,
 /// `SUBSTR, SUBSTRING`; "Conditional expression functions": `IFNULL` and
 /// its alias `NVL` take two arguments, as `COALESCE(expr1, expr2)`.
@@ -7395,14 +7452,28 @@ const REDSHIFT_ROUTINE_SYNONYMS: &[RoutineSynonyms] = &[
 /// PostgreSQL documentation, chapter "Data Types", table "Data Types": each
 /// type with an alias, and `time` / `timestamp` written `without time
 /// zone`, which is what either names alone; `numeric(p)` is
-/// `numeric(p,0)`.
+/// `numeric(p,0)`. The server also takes standard SQL's `char varying`,
+/// `nchar varying` and `national` names (`pg_typeof` gives their types).
 const POSTGRES_TYPE_SYNONYMS: &[TypeSynonyms] = &[
     synonyms("bigint", &["int8"]),
     synonyms("bigserial", &["serial8"]),
     synonyms("bit varying", &["varbit"]),
     synonyms("boolean", &["bool"]),
-    synonyms_of("character", "(1)", &["char"]),
-    synonyms("character varying", &["varchar"]),
+    synonyms_of(
+        "character",
+        "(1)",
+        &["char", "national character", "national char"],
+    ),
+    synonyms(
+        "character varying",
+        &[
+            "varchar",
+            "char varying",
+            "nchar varying",
+            "national character varying",
+            "national char varying",
+        ],
+    ),
     synonyms("double precision", &["float8"]),
     synonyms("integer", &["int", "int4"]),
     decimals("numeric", "", &["decimal"]),
@@ -7422,6 +7493,8 @@ const POSTGRES_TYPE_SYNONYMS: &[TypeSynonyms] = &[
 /// each integer name, which takes none, and `NUMBER(p)` is `NUMBER(p,0)`; `VARCHAR` is `VARCHAR(16777216)`;
 /// `CHAR` is `VARCHAR(1)`; a timestamp's precision is 9. `TIMESTAMP` alone
 /// names the type `TIMESTAMP_TYPE_MAPPING` sets, so it is no synonym of any.
+/// The server also takes `CHARACTER VARYING` and `BINARY VARYING`
+/// (`SYSTEM$TYPEOF` gives their types).
 const SNOWFLAKE_TYPE_SYNONYMS: &[TypeSynonyms] = &[
     decimals(
         "number",
@@ -7444,11 +7517,12 @@ const SNOWFLAKE_TYPE_SYNONYMS: &[TypeSynonyms] = &[
             "nvarchar",
             "nvarchar2",
             "char varying",
+            "character varying",
             "nchar varying",
         ],
     ),
     synonyms_of("varchar", "(1)", &["char", "character", "nchar"]),
-    synonyms("binary", &["varbinary"]),
+    synonyms("binary", &["varbinary", "binary varying"]),
     synonyms_of(
         "timestamp_ntz",
         "(9)",
@@ -7755,7 +7829,8 @@ const REDSHIFT_SHOWN_SETTINGS: &[ShownSetting] = &[
 
 /// Snowflake SQL reference, "Parameters": the session parameters whose
 /// value is a tag, a time zone, a format, a duration, a count or a switch,
-/// and a user's switches and counts ("CREATE USER").
+/// a user's switches and counts ("CREATE USER"), and the public keys of key
+/// pair authentication.
 const SNOWFLAKE_SHOWN_SETTINGS: &[ShownSetting] = &[
     setting(
         "PASSWORD_MIN_LENGTH",
@@ -7901,6 +7976,31 @@ const SNOWFLAKE_SHOWN_SETTINGS: &[ShownSetting] = &[
         "CREATE USER: DEFAULT_SECONDARY_ROLES",
     ),
     setting("NETWORK_POLICY", "Parameters: NETWORK_POLICY"),
+    // The public half of a key pair: a user's keys, an account
+    // administrator's, an external OAuth server's and an OAuth client's
+    // ("CREATE USER", "CREATE ACCOUNT", "CREATE SECURITY INTEGRATION").
+    setting("RSA_PUBLIC_KEY", "CREATE USER: RSA_PUBLIC_KEY"),
+    setting("RSA_PUBLIC_KEY_2", "CREATE USER: RSA_PUBLIC_KEY_2"),
+    setting(
+        "ADMIN_RSA_PUBLIC_KEY",
+        "CREATE ACCOUNT: ADMIN_RSA_PUBLIC_KEY",
+    ),
+    setting(
+        "EXTERNAL_OAUTH_RSA_PUBLIC_KEY",
+        "CREATE SECURITY INTEGRATION (External OAuth): EXTERNAL_OAUTH_RSA_PUBLIC_KEY",
+    ),
+    setting(
+        "EXTERNAL_OAUTH_RSA_PUBLIC_KEY_2",
+        "CREATE SECURITY INTEGRATION (External OAuth): EXTERNAL_OAUTH_RSA_PUBLIC_KEY_2",
+    ),
+    setting(
+        "OAUTH_CLIENT_RSA_PUBLIC_KEY",
+        "CREATE SECURITY INTEGRATION (Snowflake OAuth): OAUTH_CLIENT_RSA_PUBLIC_KEY",
+    ),
+    setting(
+        "OAUTH_CLIENT_RSA_PUBLIC_KEY_2",
+        "CREATE SECURITY INTEGRATION (Snowflake OAuth): OAUTH_CLIENT_RSA_PUBLIC_KEY_2",
+    ),
     // The object parameters the built-in rules read, and those documented
     // beside them ("Parameters": account, object and session parameters).
     setting(
@@ -7939,6 +8039,12 @@ const SNOWFLAKE_SHOWN_SETTINGS: &[ShownSetting] = &[
         "PERIODIC_DATA_REKEYING",
         "Parameters: PERIODIC_DATA_REKEYING",
     ),
+    // What an organization administrator sets on another account: a
+    // switch, an edition, a tenant type, domain names ("ALTER ACCOUNT").
+    setting("IS_ORG_ADMIN", "ALTER ACCOUNT: IS_ORG_ADMIN"),
+    setting("EDITION", "ALTER ACCOUNT: EDITION"),
+    setting("TENANT_TYPE", "ALTER ACCOUNT: TENANT_TYPE"),
+    setting("DOMAIN_NAMES", "ALTER ACCOUNT: DOMAIN_NAMES"),
     setting(
         "ENABLE_UNREDACTED_QUERY_SYNTAX_ERROR",
         "Parameters: ENABLE_UNREDACTED_QUERY_SYNTAX_ERROR",
@@ -8055,6 +8161,14 @@ const SNOWFLAKE_SHOWN_SETTINGS: &[ShownSetting] = &[
     setting(
         "SESSION_UI_IDLE_TIMEOUT_MINS",
         "CREATE SESSION POLICY: SESSION_UI_IDLE_TIMEOUT_MINS",
+    ),
+    setting(
+        "SESSION_MAX_LIFESPAN_MINS",
+        "CREATE SESSION POLICY: SESSION_MAX_LIFESPAN_MINS",
+    ),
+    setting(
+        "SESSION_UI_MAX_LIFESPAN_MINS",
+        "CREATE SESSION POLICY: SESSION_UI_MAX_LIFESPAN_MINS",
     ),
     setting(
         "PASSWORD_MIN_LENGTH",
@@ -8291,8 +8405,17 @@ const MSSQL_SHOWN_SETTINGS: &[ShownSetting] = &[
 ];
 
 impl Dialect for MsSqlDialect {
+    fn calls_procedure_by_name_at_batch_start(&self) -> bool {
+        true
+    }
+
     fn delete_from_optional(&self) -> bool {
         true
+    }
+    // "Changes in database context last only until the end of the EXECUTE
+    // statement."
+    fn executed_namespace_change_lasts(&self) -> bool {
+        false
     }
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         MSSQL_TYPE_SYNONYMS
@@ -8303,8 +8426,11 @@ impl Dialect for MsSqlDialect {
     fn user_functions_write(&self) -> bool {
         false // a T-SQL function cannot change database state
     }
-    fn shown_slots(&self) -> &'static [ShownSlot] {
-        MSSQL_SHOWN_SLOTS
+    fn unqualified_grantee(&self) -> UnqualifiedGrantee {
+        UnqualifiedGrantee::Unstated // GRANT … TO { user | role | application role }
+    }
+    fn builtin_principals(&self) -> &'static [BuiltinPrincipal] {
+        MSSQL_BUILTIN_PRINCIPALS
     }
     fn shown_settings(&self) -> &'static [ShownSetting] {
         MSSQL_SHOWN_SETTINGS
@@ -8360,6 +8486,9 @@ impl Dialect for MsSqlDialect {
             cte_write_target: CteWriteTarget::WritesThroughCte,
             write_target_source: WriteTargetSource::NamedBySource,
             default_search_path: DefaultSearchPath::Schemas(&["dbo"]),
+            schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
+            pivot_column_names: PivotColumnNames::ValueThenAggregates,
+            routine_body_namespace: RoutineBodyNamespace::NotStated,
         }
     }
 
@@ -8368,6 +8497,9 @@ impl Dialect for MsSqlDialect {
         &["quotename"] // QUOTENAME(@id) — bracket/quote-escapes an identifier
     }
     fn supports_go_batch_separator(&self) -> bool {
+        true
+    }
+    fn supports_procedure_numbers(&self) -> bool {
         true
     }
     fn uses_block_scoped_control_flow(&self) -> bool {
@@ -8423,6 +8555,10 @@ impl Dialect for MsSqlDialect {
     }
     fn supports_table_hints(&self) -> bool {
         true
+    }
+    // `FROM t s (NOLOCK)` is a table hint.
+    fn table_alias_lists_columns(&self) -> bool {
+        false
     }
     fn supports_query_option_clause(&self) -> bool {
         true
@@ -8753,6 +8889,10 @@ impl Dialect for MsSqlDialect {
         true // MSSQL uses [...] for delimited identifiers
     }
 
+    fn supports_graph_match(&self) -> bool {
+        true
+    }
+
     fn supports_at_sign_identifiers(&self) -> bool {
         true // MSSQL uses @var for local variables and @@var for system variables
     }
@@ -8792,6 +8932,9 @@ pub fn mssql() -> DialectRef {
 pub struct RedshiftDialect;
 
 impl Dialect for RedshiftDialect {
+    fn declare_starts_block(&self) -> bool {
+        false // a top-level DECLARE is the SQL cursor command
+    }
     fn delete_from_optional(&self) -> bool {
         true
     }
@@ -8803,9 +8946,6 @@ impl Dialect for RedshiftDialect {
     }
     fn user_functions_write(&self) -> bool {
         false // a SQL, Python or Lambda UDF runs no DML
-    }
-    fn shown_slots(&self) -> &'static [ShownSlot] {
-        REDSHIFT_SHOWN_SLOTS
     }
     fn shown_settings(&self) -> &'static [ShownSetting] {
         REDSHIFT_SHOWN_SETTINGS
@@ -8820,6 +8960,9 @@ impl Dialect for RedshiftDialect {
             cte_write_target: CteWriteTarget::NotStated,
             write_target_source: WriteTargetSource::BesideSources,
             default_search_path: DefaultSearchPath::Schemas(&["public"]),
+            schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
+            pivot_column_names: PivotColumnNames::AliasedValueThenAggregate,
+            routine_body_namespace: RoutineBodyNamespace::NotStated,
         }
     }
 
@@ -8855,8 +8998,8 @@ impl Dialect for RedshiftDialect {
     fn copy_has_inline_credentials(&self) -> bool {
         true // COPY ... FROM 's3://...' IAM_ROLE / CREDENTIALS / ACCESS_KEY_ID …
     }
-    fn supports_refresh_materialized_view(&self) -> bool {
-        true // REFRESH MATERIALIZED VIEW mv
+    fn unqualified_grantee(&self) -> UnqualifiedGrantee {
+        UnqualifiedGrantee::User // GRANT … TO { username | ROLE r | GROUP g }
     }
     fn select_into_creates_table(&self) -> bool {
         true // SELECT ... INTO new_table

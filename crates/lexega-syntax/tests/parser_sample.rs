@@ -158,3 +158,47 @@ fn test_sample_expression_rows() {
         "Failed to parse SAMPLE with expression for ROWS"
     );
 }
+
+// `bucket` is a name in a sample's size wherever `OUT OF` does not follow.
+#[test]
+fn test_sample_size_named_bucket() {
+    for sql in [
+        "SELECT * FROM t SAMPLE (bucket ROWS)",
+        "SELECT * FROM t SAMPLE (bucket)",
+    ] {
+        assert!(parse_stmt_from_str(sql).is_some(), "{sql}");
+    }
+}
+
+// Databricks samples rows by hash bucket, and writes the sample before the
+// alias; the formatter keeps it there.
+#[test]
+fn test_sample_bucket_before_alias() {
+    use lexega_syntax::ast::{AstSampleSize, AstStmt};
+    let dialect = lexega_syntax::dialect::databricks();
+    for sql in [
+        "SELECT * FROM test TABLESAMPLE (BUCKET 4 OUT OF 10)",
+        "SELECT * FROM test TABLESAMPLE (BUCKET 4 OUT OF 10) AS t WHERE t.a > 1",
+        "SELECT * FROM test TABLESAMPLE (30 PERCENT) t",
+    ] {
+        let script = lexega_syntax::parse_sql_with_dialect(sql, dialect.as_ref()).expect("parses");
+        let AstStmt::Select(select) = &script.stmts[0] else {
+            panic!("a SELECT: {:?}", script.stmts[0]);
+        };
+        let sample = select
+            .from
+            .first()
+            .and_then(|from| from.sample.as_ref())
+            .expect("a sample");
+        if sql.contains("BUCKET") {
+            assert!(matches!(sample.size, AstSampleSize::Bucket { .. }), "{sql}");
+        }
+        let config = lexega_syntax::FormatterConfig {
+            dialect: dialect.clone(),
+            ..Default::default()
+        };
+        let formatted = lexega_syntax::format_sql_with_config(sql, &config).expect("formats");
+        lexega_syntax::verify_formatting_safe_with_dialect(sql, &formatted, dialect.as_ref())
+            .expect("keeps every token");
+    }
+}

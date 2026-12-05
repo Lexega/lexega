@@ -4,6 +4,7 @@
 package main
 
 import (
+	"encoding/json"
 	"runtime/debug"
 	"strings"
 	"testing"
@@ -117,5 +118,96 @@ func TestNoticesCoverEveryLinkedModule(t *testing.T) {
 	}
 	if !strings.Contains(thirdPartyLicenses, "the Go standard library and runtime") {
 		t.Errorf("Go's own license is missing from THIRD_PARTY_LICENSES.txt")
+	}
+}
+
+// Columns come in the order their table declares them, and only a list
+// whose every column has its position is said to be in order.
+func TestInDeclaredOrder(t *testing.T) {
+	col := func(name string, position int) orderedColumn {
+		return orderedColumn{position: position, column: CatalogColumn{Name: CatalogIdent{Name: name}}}
+	}
+	names := func(columns []CatalogColumn) []string {
+		out := make([]string, 0, len(columns))
+		for _, c := range columns {
+			out = append(out, c.Name.Name)
+		}
+		return out
+	}
+	got, inOrder := inDeclaredOrder([]orderedColumn{col("B", 2), col("A", 3), col("C", 1)})
+	if !inOrder || strings.Join(names(got), ",") != "C,B,A" {
+		t.Fatalf("got %v in order %v", names(got), inOrder)
+	}
+	got, inOrder = inDeclaredOrder([]orderedColumn{col("B", 0), col("A", 1)})
+	if inOrder || strings.Join(names(got), ",") != "A,B" {
+		t.Fatalf("got %v in order %v", names(got), inOrder)
+	}
+	if _, inOrder = inDeclaredOrder(nil); inOrder {
+		t.Fatalf("an empty list is in no order")
+	}
+}
+
+func TestSnowflakeConfigTurnsDriverTelemetryOff(t *testing.T) {
+	cfg, err := snowflakeConfig(pullArgs{
+		Account: "acme-xy12345",
+		User:    "catalog_reader",
+		Auth:    "externalbrowser",
+	})
+	if err != nil {
+		t.Fatalf("snowflakeConfig: %v", err)
+	}
+	if !cfg.DisableTelemetry {
+		t.Fatalf("the driver's telemetry must be off")
+	}
+}
+
+// A role or user Snowflake stores with a lowercase letter was created
+// quoted, as "Data Eng" is, and is written case-sensitive; one stored in
+// upper case is not.
+func TestGrantRowsMarkQuotedNamesCaseSensitive(t *testing.T) {
+	quoted := CatalogIdent{Name: "Data Eng", CaseSensitive: true}
+	edge, ok := roleEdgeFromRow(map[string]string{
+		"parent_role": "SYSADMIN", "child_role": "Data Eng", "grant_option": "false",
+	})
+	if !ok || edge.ParentRole != (CatalogIdent{Name: "SYSADMIN"}) || edge.ChildRole != quoted {
+		t.Fatalf("unexpected edge: %+v (%v)", edge, ok)
+	}
+	privilege, ok := objectPrivilegeFromRow(map[string]string{
+		"role": "Data Eng", "privilege": "SELECT", "object_type": "TABLE",
+		"obj_database": "DB1", "obj_schema": "PUBLIC", "obj_name": "T1",
+	})
+	if !ok || privilege.Role != quoted || privilege.ObjectFQN != "DB1.PUBLIC.T1" {
+		t.Fatalf("unexpected privilege: %+v (%v)", privilege, ok)
+	}
+	assignment, ok := userRoleFromRow(map[string]string{"user_name": "jane.doe", "role_name": "Data Eng"})
+	if !ok || assignment.User != (CatalogIdent{Name: "jane.doe", CaseSensitive: true}) || assignment.Role != quoted {
+		t.Fatalf("unexpected assignment: %+v (%v)", assignment, ok)
+	}
+	got, err := json.Marshal(CatalogGrants{
+		RoleHierarchy:    []CatalogRoleEdge{edge},
+		ObjectPrivileges: []CatalogObjectPrivilege{privilege},
+		UserRoles:        []CatalogUserRole{assignment},
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	want := `{"role_hierarchy":[{"parent":{"name":"SYSADMIN"},"child":{"name":"Data Eng","case_sensitive":true}}],` +
+		`"object_privileges":[{"role":{"name":"Data Eng","case_sensitive":true},"privilege":"SELECT","object_type":"TABLE","object":"DB1.PUBLIC.T1"}],` +
+		`"user_roles":[{"user":{"name":"jane.doe","case_sensitive":true},"role":{"name":"Data Eng","case_sensitive":true}}]}`
+	if string(got) != want {
+		t.Fatalf("got %s\nwant %s", got, want)
+	}
+}
+
+// A grant row missing a name is skipped.
+func TestGrantRowsWithoutANameAreSkipped(t *testing.T) {
+	if _, ok := roleEdgeFromRow(map[string]string{"parent_role": "SYSADMIN"}); ok {
+		t.Fatalf("an edge without a child role")
+	}
+	if _, ok := objectPrivilegeFromRow(map[string]string{"role": "R", "privilege": "SELECT"}); ok {
+		t.Fatalf("a privilege without an object")
+	}
+	if _, ok := userRoleFromRow(map[string]string{"role_name": "R"}); ok {
+		t.Fatalf("an assignment without a user")
 	}
 }

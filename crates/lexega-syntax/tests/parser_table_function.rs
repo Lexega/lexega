@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 /// Tests for TABLE() function syntax
-use lexega_syntax::ast::{AstStmt, AstTableHintKind, AstTableRef, FromItemKind};
+use lexega_syntax::ast::{
+    AstStmt, AstTableFunctionTail, AstTableHintKind, AstTableRef, AstTableSource, FromItemKind,
+};
 use lexega_syntax::lexer::Span;
 use lexega_syntax::{parse_sql_with_dialect, parse_stmt_from_str};
 
@@ -28,6 +30,24 @@ fn test_table_function_lateral() {
     let sql = "SELECT * FROM orders, LATERAL TABLE(get_order_items(orders.order_id))";
     let stmt = parse_stmt_from_str(sql);
     assert!(stmt.is_some(), "Failed to parse LATERAL TABLE() function");
+}
+
+/// The call of the table function `table` reads, where it reads one.
+fn call_of(table: &AstTableRef) -> Option<&lexega_syntax::ast::AstExpr> {
+    if let AstTableSource::TableFunction(function) = &table.source {
+        function.call.as_ref()
+    } else {
+        None
+    }
+}
+
+/// What the call of the table function `table` reads is read with.
+fn tail_of(table: &AstTableRef) -> Option<&AstTableFunctionTail> {
+    if let AstTableSource::TableFunction(function) = &table.source {
+        Some(&function.tail)
+    } else {
+        None
+    }
 }
 
 /// The first table of the one SELECT `sql` parses to under `dialect`.
@@ -60,8 +80,9 @@ fn a_tsql_hint_list_written_without_with_is_the_tables_hints() {
         ),
     ] {
         let table = first_table(sql, &*mssql);
-        assert_eq!(text(sql, table.name.span), "zz.dbo.t", "{sql}");
-        assert_eq!(table.name.parts.as_ref().map(Vec::len), Some(3), "{sql}");
+        let name = table.source.named().expect("a table");
+        assert_eq!(text(sql, name.span), "zz.dbo.t", "{sql}");
+        assert_eq!(name.parts.as_ref().map(Vec::len), Some(3), "{sql}");
         let hints = table.table_hints.as_ref().expect("hints");
         assert!(
             matches!(hints.hints[0].kind, AstTableHintKind::NoLock),
@@ -88,7 +109,7 @@ fn a_tsql_hint_list_written_without_with_is_the_tables_hints() {
         ("SELECT * FROM fn(nolock) f", &*postgres, "fn(nolock)"),
     ] {
         let table = first_table(sql, dialect);
-        assert_eq!(text(sql, table.name.span), call, "{sql}");
+        assert_eq!(text(sql, table.source.span()), call, "{sql}");
         assert!(table.table_hints.is_none(), "{sql}");
     }
     // An INSERT's column list is no hint list.
@@ -142,7 +163,7 @@ fn a_table_functions_table_argument_is_read_as_a_table() {
     ];
     for (sql, dialect, arg_text, table, partitions, orders) in cases {
         let table_ref = first_table(sql, dialect);
-        let Some(AstExpr::FunctionCall { args, .. }) = table_ref.table_function.as_deref() else {
+        let Some(AstExpr::FunctionCall { args, .. }) = call_of(&table_ref) else {
             panic!("no call: {sql}");
         };
         let found = args.iter().find_map(|arg| match arg.as_ref() {
@@ -184,7 +205,7 @@ fn a_table_functions_table_argument_is_read_as_a_table() {
     // A form outside the shape is kept as written.
     let sql = "SELECT * FROM my_udtf(TABLE(a.t) WITH SINGLE PARTITION ORDER BY o)";
     let table_ref = first_table(sql, &*databricks);
-    let Some(AstExpr::FunctionCall { args, .. }) = table_ref.table_function.as_deref() else {
+    let Some(AstExpr::FunctionCall { args, .. }) = call_of(&table_ref) else {
         panic!("no call: {sql}");
     };
     assert!(
@@ -218,8 +239,9 @@ fn a_databricks_stream_reads_its_table() {
             Some(stream),
             "{sql}"
         );
-        assert_eq!(text(sql, table_ref.name.span), table, "{sql}");
-        assert!(table_ref.table_function.is_none(), "{sql}");
+        let name = table_ref.source.named().expect("a table");
+        assert_eq!(text(sql, name.span), table, "{sql}");
+        assert!(call_of(&table_ref).is_none(), "{sql}");
         assert_eq!(
             table_ref
                 .alias
@@ -240,6 +262,17 @@ fn a_databricks_stream_reads_its_table() {
     // A table named `stream`, and `STREAM(…)` where the dialect has no such read.
     let table_ref = first_table("SELECT * FROM stream WHERE id = 1", &*databricks);
     assert!(table_ref.stream_span.is_none());
+    // The streaming forms come first in Databricks' grammar: `stream s(a,
+    // b)` reads the table function `s`, never a table `stream` with an
+    // alias that names its columns.
+    for sql in [
+        "SELECT * FROM stream s(a, b)",
+        "SELECT * FROM STREAM read_files('s3://b/raw/', format => 'json')",
+    ] {
+        let table_ref = first_table(sql, &*databricks);
+        assert!(table_ref.stream_span.is_some(), "{sql}");
+        assert!(call_of(&table_ref).is_some(), "{sql}");
+    }
     let snowflake = lexega_syntax::dialect::snowflake();
     let table_ref = first_table("SELECT * FROM STREAM(a.t)", &*snowflake);
     assert!(table_ref.stream_span.is_none());
@@ -294,13 +327,13 @@ fn a_table_function_named_in_from_is_read_as_its_call() {
     ];
     for (sql, dialect, call, parts, args) in cases {
         let table = first_table(sql, dialect);
-        assert_eq!(text(sql, table.name.span), call, "{sql}");
+        assert_eq!(text(sql, table.source.span()), call, "{sql}");
         assert_eq!(
-            table.name.parts.as_ref().map(Vec::len),
+            table.source.name_parts().map(<[_]>::len),
             Some(parts),
             "{sql}"
         );
-        let Some(AstExpr::FunctionCall { args: read, .. }) = table.table_function.as_deref() else {
+        let Some(AstExpr::FunctionCall { args: read, .. }) = call_of(&table) else {
             panic!("no call: {sql}");
         };
         let read: Vec<(String, bool)> = read
@@ -358,9 +391,10 @@ fn a_table_function_named_in_from_is_read_as_its_call() {
             .map(|cols| cols.iter().map(|c| text(sql, c.span)).collect::<Vec<_>>());
         let expected = columns.map(|cols| cols.iter().map(|c| c.to_string()).collect());
         assert_eq!(read, expected, "{sql}");
-        let defined = table
+        let tail = tail_of(table).expect("a table function");
+        let defined = tail
             .column_definitions_span
-            .and(table.table_function_columns.as_deref())
+            .and(tail.columns.as_deref())
             .map(|cols| {
                 cols.iter()
                     .map(|c| text(sql, c.name.span))
@@ -409,7 +443,7 @@ fn first_call(sql: &str, dialect: &dyn lexega_syntax::dialect::Dialect) -> AstTa
             std::iter::once((**table).clone())
                 .chain(table.joins.iter().map(|join| (*join.right).clone()))
         })
-        .find(|table| table.table_function.is_some())
+        .find(|table| call_of(table).is_some())
         .unwrap_or_else(|| panic!("no call: {sql}"))
 }
 
@@ -485,7 +519,9 @@ fn a_table_functions_declared_columns_are_read() {
     ];
     for (sql, dialect, expected) in cases {
         let table = first_call(sql, dialect);
-        let columns = table.table_function_columns.as_deref().expect("declared");
+        let columns = tail_of(&table)
+            .and_then(|tail| tail.columns.as_deref())
+            .expect("declared");
         let found: Vec<(String, String, String, String)> = columns
             .iter()
             .map(|column| {
@@ -509,7 +545,8 @@ fn a_table_functions_declared_columns_are_read() {
                                 ..
                             } => text(sql, *name_span),
                             lexega_syntax::ast::AstDataType::Parameterized { span, .. }
-                            | lexega_syntax::ast::AstDataType::CompoundInterval { span, .. } => {
+                            | lexega_syntax::ast::AstDataType::CompoundInterval { span, .. }
+                            | lexega_syntax::ast::AstDataType::Compound { span, .. } => {
                                 text(sql, *span)
                             }
                         };
@@ -550,7 +587,10 @@ fn a_table_functions_declared_columns_are_read() {
         ),
     ] {
         let table = first_call(sql, dialect);
-        assert!(table.table_function_columns.is_none(), "{sql}");
+        assert!(
+            tail_of(&table).is_some_and(|tail| tail.columns.is_none()),
+            "{sql}"
+        );
     }
 }
 
@@ -569,7 +609,7 @@ fn an_openrowset_data_source_user_and_password_run_is_one_argument() {
         ),
     ] {
         let table = first_call(sql, &*mssql);
-        let Some(AstExpr::FunctionCall { args, .. }) = table.table_function.as_deref() else {
+        let Some(AstExpr::FunctionCall { args, .. }) = call_of(&table) else {
             panic!("no call: {sql}");
         };
         let texts: Vec<&str> = args
@@ -584,4 +624,75 @@ fn an_openrowset_data_source_user_and_password_run_is_one_argument() {
             .collect();
         assert_eq!(texts, ["'MSDASQL'", run, "'SELECT 1'"], "{sql}");
     }
+}
+
+#[test]
+fn a_named_source_alias_lists_its_columns_where_the_dialect_reads_one() {
+    let text = |sql: &str, span: Span| sql[span.start as usize..span.end as usize].to_string();
+    for dialect in ["snowflake", "postgresql", "databricks", "redshift"] {
+        let d = lexega_syntax::dialect_from_name(dialect).expect("known dialect");
+        for sql in [
+            "SELECT s.a FROM t AS s(a, b)",
+            "SELECT s.a FROM db.sch.t s (a, b) WHERE s.a > 1",
+        ] {
+            let table_ref = first_table(sql, &*d);
+            let columns: Vec<String> = table_ref
+                .alias_columns
+                .iter()
+                .flat_map(|columns| columns.iter())
+                .map(|c| text(sql, c.span))
+                .collect();
+            assert_eq!(columns, ["a", "b"], "{dialect}: {sql}");
+            let config = lexega_syntax::FormatterConfig {
+                dialect: d.clone(),
+                ..Default::default()
+            };
+            let formatted = lexega_syntax::format_sql_with_config(sql, &config).expect("formats");
+            lexega_syntax::verify_formatting_safe_with_dialect(sql, &formatted, &*d)
+                .unwrap_or_else(|e| panic!("{dialect}: {sql}\n{formatted}\n{e}"));
+        }
+    }
+    // T-SQL: a parenthesised list after an alias is a table hint.
+    let mssql = lexega_syntax::dialect::mssql();
+    let table_ref = first_table("SELECT s.a FROM t s (NOLOCK)", &*mssql);
+    assert!(table_ref.alias_columns.is_none());
+    assert!(table_ref.table_hints.is_some());
+}
+
+// PostgreSQL `ROWS FROM (…)`: each function with the columns its `AS (…)`
+// declares, then `WITH ORDINALITY` and the alias list; written as it was.
+#[test]
+fn rows_from_reads_each_function_and_is_written_as_it_was() {
+    use lexega_syntax::{format_sql_with_config, FormatterConfig};
+    let postgres = lexega_syntax::dialect_from_name("postgresql").expect("dialect");
+    let src = "SELECT * FROM u, LATERAL ROWS FROM (json_to_record(u.j) AS (a int, b text), \
+               generate_series(1, 3)) WITH ORDINALITY AS t (a, b, n, o)";
+    let script = parse_sql_with_dialect(src, postgres.as_ref()).expect("parses");
+    let Some(AstStmt::Select(select)) = script.stmts.first() else {
+        panic!("a select: {:?}", script.stmts);
+    };
+    let FromItemKind::TableRef(table) = &select.from[1].kind else {
+        panic!("a table reference: {:?}", select.from);
+    };
+    let AstTableSource::RowsFrom(rows_from) = &table.source else {
+        panic!("a ROWS FROM: {:?}", table.source);
+    };
+    let declared: Vec<Option<usize>> = rows_from
+        .rows_from
+        .functions
+        .iter()
+        .map(|function| function.columns.as_ref().map(Vec::len))
+        .collect();
+    assert_eq!(declared, [Some(2), None]);
+    assert!(rows_from.tail.with_ordinality_span.is_some() && table.lateral_keyword_span.is_some());
+    assert_eq!(table.alias_columns.as_deref().map(Vec::len), Some(4));
+    let config = FormatterConfig {
+        dialect: postgres,
+        ..FormatterConfig::default()
+    };
+    let formatted = format_sql_with_config(src, &config).expect("formats");
+    let text = |text: &str| text.split_whitespace().collect::<String>();
+    assert_eq!(text(&formatted), text(src));
+    lexega_syntax::verify_formatting_safe_with_dialect(src, &formatted, config.dialect.as_ref())
+        .expect("round-trips");
 }

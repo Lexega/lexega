@@ -17,6 +17,7 @@
 //! immutability claim.
 
 use super::column::ColumnId;
+use super::ddl_plan::CreateDisposition;
 use super::invalid_input::InvalidInputKind;
 use super::scalar::{ScalarExpr, ScopeId};
 use crate::ast::NodeId;
@@ -65,6 +66,8 @@ pub enum RelPlan {
     /// Reference to a named CTE, resolved to the binding in some `WithScope`.
     CteRef {
         name: IdentKey,
+        /// Where the reference writes the CTE's name.
+        name_span: Span,
         scope: ScopeId,
         columns: Vec<ColumnId>,
         /// Columns read through this reference that its binding's body
@@ -102,6 +105,11 @@ pub enum RelPlan {
         /// Per-node `/*+ ... */` directives. Default empty.
         hints: Vec<Hint>,
         node_id: NodeId,
+        /// The word that writes the select list: `SELECT`, `TABLE` in
+        /// `TABLE t`, a pipe block's select-list operator (else the first
+        /// word of the operator that opened the block); a `ROWS FROM (…)`
+        /// item's whole span.
+        select_span: Span,
         span: Span,
     },
 
@@ -194,6 +202,9 @@ pub enum RelPlan {
         /// A `NATURAL` join lists no column for a name the catalog shows
         /// several columns of on one side.
         using: Vec<UsingColumn>,
+        /// Which of `using` the join merges, and in what order a bare star
+        /// lists them.
+        merges: JoinMerges,
         natural: bool,
         /// Snowflake `DIRECTED` join-order modifier.
         directed: bool,
@@ -204,14 +215,9 @@ pub enum RelPlan {
         /// it false: there the keyword is on the right item, which may
         /// read the left side all the same.
         lateral: bool,
-        /// Comma-join provenance. `true` when this Join was
-        /// synthesized by the FROM-list comma loop (`SELECT … FROM a,
-        /// b`); `false` for every explicit JOIN-keyword path including
-        /// `CROSS JOIN`. Lowering-only metadata: analyses that care
-        /// about cross-product risk should keep keying on
-        /// `kind == Cross`. The single consumer is
-        /// `derived_facts::has_implicit_cross_join`.
-        implicit: bool,
+        /// How the query writes the join. The analyses read every join
+        /// alike; the facts publish only those a query writes.
+        origin: JoinOrigin,
         /// Per-node `/*+ ... */` directives. Default empty.
         hints: Vec<Hint>,
         node_id: NodeId,
@@ -239,10 +245,11 @@ pub enum RelPlan {
     SetOp {
         op: SetOpKind,
         inputs: Vec<Box<RelPlan>>,
-        /// SQL:2011 `CORRESPONDING [BY (…)]`.
-        corresponding: Option<Vec<IdentKey>>,
-        /// Unified output columns. Each `ColumnId` has `ColumnOrigin::SetOp`.
-        output_columns: Vec<ColumnId>,
+        /// How the branches' columns are paired.
+        pairing: SetPairingKind,
+        /// The output columns, in order, each with its source in every
+        /// branch. Each output has `ColumnOrigin::SetOp`.
+        columns: Vec<SetColumn>,
         /// Per-node `/*+ ... */` directives. Default empty.
         hints: Vec<Hint>,
         node_id: NodeId,
@@ -308,10 +315,15 @@ pub enum RelPlan {
         /// PostgreSQL `ON CONFLICT …` or, via alternate lowering,
         /// MySQL `ON DUPLICATE KEY UPDATE`.
         on_conflict: Option<OnConflict>,
-        /// Snowflake / Databricks `INSERT OVERWRITE`: what it replaces.
+        /// What the insert replaces (`INSERT OVERWRITE`, `INSERT INTO …
+        /// REPLACE WHERE`); `None` where it keeps every row.
         overwrite: Option<OverwriteScope>,
         /// Databricks `INSERT REPLACE INTO`.
         replace_into: bool,
+        /// Databricks `BY NAME`: each column the source returns is written
+        /// to the target's column of its name; `target_columns` are the
+        /// source's names where it names every column it places.
+        by_name: bool,
         /// PostgreSQL `OVERRIDING { SYSTEM | USER } VALUE`.
         overriding: Option<OverridingValue>,
         /// PostgreSQL `RETURNING …`.
@@ -485,7 +497,7 @@ pub enum RelPlan {
         kind: CreateAsKind,
         /// Declared column list, e.g. `CREATE VIEW v (c1, c2) AS …`.
         /// `None` when no explicit list was written.
-        columns: Option<Vec<IdentKey>>,
+        columns: Option<Vec<DeclaredColumn>>,
         /// Lowered inner SELECT / SetSelect / WITH when the statement
         /// has a relational body.
         ///
@@ -493,10 +505,8 @@ pub enum RelPlan {
         /// `AS REPLICA OF ...` have no query body and therefore carry
         /// `None` here while still preserving their typed side option.
         body: Option<Box<RelPlan>>,
-        or_replace: bool,
-        /// T-SQL `CREATE OR ALTER VIEW`.
-        or_alter: bool,
-        if_not_exists: bool,
+        /// What the statement does where the object exists.
+        disposition: CreateDisposition,
         /// Snowflake `COPY GRANTS` (applies to view, CTAS, and
         /// dynamic table; meaning differs per object but the flag is
         /// boolean-shaped in each).
@@ -528,11 +538,12 @@ pub enum RelPlan {
         /// Declared column list (e.g. `CREATE TABLE t (a INT, b TEXT)`).
         /// `None` for `LIKE`/`Clone` forms that inherit columns from source.
         columns: Option<Vec<IdentKey>>,
-        /// Source table for `LIKE` and `Clone` forms. `None` for `Plain`,
-        /// `UsingTemplate`, `FromArchive`, `FromSnapshotSet`.
+        /// Source table for `LIKE` and `Clone` forms; the relation a
+        /// `ChangeFlow` reads, the one form whose source is read. `None`
+        /// for `Plain`, `UsingTemplate`, `FromArchive`, `FromSnapshotSet`.
         source: Option<TableRef>,
-        or_replace: bool,
-        if_not_exists: bool,
+        /// What the statement does where the object exists.
+        disposition: CreateDisposition,
         /// Per-node `/*+ ... */` directives. Default empty.
         hints: Vec<Hint>,
         stmt_node_id: NodeId,
@@ -565,7 +576,7 @@ pub enum RelPlan {
     /// tolerates `None` for dialects that relax it).
     DerivedTable {
         input: Box<RelPlan>,
-        alias: Option<IdentKey>,
+        alias: Option<RelationAlias>,
         columns: Vec<ColumnId>,
         /// Declared column-list rename (`AS t(c1, c2, …)`). Empty
         /// when the user wrote no rename. Carried separately from
@@ -575,9 +586,8 @@ pub enum RelPlan {
         /// raw declared names without round-tripping through the
         /// `BindingTable`. Mirrors `CteBinding.declared_columns`.
         alias_columns: Vec<IdentKey>,
-        /// The body column each of `columns` is, by position in `columns`;
-        /// `None` where it cannot be known.
-        body_columns: Vec<Option<ColumnId>>,
+        /// What each of `columns` is in the body, by position in `columns`.
+        body_columns: Vec<SlotColumn>,
         /// Per-node `/*+ ... */` directives. Default empty.
         hints: Vec<Hint>,
         node_id: NodeId,
@@ -611,10 +621,33 @@ pub enum RelPlan {
     /// means analyses don't need separate TVF-specific paths.
     TableFunction {
         call: ScalarExpr,
-        alias: Option<IdentKey>,
+        /// Boxed: this variant is the plan's largest.
+        alias: Option<Box<RelationAlias>>,
         output_columns: Vec<ColumnId>,
+        /// The row number `WITH ORDINALITY` adds after the function's
+        /// columns, where the plan knows which column it is; not in
+        /// `output_columns`. Boxed: this variant is the plan's largest.
+        ordinality: Option<Box<Ordinality>>,
         lateral: bool,
         modifier: ScanModifier,
+        /// Per-node `/*+ ... */` directives. Default empty.
+        hints: Vec<Hint>,
+        node_id: NodeId,
+        span: Span,
+    },
+
+    /// Two or more functions run in lockstep: PostgreSQL `ROWS FROM (…)`
+    /// and a select list's set-returning calls. Row `i` holds each
+    /// function's row `i`, for as many rows as the longest function
+    /// yields for the row it is read for; a shorter function's columns
+    /// are NULL past its last row. Its columns are each function's, in
+    /// order, then its ordinality's.
+    Lockstep {
+        /// Each a `TableFunction`, in the order written.
+        functions: Vec<RelPlan>,
+        /// The row number `WITH ORDINALITY` asks for: a column the node
+        /// computes.
+        ordinality: Option<Ordinality>,
         /// Per-node `/*+ ... */` directives. Default empty.
         hints: Vec<Hint>,
         node_id: NodeId,
@@ -627,7 +660,7 @@ pub enum RelPlan {
         input: Box<RelPlan>,
         array: ScalarExpr,
         value_column: ColumnId,
-        ordinality_column: Option<ColumnId>,
+        ordinality: Option<Ordinality>,
         /// `WITH OFFSET` / `OUTER UNNEST` etc.
         with_offset: bool,
         preserve_nulls: bool,
@@ -779,6 +812,7 @@ impl RelPlan {
             | RelPlan::WithScope { node_id, .. }
             | RelPlan::DerivedTable { node_id, .. }
             | RelPlan::TableFunction { node_id, .. }
+            | RelPlan::Lockstep { node_id, .. }
             | RelPlan::Unnest { node_id, .. }
             | RelPlan::Pivot { node_id, .. }
             | RelPlan::Unpivot { node_id, .. }
@@ -818,6 +852,7 @@ impl RelPlan {
             | RelPlan::WithScope { span, .. }
             | RelPlan::DerivedTable { span, .. }
             | RelPlan::TableFunction { span, .. }
+            | RelPlan::Lockstep { span, .. }
             | RelPlan::Unnest { span, .. }
             | RelPlan::Pivot { span, .. }
             | RelPlan::Unpivot { span, .. }
@@ -864,6 +899,7 @@ impl RelPlan {
             | RelPlan::WithScope { hints, .. }
             | RelPlan::DerivedTable { hints, .. }
             | RelPlan::TableFunction { hints, .. }
+            | RelPlan::Lockstep { hints, .. }
             | RelPlan::Unnest { hints, .. }
             | RelPlan::Pivot { hints, .. }
             | RelPlan::Unpivot { hints, .. }
@@ -980,6 +1016,7 @@ impl RelPlan {
                 | RelPlan::WithScope { .. }
                 | RelPlan::DerivedTable { .. }
                 | RelPlan::TableFunction { .. }
+                | RelPlan::Lockstep { .. }
                 | RelPlan::Unnest { .. }
                 | RelPlan::Pivot { .. }
                 | RelPlan::Unpivot { .. }
@@ -1023,6 +1060,7 @@ impl RelPlan {
                 | RelPlan::CreateTableForm { .. }
                 | RelPlan::DerivedTable { .. }
                 | RelPlan::TableFunction { .. }
+                | RelPlan::Lockstep { .. }
                 | RelPlan::Unnest { .. }
                 | RelPlan::Pivot { .. }
                 | RelPlan::Unpivot { .. }
@@ -1052,12 +1090,12 @@ impl RelPlan {
                 }
                 RelPlan::SetOp {
                     inputs,
-                    corresponding: None,
+                    pairing: SetPairingKind::Position,
                     ..
                 } => cursor = inputs.first()?.as_ref(),
                 RelPlan::Project { input, items, .. } => return Some((input.as_ref(), items)),
                 RelPlan::SetOp {
-                    corresponding: Some(_),
+                    pairing: SetPairingKind::Name,
                     ..
                 }
                 | RelPlan::Scan { .. }
@@ -1078,6 +1116,65 @@ impl RelPlan {
                 | RelPlan::CreateTableForm { .. }
                 | RelPlan::DerivedTable { .. }
                 | RelPlan::TableFunction { .. }
+                | RelPlan::Lockstep { .. }
+                | RelPlan::Unnest { .. }
+                | RelPlan::Pivot { .. }
+                | RelPlan::Unpivot { .. }
+                | RelPlan::MatchRecognize { .. }
+                | RelPlan::ConnectBy { .. }
+                | RelPlan::TableSample { .. }
+                | RelPlan::InvalidInput { .. }
+                | RelPlan::ParseRecovery { .. }
+                | RelPlan::Opaque { .. } => return None,
+            }
+        }
+    }
+
+    /// The select block that opens the query this plan is, from the word
+    /// that writes its select list to the block's end: its outermost
+    /// `Project`, under any `WithScope` and the `Filter`, `Sort` and
+    /// `Limit` over it, or a set operation's first branch's; for an
+    /// `INSERT … SELECT`, a multi-table `INSERT`, a `CREATE … AS` and an
+    /// `EXPLAIN`, that of the query it holds. `None` where no select list
+    /// opens the query (`VALUES`, `UPDATE`, `DELETE`, `MERGE`, a table).
+    pub(crate) fn opening_select(&self) -> Option<Span> {
+        let mut cursor = self;
+        loop {
+            match cursor {
+                RelPlan::WithScope { body, .. }
+                | RelPlan::Explain { body, .. }
+                | RelPlan::MultiInsert { source: body, .. } => cursor = body.as_ref(),
+                RelPlan::Filter { input, .. }
+                | RelPlan::Sort { input, .. }
+                | RelPlan::Limit { input, .. } => cursor = input.as_ref(),
+                RelPlan::SetOp { inputs, .. } => cursor = inputs.first()?.as_ref(),
+                RelPlan::CreateAsQuery { body, .. } => cursor = body.as_deref()?,
+                RelPlan::Insert { source, .. } => match source {
+                    InsertSource::Query(query) => cursor = query.as_ref(),
+                    InsertSource::Values(_) | InsertSource::DefaultValues => return None,
+                },
+                RelPlan::Project {
+                    select_span, span, ..
+                } => {
+                    return Some(Span {
+                        start: select_span.start,
+                        end: span.end,
+                    })
+                }
+                RelPlan::Scan { .. }
+                | RelPlan::Values { .. }
+                | RelPlan::CteRef { .. }
+                | RelPlan::ModelRef { .. }
+                | RelPlan::Aggregate { .. }
+                | RelPlan::Window { .. }
+                | RelPlan::Join { .. }
+                | RelPlan::Update { .. }
+                | RelPlan::Delete { .. }
+                | RelPlan::Merge { .. }
+                | RelPlan::CreateTableForm { .. }
+                | RelPlan::DerivedTable { .. }
+                | RelPlan::TableFunction { .. }
+                | RelPlan::Lockstep { .. }
                 | RelPlan::Unnest { .. }
                 | RelPlan::Pivot { .. }
                 | RelPlan::Unpivot { .. }
@@ -1162,6 +1259,7 @@ impl RelPlan {
                 | RelPlan::WithScope { .. }
                 | RelPlan::DerivedTable { .. }
                 | RelPlan::TableFunction { .. }
+                | RelPlan::Lockstep { .. }
                 | RelPlan::Unnest { .. }
                 | RelPlan::Pivot { .. }
                 | RelPlan::Unpivot { .. }
@@ -1248,6 +1346,33 @@ pub struct ProjectExpr {
     pub output: ColumnId,
     pub expr: ScalarExpr,
     pub alias: Option<IdentKey>,
+    /// Where the statement writes `alias`; `None` for an alias it does not
+    /// write.
+    pub alias_span: Option<Span>,
+    pub span: Span,
+    /// The columns `expr` reads in place of a call a select-list generator
+    /// makes, each with its generator: a presentation of the item shows
+    /// each as the generator's call.
+    pub generated: Vec<GeneratedColumn>,
+}
+
+/// A column a select item reads in place of a call a select-list
+/// generator makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeneratedColumn {
+    /// The generator's column the item reads.
+    pub column: ColumnId,
+    /// The generator: the node of its `TableFunction`.
+    pub generator: NodeId,
+}
+
+/// The row number a node adds after its columns: a count of the rows it
+/// yields for each row it is read for, in order. Never NULL; it holds no
+/// value of what the node reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ordinality {
+    pub output: ColumnId,
+    /// Where the clause that asks for it is written.
     pub span: Span,
 }
 
@@ -1334,10 +1459,17 @@ pub struct ProjectStar {
     /// source it wraps, so its columns are recorded one by one.
     pub itemized: Vec<ColumnId>,
     /// Whether the items the star's expansion produced are every column
-    /// the star yields, in the star's order: it enumerated each source
-    /// it ranges over, and the plan knows the order of what a join of
-    /// them merges.
+    /// the star yields: it enumerated each source it ranges over, and the
+    /// plan knows the order of what a join of them merges. Whether they
+    /// are in the star's order is `unordered`'s.
     pub complete: bool,
+    /// How many of the items directly before the star's `unplaced` ones
+    /// are columns it yields at positions the plan does not know: a
+    /// complete star's last columns, from the first column of a source
+    /// whose order the plan does not know (a table whose catalog does not
+    /// record the order of its columns, a reference past the columns its
+    /// body places). Zero for a star that is not complete.
+    pub unordered: usize,
     /// How many of the items directly before the star its expansion
     /// produced at positions the plan does not know. None for a
     /// complete star. Otherwise every item it produced, less the leading
@@ -1346,6 +1478,61 @@ pub struct ProjectStar {
     /// next source as far as that source places them.
     pub unplaced: usize,
     pub span: Span,
+}
+
+/// How a set operation pairs its branches' columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetPairingKind {
+    /// By position.
+    Position,
+    /// By name: `BY NAME`, `CORRESPONDING`.
+    Name,
+}
+
+/// An output column of a set operation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetColumn {
+    pub output: ColumnId,
+    /// Per branch, in order: its column; `Null` where a padded branch
+    /// lacks it; `Unknown` where the branch's columns are not all known;
+    /// `Absent` where it has none.
+    pub branches: Vec<super::schema::Position>,
+}
+
+impl RelPlan {
+    /// A set operation `op` over `inputs` pairing their columns by
+    /// position: one column per output of `outputs`, each taking each
+    /// branch's column at its position.
+    #[allow(clippy::vec_box)] // takes `RelPlan::SetOp::inputs`, a `Vec<Box<RelPlan>>`
+    pub fn set_op_by_position(
+        op: SetOpKind,
+        inputs: Vec<Box<RelPlan>>,
+        outputs: &[ColumnId],
+        node_id: NodeId,
+        span: Span,
+    ) -> RelPlan {
+        let branches: Vec<super::schema::ColumnPositions> = inputs
+            .iter()
+            .map(|branch| branch.positional_columns())
+            .collect();
+        let columns = outputs
+            .iter()
+            .enumerate()
+            .map(|(slot, &output)| SetColumn {
+                output,
+                branches: branches.iter().map(|branch| branch.at(slot)).collect(),
+            })
+            .collect();
+        RelPlan::SetOp {
+            op,
+            inputs,
+            pairing: SetPairingKind::Position,
+            columns,
+            hints: Vec::new(),
+            node_id,
+            span,
+        }
+    }
 }
 
 /// One `EXCLUDE` entry in a star projection. The span lets analyses
@@ -1372,6 +1559,10 @@ pub enum StarQualifier {
     /// (Snowflake VARIANT, BigQuery STRUCT). The expression is
     /// lowered like any other scalar.
     FromExpr(Box<ScalarExpr>),
+    /// Every column of the source at this node, which no qualifier in
+    /// the statement names: the item of a select-list generator whose
+    /// columns are not named.
+    Source(NodeId),
 }
 
 /// One identifier in a `StarQualifier::Named` path.
@@ -1433,6 +1624,18 @@ pub struct ScanModifier {
     /// T-SQL TVF schema clause `WITH (col TYPE [path], …)`.
     /// Preserved-text span; no typed decomposition.
     pub tvf_schema: Option<Span>,
+    /// The storage credential a Databricks `WITH (CREDENTIAL <name>)` names,
+    /// with where it is written.
+    pub credential: Option<Box<ScanCredential>>,
+}
+
+/// The storage credential a reference names.
+#[derive(Debug, Clone)]
+pub struct ScanCredential {
+    /// The credential's name, as written.
+    pub name: String,
+    /// Where it is written.
+    pub span: Span,
 }
 
 /// `CHANGES(INFORMATION => …)` (Snowflake).
@@ -1535,6 +1738,50 @@ pub struct UsingColumn {
     pub merged: ColumnId,
     pub left: ColumnId,
     pub right: ColumnId,
+}
+
+/// What the plan knows of the columns a join merges: those a bare star
+/// over it lists first, in place of the columns of its sides they stand
+/// for. Each column is the `merged` column of an entry of the join's
+/// `using`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JoinMerges {
+    /// The columns it merges, in the order a bare star lists them; none
+    /// for a join that merges none.
+    Ordered(Vec<ColumnId>),
+    /// The columns it merges, in an order the plan does not know.
+    Unordered(Vec<ColumnId>),
+    /// Not which columns it merges: a `NATURAL` join over a side whose
+    /// columns the plan does not all know, or a join over a side that
+    /// holds more than once a name it would merge.
+    Unknown,
+}
+
+impl JoinMerges {
+    /// The merges of a join that merges no column.
+    pub fn none() -> Self {
+        JoinMerges::Ordered(Vec::new())
+    }
+
+    /// The columns the join is known to merge: none where which is not
+    /// known.
+    pub fn known(&self) -> &[ColumnId] {
+        match self {
+            JoinMerges::Ordered(merged) | JoinMerges::Unordered(merged) => merged,
+            JoinMerges::Unknown => &[],
+        }
+    }
+
+    /// The columns of the join's sides that the columns it is known to
+    /// merge stand for, given the join's `using`.
+    pub fn stood_for(&self, using: &[UsingColumn]) -> std::collections::HashSet<ColumnId> {
+        let merged = self.known();
+        using
+            .iter()
+            .filter(|column| merged.contains(&column.merged))
+            .flat_map(|column| [column.left, column.right])
+            .collect()
+    }
 }
 
 /// One source-column group in an `UNPIVOT`.
@@ -1869,6 +2116,18 @@ pub enum FrameExclusion {
     Ties,
 }
 
+/// How the query writes a join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinOrigin {
+    /// A `JOIN` keyword, `CROSS JOIN` and `APPLY` among them.
+    Keyword,
+    /// A `FROM` list's comma (`FROM a, b`).
+    Comma,
+    /// None: a select-list generator joined laterally to what the items
+    /// read.
+    SelectListGenerator,
+}
+
 /// Join kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinKind {
@@ -1954,6 +2213,12 @@ pub enum SampleSize {
     Probability(ScalarExpr),
     /// `SAMPLE (1000 ROWS)` — fixed row count.
     Rows(ScalarExpr),
+    /// `TABLESAMPLE (BUCKET 4 OUT OF 10)` — the rows that hash into one of
+    /// so many buckets. Boxed: every scan holds a sample's size inline.
+    Bucket {
+        bucket: Box<ScalarExpr>,
+        buckets: Box<ScalarExpr>,
+    },
 }
 
 /// BigQuery `WITH OFFSET [AS alias]` UNNEST modifier.
@@ -2055,22 +2320,64 @@ pub enum ScanTableHintKind {
     KeyValue { key_span: Span, value_span: Span },
 }
 
+/// A name a column list declares, as `c1` in `CREATE VIEW v (c1, c2) AS …`.
+#[derive(Debug, Clone)]
+pub struct DeclaredColumn {
+    pub name: IdentKey,
+    /// Where the statement writes the name.
+    pub span: Span,
+}
+
+/// An alias a FROM item gives the relation it reads, as `x` in
+/// `(SELECT …) AS x` or `FLATTEN(…) f`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelationAlias {
+    /// The name a lookup compares.
+    pub name: IdentKey,
+    /// Where the statement writes it.
+    pub span: Span,
+}
+
 // ── CTE bindings ─────────────────────────────────────────────────────────
 
 /// One CTE binding in a `WithScope`.
 #[derive(Debug, Clone)]
 pub struct CteBinding {
     pub name: IdentKey,
+    /// Where the statement writes the CTE's name.
+    pub name_span: Span,
     /// Scope id assigned to this CTE's body.
     pub scope: ScopeId,
     /// Optional explicit column list `WITH cte(a, b) AS (…)`.
     pub declared_columns: Option<Vec<IdentKey>>,
     pub body: CteBody,
     pub output_columns: Vec<ColumnId>,
-    /// The body column each slot is, by slot; `None` where it cannot be known.
-    pub slot_columns: Vec<Option<ColumnId>>,
+    /// What each slot is in the body, by slot.
+    pub slot_columns: Vec<SlotColumn>,
     pub node_id: NodeId,
     pub span: Span,
+}
+
+/// What a slot of a binding is in its body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotColumn {
+    /// The body column it is.
+    Column(ColumnId),
+    /// No column of the body: a name the body does not list, or a position
+    /// past the columns of a body that lists every column.
+    Absent,
+    /// A column the plan does not know: a position the body does not place.
+    Unknown,
+}
+
+impl SlotColumn {
+    /// The body column, where the plan knows it.
+    pub fn column(self) -> Option<ColumnId> {
+        match self {
+            SlotColumn::Column(column) => Some(column),
+            SlotColumn::Absent | SlotColumn::Unknown => None,
+        }
+    }
 }
 
 /// A column read through a reference whose body exposes it by star.
@@ -2413,19 +2720,6 @@ impl SymbolTable {
     }
 }
 
-// ── Scripting reservation ───────────────────────────────────────────────
-
-/// Placeholder for multi-statement scripts: a sequence of plans plus the
-/// variable bindings that flow between them. Reserved in the enum universe
-/// so adding scripting support later is not a breaking change.
-///
-/// The type exists but is not referenced by any `RelPlan` variant.
-#[derive(Debug, Clone)]
-pub struct ScriptPlan {
-    pub statements: Vec<RelPlan>,
-    pub span: Span,
-}
-
 // ── DML support types ───────────────────────────────────────────────────
 //
 // Typed slots for clauses that lowering exposes: ON CONFLICT, RETURNING,
@@ -2455,13 +2749,58 @@ pub enum OverridingValue {
     User,
 }
 
-/// What an `INSERT OVERWRITE` replaces (Snowflake, Databricks).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What an insert replaces: an `INSERT OVERWRITE` (Snowflake,
+/// Databricks) or a Databricks `INSERT INTO … REPLACE WHERE | USING | ON`.
+#[derive(Debug, Clone)]
 pub enum OverwriteScope {
     /// Every row of the target.
     Table,
     /// The rows of the partitions its `PARTITION (…)` clause names.
     Partitions,
+    /// The rows of the target `condition` matches (`REPLACE WHERE`).
+    /// `condition` reads the target's stored row.
+    Matching { condition: Box<ScalarExpr> },
+    /// The rows of the target that match a row the source returns
+    /// (`REPLACE USING`, `REPLACE ON`).
+    MatchingSource { on: SourceMatch },
+}
+
+/// How a `REPLACE USING | ON` matches a target row to a source row.
+#[derive(Debug, Clone)]
+pub enum SourceMatch {
+    /// `REPLACE USING (…)`: the target's columns compared, each a read of
+    /// the target's stored row.
+    Using(Vec<ScalarExpr>),
+    /// `REPLACE ON …`: the condition matching a target row to a source row.
+    Condition(Box<ScalarExpr>),
+}
+
+impl OverwriteScope {
+    /// The expressions the scope reads the target with.
+    pub fn exprs(&self) -> impl Iterator<Item = &ScalarExpr> {
+        let (one, many): (Option<&ScalarExpr>, &[ScalarExpr]) = match self {
+            OverwriteScope::Table | OverwriteScope::Partitions => (None, &[]),
+            OverwriteScope::Matching { condition } => (Some(condition), &[]),
+            OverwriteScope::MatchingSource { on } => match on {
+                SourceMatch::Using(keys) => (None, keys),
+                SourceMatch::Condition(condition) => (Some(condition), &[]),
+            },
+        };
+        one.into_iter().chain(many)
+    }
+
+    /// [`Self::exprs`], to rewrite in place.
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut ScalarExpr> {
+        let (one, many): (Option<&mut ScalarExpr>, &mut [ScalarExpr]) = match self {
+            OverwriteScope::Table | OverwriteScope::Partitions => (None, &mut []),
+            OverwriteScope::Matching { condition } => (Some(condition), &mut []),
+            OverwriteScope::MatchingSource { on } => match on {
+                SourceMatch::Using(keys) => (None, keys),
+                SourceMatch::Condition(condition) => (Some(condition), &mut []),
+            },
+        };
+        one.into_iter().chain(many)
+    }
 }
 
 /// PostgreSQL `ON CONFLICT` (aka "upsert") — typed, not a string blob.
@@ -2552,9 +2891,14 @@ pub struct ReturnedStar {
     /// `* RENAME (<from> AS <to>)`: the columns the star yields under
     /// another name.
     pub rename: Vec<StarRename>,
-    /// Whether the items made for the star hold every column it yields,
-    /// in its order.
+    /// Whether the items made for the star hold every column it yields.
+    /// Whether they are in its order is `unordered`'s.
     pub complete: bool,
+    /// How many of the items made for it, directly before its `unplaced`
+    /// ones, are columns it yields at positions the plan does not know,
+    /// as [`ProjectStar::unordered`] counts them. Zero for a star that is
+    /// not complete.
+    pub unordered: usize,
     /// How many of the items directly before the star, made for it, are
     /// at no position the plan knows. For a star that is not complete,
     /// its columns at positions the plan does not know. For a complete
@@ -2659,28 +3003,11 @@ pub struct MultiInsertWhen {
     pub span: Span,
 }
 
-/// PostgreSQL `EXPLAIN` options. All booleans default false; `format`
-/// defaults to `TEXT` when the statement was written without an option
-/// list.
+/// What an `EXPLAIN`'s options do to the statement it explains.
 #[derive(Debug, Clone, Default)]
 pub struct ExplainOptions {
+    /// Its `ANALYZE` option is on: the statement runs.
     pub analyze: bool,
-    pub verbose: bool,
-    pub costs: Option<bool>,
-    pub buffers: Option<bool>,
-    pub timing: Option<bool>,
-    pub settings: Option<bool>,
-    pub summary: Option<bool>,
-    pub format: ExplainFormat,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ExplainFormat {
-    #[default]
-    Text,
-    Xml,
-    Json,
-    Yaml,
 }
 
 // ── Create-as-query support types ───────────────────────────────────────
@@ -2752,7 +3079,6 @@ pub enum CreateSideOptionKind {
     ReplicaOf,
     // ── CTAS-specific ──────────────────────────────────────────────
     TableOptions,
-    Retention,
     DataRetentionTimeInDays,
     MaxDataExtensionTimeInDays,
     DefaultDdlCollation,
@@ -2817,6 +3143,10 @@ pub enum CreateTableFormKind {
     /// `CREATE TABLE t FROM SNAPSHOT SET <name>` — snapshot-set-based
     /// table creation (Snowflake). Non-query-bearing.
     FromSnapshotSet,
+    /// `CREATE STREAMING TABLE t FLOW AUTO CDC FROM <source> …`
+    /// (Databricks): a table a change flow fills. `source` is the relation
+    /// the flow reads; `None` for a stream function or a snapshot query.
+    ChangeFlow,
 }
 
 impl CreateTableFormKind {
@@ -2830,6 +3160,7 @@ impl CreateTableFormKind {
             CreateTableFormKind::UsingTemplate => "using_template",
             CreateTableFormKind::FromArchive => "from_archive",
             CreateTableFormKind::FromSnapshotSet => "from_snapshot_set",
+            CreateTableFormKind::ChangeFlow => "change_flow",
         }
     }
 }

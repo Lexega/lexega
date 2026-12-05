@@ -13,6 +13,7 @@
 //! - Property names (PASSWORD_MIN_LENGTH, etc.) are Identifiers
 //! - Must use lexeme matching with eq_ignore_ascii_case()
 
+use crate::ast::AstOrWord;
 use crate::ast::AstStmt;
 use crate::ast::{
     AstAlterPasswordPolicy, AstAlterPasswordPolicyAction, AstAlterPasswordPolicyActionKind,
@@ -40,43 +41,9 @@ impl<'a> Parser<'a> {
         let create_span = create_tok.span;
         let create_token_id = self.last_token_id();
 
-        // Optional OR REPLACE
-        let (or_replace_span, or_token_id, replace_token_id) =
-            if let Some(tok) = self.peek_non_trivia() {
-                if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                    let or_tok = self.advance().expect_invariant(
-                        "OR token available after peek in create_password_policy",
-                    );
-                    let or_token_id = self.last_token_id();
-
-                    let replace_tok = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["REPLACE".to_string()])?;
-                    if !matches!(replace_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                        return Err(ParseError::new(
-                            replace_tok.span,
-                            ParseErrorKind::InvalidStatement {
-                                message: "Expected REPLACE after OR".to_string(),
-                            },
-                        ));
-                    }
-                    let replace_token_id = self.last_token_id();
-
-                    let or_replace_span = Span {
-                        start: or_tok.span.start,
-                        end: replace_tok.span.end,
-                    };
-                    (
-                        Some(or_replace_span),
-                        Some(or_token_id),
-                        Some(replace_token_id),
-                    )
-                } else {
-                    (None, None, None)
-                }
-            } else {
-                (None, None, None)
-            };
+        // Optional OR REPLACE or OR ALTER
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
+        let (or_token_id, replace_token_id) = or_clause.replace_tokens();
 
         // PASSWORD (Identifier, NOT Keyword!)
         let password_tok = self
@@ -232,9 +199,11 @@ impl<'a> Parser<'a> {
                             let end_pos = self.current_span().start;
                             extras.push(AstUnknownClause {
                                 introducer: Some(unknown_tok.span),
-                                span: Span {
-                                    start: prop_start,
-                                    end: end_pos,
+                                text: crate::ast::UnreadText {
+                                    span: Span {
+                                        start: prop_start,
+                                        end: end_pos,
+                                    },
                                 },
                                 kind: UnknownKind::Property,
                                 node_id: self.id_gen.next(),
@@ -276,7 +245,7 @@ impl<'a> Parser<'a> {
             end: properties
                 .last()
                 .map(|p| p.full_span.end)
-                .or(extras.last().map(|e| e.span.end))
+                .or(extras.last().map(|e| e.text.span.end))
                 .unwrap_or(policy_name_span.end),
         };
 
@@ -303,7 +272,7 @@ impl<'a> Parser<'a> {
             span: stmt_span,
             syntax_id: Some(syntax_id),
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             password_span,
             policy_span,

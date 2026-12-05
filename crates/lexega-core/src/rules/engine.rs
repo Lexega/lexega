@@ -14,7 +14,9 @@ use crate::facts::{RiskLevel, StatementFacts};
 use crate::lexer::token::Span;
 
 use super::compile::{CompiledPredicate, EvalResult, WitnessCandidate};
-use super::finding::{EmissionMode, FactWitness, Finding, FindingEvidence, RuleExplanation};
+use super::finding::{
+    EmissionMode, FactWitness, Finding, FindingEvidence, FoldedMessage, RuleExplanation,
+};
 use super::lists::ValueLists;
 
 /// A loaded, compiled rule. Cloneable; shares the underlying predicate
@@ -87,8 +89,8 @@ fn sorted_keys(value: &serde_json::Value) -> serde_json::Value {
 }
 
 /// Message template — a string with `{path.to.field}` interpolation
-/// slots. Simple literal-replacement renderer (no path validation
-/// against the schema).
+/// slots; other text in braces prints as written. Simple
+/// literal-replacement renderer (no path validation against the schema).
 #[derive(Debug, Clone)]
 pub struct MessageTemplate {
     pub raw: String,
@@ -107,7 +109,13 @@ impl MessageTemplate {
         facts_value: &serde_json::Value,
         witness: Option<&serde_json::Value>,
     ) -> String {
-        render_template(&self.raw, facts_value, witness, &Quoted::none())
+        render_template(
+            &self.raw,
+            facts_value,
+            witness,
+            &Quoted::none(),
+            NameForm::Written,
+        )
     }
 }
 
@@ -304,7 +312,7 @@ fn emit_for_match(
     match rule.emission {
         EmissionMode::Once => {
             let first_value = candidates.first().map(|c| c.value);
-            let message = render_message(rule, facts_value, first_value, quoted);
+            let (message, folded_message) = render_message(rule, facts_value, first_value, quoted);
             out.push(Finding {
                 rule_id: rule.id.clone(),
                 evidence: FindingEvidence {
@@ -314,6 +322,7 @@ fn emit_for_match(
                 risk_level: rule.risk_level,
                 message,
                 explanation: explanation.cloned(),
+                folded_message: Some(folded_message),
             });
         }
         EmissionMode::PerWitness => {
@@ -350,7 +359,8 @@ fn emit_for_match(
                 .collect();
             if each_candidates.is_empty() {
                 let anchor = candidates.first();
-                let message = render_message(rule, facts_value, anchor.map(|c| c.value), quoted);
+                let (message, folded_message) =
+                    render_message(rule, facts_value, anchor.map(|c| c.value), quoted);
                 out.push(Finding {
                     rule_id: rule.id.clone(),
                     evidence: FindingEvidence {
@@ -360,11 +370,13 @@ fn emit_for_match(
                     risk_level: rule.risk_level,
                     message,
                     explanation: explanation.cloned(),
+                    folded_message: Some(folded_message),
                 });
                 return;
             }
             for candidate in each_candidates {
-                let message = render_message(rule, facts_value, Some(candidate.value), quoted);
+                let (message, folded_message) =
+                    render_message(rule, facts_value, Some(candidate.value), quoted);
                 out.push(Finding {
                     rule_id: rule.id.clone(),
                     evidence: FindingEvidence {
@@ -374,6 +386,7 @@ fn emit_for_match(
                     risk_level: rule.risk_level,
                     message,
                     explanation: explanation.cloned(),
+                    folded_message: Some(folded_message),
                 });
             }
         }
@@ -417,16 +430,50 @@ fn project_witness(candidate: &WitnessCandidate<'_>) -> FactWitness {
     }
 }
 
+/// `rule`'s message for one match, as printed and with every name folded
+/// ([`FoldedMessage`]): its template rendered in each [`NameForm`], else
+/// its description.
 fn render_message(
     rule: &Rule,
     facts_value: &serde_json::Value,
     witness: Option<&serde_json::Value>,
     quoted: &Quoted<'_>,
-) -> String {
-    match &rule.message_template {
-        Some(tmpl) => render_template(&tmpl.raw, facts_value, witness, quoted),
+) -> (String, FoldedMessage) {
+    let render = |form| match &rule.message_template {
+        Some(tmpl) => render_template(&tmpl.raw, facts_value, witness, quoted, form),
         None => rule.description.clone(),
-    }
+    };
+    (
+        render(NameForm::Written),
+        FoldedMessage::new(render(NameForm::Folded)),
+    )
+}
+
+/// How a rendered message spells each name it holds.
+#[derive(Debug, Clone, Copy)]
+enum NameForm {
+    /// As the statement writes it: an identifier by its `raw`, a table by
+    /// its `written`.
+    Written,
+    /// In its folded form: an identifier by its `normalized`, a table by
+    /// its `canonical`.
+    Folded,
+}
+
+/// The field of `fields`, a serialized name, that holds the folded form of
+/// its field `key`, where `key` holds the name as written: an identifier's
+/// `normalized` for its `raw`, a table's `canonical` for its `written`.
+fn folded_field<'a>(
+    fields: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    /// Each field that holds a name as written, with the field that holds
+    /// its folded form. Any other field holds no name.
+    const FOLDED: [(&str, &str); 2] = [("raw", "normalized"), ("written", "canonical")];
+    FOLDED
+        .iter()
+        .find(|(written, _)| *written == key)
+        .and_then(|(_, folded)| fields.get(*folded))
 }
 
 fn finding_span(
@@ -457,47 +504,88 @@ fn extract_span(v: &serde_json::Value) -> Option<Span> {
 // Template rendering — `{path.to.field}` interpolation.
 // ─────────────────────────────────────────────────────────────────────
 
-/// `raw` with each `{path}` replaced by the value at `path`, masked where
-/// it quotes a secret ([`Quoted`]).
+/// `raw` with each slot (`{path}`, [`is_slot_path`]) replaced by the value
+/// at `path`, masked where it quotes a secret ([`Quoted`]), each name it
+/// holds spelled as `form` says. Any other text, braces included, prints
+/// as written.
 fn render_template(
     raw: &str,
     facts_value: &serde_json::Value,
     witness: Option<&serde_json::Value>,
     quoted: &Quoted<'_>,
+    form: NameForm,
 ) -> String {
     let mut out = String::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    let mut literal_start = 0; // start of the pending literal run
-    while i < bytes.len() {
-        // `{`/`}` are ASCII, so they never collide with a UTF-8
-        // lead/continuation byte — byte-scanning is safe and every
-        // slice index below lands on a char boundary.
-        if bytes[i] == b'{' {
-            // Find matching `}`. No nested braces in v1.
-            if let Some(end) = raw[i + 1..].find('}') {
-                // Flush literal text verbatim (preserves multi-byte UTF-8).
-                out.push_str(&raw[literal_start..i]);
-                let path_str = &raw[i + 1..i + 1 + end];
-                out.push_str(&render_value(
-                    resolve(facts_value, witness, path_str),
-                    quoted,
-                ));
-                i += end + 2;
-                literal_start = i;
-                continue;
+    let mut rest = raw;
+    // `{` and `}` are ASCII: every slice below lands on a char boundary.
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let slot = after.find('}').and_then(|close| {
+            let text = &after[..close];
+            slot_of(text).map(|slot| (text, slot))
+        });
+        match slot {
+            Some((text, (path, fallback))) => {
+                out.push_str(&rest[..open]);
+                let value = render_value(resolve(facts_value, witness, path, form), quoted, form);
+                match fallback.filter(|_| value.is_empty()) {
+                    Some(fallback) => out.push_str(fallback),
+                    None => out.push_str(&value),
+                }
+                rest = &after[text.len() + 1..];
+            }
+            None => {
+                out.push_str(&rest[..=open]);
+                rest = after;
             }
         }
-        i += 1;
     }
-    out.push_str(&raw[literal_start..]);
+    out.push_str(rest);
     out
 }
 
+/// The slot `text`, written between a message's `{` and the next `}`,
+/// names: its path ([`is_slot_path`]) and, written `path|"text"`, the
+/// text printed where the value is absent or empty. `None` for text that
+/// is no slot, which prints as written.
+fn slot_of(text: &str) -> Option<(&str, Option<&str>)> {
+    match text.split_once('|') {
+        Some((path, fallback)) => {
+            let fallback = fallback.strip_prefix('"')?.strip_suffix('"')?;
+            is_slot_path(path).then_some((path, Some(fallback)))
+        }
+        None => is_slot_path(text).then_some((text, None)),
+    }
+}
+
+/// Whether `text`, written between a message's `{` and the next `}`, is a
+/// slot's path: names joined by `.`, the first a letter or `_` followed by
+/// letters, digits and `_`, each other one of those (a list's index, `0`).
+fn is_slot_path(text: &str) -> bool {
+    let word = |segment: &str| {
+        !segment.is_empty()
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    let mut segments = text.split('.');
+    let first_is_name = segments.next().is_some_and(|first| {
+        word(first)
+            && first
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+    });
+    first_is_name && segments.all(word)
+}
+
+/// The value at `path`; a name's field spelled as written is read in the
+/// form `form` says ([`folded_field`]).
 fn resolve<'a>(
     facts: &'a serde_json::Value,
     witness: Option<&'a serde_json::Value>,
     path: &str,
+    form: NameForm,
 ) -> Option<&'a serde_json::Value> {
     let mut segments = path.split('.');
     let head = segments.next()?;
@@ -506,17 +594,25 @@ fn resolve<'a>(
     } else {
         facts.get(head)?
     };
+    // The object holding `current`, with the field it is held under.
+    let mut held: Option<(&serde_json::Map<String, serde_json::Value>, &str)> = None;
     for seg in segments {
         if let Ok(idx) = seg.parse::<usize>() {
             current = current.as_array().and_then(|a| a.get(idx))?;
+            held = None;
         } else {
-            current = current.as_object().and_then(|m| m.get(seg))?;
+            let fields = current.as_object()?;
+            current = fields.get(seg)?;
+            held = Some((fields, seg));
         }
     }
-    Some(current)
+    Some(match (form, held) {
+        (NameForm::Folded, Some((fields, key))) => folded_field(fields, key).unwrap_or(current),
+        (NameForm::Written, _) | (NameForm::Folded, None) => current,
+    })
 }
 
-fn render_value(v: Option<&serde_json::Value>, quoted: &Quoted<'_>) -> String {
+fn render_value(v: Option<&serde_json::Value>, quoted: &Quoted<'_>, form: NameForm) -> String {
     match v {
         None => String::new(),
         Some(node @ serde_json::Value::String(s)) => {
@@ -525,7 +621,7 @@ fn render_value(v: Option<&serde_json::Value>, quoted: &Quoted<'_>) -> String {
         Some(serde_json::Value::Number(n)) => n.to_string(),
         Some(serde_json::Value::Bool(b)) => b.to_string(),
         Some(serde_json::Value::Null) => String::new(),
-        Some(other) => display_text(other, quoted).unwrap_or_else(|| {
+        Some(other) => display_text(other, quoted, form).unwrap_or_else(|| {
             serde_json::to_string(&quoted.strings().masked_value(other)).unwrap_or_default()
         }),
     }
@@ -534,8 +630,9 @@ fn render_value(v: Option<&serde_json::Value>, quoted: &Quoted<'_>) -> String {
 /// A fact value as a reader names it, where it is a name: an identifier
 /// by its text, a table as written, a column as `table.name`, a tag as
 /// `key=value`, a variant holding one of those by what it holds, a list
-/// by its items. `None` for any other shape.
-fn display_text(value: &serde_json::Value, quoted: &Quoted<'_>) -> Option<String> {
+/// by its items; each name spelled as `form` says. `None` for any other
+/// shape.
+fn display_text(value: &serde_json::Value, quoted: &Quoted<'_>, form: NameForm) -> Option<String> {
     use serde_json::Value;
     let text = |node: &Value| -> Option<String> {
         let shown = node.as_str()?;
@@ -546,25 +643,32 @@ fn display_text(value: &serde_json::Value, quoted: &Quoted<'_>) -> Option<String
         Value::Array(items) => {
             let shown: Option<Vec<String>> = items
                 .iter()
-                .map(|item| display_text(item, quoted))
+                .map(|item| display_text(item, quoted, form))
                 .collect();
             Some(shown?.join(", "))
         }
         Value::Object(fields) => {
+            let folded = |key: &str| match form {
+                NameForm::Written => None,
+                NameForm::Folded => folded_field(fields, key).and_then(text),
+            };
             if let Some(written) = fields.get("written").and_then(text) {
+                if let Some(folded) = folded("written") {
+                    return Some(folded);
+                }
                 if !written.is_empty() {
                     return Some(written);
                 }
                 return fields.get("canonical").and_then(text);
             }
             if let Some(raw) = fields.get("raw") {
-                return text(raw);
+                return folded("raw").or_else(|| text(raw));
             }
             if let Some(name) = fields.get("name") {
-                let name = display_text(name, quoted)?;
+                let name = display_text(name, quoted, form)?;
                 let table = fields
                     .get("table")
-                    .and_then(|table| display_text(table, quoted))
+                    .and_then(|table| display_text(table, quoted, form))
                     .filter(|table| !table.is_empty());
                 return Some(match table {
                     Some(table) => format!("{table}.{name}"),
@@ -572,16 +676,19 @@ fn display_text(value: &serde_json::Value, quoted: &Quoted<'_>) -> Option<String
                 });
             }
             if let Some(key) = fields.get("key") {
-                let key = display_text(key, quoted)?;
+                let key = display_text(key, quoted, form)?;
                 return Some(
-                    match fields.get("value").and_then(|v| display_text(v, quoted)) {
+                    match fields
+                        .get("value")
+                        .and_then(|v| display_text(v, quoted, form))
+                    {
                         Some(value) if !value.is_empty() => format!("{key}={value}"),
                         Some(_) | None => key,
                     },
                 );
             }
             match fields.iter().next() {
-                Some((_, held)) if fields.len() == 1 => display_text(held, quoted),
+                Some((_, held)) if fields.len() == 1 => display_text(held, quoted, form),
                 Some(_) | None => None,
             }
         }
@@ -594,9 +701,6 @@ fn display_text(value: &serde_json::Value, quoted: &Quoted<'_>) -> Option<String
 // ─────────────────────────────────────────────────────────────────────
 
 pub use super::finding::Finding as EngineFinding;
-
-#[allow(dead_code)]
-fn _ru_explanation_smoke(_e: RuleExplanation) {}
 
 #[cfg(test)]
 mod tests {
@@ -731,6 +835,62 @@ mod tests {
         r.message_template = Some(MessageTemplate::new("café — {kind} — ☕"));
         let findings = evaluate_rules(&facts, &[r]);
         assert_eq!(findings[0].message, "café — grant — ☕");
+    }
+
+    #[test]
+    fn text_in_braces_that_is_no_path_prints_as_written() {
+        let facts = empty_facts(StatementKind::Grant);
+        for msg in [
+            "OPEN/CLOSE { MASTER KEY | SYMMETRIC KEY | ALL SYMMETRIC KEYS } ran.",
+            "WITH { OLD | NEW }_PASSWORD = '...'.",
+            "An object {} and {a b} and {.kind} and {kind.} and {0} and {kind",
+        ] {
+            let mut r = rule("R1", "kind: grant");
+            r.message_template = Some(MessageTemplate::new(msg));
+            let findings = evaluate_rules(&facts, &[r]);
+            assert_eq!(findings[0].message, msg);
+        }
+    }
+
+    #[test]
+    fn a_slot_beside_literal_braces_is_filled() {
+        let facts = empty_facts(StatementKind::Grant);
+        let mut r = rule("R1", "kind: grant");
+        r.message_template = Some(MessageTemplate::new(
+            "{ ENCRYPTION | DECRYPTION } in a {kind}: {x {kind}} {_absent.0.name}.",
+        ));
+        let findings = evaluate_rules(&facts, &[r]);
+        assert_eq!(
+            findings[0].message,
+            "{ ENCRYPTION | DECRYPTION } in a grant: {x grant} ."
+        );
+    }
+
+    #[test]
+    fn a_slot_path_is_names_joined_by_dots() {
+        for path in [
+            "kind",
+            "witness.column",
+            "query.writes_table.0.table.canonical",
+            "_x.y_2",
+        ] {
+            assert!(is_slot_path(path), "{path}");
+        }
+        for text in [
+            "",
+            " kind",
+            "kind ",
+            "0",
+            "0.kind",
+            "kind.",
+            ".kind",
+            "a..b",
+            "a-b",
+            " MASTER KEY | ALL KEYS ",
+            "OLD | NEW",
+        ] {
+            assert!(!is_slot_path(text), "{text:?}");
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────
@@ -945,7 +1105,14 @@ mod tests {
             let fold = crate::build_script_context_fold(&script, sql);
             let reasoning = crate::facts::reasoning::RecognitionOnly;
             let read_dialect = dialect.unwrap_or_else(crate::dialect::snowflake);
-            let bodies = crate::DynamicBodies::read(sql, &fold, &read_dialect, false, None);
+            let bodies = crate::DynamicBodies::read(
+                sql,
+                &fold,
+                &read_dialect,
+                &crate::template::WithheldTexts::default(),
+                false,
+                None,
+            );
             let functions = crate::ir::ScriptFunctions::new(
                 crate::ir::CatalogDialect::from_dialect_name(dname),
                 &fold,
@@ -980,17 +1147,16 @@ mod tests {
                     catalog: None,
                     model_catalog: None,
                     last: None,
-                    shown_tags: &[],
                 },
                 corpus,
                 &reasoning,
                 script_reasoning.as_mut(),
                 &mut sink,
                 None,
-                &crate::reported_unwalked(&script, sql, Some(read_dialect.as_ref())),
+                &crate::parsed_secrets(&script, sql, Some(read_dialect.as_ref())),
+                &mut Vec::new(),
             );
-            let (_, retained, _) = sink.finish();
-            all_facts.extend(retained.unwrap_or_default());
+            all_facts.extend(sink.finish().retained.unwrap_or_default());
         }
         all_facts
     }

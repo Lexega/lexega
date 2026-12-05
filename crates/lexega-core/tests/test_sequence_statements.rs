@@ -37,7 +37,9 @@ fn assert_formats_safe(sql: &str) {
 fn first_create_seq_or_replace(sql: &str) -> bool {
     let script = parse_sql(sql).expect("should parse");
     match script.stmts.first().expect("one statement") {
-        AstStmt::CreateSequence(s) => s.or_replace,
+        AstStmt::CreateSequence(s) => s
+            .or_clause
+            .is_some_and(|clause| clause.word == lexega_core::ast::AstOrWord::Replace),
         other => panic!("expected CreateSequence, got {other:?}"),
     }
 }

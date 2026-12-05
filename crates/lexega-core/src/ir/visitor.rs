@@ -89,6 +89,23 @@ pub trait ScalarExprVisitor<'a>: Sized {
     }
 }
 
+/// Each column `expr` reads by a bare column read, with where it is read;
+/// nothing inside a query nested in it.
+pub(crate) fn column_reads(expr: &ScalarExpr) -> Vec<(ColumnId, crate::lexer::Span)> {
+    struct Reads(Vec<(ColumnId, crate::lexer::Span)>);
+    impl<'e> ScalarExprVisitor<'e> for Reads {
+        fn visit_scalar_expr(&mut self, expr: &'e ScalarExpr) {
+            if let ScalarExpr::Column { column, span } = expr {
+                self.0.push((*column, *span));
+            }
+            walk_scalar_expr_standalone(self, expr);
+        }
+    }
+    let mut reads = Reads(Vec::new());
+    reads.visit_scalar_expr(expr);
+    reads.0
+}
+
 // ────────────────────────────────────────────────────────────────────────
 // Mutating traits
 // ────────────────────────────────────────────────────────────────────────
@@ -271,6 +288,7 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
         RelPlan::Insert {
             source,
             on_conflict,
+            overwrite,
             returning,
             output,
             ..
@@ -280,6 +298,9 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
             // (`NoLock`, `TabLock`, …) or carry only spans
             // (`Index { values }`, `ForceSeek { … }`, `KeyValue { … }`),
             // so there is nothing for the visitor to recurse into.
+            for expr in overwrite.iter().flat_map(|scope| scope.exprs()) {
+                v.visit_scalar_expr(expr);
+            }
             walk_insert_source(v, source);
             if let Some(oc) = on_conflict {
                 walk_on_conflict(v, oc);
@@ -423,6 +444,12 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
         // Walking the scalar is how argument subqueries propagate
         // into derived facts.
         RelPlan::TableFunction { call, .. } => v.visit_scalar_expr(call),
+
+        RelPlan::Lockstep { functions, .. } => {
+            for function in functions {
+                v.visit_rel_plan(function);
+            }
+        }
 
         // ── Dialect-exotic ──────────────────────────────────────────────
         RelPlan::Unnest { input, array, .. } => {
@@ -594,6 +621,7 @@ pub fn walk_scalar_expr<'a, V: RelPlanVisitor<'a>>(v: &mut V, expr: &'a ScalarEx
                         v.visit_scalar_expr(e);
                     }
                 }
+                QuantifiedRhs::Array(array) => v.visit_scalar_expr(array),
             }
         }
 
@@ -731,6 +759,7 @@ pub fn walk_scalar_expr_standalone<'a, V: ScalarExprVisitor<'a>>(v: &mut V, expr
                         v.visit_scalar_expr(e);
                     }
                 }
+                QuantifiedRhs::Array(array) => v.visit_scalar_expr(array),
             }
         }
 
@@ -777,11 +806,12 @@ fn walk_project_star<'a, V: RelPlanVisitor<'a>>(v: &mut V, s: &'a ProjectStar) {
         enumerated: _,
         itemized: _,
         complete: _,
+        unordered: _,
         unplaced: _,
         span: _,
     } = s;
     match qualifier {
-        StarQualifier::Unqualified | StarQualifier::Named(_) => {}
+        StarQualifier::Unqualified | StarQualifier::Named(_) | StarQualifier::Source(_) => {}
         StarQualifier::FromExpr(e) => v.visit_scalar_expr(e),
     }
     for StarReplace { expr, .. } in replace {
@@ -801,6 +831,7 @@ fn walk_scan_modifier<'a, V: RelPlanVisitor<'a>>(v: &mut V, modifier: &'a ScanMo
         only: _,
         table_hints: _,
         tvf_schema: _,
+        credential: _,
     } = modifier;
     if let Some(c) = changes {
         walk_changes_clause(v, c);
@@ -949,6 +980,10 @@ fn walk_sort_key<'a, V: RelPlanVisitor<'a>>(v: &mut V, k: &'a SortKey) {
 fn walk_table_sample<'a, V: RelPlanVisitor<'a>>(v: &mut V, ts: &'a TableSample) {
     match &ts.size {
         SampleSize::Probability(expr) | SampleSize::Rows(expr) => v.visit_scalar_expr(expr),
+        SampleSize::Bucket { bucket, buckets } => {
+            v.visit_scalar_expr(bucket);
+            v.visit_scalar_expr(buckets);
+        }
     }
     if let Some(s) = &ts.seed {
         v.visit_scalar_expr(s);
@@ -1204,6 +1239,7 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
         RelPlan::Insert {
             source,
             on_conflict,
+            overwrite,
             returning,
             output,
             ..
@@ -1212,6 +1248,9 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
             // [`ScanTableHintKind`] variants carry either no payload
             // or span-only payloads (see read-only walker for the
             // same rationale).
+            for expr in overwrite.iter_mut().flat_map(|scope| scope.exprs_mut()) {
+                m.visit_scalar_expr_mut(expr);
+            }
             walk_insert_source_mut(m, source);
             if let Some(oc) = on_conflict {
                 walk_on_conflict_mut(m, oc);
@@ -1345,6 +1384,12 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
         RelPlan::DerivedTable { input, .. } => m.visit_rel_plan_mut(input),
 
         RelPlan::TableFunction { call, .. } => m.visit_scalar_expr_mut(call),
+
+        RelPlan::Lockstep { functions, .. } => {
+            for function in functions {
+                m.visit_rel_plan_mut(function);
+            }
+        }
 
         RelPlan::Unnest { input, array, .. } => {
             m.visit_rel_plan_mut(input);
@@ -1512,6 +1557,7 @@ pub fn walk_scalar_expr_mut<M: RelPlanMutator>(m: &mut M, expr: &mut ScalarExpr)
                         m.visit_scalar_expr_mut(e);
                     }
                 }
+                QuantifiedRhs::Array(array) => m.visit_scalar_expr_mut(array),
             }
         }
 
@@ -1647,6 +1693,7 @@ pub fn walk_scalar_expr_standalone_mut<M: ScalarExprMutator>(m: &mut M, expr: &m
                         m.visit_scalar_expr_mut(e);
                     }
                 }
+                QuantifiedRhs::Array(array) => m.visit_scalar_expr_mut(array),
             }
         }
 
@@ -1693,11 +1740,12 @@ fn walk_project_star_mut<M: RelPlanMutator>(m: &mut M, s: &mut ProjectStar) {
         enumerated: _,
         itemized: _,
         complete: _,
+        unordered: _,
         unplaced: _,
         span: _,
     } = s;
     match qualifier {
-        StarQualifier::Unqualified | StarQualifier::Named(_) => {}
+        StarQualifier::Unqualified | StarQualifier::Named(_) | StarQualifier::Source(_) => {}
         StarQualifier::FromExpr(e) => m.visit_scalar_expr_mut(e),
     }
     for StarReplace { expr, .. } in replace {
@@ -1717,6 +1765,7 @@ fn walk_scan_modifier_mut<M: RelPlanMutator>(m: &mut M, modifier: &mut ScanModif
         only: _,
         table_hints: _,
         tvf_schema: _,
+        credential: _,
     } = modifier;
     if let Some(c) = changes {
         walk_changes_clause_mut(m, c);
@@ -1895,6 +1944,10 @@ fn walk_sort_key_mut<M: RelPlanMutator>(m: &mut M, k: &mut SortKey) {
 fn walk_table_sample_mut<M: RelPlanMutator>(m: &mut M, ts: &mut TableSample) {
     match &mut ts.size {
         SampleSize::Probability(expr) | SampleSize::Rows(expr) => m.visit_scalar_expr_mut(expr),
+        SampleSize::Bucket { bucket, buckets } => {
+            m.visit_scalar_expr_mut(bucket);
+            m.visit_scalar_expr_mut(buckets);
+        }
     }
     if let Some(s) = &mut ts.seed {
         m.visit_scalar_expr_mut(s);
@@ -2087,14 +2140,17 @@ mod tests {
         let project = RelPlan::Project {
             input: Box::new(filter),
             items: vec![ProjectItem::Expr(ProjectExpr {
+                generated: Vec::new(),
                 output: p_out,
                 expr: col(c1),
                 alias: None,
+                alias_span: None,
                 span: sp(),
             })],
             distinct: false,
             distinct_on: Vec::new(),
             node_id: nid(),
+            select_span: sp(),
             span: sp(),
             hints: Vec::new(),
         };
@@ -2300,10 +2356,11 @@ mod tests {
             }),
             match_condition: None,
             using: vec![],
+            merges: crate::ir::JoinMerges::none(),
             natural: false,
             directed: false,
             lateral: false,
-            implicit: false,
+            origin: crate::ir::JoinOrigin::Keyword,
             node_id: nid(),
             span: sp(),
             clause_span: sp(),

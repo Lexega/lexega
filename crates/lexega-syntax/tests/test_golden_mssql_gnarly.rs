@@ -641,7 +641,6 @@ fn fmt_keeps_a_go_name_with_the_item_before_it() {
 #[test]
 fn fmt_keeps_a_go_name_in_place() {
     for sql in [
-        "SELECT go.name, STRING_AGG(p2.name, '->') WITHIN GROUP (GRAPH PATH) AS friends FROM dbo.Person AS go, dbo.friendOf FOR PATH AS fo, dbo.Person FOR PATH AS p2 WHERE MATCH(SHORTEST_PATH(go(-(fo)->p2)+)) AND go.name = 'Alice';",
         "SELECT p.a FROM sales.go AS p WHERE p.b = (SELECT MAX(x FROM dbo.s);",
         "SELECT a FROM dbo.t AS go WHERE ;",
         "SELECT COUNT(* FROM dbo.t GO",
@@ -654,6 +653,7 @@ fn fmt_keeps_a_go_name_in_place() {
     for sql in [
         "SELECT go.a FROM dbo.t go JOIN dbo.u u ON u.id = go.id;",
         "SELECT go.a FROM dbo.t go ORDER BY go.a;",
+        "SELECT go.name, STRING_AGG(p2.name, '->') WITHIN GROUP (GRAPH PATH) AS friends FROM dbo.Person AS go, dbo.friendOf FOR PATH AS fo, dbo.Person FOR PATH AS p2 WHERE MATCH(SHORTEST_PATH(go(-(fo)->p2)+)) AND go.name = 'Alice';",
     ] {
         let formatted =
             format_sql_with_config(sql, &mssql_config()).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -891,7 +891,7 @@ fn a_parenthesised_query_stands_wherever_a_query_may() {
                 "{sql}"
             );
             if let AstStmt::CreateView(view) = &parsed.stmts[0] {
-                assert!(view.query.is_ok(), "{sql}");
+                assert!(matches!(view.query, Some(Ok(_))), "{sql}");
             }
             let formatted =
                 format_sql_with_config(sql, &config).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -1293,6 +1293,12 @@ fn a_select_item_alias_written_first_is_the_items_alias() {
             "[Total Due]",
             "a + b",
         ),
+        // The deprecated string form.
+        (
+            "SELECT 'Customer Name' = name FROM dbo.customers;",
+            "'Customer Name'",
+            "name",
+        ),
     ] {
         let parsed = parse_sql_with_dialect(sql, &MsSqlDialect).unwrap_or_else(|e| panic!("{e}"));
         let AstStmt::Select(select) = &parsed.stmts[0] else {
@@ -1305,9 +1311,19 @@ fn a_select_item_alias_written_first_is_the_items_alias() {
             panic!("{sql}: no select item");
         };
         let text = |span: lexega_syntax::Span| &sql[span.start as usize..span.end as usize];
-        let written = item.alias.as_ref().map(|alias| text(alias.ident.span));
+        let written = item
+            .alias
+            .as_ref()
+            .and_then(lexega_syntax::ast::AstSelectAlias::name)
+            .map(|name| text(name.span));
         assert_eq!(written, Some(alias), "{sql}");
-        assert!(item.alias_first.is_some(), "{sql}");
+        assert!(
+            matches!(
+                item.alias,
+                Some(lexega_syntax::ast::AstSelectAlias::First { .. })
+            ),
+            "{sql}"
+        );
         assert_eq!(text(item.expr.span()), value, "{sql}");
         let formatted = format_sql_with_config(sql, &mssql_config()).expect("formats");
         verify_formatting_safe_with_dialect(sql, &formatted, &MsSqlDialect)

@@ -182,6 +182,11 @@ fn walk_source_nodes(plan: &RelPlan, out: &mut BodySources) {
                 walk_source_nodes(inp, out);
             }
         }
+        RelPlan::Lockstep { functions, .. } => {
+            for function in functions {
+                walk_source_nodes(function, out);
+            }
+        }
         RelPlan::WithScope { ctes, body, .. } => {
             for cte in ctes {
                 let body_plan: &RelPlan = match &cte.body {
@@ -259,6 +264,11 @@ fn walk_for_cte_bodies<'a>(
         RelPlan::SetOp { inputs, .. } => {
             for inp in inputs {
                 walk_for_cte_bodies(inp, out);
+            }
+        }
+        RelPlan::Lockstep { functions, .. } => {
+            for function in functions {
+                walk_for_cte_bodies(function, out);
             }
         }
         RelPlan::Insert { source, .. } => match source {
@@ -475,6 +485,11 @@ fn collect_local_source_nodes(
         RelPlan::SetOp { inputs, .. } => {
             for inp in inputs {
                 collect_local_source_nodes(inp, cte_sources, followed, out);
+            }
+        }
+        RelPlan::Lockstep { functions, .. } => {
+            for function in functions {
+                collect_local_source_nodes(function, cte_sources, followed, out);
             }
         }
         RelPlan::WithScope { ctes, body, .. } => {
@@ -704,6 +719,7 @@ fn opens_block(parent: &RelPlan, child: &RelPlan) -> bool {
         | RelPlan::CreateAsQuery { .. }
         | RelPlan::CreateTableForm { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::Unnest { .. }
         | RelPlan::Unpivot { .. }
         | RelPlan::MatchRecognize { .. }
@@ -786,17 +802,20 @@ mod tests {
                 hints: Vec::new(),
             }),
             items: vec![ProjectItem::Expr(ProjectExpr {
+                generated: Vec::new(),
                 output: sub_out,
                 expr: ScalarExpr::Lit {
                     value: Lit::Integer("1".into()),
                     span: sp(),
                 },
                 alias: None,
+                alias_span: None,
                 span: sp(),
             })],
             distinct: false,
             distinct_on: Vec::new(),
             node_id: nid(),
+            select_span: sp(),
             span: sp(),
             hints: Vec::new(),
         };
@@ -818,17 +837,20 @@ mod tests {
                 hints: Vec::new(),
             }),
             items: vec![ProjectItem::Expr(ProjectExpr {
+                generated: Vec::new(),
                 output: outer_out,
                 expr: ScalarExpr::Column {
                     column: t_a,
                     span: sp(),
                 },
                 alias: None,
+                alias_span: None,
                 span: sp(),
             })],
             distinct: false,
             distinct_on: Vec::new(),
             node_id: nid(),
+            select_span: sp(),
             span: sp(),
             hints: Vec::new(),
         };
@@ -850,17 +872,20 @@ mod tests {
         let sub_body = RelPlan::Project {
             input: Box::new(scan("u", vec![u_x])),
             items: vec![ProjectItem::Expr(ProjectExpr {
+                generated: Vec::new(),
                 output: sub_out,
                 expr: ScalarExpr::Column {
                     column: u_x,
                     span: sp(),
                 },
                 alias: None,
+                alias_span: None,
                 span: sp(),
             })],
             distinct: false,
             distinct_on: Vec::new(),
             node_id: nid(),
+            select_span: sp(),
             span: sp(),
             hints: Vec::new(),
         };

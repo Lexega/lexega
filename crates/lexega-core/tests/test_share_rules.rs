@@ -1,9 +1,10 @@
 // Copyright (c) 2025-2026 Lexega LLC
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Tests for Snowflake SHARE governance facts + rules.
+//! Tests for SHARE governance facts + rules.
 //!
-//! Covers the SNW-SHARE-* family across CREATE / ALTER (ADD / REMOVE /
+//! Covers SHARE-NEW / SHARE-DROP (Snowflake, Databricks) and the Snowflake
+//! SNW-SHARE-* family across CREATE / ALTER (ADD / REMOVE /
 //! SET ACCOUNTS, property changes) / DROP, plus formatting round-trips
 //! and negative cases (Redshift DATASHARE and GRANT TO SHARE flow
 //! through their own substrates).
@@ -12,8 +13,11 @@ use lexega_core::{
     analyzer::RuleMatch, format_sql_with_config, verify_formatting_safe, FormatterConfig,
 };
 
-use lexega_core::api::analyze_risk;
+use lexega_core::api::{analyze_risk, analyze_risk_with_policy_config};
+use lexega_core::rules::canonical_rule_id;
+use lexega_core::{analyzer::AnalysisConfig, DatabricksDialect};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 fn extract_rule_ids(findings: &[RuleMatch]) -> HashSet<String> {
     findings
@@ -61,10 +65,10 @@ fn test_share_formatting_variants() {
 #[test]
 fn test_share_create_and_drop() {
     let rules = analyze_and_get_context("CREATE SHARE sales_share;");
-    assert!(rules.contains("SNW-SHARE-NEW"), "got {rules:?}");
+    assert!(rules.contains("SHARE-NEW"), "got {rules:?}");
 
     let rules = analyze_and_get_rules("DROP SHARE IF EXISTS sales_share;");
-    assert!(rules.contains("SNW-SHARE-DROP"), "got {rules:?}");
+    assert!(rules.contains("SHARE-DROP"), "got {rules:?}");
 }
 
 #[test]
@@ -126,7 +130,30 @@ fn test_grant_to_share_not_duplicated() {
 }
 
 #[test]
+fn test_databricks_share_create_and_drop() {
+    let config = AnalysisConfig {
+        dialect: Some(Arc::new(DatabricksDialect)),
+        ..Default::default()
+    };
+    let report = analyze_risk_with_policy_config("CREATE SHARE partner_share;", &config)
+        .expect("should analyze");
+    let rules = extract_rule_ids(&report.context);
+    assert!(rules.contains("SHARE-NEW"), "got {rules:?}");
+
+    let report = analyze_risk_with_policy_config("DROP SHARE partner_share;", &config)
+        .expect("should analyze");
+    let rules = extract_rule_ids(&report.findings);
+    assert!(rules.contains("SHARE-DROP"), "got {rules:?}");
+}
+
+#[test]
+fn test_published_share_ids_still_resolve() {
+    assert_eq!(canonical_rule_id("SNW-SHARE-NEW"), "SHARE-NEW");
+    assert_eq!(canonical_rule_id("SNW-SHARE-DROP"), "SHARE-DROP");
+}
+
+#[test]
 fn test_drop_table_does_not_fire_share_drop() {
     let rules = analyze_and_get_rules("DROP TABLE share_audit;");
-    assert!(!rules.contains("SNW-SHARE-DROP"), "got {rules:?}");
+    assert!(!rules.contains("SHARE-DROP"), "got {rules:?}");
 }

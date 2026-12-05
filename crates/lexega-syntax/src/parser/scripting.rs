@@ -35,21 +35,23 @@
 //! END;
 //! ```
 
+use crate::ast::AstOrWord;
 use crate::ast::{
     AstBlockStmt, AstCaseStmt, AstEifLocationKind, AstExceptionHandler, AstExceptionSection,
     AstExecuteImmediateFrom, AstExecuteUsingArg, AstExpr, AstForEachStmt, AstForIterable,
     AstForStmt, AstFunctionReturns, AstIdentifier, AstIfStmt, AstLiteral, AstLoopStmt,
     AstMssqlSetOptionKind, AstMssqlSetOptionValue, AstPerform, AstRaiseOption, AstRepeatStmt,
-    AstReturnsClause, AstRoutineLanguage, AstStmt, AstWhileStmt, CaseBranch, ExceptionHandlerType,
+    AstReturnsClause, AstRoutineAlteration, AstRoutineCharacteristic, AstRoutineCharacteristicKind,
+    AstRoutineLanguage, AstStmt, AstUsedLibrary, AstWhileStmt, CaseBranch, ExceptionHandlerType,
     ExecuteAsMode, IfBranch,
 };
 use crate::dialect::LabelPosition;
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
-use crate::lexer::{Keyword, LiteralKind, Punctuation, Span, Token, TokenKind};
-use crate::parser::core::{Parser, StatementContext};
+use crate::lexer::{Keyword, LiteralKind, Operator, Punctuation, Span, Token, TokenKind};
+use crate::parser::core::{ends_statement, NamePosition, Parser, StatementContext};
 use crate::parser::principal::{is_skippable, next_non_trivia_idx};
 use crate::parser::set_operations::{
-    try_parse_select_stmt_with_parser, try_parse_set_or_select_stmt,
+    try_parse_select_stmt_with_parser, try_parse_set_or_select_stmt, try_take_query,
 };
 
 /// Context for parsing scripting statements, determines what statements are allowed
@@ -148,7 +150,7 @@ impl BodyTerminator {
 ///
 /// This is the core error-recovery function for scripting blocks. It:
 /// 1. Tries to parse each statement normally
-/// 2. On failure, creates an `AstStmt::Error` node covering the bad content
+/// 2. On failure, creates an `AstStmt::OpaqueContent` node covering the bad content
 /// 3. Synchronizes to the next recognizable point (semicolon, terminator keyword)
 /// 4. Continues parsing remaining statements
 ///
@@ -159,7 +161,7 @@ impl BodyTerminator {
 /// * `terminators` - Keywords that end this body (e.g., ELSIF, ELSE, END for IF body)
 ///
 /// # Returns
-/// * `(Vec<AstStmt>, Vec<ParseError>)` - Parsed statements (may include Error nodes) and errors
+/// * `(Vec<AstStmt>, Vec<ParseError>)` - Parsed statements (may include `OpaqueContent` nodes) and errors
 pub(crate) fn parse_body_with_recovery(
     p: &mut Parser<'_>,
     context: StmtContext,
@@ -215,13 +217,11 @@ pub(crate) fn parse_body_with_recovery(
                 stmts.push(stmt);
             }
             Err(err) => {
-                // Create error node and synchronize
-                let (error_node, sync_error) =
-                    create_error_and_sync(p, stmt_start_pos, stmt_start_idx, &err, terminators);
-                let tail = Some(error_node.span());
-                unterminated = p.note_statement_read(before, stmt_start_idx, &error_node, tail);
-                stmts.push(error_node);
-                errors.push(sync_error.unwrap_or(err));
+                let opaque = opaque_and_sync(p, stmt_start_pos, stmt_start_idx, terminators);
+                let tail = Some(opaque.span());
+                unterminated = p.note_statement_read(before, stmt_start_idx, &opaque, tail);
+                stmts.push(opaque);
+                errors.push(err);
             }
         }
     }
@@ -230,44 +230,32 @@ pub(crate) fn parse_body_with_recovery(
     (stmts, errors)
 }
 
-/// Create an error node for unparseable content and synchronize to next valid point.
+/// The statement at `start_idx`, which does not parse, as one
+/// `AstStmt::OpaqueContent`; the parser moves past it.
 ///
 /// Scans forward until finding:
-/// - A semicolon (consume it, error ends there)
-/// - A body terminator keyword (don't consume, error ends before it)
-/// - Another statement-starting keyword (don't consume, error ends before it)
+/// - A semicolon (consume it, the statement ends there)
+/// - A body terminator keyword (don't consume, the statement ends before it)
+/// - Another statement-starting keyword (don't consume, the statement ends before it)
 /// - End of input
-fn create_error_and_sync(
+fn opaque_and_sync(
     p: &mut Parser<'_>,
     start_pos: u32,
     start_idx: usize,
-    original_error: &ParseError,
     terminators: &[BodyTerminator],
-) -> (AstStmt, Option<ParseError>) {
+) -> AstStmt {
     let mut end_pos = start_pos;
-    let mut partial_tokens = Vec::new();
-    let max_tokens = 10;
 
     // Ensure we advance at least one token to prevent infinite loops
     let mut advanced_any = false;
 
     // A compound statement that does not parse ends at its own `END <kw>`.
     if let Some(end_idx) = compound_statement_end(p, start_idx) {
-        partial_tokens.extend(
-            p.tokens[start_idx..end_idx]
-                .iter()
-                .filter(|t| !is_skippable(t))
-                .take(max_tokens)
-                .map(|t| format!("{:?}", t.kind)),
-        );
         end_pos = p.tokens[end_idx - 1].span.end;
         p.idx = end_idx;
         advanced_any = true;
     } else if p.idx == start_idx {
         if let Some(tok) = p.peek_non_trivia() {
-            if partial_tokens.len() < max_tokens {
-                partial_tokens.push(format!("{:?}", tok.kind));
-            }
             end_pos = tok.span.end;
             p.advance();
             advanced_any = true;
@@ -277,7 +265,7 @@ fn create_error_and_sync(
         advanced_any = true;
         // Get current position as preliminary end
         if let Some(tok) = p.peek_non_trivia() {
-            end_pos = tok.span.start; // Error ends just before current token
+            end_pos = tok.span.start; // It ends just before the current token
         }
     }
 
@@ -294,12 +282,11 @@ fn create_error_and_sync(
             break;
         }
 
-        // Stop at semicolon — include it in the error node span so the formatter preserves it
+        // Stop at semicolon — include it in the span so the formatter preserves it
         if matches!(
             tok.kind,
             TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
         ) {
-            // Include semicolon in error node span and consume it
             end_pos = tok.span.end;
             p.advance();
             break;
@@ -310,10 +297,7 @@ fn create_error_and_sync(
             break;
         }
 
-        // Record and skip this token
-        if partial_tokens.len() < max_tokens {
-            partial_tokens.push(format!("{:?}", tok.kind));
-        }
+        // Take this token into the span
         end_pos = tok.span.end;
         p.advance();
         advanced_any = true;
@@ -321,17 +305,13 @@ fn create_error_and_sync(
 
     // A secret in text no statement read is masked like a parsed one.
     p.record_unparsed_secrets(start_idx, p.idx);
-    let error_node = AstStmt::Error {
+    AstStmt::OpaqueContent {
         node_id: p.id_gen.next(),
         span: Span {
             start: start_pos,
             end: end_pos,
         },
-        message: original_error.message(),
-        partial_tokens,
-    };
-
-    (error_node, None)
+    }
 }
 
 /// The index just past a label written before a block or loop at `idx`
@@ -353,7 +333,7 @@ pub(crate) fn label_prefix_at(p: &Parser<'_>, idx: usize) -> Option<(usize, Span
         })?;
         (close + 1, close)
     } else if named(idx) {
-        let colon = next_non_trivia_idx(tokens, idx + 1).filter(|&i| {
+        let colon = next_non_trivia_idx(tokens, label_at(p, idx).0).filter(|&i| {
             matches!(
                 tokens[i].kind,
                 TokenKind::Punctuation(crate::lexer::Punctuation::Colon)
@@ -370,6 +350,31 @@ pub(crate) fn label_prefix_at(p: &Parser<'_>, idx: usize) -> Option<(usize, Span
             end: tokens[close].span.end,
         },
     ))
+}
+
+/// The label written at token `at`, a word or Databricks' `IDENTIFIER(…)`:
+/// the index past it and its span.
+pub(crate) fn label_at(p: &Parser<'_>, at: usize) -> (usize, Span) {
+    let tokens = p.tokens;
+    let call = p
+        .word_at(at, "IDENTIFIER")
+        .then(|| next_non_trivia_idx(tokens, at + 1))
+        .flatten()
+        .filter(|&open| {
+            matches!(
+                tokens[open].kind,
+                TokenKind::Punctuation(Punctuation::LParen)
+            )
+        })
+        .and_then(|open| p.closing_paren_index(open));
+    let past = call.map_or(at + 1, |close| close + 1);
+    (
+        past,
+        Span {
+            start: tokens[at].span.start,
+            end: tokens[past - 1].span.end,
+        },
+    )
 }
 
 /// The keywords one of which follows the `END` that closes a compound
@@ -403,22 +408,51 @@ fn compound_closers(opener: &TokenKind) -> &'static [Keyword] {
 /// `END <kw>`, or where the enclosing block's `END`, a dollar-quote delimiter
 /// or the end of input comes first.
 fn compound_statement_end(p: &Parser<'_>, start: usize) -> Option<usize> {
-    if p.dialect.uses_block_scoped_control_flow() {
-        return None;
-    }
-    let tokens = p.tokens;
-    let mut opener = next_non_trivia_idx(tokens, start)?;
-    if let Some((after, _)) = label_prefix_at(p, opener) {
-        opener = next_non_trivia_idx(tokens, after)?;
-    }
-    let closers = compound_closers(&tokens[opener].kind);
-    if closers.is_empty() {
-        return None;
-    }
-    match walk_compound_level(p, opener, closers, |_| false)? {
+    compound_statement_end_before(p, start, usize::MAX)
+}
+
+/// [`compound_statement_end`], where it is before token `bound`.
+fn compound_statement_end_before(p: &Parser<'_>, start: usize, bound: usize) -> Option<usize> {
+    let opener = compound_opener_at(p, start)?;
+    let closers = compound_closers(&p.tokens[opener].kind);
+    match walk_compound_level(p, opener, closers, bound, |_| false)? {
         CompoundWalk::Closed(end) => Some(end),
         CompoundWalk::Stopped(_) => None,
     }
+}
+
+/// The keyword that opens the compound statement starting at `start`, after
+/// any label; `None` where none starts there, or where the dialect's control
+/// flow closes with no `END <kw>`.
+fn compound_opener_at(p: &Parser<'_>, start: usize) -> Option<usize> {
+    if p.dialect.uses_block_scoped_control_flow() {
+        return None;
+    }
+    let mut opener = next_non_trivia_idx(p.tokens, start)?;
+    if let Some((after, _)) = label_prefix_at(p, opener) {
+        opener = next_non_trivia_idx(p.tokens, after)?;
+    }
+    (!compound_closers(&p.tokens[opener].kind).is_empty()).then_some(opener)
+}
+
+/// The `CREATE` of the next stored procedure or function defined after token
+/// `from`, or the end of the input. A MySQL stored routine cannot create
+/// another, so no body reaches it; a body may create a loadable function
+/// ([`loadable_function_at`]), and `SHOW CREATE PROCEDURE` defines none.
+fn next_routine_definition(p: &mut Parser<'_>, from: usize) -> usize {
+    let tokens = p.tokens;
+    (from + 1..tokens.len())
+        .find(|&at| {
+            if !matches!(tokens[at].kind, TokenKind::Keyword(Keyword::Create))
+                || p.word_at(at - 1, "SHOW")
+            {
+                return false;
+            }
+            let object = p.create_modifiers_end(at + 1);
+            p.word_at(object, "PROCEDURE")
+                || (p.word_at(object, "FUNCTION") && !loadable_function_at(p, at))
+        })
+        .unwrap_or(tokens.len())
 }
 
 /// Where the header of a compound statement ends ([`compound_header_end`]).
@@ -534,7 +568,7 @@ fn compound_header_end(
         NoKeyword::FirstStatement => &[][..],
         NoKeyword::ClosedStatement(closers) => closers,
     };
-    match walk_compound_level(p, after, closers, &mut stop)? {
+    match walk_compound_level(p, after, closers, usize::MAX, &mut stop)? {
         CompoundWalk::Stopped(i) if Some(i) == statement => Some(HeaderEnd::Statement(i)),
         CompoundWalk::Stopped(i) => Some(HeaderEnd::Keyword(i)),
         CompoundWalk::Closed(_) => statement.map(HeaderEnd::Statement),
@@ -661,12 +695,13 @@ enum CompoundWalk {
 /// `END` of its own, and a compound statement opens only where a statement
 /// starts. Stops at the first token of this level `stop` accepts, or past
 /// the `END <kw>` closing the level, `kw` one of `closers`. `None` where the
-/// `END` closes with another keyword, or where a dollar-quote delimiter or
-/// the end of input comes first.
+/// `END` closes with another keyword, or where a dollar-quote delimiter,
+/// token `bound` or the end of input comes first.
 fn walk_compound_level(
     p: &Parser<'_>,
     after: usize,
     closers: &[Keyword],
+    bound: usize,
     mut stop: impl FnMut(usize) -> bool,
 ) -> Option<CompoundWalk> {
     let tokens = p.tokens;
@@ -684,6 +719,9 @@ fn walk_compound_level(
     let mut depth = 1usize;
     let mut i = next_non_trivia_idx(tokens, after + 1)?;
     loop {
+        if i >= bound {
+            return None;
+        }
         if depth == 1 && stop(i) {
             return Some(CompoundWalk::Stopped(i));
         }
@@ -718,208 +756,6 @@ fn walk_compound_level(
             depth += 1;
         }
         i = next_non_trivia_idx(tokens, i + 1)?;
-    }
-}
-
-pub(crate) fn expr_span_end(expr: &AstExpr) -> u32 {
-    match expr {
-        AstExpr::Literal {
-            literal: AstLiteral::Number { span },
-            ..
-        }
-        | AstExpr::Literal {
-            literal: AstLiteral::Money { span, .. },
-            ..
-        }
-        | AstExpr::Literal {
-            literal: AstLiteral::String { span },
-            ..
-        }
-        | AstExpr::Literal {
-            literal: AstLiteral::StringWithJinja { span },
-            ..
-        }
-        | AstExpr::Literal {
-            literal: AstLiteral::Boolean { span },
-            ..
-        }
-        | AstExpr::Literal {
-            literal: AstLiteral::Null { span },
-            ..
-        } => span.end,
-        AstExpr::Literal {
-            literal: literal @ AstLiteral::Adjacent { .. },
-            ..
-        } => literal.span().end,
-        AstExpr::Placeholder { span, .. } => span.end,
-        AstExpr::JinjaPlaceholder { span, .. } => span.end,
-        AstExpr::Ident {
-            column_ref: col, ..
-        } => col.name.span.end,
-        AstExpr::BinaryOp { right, .. } => expr_span_end(right),
-        AstExpr::LogicalChain { span, .. } | AstExpr::OperatorChain { span, .. } => span.end,
-        AstExpr::PositionRef { index_span, .. } => index_span.end,
-        AstExpr::ExplSnowIdent { span, .. } => span.end,
-        AstExpr::WindowFn { over_span, .. } => over_span.end,
-        AstExpr::WindowExpr { span, .. } => span.end,
-        AstExpr::FunctionCall { span, .. } => span.end,
-        AstExpr::ScalarSubquery { span, .. } => span.end,
-        AstExpr::SubqueryArg { span, .. } => span.end,
-        AstExpr::Case { span, .. } => span.end,
-        AstExpr::ExistsSubquery { span, .. } => span.end,
-        AstExpr::InList { span, .. } => span.end,
-        AstExpr::InListOpaque { span, .. } => span.end,
-        AstExpr::InSubquery { span, .. } => span.end,
-        AstExpr::QuantifiedSubquery { span, .. } => span.end,
-        AstExpr::Spread { span, .. } => span.end,
-        AstExpr::Array { span, .. } => span.end,
-        AstExpr::Object { span, .. } => span.end,
-        AstExpr::ScriptingVarRef { span, .. } => span.end,
-        AstExpr::SessionVarRef { span, .. } => span.end,
-        AstExpr::QualifiedStar { span, .. } => span.end,
-        AstExpr::UnqualifiedStar { span, .. } => span.end,
-        AstExpr::Prior { span, .. } => span.end,
-        AstExpr::ConnectByRoot { span, .. } => span.end,
-        AstExpr::IsNull { span, .. } => span.end,
-        AstExpr::IsPredicate { span, .. } => span.end,
-        AstExpr::IsDistinctFrom { span, .. } => span.end,
-        AstExpr::Like { span, .. } => span.end,
-        AstExpr::SimilarTo { span, .. } => span.end,
-        AstExpr::Cast { span, .. } => span.end,
-        AstExpr::TryCast { span, .. } => span.end,
-        AstExpr::SafeCast { span, .. } => span.end,
-        AstExpr::TypeCast { span, .. } => span.end,
-        AstExpr::Extract { span, .. } => span.end,
-        AstExpr::MatchAgainst { span, .. } => span.end,
-        AstExpr::Position { span, .. } => span.end,
-        AstExpr::Trim { span, .. } => span.end,
-        AstExpr::Substring { span, .. } => span.end,
-        AstExpr::Collate { span, .. } => span.end,
-        AstExpr::Between { span, .. } => span.end,
-        AstExpr::Parenthesized { span, .. } => span.end,
-        AstExpr::RowConstructor { span, .. } => span.end,
-        AstExpr::ArraySubscript { span, .. } => span.end,
-        AstExpr::ObjectFieldColon { span, .. } => span.end,
-        AstExpr::ObjectFieldBracket { span, .. } => span.end,
-        AstExpr::ObjectFieldDot { span, .. } => span.end,
-        AstExpr::MethodCall { span, .. } => span.end,
-        AstExpr::QualifiedStarFromExpr { span, .. } => span.end,
-        AstExpr::JinjaConditional { span, .. } => span.end,
-        AstExpr::DbtRef { span, .. } => span.end,
-        AstExpr::DbtSource { span, .. } => span.end,
-        AstExpr::DbtVar { span, .. } => span.end,
-        AstExpr::DbtConfig { span, .. } => span.end,
-        AstExpr::DbtThis { span, .. } => span.end,
-        AstExpr::AtTimeZone { span, .. } => span.end,
-        AstExpr::TypedStringLiteral { span, .. } => span.end,
-        AstExpr::TvfWithSchema { span, .. } => span.end,
-        AstExpr::Error { span, .. } => span.end,
-    }
-}
-
-pub(crate) fn expr_span_start(expr: &AstExpr) -> u32 {
-    match expr {
-        AstExpr::Literal {
-            literal: AstLiteral::Number { span },
-            ..
-        }
-        | AstExpr::Literal {
-            literal: AstLiteral::Money { span, .. },
-            ..
-        }
-        | AstExpr::Literal {
-            literal: AstLiteral::String { span },
-            ..
-        }
-        | AstExpr::Literal {
-            literal: AstLiteral::StringWithJinja { span },
-            ..
-        }
-        | AstExpr::Literal {
-            literal: AstLiteral::Boolean { span },
-            ..
-        }
-        | AstExpr::Literal {
-            literal: AstLiteral::Null { span },
-            ..
-        } => span.start,
-        AstExpr::Literal {
-            literal: literal @ AstLiteral::Adjacent { .. },
-            ..
-        } => literal.span().start,
-        AstExpr::Placeholder { span, .. } => span.start,
-        AstExpr::JinjaPlaceholder { span, .. } => span.start,
-        AstExpr::Ident {
-            column_ref: col, ..
-        } => match &col.qualifier {
-            Some(q) => q.span.start,
-            None => col.name.span.start,
-        },
-        AstExpr::BinaryOp { left, .. } => expr_span_start(left),
-        AstExpr::LogicalChain { span, .. } | AstExpr::OperatorChain { span, .. } => span.start,
-        AstExpr::PositionRef {
-            qualifier,
-            dollar_span,
-            ..
-        } => qualifier
-            .as_ref()
-            .map(|q| q.span.start)
-            .unwrap_or(dollar_span.start),
-        AstExpr::ExplSnowIdent { span, .. } => span.start,
-        AstExpr::WindowFn { func_name, .. } => func_name.span.start,
-        AstExpr::WindowExpr { span, .. } => span.start,
-        AstExpr::FunctionCall { span, .. } => span.start,
-        AstExpr::ScalarSubquery { span, .. } => span.start,
-        AstExpr::SubqueryArg { span, .. } => span.start,
-        AstExpr::Case { span, .. } => span.start,
-        AstExpr::ExistsSubquery { span, .. } => span.start,
-        AstExpr::InList { span, .. } => span.start,
-        AstExpr::InListOpaque { span, .. } => span.start,
-        AstExpr::InSubquery { span, .. } => span.start,
-        AstExpr::QuantifiedSubquery { span, .. } => span.start,
-        AstExpr::Spread { span, .. } => span.start,
-        AstExpr::Array { span, .. } => span.start,
-        AstExpr::Object { span, .. } => span.start,
-        AstExpr::ScriptingVarRef { span, .. } => span.start,
-        AstExpr::SessionVarRef { span, .. } => span.start,
-        AstExpr::QualifiedStar { span, .. } => span.start,
-        AstExpr::UnqualifiedStar { span, .. } => span.start,
-        AstExpr::Prior { span, .. } => span.start,
-        AstExpr::ConnectByRoot { span, .. } => span.start,
-        AstExpr::IsNull { span, .. } => span.start,
-        AstExpr::IsPredicate { span, .. } => span.start,
-        AstExpr::IsDistinctFrom { span, .. } => span.start,
-        AstExpr::Like { span, .. } => span.start,
-        AstExpr::SimilarTo { span, .. } => span.start,
-        AstExpr::Cast { span, .. } => span.start,
-        AstExpr::TryCast { span, .. } => span.start,
-        AstExpr::SafeCast { span, .. } => span.start,
-        AstExpr::TypeCast { span, .. } => span.start,
-        AstExpr::Extract { span, .. } => span.start,
-        AstExpr::MatchAgainst { span, .. } => span.start,
-        AstExpr::Position { span, .. } => span.start,
-        AstExpr::Trim { span, .. } => span.start,
-        AstExpr::Substring { span, .. } => span.start,
-        AstExpr::Collate { span, .. } => span.start,
-        AstExpr::Between { span, .. } => span.start,
-        AstExpr::Parenthesized { span, .. } => span.start,
-        AstExpr::RowConstructor { span, .. } => span.start,
-        AstExpr::ArraySubscript { span, .. } => span.start,
-        AstExpr::ObjectFieldColon { span, .. } => span.start,
-        AstExpr::ObjectFieldBracket { span, .. } => span.start,
-        AstExpr::ObjectFieldDot { span, .. } => span.start,
-        AstExpr::MethodCall { span, .. } => span.start,
-        AstExpr::QualifiedStarFromExpr { span, .. } => span.start,
-        AstExpr::JinjaConditional { span, .. } => span.start,
-        AstExpr::DbtRef { span, .. } => span.start,
-        AstExpr::DbtSource { span, .. } => span.start,
-        AstExpr::DbtVar { span, .. } => span.start,
-        AstExpr::DbtConfig { span, .. } => span.start,
-        AstExpr::DbtThis { span, .. } => span.start,
-        AstExpr::AtTimeZone { span, .. } => span.start,
-        AstExpr::TypedStringLiteral { span, .. } => span.start,
-        AstExpr::TvfWithSchema { span, .. } => span.start,
-        AstExpr::Error { span, .. } => span.start,
     }
 }
 
@@ -1434,15 +1270,16 @@ pub(crate) fn try_parse_scripting_stmt(
                 .expect_invariant("LEAVE/ITERATE consumed after match");
             let mut end = ctrl_tok.span.end;
 
-            // Optional label identifier
-            let mut label_token = None;
+            // Optional label
+            let mut label_span = None;
             if let Some(label_tok) = p.peek_non_trivia() {
                 if p.can_be_identifier_token(label_tok)
                     && !matches!(label_tok.kind, TokenKind::Punctuation(Punctuation::Semi))
                 {
-                    label_token = Some(p.current_token_id());
-                    let lbl = p.advance().expect_invariant("label after LEAVE/ITERATE");
-                    end = lbl.span.end;
+                    let (past, label) = label_at(p, p.idx);
+                    p.idx = past;
+                    label_span = Some(label);
+                    end = label.end;
                 }
             }
 
@@ -1472,7 +1309,7 @@ pub(crate) fn try_parse_scripting_stmt(
                     span,
                     break_span: ctrl_tok.span,
                     break_token: Some(ctrl_token_id),
-                    label_token,
+                    label_span,
                     when_span: None,
                     condition: None,
                     semicolon_token,
@@ -1483,7 +1320,7 @@ pub(crate) fn try_parse_scripting_stmt(
                     span,
                     continue_span: ctrl_tok.span,
                     continue_token: Some(ctrl_token_id),
-                    label_token,
+                    label_span,
                     when_span: None,
                     condition: None,
                     semicolon_token,
@@ -1560,8 +1397,10 @@ pub(crate) fn try_parse_scripting_stmt(
         }
         // SET: MSSQL SET option (NOCOUNT, LOCK_TIMEOUT, etc.) or variable assignment (SET @var = expr)
         TokenKind::Keyword(Keyword::Set) => {
+            if p.sets_catalog_at(p.idx) {
+                p.try_parse_use_stmt_with_parser()
             // `SET VAR x = …` assigns in every dialect.
-            if next_non_trivia_idx(p.tokens, p.idx + 1)
+            } else if next_non_trivia_idx(p.tokens, p.idx + 1)
                 .is_some_and(|i| set_variable_keyword_at(p, i))
             {
                 p.try_parse_set_variable_stmt()
@@ -1589,7 +1428,9 @@ pub(crate) fn try_parse_scripting_stmt(
                 } else {
                     p.try_parse_set_variable_stmt()
                 }
-            } else if p.dialect.supports_session_config_set() {
+            } else if p.dialect.supports_session_config_set()
+                && !p.dialect.compound_set_assigns_variables()
+            {
                 p.try_parse_pg_set_stmt()
             } else {
                 p.try_parse_set_variable_stmt()
@@ -1750,7 +1591,7 @@ pub(crate) fn try_parse_return_stmt_in_block(p: &mut Parser<'_>) -> ParseResult<
     };
 
     let end = if let Some(ref e) = expr {
-        expr_span_end(e.as_ref())
+        e.span().end
     } else {
         ret_kw.span.end
     };
@@ -1838,7 +1679,7 @@ pub(crate) fn try_parse_raise_stmt_in_block(p: &mut Parser<'_>) -> ParseResult<A
 
                                 // Parse the message expression
                                 let expr = try_parse_expr_scripting(p)?;
-                                let expr_end = expr_span_end(&expr);
+                                let expr_end = expr.span().end;
 
                                 using_span = Some(Span {
                                     start: using_start,
@@ -1955,10 +1796,7 @@ fn ends_raise_payload(p: &mut Parser<'_>, using_ends: bool) -> bool {
 /// the payload's span; `None` when nothing precedes `USING` or the end.
 fn parse_raise_message(p: &mut Parser<'_>, args: &mut Vec<AstExpr>) -> Option<Span> {
     let from = p.idx;
-    let Some(format) = p
-        .peek_non_trivia()
-        .filter(|t| matches!(t.kind, TokenKind::Literal(LiteralKind::String)))
-    else {
+    let Some(format) = p.peek_non_trivia().filter(|t| t.kind.is_string_literal()) else {
         return consume_raise_payload(p, true);
     };
     let start = format.span.start;
@@ -1974,7 +1812,7 @@ fn parse_raise_message(p: &mut Parser<'_>, args: &mut Vec<AstExpr>) -> Option<Sp
         p.advance();
         match try_parse_expr_scripting(p) {
             Ok(arg) => {
-                end = expr_span_end(&arg);
+                end = arg.span().end;
                 args.push(arg);
             }
             Err(_) => read = false,
@@ -2018,7 +1856,7 @@ fn parse_raise_using(p: &mut Parser<'_>, options: &mut Vec<AstRaiseOption>) -> O
         let Ok(value) = try_parse_expr_scripting(p) else {
             break;
         };
-        end = expr_span_end(&value);
+        end = value.span().end;
         options.push(AstRaiseOption { name_span, value });
         if !matches!(
             p.peek_non_trivia().map(|t| &t.kind),
@@ -2227,22 +2065,7 @@ pub(crate) fn try_parse_let_stmt_in_block(p: &mut Parser<'_>) -> ParseResult<Ast
                         }
                         Err(_) => {
                             // If parsing failed, consume tokens until semicolon and record span
-                            let mut query_end = query_start_pos;
-                            while let Some(tok) = p.peek() {
-                                match tok.kind {
-                                    TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                                    | TokenKind::Eof => break,
-                                    _ => {
-                                        query_end = tok.span.end;
-                                        let _ = p.advance();
-                                    }
-                                }
-                            }
-                            let query_span = Span {
-                                start: query_start_pos,
-                                end: query_end,
-                            };
-                            (query_span, None)
+                            (p.consume_to_statement_end(query_start_pos), None)
                         }
                     };
 
@@ -2367,7 +2190,7 @@ pub(crate) fn try_parse_let_stmt_in_block(p: &mut Parser<'_>) -> ParseResult<Ast
         )
     })?;
     p.record_assigned_secret(name.span, &expr);
-    let end = expr_span_end(&expr);
+    let end = expr.span().end;
     // Don't consume semicolon - span ends at expression
     let span = Span {
         start: let_kw.span.start,
@@ -2432,6 +2255,22 @@ pub(crate) fn parse_loop_body(
 // === IF/CASE helpers ===
 
 /// Result-based IF statement parser with detailed error messages
+/// Whether an `IF` or `ELSEIF` condition is written in parentheses of its
+/// own: a `(` whose `)` is followed by `THEN`. In `IF (SELECT …) > 0 THEN`
+/// the parentheses are the condition's first operand.
+fn if_condition_wrapped(p: &mut Parser<'_>) -> bool {
+    let opens = matches!(
+        p.peek_non_trivia().map(|t| &t.kind),
+        Some(TokenKind::Punctuation(crate::lexer::Punctuation::LParen))
+    );
+    opens
+        && p.parens_end(p.idx).is_some_and(|end| {
+            p.tokens
+                .get(end)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Keyword(Keyword::Then)))
+        })
+}
+
 pub(crate) fn try_parse_if_stmt_in_block(
     p: &mut Parser<'_>,
     context: StmtContext,
@@ -2450,11 +2289,9 @@ pub(crate) fn try_parse_if_stmt_in_block(
         &[Keyword::Then],
         NoKeyword::FirstStatement,
         |p| {
-            // Check for optional opening parenthesis (Snowflake requires parens, BigQuery doesn't)
-            let lparen_token_id = if matches!(
-                p.peek_non_trivia().map(|t| &t.kind),
-                Some(TokenKind::Punctuation(crate::lexer::Punctuation::LParen))
-            ) {
+            // Optional parentheses around the condition (Snowflake requires
+            // them, BigQuery doesn't).
+            let lparen_token_id = if if_condition_wrapped(p) {
                 let tok_id = p.current_token_id();
                 p.advance(); // consume '('
                 Some(tok_id)
@@ -2540,7 +2377,7 @@ pub(crate) fn try_parse_if_stmt_in_block(
     ];
     let (if_body, _if_body_errors) =
         parse_body_with_recovery(p, context, begin_start, &if_body_terminators);
-    // Note: errors are captured in the Error nodes within if_body
+    // Note: a statement that does not parse is an `OpaqueContent` node within if_body
     // We could collect _if_body_errors for diagnostics if needed
 
     branches.push(IfBranch {
@@ -2579,11 +2416,8 @@ pub(crate) fn try_parse_if_stmt_in_block(
                     &[Keyword::Then],
                     NoKeyword::FirstStatement,
                     |p| {
-                        // Check for optional opening parenthesis (Snowflake requires parens, BigQuery doesn't)
-                        let elseif_lparen_token_id = if matches!(
-                            p.peek_non_trivia().map(|t| &t.kind),
-                            Some(TokenKind::Punctuation(crate::lexer::Punctuation::LParen))
-                        ) {
+                        // Optional parentheses around the condition.
+                        let elseif_lparen_token_id = if if_condition_wrapped(p) {
                             let tok_id = p.current_token_id();
                             p.advance(); // consume '('
                             Some(tok_id)
@@ -2871,8 +2705,8 @@ pub(crate) fn try_parse_case_stmt_in_block(
             )?
             .unwrap_or_else(|unparsed| unparsed);
             operand_span = Some(Span {
-                start: expr_span_start(&expr),
-                end: expr_span_end(&expr),
+                start: expr.span().start,
+                end: expr.span().end,
             });
             operand = Some(Box::new(expr));
         }
@@ -2965,8 +2799,8 @@ pub(crate) fn try_parse_case_stmt_in_block(
                 let (cond_expr, more_values) =
                     header.unwrap_or_else(|unparsed| (unparsed, Vec::new()));
                 let condition_span = Span {
-                    start: expr_span_start(&cond_expr),
-                    end: expr_span_end(more_values.last().unwrap_or(&cond_expr)),
+                    start: cond_expr.span().start,
+                    end: more_values.last().unwrap_or(&cond_expr).span().end,
                 };
                 let (then_token_id, then_span) = take_header_keyword(p, &[Keyword::Then]);
 
@@ -3298,20 +3132,17 @@ pub(crate) fn try_parse_while_stmt_in_block(
             tok2.kind,
             TokenKind::Keyword(Keyword::While) | TokenKind::Keyword(Keyword::Loop)
         ) {
-            if matches!(tok2.kind, TokenKind::Keyword(Keyword::While)) {
-                end_while_token_id = Some(p.current_token_id());
-            }
+            end_while_token_id = Some(p.current_token_id());
             let t2 = p
                 .advance()
                 .expect_invariant("WHILE/LOOP keyword consumed after END in WHILE");
             full_end = t2.span.end;
             if let Some(lbl) = p.peek_non_trivia() {
                 if p.can_be_identifier_token(lbl) {
-                    let ltok = p
-                        .advance()
-                        .expect_invariant("label identifier consumed after END WHILE");
-                    end_label_span = Some(ltok.span);
-                    full_end = ltok.span.end;
+                    let (past, label) = label_at(p, p.idx);
+                    p.idx = past;
+                    end_label_span = Some(label);
+                    full_end = label.end;
                 }
             }
         }
@@ -3373,14 +3204,17 @@ pub(crate) fn try_parse_for_stmt_in_block(
     label_span: Option<Span>,
 ) -> ParseResult<AstStmt> {
     // Capture FOR token ID before advance
+    p.skip_trivia();
+    let for_at = p.idx;
     let for_token_id = p.current_token_id();
     let for_tok = p
         .advance()
         .ok_or_eof(p.current_span(), vec!["FOR".to_string()])?;
     let for_span = for_tok.span;
 
-    // Parse loop variable
-    let loop_var_tok = p.peek_non_trivia().ok_or_else(|| {
+    // The loop variable and the `IN` or `AS` after it, or none: Databricks'
+    // `FOR query DO`. The variable is a word, or `IDENTIFIER(…)`.
+    let first = p.peek_non_trivia().ok_or_else(|| {
         ParseError::new(
             p.current_span(),
             ParseErrorKind::InvalidStatement {
@@ -3388,53 +3222,43 @@ pub(crate) fn try_parse_for_stmt_in_block(
             },
         )
     })?;
-
-    let loop_var_span = match &loop_var_tok.kind {
-        TokenKind::Identifier { .. } => loop_var_tok.span,
-        _ if p.can_be_identifier_token(loop_var_tok) => loop_var_tok.span,
-        _ => {
+    let named =
+        matches!(first.kind, TokenKind::Identifier { .. }) || p.can_be_identifier_token(first);
+    let first_span = first.span;
+    let variable = named.then(|| label_at(p, p.idx)).filter(|(past, _)| {
+        next_non_trivia_idx(p.tokens, *past).is_some_and(|i| {
+            matches!(
+                p.tokens[i].kind,
+                TokenKind::Keyword(Keyword::In) | TokenKind::Keyword(Keyword::As)
+            )
+        })
+    });
+    let (loop_var_span, in_span, in_token_id, in_at) = match variable {
+        Some((past, var)) => {
+            p.idx = past;
+            p.skip_trivia();
+            let in_at = p.idx;
+            let in_token_id = p.current_token_id();
+            let in_tok = p
+                .advance()
+                .expect_invariant("IN or AS after FOR variable confirmed by lookahead");
+            (Some(var), Some(in_tok.span), Some(in_token_id), in_at)
+        }
+        None if p.starts_statement(p.idx, StatementContext::LoopQuery) => {
+            (None, None, None, for_at)
+        }
+        None => {
             return Err(ParseError::new(
-                loop_var_tok.span,
+                first_span,
                 ParseErrorKind::InvalidStatement {
                     message: format!(
-                        "FOR loop requires loop variable identifier, found {}",
-                        Parser::token_description(loop_var_tok, p.source)
+                        "FOR loop requires a loop variable and IN or AS, or a query, found {}",
+                        Parser::token_description(&p.tokens[p.idx], p.source)
                     ),
                 },
             ));
         }
     };
-    let _ = p.advance();
-
-    // Check for IN keyword (Snowflake) or AS keyword (Databricks: FOR var AS query DO)
-    let in_tok = p.peek_non_trivia().ok_or_else(|| {
-        ParseError::new(
-            p.current_span(),
-            ParseErrorKind::InvalidStatement {
-                message: "FOR loop requires IN or AS keyword after loop variable".to_string(),
-            },
-        )
-    })?;
-
-    if !matches!(
-        in_tok.kind,
-        TokenKind::Keyword(Keyword::In) | TokenKind::Keyword(Keyword::As)
-    ) {
-        return Err(ParseError::new(
-            in_tok.span,
-            ParseErrorKind::InvalidStatement {
-                message: format!(
-                    "FOR loop requires IN or AS keyword after loop variable, found {}",
-                    Parser::token_description(in_tok, p.source)
-                ),
-            },
-        ));
-    }
-    let in_span = in_tok.span;
-    p.skip_trivia();
-    let in_at = p.idx;
-    let in_token_id = p.current_token_id();
-    let _ = p.advance();
     let header_from = p.idx;
 
     // The range, cursor or query, up to DO or LOOP at the loop's own level;
@@ -3476,14 +3300,15 @@ pub(crate) fn try_parse_for_stmt_in_block(
         .iter()
         .filter(|t| !is_skippable(t));
     // An empty header (`FOR i IN DO`) spans the end of `IN`.
+    let header_start = in_span.unwrap_or(for_span).end;
     let range_or_cursor_span = Span {
         start: header_tokens
             .clone()
             .next()
-            .map_or(in_span.end, |t| t.span.start),
+            .map_or(header_start, |t| t.span.start),
         end: header_tokens
             .next_back()
-            .map_or(in_span.end, |t| t.span.end),
+            .map_or(header_start, |t| t.span.end),
     };
     p.idx = header_to;
     let iterates = if keyword_written {
@@ -3528,20 +3353,17 @@ pub(crate) fn try_parse_for_stmt_in_block(
             tok2.kind,
             TokenKind::Keyword(Keyword::For) | TokenKind::Keyword(Keyword::Loop)
         ) {
-            if matches!(tok2.kind, TokenKind::Keyword(Keyword::For)) {
-                end_for_token_id = Some(p.current_token_id());
-            }
+            end_for_token_id = Some(p.current_token_id());
             let t2 = p
                 .advance()
                 .expect_invariant("FOR/LOOP keyword consumed after END in FOR");
             full_end = t2.span.end;
             if let Some(lbl) = p.peek_non_trivia() {
                 if p.can_be_identifier_token(lbl) {
-                    let ltok = p
-                        .advance()
-                        .expect_invariant("label identifier consumed after END FOR");
-                    end_label_span = Some(ltok.span);
-                    full_end = ltok.span.end;
+                    let (past, label) = label_at(p, p.idx);
+                    p.idx = past;
+                    end_label_span = Some(label);
+                    full_end = label.end;
                 }
             }
         }
@@ -3584,7 +3406,7 @@ pub(crate) fn try_parse_for_stmt_in_block(
         for_token: Some(for_token_id),
         loop_var_span,
         in_span,
-        in_token: Some(in_token_id),
+        in_token: in_token_id,
         range_or_cursor_span,
         iterates,
         body_keyword_span,
@@ -3742,7 +3564,7 @@ fn read_for_loop_header(p: &mut Parser<'_>, from: usize, to: usize) -> ParseResu
 /// of the part unread. What it reads is `p`'s as if read in place: its node
 /// ids, syntax nodes and token ids are the script's, and the secrets it
 /// records are `p`'s.
-fn read_tokens_whole<T>(
+pub(crate) fn read_tokens_whole<T>(
     p: &mut Parser<'_>,
     from: usize,
     to: usize,
@@ -3786,14 +3608,11 @@ fn read_tokens_whole<T>(
             Parser::token_description(unread, p.source),
         ));
     }
-    if let Some(err) = reader.recovery_errors.into_iter().next() {
-        return Err(err);
+    if let Some(recovery) = reader.recovery_errors.into_iter().next() {
+        return Err(recovery.error);
     }
     p.redaction_spans.extend(reader.redaction_spans);
     p.cut_statements.extend(reader.cut_statements);
-    p.setting_values.extend(reader.setting_values);
-    p.bulk_options.extend(reader.bulk_options);
-    p.held_names.extend(reader.held_names);
     Ok(value)
 }
 
@@ -3980,11 +3799,10 @@ pub(crate) fn try_parse_foreach_stmt_in_block(
             full_end = t2.span.end;
             if let Some(lbl) = p.peek_non_trivia() {
                 if p.can_be_identifier_token(lbl) {
-                    let ltok = p
-                        .advance()
-                        .expect_invariant("label identifier consumed after END LOOP");
-                    end_label_span = Some(ltok.span);
-                    full_end = ltok.span.end;
+                    let (past, label) = label_at(p, p.idx);
+                    p.idx = past;
+                    end_label_span = Some(label);
+                    full_end = label.end;
                 }
             }
         }
@@ -4164,11 +3982,10 @@ pub(crate) fn try_parse_repeat_stmt_in_block(
     let mut end_label_span: Option<Span> = None;
     if let Some(lbl) = p.peek_non_trivia() {
         if p.can_be_identifier_token(lbl) {
-            let ltok = p
-                .advance()
-                .expect_invariant("label identifier consumed after END REPEAT");
-            end_label_span = Some(ltok.span);
-            full_end = ltok.span.end;
+            let (past, label) = label_at(p, p.idx);
+            p.idx = past;
+            end_label_span = Some(label);
+            full_end = label.end;
         }
     }
 
@@ -4298,11 +4115,10 @@ pub(crate) fn try_parse_loop_stmt_in_block(
     let mut end_label_span: Option<Span> = None;
     if let Some(lbl) = p.peek_non_trivia() {
         if p.can_be_identifier_token(lbl) {
-            let ltok = p
-                .advance()
-                .expect_invariant("label identifier consumed after END LOOP");
-            end_label_span = Some(ltok.span);
-            full_end = ltok.span.end;
+            let (past, label) = label_at(p, p.idx);
+            p.idx = past;
+            end_label_span = Some(label);
+            full_end = label.end;
         }
     }
 
@@ -4365,17 +4181,16 @@ pub(crate) fn try_parse_loop_control_stmt_in_block(p: &mut Parser<'_>) -> ParseR
 
     // Optional label identifier; `WHEN` starts the condition, and a word
     // that leads a statement starts the next one.
-    let mut label_token = None;
+    let mut label_span = None;
     if let Some(label_tok) = p.peek_non_trivia() {
         if p.can_be_identifier_token(label_tok)
             && !p.is_word(Some(label_tok), "WHEN")
             && !p.should_stop_scan_at_statement_start(label_tok)
         {
-            label_token = Some(p.current_token_id());
-            let lbl = p
-                .advance()
-                .expect_invariant("label identifier consumed in loop control statement");
-            end = lbl.span.end;
+            let (past, label) = label_at(p, p.idx);
+            p.idx = past;
+            label_span = Some(label);
+            end = label.end;
         }
     }
 
@@ -4415,7 +4230,7 @@ pub(crate) fn try_parse_loop_control_stmt_in_block(p: &mut Parser<'_>) -> ParseR
             span,
             break_span: ctrl_tok.span,
             break_token: Some(ctrl_token_id),
-            label_token,
+            label_span,
             when_span,
             condition,
             semicolon_token,
@@ -4425,7 +4240,7 @@ pub(crate) fn try_parse_loop_control_stmt_in_block(p: &mut Parser<'_>) -> ParseR
             span,
             continue_span: ctrl_tok.span,
             continue_token: Some(ctrl_token_id),
-            label_token,
+            label_span,
             when_span,
             condition,
             semicolon_token,
@@ -4731,15 +4546,19 @@ pub(crate) fn try_parse_declare_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt>
         }
     }
 
-    // Check if this is a cursor declaration: DECLARE name [INSENSITIVE]
-    // [SCROLL] CURSOR [option ...] FOR ..., the options ISO's and T-SQL's.
+    // Check if this is a cursor declaration: DECLARE name [option ...]
+    // CURSOR [option ...] FOR ..., the options ISO's, T-SQL's and
+    // PostgreSQL's (`BINARY`, `ASENSITIVE`, `NO SCROLL`, `WITH HOLD`).
     let words_past = |mut i: usize, words: &[&str]| {
         while words.iter().any(|w| p.word_at(i, w)) {
             i += 1;
         }
         i
     };
-    let cursor_at = words_past(p.idx, &["INSENSITIVE", "SCROLL"]);
+    let cursor_at = words_past(
+        p.idx,
+        &["INSENSITIVE", "ASENSITIVE", "BINARY", "NO", "SCROLL"],
+    );
     let for_at = words_past(
         cursor_at + 1,
         &[
@@ -4755,6 +4574,9 @@ pub(crate) fn try_parse_declare_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt>
             "SCROLL_LOCKS",
             "OPTIMISTIC",
             "TYPE_WARNING",
+            "WITH",
+            "WITHOUT",
+            "HOLD",
         ],
     );
     let declares_cursor = p
@@ -4794,13 +4616,14 @@ pub(crate) fn try_parse_declare_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt>
                         )
                     })?;
 
-                    // Determine if this is a query (SELECT/WITH) or a RESULTSET identifier reference.
-                    // Must check for SELECT/WITH explicitly because some dialects (Databricks)
+                    // Determine if this is a query (SELECT/WITH/VALUES) or a RESULTSET identifier reference.
+                    // Must check for the query keywords explicitly because some dialects (Databricks)
                     // treat all keywords as valid identifiers via can_be_identifier_token.
                     let is_query = matches!(
                         next_tok.kind,
                         TokenKind::Keyword(Keyword::Select)
                             | TokenKind::Keyword(Keyword::With)
+                            | TokenKind::Keyword(Keyword::Values)
                             | TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
                     );
                     let query_stmt = if !is_query && p.can_be_identifier_token(next_tok) {
@@ -4987,6 +4810,7 @@ pub(crate) fn try_parse_declare_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt>
                 .flat_map(|column| [column.default_expr_span, column.virtual_expr_span])
                 .flatten()
                 .collect();
+            let column_names = columns.iter().map(|column| column.name_span).collect();
             let table_body_span = Span {
                 start: body_start,
                 end: rparen_span.end,
@@ -5018,6 +4842,7 @@ pub(crate) fn try_parse_declare_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt>
                 table_keyword_span,
                 table_body_span,
                 column_defaults,
+                column_names,
             });
         }
     }
@@ -5078,9 +4903,11 @@ pub(crate) fn try_parse_declare_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt>
 fn declare_variable_words_end(p: &Parser<'_>) -> Option<usize> {
     let at = |i: usize| next_non_trivia_idx(p.tokens, i);
     let first = at(p.idx)?;
-    let or_replace = (matches!(p.tokens[first].kind, TokenKind::Keyword(Keyword::Or)))
-        .then(|| at(first + 1).filter(|&i| p.word_at(i, "REPLACE")))
-        .flatten();
+    // The index of `REPLACE` in `OR REPLACE`.
+    let or_replace = p
+        .or_clause_at(first)
+        .filter(|(_, word)| *word == AstOrWord::Replace)
+        .map(|(past, _)| past - 1);
     let after_head = or_replace.map_or(Some(first), |last| at(last + 1));
     let variable = after_head
         .filter(|_| p.dialect.declare_has_variable_keyword())
@@ -5284,6 +5111,39 @@ fn declaration_bound(p: &Parser<'_>) -> usize {
     i
 }
 
+/// The cursor's name at the parser's cursor, consumed: a name read by the
+/// shared reader (qualified by the label of the block that declares it,
+/// `l.c`, or written `IDENTIFIER(…)`), else one identifier token (a T-SQL
+/// cursor variable). `statement` names the statement for the error.
+fn take_cursor_name(p: &mut Parser<'_>, statement: &str) -> ParseResult<Span> {
+    let tok = p.peek_non_trivia().ok_or_else(|| {
+        ParseError::new(
+            p.current_span(),
+            ParseErrorKind::InvalidStatement {
+                message: format!("{statement} requires cursor name"),
+            },
+        )
+    })?;
+    if let Some((past, span)) = p.name_span_at(p.idx, NamePosition::Object) {
+        p.idx = past;
+        return Ok(span);
+    }
+    if matches!(tok.kind, TokenKind::Identifier { .. }) {
+        let span = tok.span;
+        let _ = p.advance();
+        return Ok(span);
+    }
+    Err(ParseError::new(
+        tok.span,
+        ParseErrorKind::InvalidStatement {
+            message: format!(
+                "{statement} requires cursor name identifier, found {}",
+                Parser::token_description(tok, p.source)
+            ),
+        },
+    ))
+}
+
 pub(crate) fn try_parse_open_cursor_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     // Parse: OPEN cursor_name [ USING (bind_param1, bind_param2, ...) ];
     let open_kw = p.advance().ok_or_else(|| {
@@ -5307,103 +5167,23 @@ pub(crate) fn try_parse_open_cursor_stmt(p: &mut Parser<'_>) -> ParseResult<AstS
         ));
     }
 
-    // Parse cursor name
-    let cursor_tok = p.advance().ok_or_else(|| {
-        ParseError::new(
-            p.current_span(),
-            ParseErrorKind::InvalidStatement {
-                message: "OPEN requires cursor name".to_string(),
-            },
-        )
-    })?;
-    let cursor_name_span = match &cursor_tok.kind {
-        TokenKind::Identifier { .. } => cursor_tok.span,
-        _ => {
-            return Err(ParseError::new(
-                cursor_tok.span,
-                ParseErrorKind::InvalidStatement {
-                    message: format!(
-                        "OPEN requires cursor name identifier, found {}",
-                        Parser::token_description(cursor_tok, p.source)
-                    ),
-                },
-            ));
-        }
-    };
+    let cursor_name_span = take_cursor_name(p, "OPEN")?;
     let mut end = cursor_name_span.end;
 
-    // Optional USING clause
+    // Optional USING clause: Snowflake's `USING (b1, b2)`, Databricks'
+    // `USING expr [AS name], …`.
     let mut using_clause_span = None;
     if let Some(tok) = p.peek_non_trivia() {
         if matches!(tok.kind, TokenKind::Keyword(Keyword::Using)) {
             let using_kw = p
                 .advance()
                 .expect_invariant("USING keyword consumed after match in OPEN cursor");
-            let using_start = using_kw.span.start;
-
-            // Expect opening parenthesis
-            let lparen_tok = p.advance().ok_or_else(|| {
-                ParseError::new(
-                    p.current_span(),
-                    ParseErrorKind::InvalidStatement {
-                        message: "USING clause requires opening parenthesis '('".to_string(),
-                    },
-                )
-            })?;
-            if !matches!(
-                lparen_tok.kind,
-                TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-            ) {
-                return Err(ParseError::new(
-                    lparen_tok.span,
-                    ParseErrorKind::InvalidStatement {
-                        message: format!(
-                            "USING clause requires opening parenthesis '(', found {}",
-                            Parser::token_description(lparen_tok, p.source)
-                        ),
-                    },
-                ));
-            }
-
-            // Parse bind parameters until closing paren
-            let mut paren_end = lparen_tok.span.end;
-            loop {
-                p.skip_trivia();
-                let tok = match p.peek_non_trivia() {
-                    Some(t) => t,
-                    None => break,
-                };
-
-                match &tok.kind {
-                    TokenKind::Punctuation(crate::lexer::Punctuation::RParen) => {
-                        let rparen = p
-                            .advance()
-                            .expect_invariant("')' consumed after match in USING clause");
-                        paren_end = rparen.span.end;
-                        break;
-                    }
-                    TokenKind::Punctuation(crate::lexer::Punctuation::Comma) => {
-                        let _ = p.advance();
-                        continue;
-                    }
-                    _ => {
-                        // Parse expression for bind parameter
-                        let expr = try_parse_expr_scripting(p).map_err(|_| {
-                            ParseError::invalid_expression(
-                                p.current_span(),
-                                "USING clause requires valid expression".to_string(),
-                            )
-                        })?;
-                        paren_end = expr_span_end(&expr);
-                    }
-                }
-            }
-
+            let read = read_using_args(p)?;
             using_clause_span = Some(Span {
-                start: using_start,
-                end: paren_end,
+                start: using_kw.span.start,
+                end: read.end,
             });
-            end = paren_end;
+            end = read.end;
         }
     }
 
@@ -5505,27 +5285,7 @@ pub(crate) fn try_parse_fetch_cursor_stmt(p: &mut Parser<'_>) -> ParseResult<Ast
         p.advance();
     }
 
-    // Parse cursor name
-    let cursor_tok = p.advance().ok_or_else(|| {
-        ParseError::new(
-            p.current_span(),
-            ParseErrorKind::InvalidStatement {
-                message: "FETCH requires cursor name".to_string(),
-            },
-        )
-    })?;
-    if !matches!(cursor_tok.kind, TokenKind::Identifier { .. }) {
-        return Err(ParseError::new(
-            cursor_tok.span,
-            ParseErrorKind::InvalidStatement {
-                message: format!(
-                    "FETCH requires cursor name identifier, found {}",
-                    Parser::token_description(cursor_tok, p.source)
-                ),
-            },
-        ));
-    }
-    let cursor_name_span = cursor_tok.span;
+    let cursor_name_span = take_cursor_name(p, "FETCH")?;
 
     // INTO var [, var …]: each variable after the first follows a comma.
     // MOVE reads no row into anything.
@@ -5813,29 +5573,7 @@ pub(crate) fn try_parse_close_cursor_stmt(p: &mut Parser<'_>) -> ParseResult<Ast
         ));
     }
 
-    // Parse cursor name
-    let cursor_tok = p.advance().ok_or_else(|| {
-        ParseError::new(
-            p.current_span(),
-            ParseErrorKind::InvalidStatement {
-                message: "CLOSE requires cursor name".to_string(),
-            },
-        )
-    })?;
-    let cursor_name_span = match &cursor_tok.kind {
-        TokenKind::Identifier { .. } => cursor_tok.span,
-        _ => {
-            return Err(ParseError::new(
-                cursor_tok.span,
-                ParseErrorKind::InvalidStatement {
-                    message: format!(
-                        "CLOSE requires cursor name identifier, found {}",
-                        Parser::token_description(cursor_tok, p.source)
-                    ),
-                },
-            ));
-        }
-    };
+    let cursor_name_span = take_cursor_name(p, "CLOSE")?;
     let mut end = cursor_name_span.end;
 
     // Peek at semicolon to save token ID, but don't consume it
@@ -5897,24 +5635,9 @@ pub(crate) fn try_parse_await_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     })?;
     let expr_start = first_expr_tok.span.start;
 
-    // Collect tokens until we hit semicolon or end of input
-    let mut expr_end = expr_start;
-    while let Some(tok) = p.peek_non_trivia() {
-        if matches!(
-            tok.kind,
-            TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-        ) {
-            break;
-        }
-        expr_end = tok.span.end;
-        p.advance();
-    }
-
-    let job_id_expr_span = Span {
-        start: expr_start,
-        end: expr_end,
-    };
-    let end = expr_end;
+    // The expression runs to the statement end.
+    let job_id_expr_span = p.consume_to_statement_end(expr_start);
+    let end = job_id_expr_span.end;
 
     // Don't consume semicolon - let outer wrapper handle it
     // Statement span ends at job identifier expression, not semicolon
@@ -5963,24 +5686,9 @@ pub(crate) fn try_parse_cancel_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
     })?;
     let expr_start = first_expr_tok.span.start;
 
-    // Collect tokens until we hit semicolon or end of input
-    let mut expr_end = expr_start;
-    while let Some(tok) = p.peek_non_trivia() {
-        if matches!(
-            tok.kind,
-            TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-        ) {
-            break;
-        }
-        expr_end = tok.span.end;
-        p.advance();
-    }
-
-    let job_id_expr_span = Span {
-        start: expr_start,
-        end: expr_end,
-    };
-    let end = expr_end;
+    // The expression runs to the statement end.
+    let job_id_expr_span = p.consume_to_statement_end(expr_start);
+    let end = job_id_expr_span.end;
 
     // Don't consume semicolon - let outer wrapper handle it
     // Statement span ends at job identifier expression, not semicolon
@@ -6008,6 +5716,45 @@ pub(crate) struct DollarBlockBody {
     pub body_end: u32,
     /// End offset including the closing delimiter (== `body_end` if no closer).
     pub delimiter_end: u32,
+    /// The index of the body's first token and of its closing delimiter,
+    /// where it holds text that is no block: a caller whose body is SQL
+    /// reads its statements ([`dollar_body_statements`]).
+    pub statements_at: Option<(usize, usize)>,
+    /// The text between the block, and the `;` after it, and the closing
+    /// delimiter: no statement of the script. A caller whose body is SQL
+    /// keeps it as the body's unread text.
+    pub unread: Option<crate::ast::UnreadText>,
+}
+
+/// The statements of a dollar-quoted SQL body that is no block, from token
+/// `first` to the closing delimiter at `closer`, read from the tokens
+/// before it alone; one that does not parse is an `OpaqueContent`. The text
+/// another delimiter ends them before is returned as unread. The parser's
+/// position is kept.
+pub(crate) fn dollar_body_statements(
+    p: &mut Parser<'_>,
+    first: usize,
+    closer: usize,
+) -> (Vec<AstStmt>, Option<crate::ast::UnreadText>) {
+    let resume = p.idx;
+    // Both are kept for the whole script, so they are found in all its
+    // tokens.
+    p.next_terminator(first);
+    p.end_written_after(first);
+    let all = p.tokens;
+    p.tokens = all.get(..closer).unwrap_or(all);
+    p.idx = first;
+    let start = p.current_span().start;
+    let (statements, _) = parse_body_with_recovery(
+        p,
+        StmtContext::Block,
+        start,
+        &[BodyTerminator::DollarQuoteDelimiter],
+    );
+    let rest = p.tokens_span(p.idx, closer);
+    p.tokens = all;
+    p.idx = resume;
+    (statements, rest.map(|span| crate::ast::UnreadText { span }))
 }
 
 /// Sub-parse the body of a dollar-quoted block (`$$ … $$` / `$tag$ … $tag$`).
@@ -6035,6 +5782,8 @@ pub(crate) fn parse_dollar_block_body(
     let mut closing_delimiter_token: Option<crate::cst::TokenId> = None;
     let mut body_end = body_content_start;
     let mut delimiter_end = body_content_start;
+    let mut statements_at = None;
+    let mut unread = None;
     p.dollar_bodies.push(open_tag_lo as u32);
 
     if p.peek_non_trivia().is_some() {
@@ -6057,20 +5806,26 @@ pub(crate) fn parse_dollar_block_body(
                     }
                 }
 
-                let mut found_closing = false;
-                if let Some(tok) = p.peek_non_trivia() {
-                    if tok.lexeme(p.source) == &p.source[open_tag_lo..open_tag_hi] {
-                        let closing = p
-                            .advance()
-                            .expect_invariant("Closing delimiter should be available");
-                        closing_delimiter_token = Some(p.last_token_id());
-                        delimiter_end = closing.span.end;
-                        found_closing = true;
+                // Text before the closer is the body's: it ends there.
+                let tag = &p.source[open_tag_lo..open_tag_hi];
+                let after = p.idx;
+                let closer = (after..p.tokens.len()).find(|&i| p.tokens[i].lexeme(p.source) == tag);
+                if let Some(closer) = closer {
+                    unread = p
+                        .tokens_span(after, closer)
+                        .map(|span| crate::ast::UnreadText { span });
+                    if let Some(rest) = unread {
+                        body_end = rest.span.end;
                     }
-                }
-                // If we didn't find the closing delimiter, keep delimiter_end at
-                // least at body_end to avoid span.end < body_span.end.
-                if !found_closing {
+                    p.idx = closer;
+                    let closing = p
+                        .advance()
+                        .expect_invariant("Closing delimiter should be available");
+                    closing_delimiter_token = Some(p.last_token_id());
+                    delimiter_end = closing.span.end;
+                } else {
+                    // No closer: keep delimiter_end at least at body_end to
+                    // avoid span.end < body_span.end.
                     delimiter_end = body_end;
                 }
             }
@@ -6095,9 +5850,18 @@ pub(crate) fn parse_dollar_block_body(
                     body_content_end = t.span.end;
                 }
                 body_end = body_content_end;
-                if let Some(Err(err)) = failed {
-                    let closer_idx = closer_idx.unwrap_or(p.idx);
-                    body_stmt = Some(Box::new(failed_dollar_body(p, save_idx, closer_idx, &err)));
+                match failed {
+                    Some(Err(_)) => {
+                        let closer_idx = closer_idx.unwrap_or(p.idx);
+                        body_stmt = Some(Box::new(failed_dollar_body(p, save_idx, closer_idx)));
+                    }
+                    Some(Ok(_)) => {}
+                    // Text that is no block, and a closer that ends it.
+                    None => {
+                        statements_at = closer_idx
+                            .filter(|_| body_content_end > body_content_start)
+                            .map(|closer| (save_idx, closer));
+                    }
                 }
             }
         }
@@ -6108,6 +5872,8 @@ pub(crate) fn parse_dollar_block_body(
         closing_delimiter_token,
         body_end,
         delimiter_end,
+        statements_at,
+        unread,
     }
 }
 
@@ -6144,41 +5910,283 @@ fn read_dollar_body_block(p: &mut Parser<'_>) -> Option<ParseResult<AstStmt>> {
     Some(block)
 }
 
+/// A function's dollar-quoted body, read by [`read_function_dollar_body`].
+struct FunctionDollarBody {
+    opening_delimiter_token: Option<crate::cst::TokenId>,
+    closing_delimiter_token: Option<crate::cst::TokenId>,
+    /// Where the opening delimiter starts.
+    open_start: u32,
+    /// The body's text, its delimiters excluded.
+    body_start: u32,
+    body_end: u32,
+    /// Where the closing delimiter ends; `None` where none is written.
+    delimiter_end: Option<u32>,
+    body_stmt: Option<Box<AstStmt>>,
+    /// The text after the body's block and the `;` after it.
+    unread: Option<crate::ast::UnreadText>,
+    /// Where a SQL body is more than its first statement: the index past
+    /// that statement and the closing delimiter's.
+    rest_at: Option<(usize, usize)>,
+}
+
+/// A function's dollar-quoted body, read from its opening delimiter at the
+/// cursor to its closing one, the parser left past it: a block
+/// ([`read_dollar_body_block`]), else its first statement and where the
+/// rest of its statements start.
+fn read_function_dollar_body(p: &mut Parser<'_>) -> FunctionDollarBody {
+    use crate::error::ExpectInvariant;
+    let mut closing_delimiter_token = None;
+    let mut delimiter_end = None;
+    let mut body_stmt: Option<Box<AstStmt>> = None;
+    let mut unread = None;
+    let mut rest_at = None;
+    let opening_delimiter = p
+        .advance()
+        .expect_invariant("Opening delimiter should be available");
+    let opening_delimiter_token = Some(p.last_token_id());
+    let open_tag_lo = opening_delimiter.span.start as usize;
+    let open_tag_hi = opening_delimiter.span.end as usize;
+    p.dollar_bodies.push(opening_delimiter.span.start);
+    let body_content_start = opening_delimiter.span.end;
+    let mut body_content_end = body_content_start;
+    let body_parse_start_idx = p.idx;
+
+    // Find closing delimiter (same tag as the opener)
+    while p.peek_non_trivia().is_some() {
+        let t = p
+            .advance()
+            .expect_invariant("function body token consumed searching for closing delimiter");
+        if t.lexeme(p.source) == &p.source[open_tag_lo..open_tag_hi] {
+            closing_delimiter_token = Some(p.last_token_id());
+            delimiter_end = Some(t.span.end);
+            break;
+        }
+        body_content_end = t.span.end;
+    }
+
+    let save_idx = p.idx;
+    let closer_idx = if closing_delimiter_token.is_some() {
+        save_idx - 1
+    } else {
+        save_idx
+    };
+    p.idx = body_parse_start_idx;
+
+    // A block (`BEGIN … END`, `DECLARE … BEGIN … END`), else one statement:
+    // the PostgreSQL `LANGUAGE SQL` single-statement form and the Snowflake
+    // SQL UDF's.
+    match read_dollar_body_block(p) {
+        Some(Ok(block)) => {
+            body_stmt = Some(Box::new(block));
+            // Text between the block, and its `;`, and the closer is the
+            // body's, and no statement of the script.
+            if closing_delimiter_token.is_some() {
+                let after = next_non_trivia_idx(p.tokens, p.idx).map_or(p.idx, |i| {
+                    let semi = matches!(
+                        p.tokens[i].kind,
+                        TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
+                    );
+                    i + usize::from(semi)
+                });
+                unread = p
+                    .tokens_span(after, closer_idx)
+                    .map(|span| crate::ast::UnreadText { span });
+            }
+        }
+        Some(Err(_)) => {
+            body_stmt = Some(Box::new(failed_dollar_body(
+                p,
+                body_parse_start_idx,
+                closer_idx,
+            )));
+        }
+        None => {
+            if p.peek_non_trivia().is_some() {
+                if let Ok(stmt) = p.parse_flow_statement() {
+                    body_stmt = Some(Box::new(stmt));
+                    // Where more than its `;` is left before the closer, the
+                    // body is more than one statement.
+                    let after = next_non_trivia_idx(p.tokens, p.idx);
+                    let past_semi = after
+                        .filter(|&i| {
+                            matches!(
+                                p.tokens[i].kind,
+                                TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
+                            )
+                        })
+                        .and_then(|i| next_non_trivia_idx(p.tokens, i + 1))
+                        .or(after);
+                    let more = closing_delimiter_token.is_some()
+                        && past_semi.is_some_and(|i| i < closer_idx);
+                    rest_at = more.then_some((p.idx, closer_idx));
+                }
+            }
+        }
+    }
+
+    // The parser is left past the closing delimiter.
+    p.idx = save_idx;
+    FunctionDollarBody {
+        opening_delimiter_token,
+        closing_delimiter_token,
+        open_start: opening_delimiter.span.start,
+        body_start: body_content_start,
+        body_end: body_content_end,
+        delimiter_end,
+        body_stmt,
+        unread,
+        rest_at,
+    }
+}
+
+/// [`parse_dollar_block_body`] of the dollar-quoted body whose opening
+/// delimiter is at the cursor; `None` where no delimiter is there.
+pub(crate) fn read_opened_dollar_block_body(p: &mut Parser<'_>) -> Option<DollarBlockBody> {
+    p.skip_trivia();
+    let opener = p.peek().filter(|tok| p.delimits_dollar_quote(tok))?;
+    p.advance();
+    Some(parse_dollar_block_body(
+        p,
+        opener.span.start as usize,
+        opener.span.end as usize,
+        opener.span.end,
+    ))
+}
+
+/// A routine's string body at the cursor, where the dialect writes
+/// dollar-quoted bodies: one string literal, and C's link symbol after it
+/// (`'obj_file', 'link_symbol'`). The index of the string and the index
+/// past the body; `None` where no string starts there.
+fn string_body_at(p: &mut Parser<'_>) -> Option<(usize, usize)> {
+    if !p.writes_dollar_quoted_strings() {
+        return None;
+    }
+    p.skip_trivia();
+    let from = p.idx;
+    let string = |at: usize| {
+        p.tokens
+            .get(at)
+            .is_some_and(|tok| tok.kind == TokenKind::Literal(LiteralKind::String))
+    };
+    if !string(from) {
+        return None;
+    }
+    let symbol = next_non_trivia_idx(p.tokens, from + 1)
+        .filter(|&comma| p.tokens[comma].kind == TokenKind::Punctuation(Punctuation::Comma))
+        .and_then(|comma| next_non_trivia_idx(p.tokens, comma + 1))
+        .filter(|&at| string(at));
+    Some((from, symbol.map_or(from + 1, |at| at + 1)))
+}
+
+/// Reads the quoted SQL body that is the string literal at token `at` as a
+/// dollar-quoted body is read (`read`, given a parser at its opening
+/// delimiter), in place: the literal's value is lexed and each token placed
+/// at the source text that reads as it ([`super::unload::tokens_at_source`]),
+/// between delimiter tokens at its two quotes. A token written otherwise, an
+/// escape inside it, is `TokenKind::Unknown`, which no reader takes as a
+/// value, so the statement holding it is not read whole. The secrets its
+/// statements write where they are read are recorded, beside those
+/// [`Parser::record_string_body_secrets`] records. `None` where the literal
+/// is not one closed string, or the dialect writes no dollar-quoted body.
+pub(crate) fn read_quoted_body<R>(
+    p: &mut Parser<'_>,
+    at: usize,
+    read: impl FnOnce(&mut Parser<'_>) -> R,
+) -> Option<R> {
+    if !p.writes_dollar_quoted_strings() {
+        return None;
+    }
+    let literal = p
+        .tokens
+        .get(at)
+        .filter(|tok| tok.kind == TokenKind::Literal(LiteralKind::String))?
+        .span;
+    let raw = p.source.get(literal.start as usize..literal.end as usize)?;
+    let decoded = crate::lexer::decode_string_literal(raw, p.dialect).filter(|d| d.closed)?;
+    let (placed, written) =
+        super::unload::tokens_at_source(p.source, literal, &decoded, p.dialect)?;
+    let token = |kind: TokenKind, start: u32, end: u32| Token {
+        kind,
+        span: Span { start, end },
+        leading_trivia: Vec::new(),
+        trailing_trivia: Vec::new(),
+    };
+    let delimiter = TokenKind::Identifier {
+        kind: crate::lexer::IdentifierKind::DollarQuoteDelimiter,
+        word_operator: None,
+    };
+    let open = literal.start + decoded.content.start.checked_sub(1)?;
+    let close = literal.start + decoded.content.end;
+    let mut tokens = vec![token(delimiter.clone(), open, open + 1)];
+    for (mut placed, as_written) in placed.into_iter().zip(written) {
+        if placed.kind == TokenKind::Eof {
+            continue;
+        }
+        let comment = matches!(
+            placed.kind,
+            TokenKind::LineComment | TokenKind::BlockComment
+        );
+        if !as_written && !comment {
+            placed.kind = TokenKind::Unknown;
+        }
+        tokens.push(placed);
+    }
+    tokens.push(token(delimiter, close, close + 1));
+    tokens.push(token(TokenKind::Eof, close + 1, close + 1));
+    let mut reader = Parser::with_dialect(p.source, &tokens, p.dialect);
+    // `read` starts at the opening delimiter, as a dollar-quoted body's
+    // reader does.
+    if !reader
+        .peek()
+        .is_some_and(|tok| reader.delimits_dollar_quote(tok))
+    {
+        return None;
+    }
+    reader.id_gen = std::rc::Rc::clone(&p.id_gen);
+    reader.mode = p.mode;
+    reader.placeholder_spans = p.placeholder_spans.clone();
+    reader.unknown_text = p.unknown_text.clone();
+    let value = read(&mut reader);
+    p.cut_statements.append(&mut reader.cut_statements);
+    p.recovery_errors.append(&mut reader.recovery_errors);
+    // The secrets the body's statements write where they are read (a
+    // `PASSWORD = '…'`), as a dollar-quoted body's are.
+    p.redaction_spans.append(&mut reader.redaction_spans);
+    Some(value)
+}
+
 /// A dollar-quoted body whose block does not parse, from `start_idx` to its
 /// closing delimiter at `closer_idx`: the statement recovery's
-/// `AstStmt::Error` over the whole body, its secrets recorded. The parser's
-/// position is kept.
-fn failed_dollar_body(
+/// `AstStmt::OpaqueContent` over the whole body, its secrets recorded. The
+/// parser's position is kept.
+pub(crate) fn failed_dollar_body(
     p: &mut Parser<'_>,
     start_idx: usize,
     closer_idx: usize,
-    err: &ParseError,
 ) -> AstStmt {
     let resume = p.idx;
     let start_pos = next_non_trivia_idx(p.tokens, start_idx)
         .map_or(p.current_span().start, |i| p.tokens[i].span.start);
     p.idx = closer_idx;
-    let (error, _) = create_error_and_sync(
+    let body = opaque_and_sync(
         p,
         start_pos,
         start_idx,
-        err,
         &[BodyTerminator::DollarQuoteDelimiter],
     );
     p.idx = resume;
-    error
+    body
 }
 
 /// The index just past a module option `{EXEC | EXECUTE} AS {CALLER | SELF
 /// | OWNER | RESTRICTED CALLER | 'user_name'}` whose first token is
-/// `tokens[idx]`, with the mode it names (`None` for `SELF` and a named
-/// user, which no mode states); `None` where no such option starts there.
-/// The option's `AS` never opens a body.
+/// `tokens[idx]`, with the mode it names; `None` where no such option starts
+/// there. The option's `AS` never opens a body.
 fn execute_as_option_at(
     tokens: &[Token],
     idx: usize,
     source: &str,
-) -> Option<(usize, Option<ExecuteAsMode>)> {
+) -> Option<(usize, ExecuteAsMode)> {
     let significant = |from: usize| {
         (from..tokens.len()).find(|&i| {
             !matches!(
@@ -6207,25 +6215,23 @@ fn execute_as_option_at(
     }
     let target_idx = significant(as_idx + 1)?;
     let target = &tokens[target_idx];
-    if matches!(
-        target.kind,
-        TokenKind::Literal(crate::lexer::LiteralKind::String)
-    ) {
-        return Some((target_idx + 1, None));
+    if target.kind.is_string_literal() {
+        let name_span = target.span;
+        return Some((target_idx + 1, ExecuteAsMode::User { name_span }));
     }
     let target_word = word(target)?;
     if target_word.eq_ignore_ascii_case("RESTRICTED") {
         let caller_idx = significant(target_idx + 1)?;
         return word(&tokens[caller_idx])
             .is_some_and(|w| w.eq_ignore_ascii_case("CALLER"))
-            .then_some((caller_idx + 1, Some(ExecuteAsMode::RestrictedCaller)));
+            .then_some((caller_idx + 1, ExecuteAsMode::RestrictedCaller));
     }
     let mode = if target_word.eq_ignore_ascii_case("CALLER") {
-        Some(ExecuteAsMode::Caller)
+        ExecuteAsMode::Caller
     } else if target_word.eq_ignore_ascii_case("OWNER") {
-        Some(ExecuteAsMode::Owner)
+        ExecuteAsMode::Owner
     } else if target_word.eq_ignore_ascii_case("SELF") {
-        None
+        ExecuteAsMode::Creator
     } else {
         return None;
     };
@@ -6235,11 +6241,981 @@ fn execute_as_option_at(
 /// Consumes the module option `{EXEC | EXECUTE} AS …` at the current token
 /// ([`execute_as_option_at`]) and returns the mode it names; `None`,
 /// consuming nothing, where the option does not start here.
-fn take_execute_as_option(p: &mut Parser<'_>) -> Option<Option<ExecuteAsMode>> {
+fn take_execute_as_option(p: &mut Parser<'_>) -> Option<ExecuteAsMode> {
     p.skip_trivia();
     let (next, mode) = execute_as_option_at(p.tokens, p.idx, p.source)?;
     p.idx = next;
     Some(mode)
+}
+
+/// Consumes a routine's `SQL SECURITY { DEFINER | INVOKER }` (Databricks,
+/// MySQL) at the cursor: the rights its body runs with, its definer's
+/// (`EXECUTE AS OWNER`) or its caller's (`EXECUTE AS CALLER`).
+fn take_sql_security_option(p: &mut Parser<'_>) -> Option<ExecuteAsMode> {
+    p.skip_trivia();
+    let (next, mode) = p
+        .words_end(p.idx, &["SQL", "SECURITY", "DEFINER"])
+        .map(|next| (next, ExecuteAsMode::Owner))
+        .or_else(|| {
+            p.words_end(p.idx, &["SQL", "SECURITY", "INVOKER"])
+                .map(|next| (next, ExecuteAsMode::Caller))
+        })?;
+    p.idx = next;
+    Some(mode)
+}
+
+/// Whether `tok` ends a procedure's header: the end of its statement, or a
+/// T-SQL batch separator or sqlcmd command line.
+fn ends_procedure_header(p: &Parser<'_>, tok: &Token) -> bool {
+    ends_statement(tok) || p.is_batch_separator(tok) || p.is_sqlcmd_command(tok)
+}
+
+/// Consumes T-SQL's `; <number>` at the cursor, straight after a procedure's
+/// name, and returns the number's span; `None`, consuming nothing, where
+/// none is written.
+fn take_procedure_number(p: &mut Parser<'_>) -> Option<Span> {
+    let tokens = p.tokens;
+    let semi = next_non_trivia_idx(tokens, p.idx).filter(|&at| {
+        p.dialect.supports_procedure_numbers()
+            && matches!(tokens[at].kind, TokenKind::Punctuation(Punctuation::Semi))
+    })?;
+    let number = next_non_trivia_idx(tokens, semi + 1).filter(|&at| {
+        matches!(tokens[at].kind, TokenKind::Literal(LiteralKind::Number))
+            && tokens[at]
+                .lexeme(p.source)
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+    })?;
+    p.idx = number + 1;
+    Some(tokens[number].span)
+}
+
+/// Which options a routine header reader takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderOptions {
+    /// MySQL's characteristics, where its body follows them: any other word
+    /// there may start the body.
+    Characteristics,
+    /// Every option a vendor documents before a body or after a
+    /// dollar-quoted one.
+    All,
+}
+
+/// One of MySQL's characteristics written from `i` but `LANGUAGE`: the index
+/// past it and what it states. `COMMENT` takes an `=` where `which` is
+/// [`HeaderOptions::All`].
+fn characteristic_at(
+    p: &Parser<'_>,
+    i: usize,
+    which: HeaderOptions,
+) -> Option<(usize, crate::ast::AstRoutineCharacteristicKind)> {
+    use crate::ast::{AstRoutineCharacteristicKind as Kind, AstSecuritySpelling};
+    let worded: [(&[&str], Kind); 8] = [
+        (&["NOT", "DETERMINISTIC"], Kind::NotDeterministic),
+        (&["DETERMINISTIC"], Kind::Deterministic),
+        (&["CONTAINS", "SQL"], Kind::ContainsSql),
+        (&["NO", "SQL"], Kind::NoSql),
+        (&["READS", "SQL", "DATA"], Kind::ReadsSqlData),
+        (&["MODIFIES", "SQL", "DATA"], Kind::ModifiesSqlData),
+        (
+            &["SQL", "SECURITY", "DEFINER"],
+            Kind::Security {
+                spelling: AstSecuritySpelling::Sql,
+                mode: ExecuteAsMode::Owner,
+            },
+        ),
+        (
+            &["SQL", "SECURITY", "INVOKER"],
+            Kind::Security {
+                spelling: AstSecuritySpelling::Sql,
+                mode: ExecuteAsMode::Caller,
+            },
+        ),
+    ];
+    if let Some(read) = worded
+        .into_iter()
+        .find_map(|(words, kind)| Some((p.words_end(i, words)?, kind)))
+    {
+        return Some(read);
+    }
+    if !p.word_at(i, "COMMENT") {
+        return None;
+    }
+    let value = match which == HeaderOptions::All && p.word_at(i + 1, "=") {
+        true => i + 2,
+        false => i + 1,
+    };
+    let text = p.one_literal_at(value).filter(|_| {
+        use LiteralKind::{String, StringFragment};
+        p.tokens
+            .get(value)
+            .is_some_and(|v| matches!(v.kind, TokenKind::Literal(String | StringFragment)))
+    })?;
+    let value_span = p.tokens_span(value, text.past)?;
+    Some((text.past, Kind::Comment { value_span }))
+}
+
+/// The index past a name written from `at`, its parts joined by `.`.
+fn routine_name_end(p: &Parser<'_>, at: usize) -> Option<usize> {
+    let named = |k: usize| {
+        p.tokens.get(k).is_some_and(|tok| {
+            matches!(tok.kind, TokenKind::Identifier { .. }) || p.can_be_identifier_token(tok)
+        })
+    };
+    if !named(at) {
+        return None;
+    }
+    let mut end = at + 1;
+    while p.word_at(end, ".") && named(end + 1) {
+        end += 2;
+    }
+    Some(end)
+}
+
+/// The index past the `( … )` whose `(` is at `open`.
+fn paren_group_end(p: &Parser<'_>, open: usize) -> Option<usize> {
+    let opens = p
+        .tokens
+        .get(open)
+        .is_some_and(|tok| matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)));
+    opens
+        .then(|| p.closing_paren_index(open))
+        .flatten()
+        .map(|close| close + 1)
+}
+
+/// A property's value written from `at`: a string, a number, a name or a
+/// parenthesized list. The index past it.
+fn property_value_end(p: &Parser<'_>, at: usize) -> Option<usize> {
+    let tok = p.tokens.get(at)?;
+    if matches!(
+        tok.kind,
+        TokenKind::Literal(LiteralKind::String | LiteralKind::Number)
+    ) {
+        Some(at + 1)
+    } else if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
+        paren_group_end(p, at)
+    } else {
+        routine_name_end(p, at)
+    }
+}
+
+/// A routine header option a vendor documents, written from `i`, but MySQL's
+/// characteristics ([`characteristic_at`]), `LANGUAGE`, `SET` and
+/// `TRANSFORM`: the index past it and what it states.
+fn header_option_at(
+    p: &Parser<'_>,
+    i: usize,
+) -> Option<(usize, crate::ast::AstRoutineCharacteristicKind)> {
+    use crate::ast::{
+        AstNullInput, AstParallelSafety, AstRoutineCharacteristicKind as Kind, AstRoutineProperty,
+        AstSecuritySpelling as Spelling, AstVolatility,
+    };
+    let security = |spelling, mode| Kind::Security { spelling, mode };
+    let worded: [(&[&str], Kind); 28] = [
+        (&["IMMUTABLE"], Kind::Volatility(AstVolatility::Immutable)),
+        (&["STABLE"], Kind::Volatility(AstVolatility::Stable)),
+        (&["VOLATILE"], Kind::Volatility(AstVolatility::Volatile)),
+        (&["NOT", "LEAKPROOF"], Kind::NotLeakproof),
+        (&["LEAKPROOF"], Kind::Leakproof),
+        (
+            &["CALLED", "ON", "NULL", "INPUT"],
+            Kind::NullInput(AstNullInput::Called),
+        ),
+        (
+            &["RETURNS", "NULL", "ON", "NULL", "INPUT"],
+            Kind::NullInput(AstNullInput::ReturnsNull),
+        ),
+        (&["STRICT"], Kind::NullInput(AstNullInput::Strict)),
+        (
+            &["PARALLEL", "UNSAFE"],
+            Kind::Parallel(AstParallelSafety::Unsafe),
+        ),
+        (
+            &["PARALLEL", "RESTRICTED"],
+            Kind::Parallel(AstParallelSafety::Restricted),
+        ),
+        (
+            &["PARALLEL", "SAFE"],
+            Kind::Parallel(AstParallelSafety::Safe),
+        ),
+        (&["WINDOW"], Kind::Window),
+        (&["NONATOMIC"], Kind::Nonatomic),
+        (&["COPY", "GRANTS"], Kind::CopyGrants),
+        (&["COPY", "=", "(", "GRANTS", ")"], Kind::CopyGrants),
+        (&["MEMOIZABLE"], Kind::Memoizable),
+        (
+            &["PARAMETER", "STYLE", "PANDAS"],
+            Kind::ParameterStylePandas,
+        ),
+        (&["ENCRYPTION"], Kind::Encryption),
+        (&["RECOMPILE"], Kind::Recompile),
+        (&["SCHEMABINDING"], Kind::SchemaBinding),
+        (&["NATIVE_COMPILATION"], Kind::NativeCompilation),
+        (&["INLINE", "=", "ON"], Kind::Inline { on: true }),
+        (&["INLINE", "=", "OFF"], Kind::Inline { on: false }),
+        (&["FOR", "REPLICATION"], Kind::ForReplication),
+        (
+            &["SECURITY", "DEFINER"],
+            security(Spelling::Plain, ExecuteAsMode::Owner),
+        ),
+        (
+            &["SECURITY", "INVOKER"],
+            security(Spelling::Plain, ExecuteAsMode::Caller),
+        ),
+        (
+            &["EXTERNAL", "SECURITY", "DEFINER"],
+            security(Spelling::External, ExecuteAsMode::Owner),
+        ),
+        (
+            &["EXTERNAL", "SECURITY", "INVOKER"],
+            security(Spelling::External, ExecuteAsMode::Caller),
+        ),
+    ];
+    if let Some(read) = worded
+        .into_iter()
+        .find_map(|(words, kind)| Some((p.words_end(i, words)?, kind)))
+    {
+        return Some(read);
+    }
+    let span = |from: usize, past: usize| p.tokens_span(from, past);
+    let number = |at: usize| {
+        p.tokens
+            .get(at)
+            .is_some_and(|tok| matches!(tok.kind, TokenKind::Literal(LiteralKind::Number)))
+            .then_some(at + 1)
+    };
+    if p.word_at(i, "COST") {
+        let past = number(i + 1)?;
+        return Some((
+            past,
+            Kind::Cost {
+                value_span: span(i + 1, past)?,
+            },
+        ));
+    }
+    if p.word_at(i, "ROWS") {
+        let past = number(i + 1)?;
+        return Some((
+            past,
+            Kind::Rows {
+                value_span: span(i + 1, past)?,
+            },
+        ));
+    }
+    if p.word_at(i, "SUPPORT") {
+        let past = routine_name_end(p, i + 1)?;
+        let function_span = span(i + 1, past)?;
+        return Some((past, Kind::Support { function_span }));
+    }
+    if let Some(at) = p.words_end(i, &["DEFAULT", "COLLATION"]) {
+        let past = routine_name_end(p, at)?;
+        return Some((
+            past,
+            Kind::DefaultCollation {
+                name_span: span(at, past)?,
+            },
+        ));
+    }
+    let remote = p.word_at(i, "REMOTE");
+    if let Some(at) = p.words_end(i + usize::from(remote), &["WITH", "CONNECTION"]) {
+        let past = routine_name_end(p, at)?;
+        let name_span = span(at, past)?;
+        return Some((past, Kind::WithConnection { name_span, remote }));
+    }
+    let properties = [
+        ("RUNTIME_VERSION", AstRoutineProperty::RuntimeVersion),
+        ("TARGET_PATH", AstRoutineProperty::TargetPath),
+        (
+            "ARTIFACT_REPOSITORY",
+            AstRoutineProperty::ArtifactRepository,
+        ),
+        (
+            "EXTERNAL_ACCESS_INTEGRATIONS",
+            AstRoutineProperty::ExternalAccessIntegrations,
+        ),
+    ];
+    if let Some(name) = properties
+        .into_iter()
+        .find_map(|(word, name)| (p.word_at(i, word) && p.word_at(i + 1, "=")).then_some(name))
+    {
+        let past = property_value_end(p, i + 2)?;
+        return Some((
+            past,
+            Kind::Property {
+                name,
+                value_span: span(i + 2, past)?,
+            },
+        ));
+    }
+    // Each list's keyword, with what reading it gives.
+    type ListKind = fn(Span) -> Kind;
+    let lists: [(&str, ListKind); 5] = [
+        ("SECRETS", |list_span| Kind::Secrets { list_span }),
+        ("CREDENTIALS", |list_span| Kind::Credentials { list_span }),
+        ("ENVIRONMENT", |list_span| Kind::Environment { list_span }),
+        ("OPTIONS", |list_span| Kind::Options { list_span }),
+        ("ORDER", |list_span| Kind::Order { list_span }),
+    ];
+    let (_, list) = lists.into_iter().find(|(word, _)| p.word_at(i, word))?;
+    // Snowflake writes `SECRETS = ( … )`.
+    let open = match p.word_at(i, "SECRETS") && p.word_at(i + 1, "=") {
+        true => i + 2,
+        false => i + 1,
+    };
+    let past = paren_group_end(p, open)?;
+    Some((past, list(span(open, past)?)))
+}
+
+/// A routine's `SET <setting> { TO | = } <value> [, …]` or `SET <setting>
+/// FROM CURRENT` written from `i`: the index past it, the setting's name and
+/// its value.
+fn setting_at(
+    p: &Parser<'_>,
+    i: usize,
+) -> Option<(usize, Span, crate::ast::AstRoutineSettingValue)> {
+    use crate::ast::AstRoutineSettingValue as AstSettingValue;
+    let set = p.tokens.get(i)?;
+    if !matches!(set.kind, TokenKind::Keyword(Keyword::Set)) {
+        return None;
+    }
+    // A custom setting's name is dotted (`app.key`).
+    let setting = next_non_trivia_idx(p.tokens, i + 1)?;
+    let name_end = routine_name_end(p, setting)?;
+    let assign = next_non_trivia_idx(p.tokens, name_end)?;
+    let name_span = p.tokens_span(setting, name_end)?;
+    if p.word_at(assign, "FROM") && p.word_at(assign + 1, "CURRENT") {
+        return Some((assign + 2, name_span, AstSettingValue::FromCurrent));
+    }
+    let assigns = p.tokens.get(assign).is_some_and(|tok| {
+        matches!(tok.kind, TokenKind::Keyword(Keyword::To)) || tok.lexeme(p.source) == "="
+    });
+    if !assigns {
+        return None;
+    }
+    let mut at = assign + 1;
+    let mut values = Vec::new();
+    loop {
+        let past = setting_value_end(p, at)?;
+        values.push(p.tokens_span(at, past)?);
+        let comma = p
+            .tokens
+            .get(past)
+            .is_some_and(|tok| matches!(tok.kind, TokenKind::Punctuation(Punctuation::Comma)));
+        if !comma {
+            return Some((past, name_span, AstSettingValue::Values(values)));
+        }
+        at = past + 1;
+    }
+}
+
+/// The index past a setting's value written at `at`: a literal that ends
+/// ([`Parser::literal_end`]), a signed number, or one word. An unclosed
+/// string, an `Unknown` token that runs to the end of the script, is none.
+fn setting_value_end(p: &Parser<'_>, at: usize) -> Option<usize> {
+    let value = p.tokens.get(at)?;
+    if matches!(
+        value.kind,
+        TokenKind::Eof | TokenKind::Punctuation(_) | TokenKind::Unknown
+    ) {
+        return None;
+    }
+    if p.one_literal_at(at).is_some() {
+        return p.literal_end(at);
+    }
+    let signed = matches!(
+        value.kind,
+        TokenKind::Operator(Operator::Minus | Operator::Plus)
+    ) && p
+        .tokens
+        .get(at + 1)
+        .is_some_and(|tok| matches!(tok.kind, TokenKind::Literal(LiteralKind::Number)));
+    Some(at + 1 + usize::from(signed))
+}
+
+/// Consumes `<type> [, FOR TYPE <type> …]` from `at`, the types of a
+/// `TRANSFORM FOR TYPE` clause, and returns each type's span; `None`, the
+/// cursor where it was, where a type does not parse.
+fn take_transform_types(p: &mut Parser<'_>, at: usize) -> Option<Vec<Span>> {
+    let resume = p.idx;
+    p.idx = at;
+    let mut types = Vec::new();
+    loop {
+        let from = p.idx;
+        let parsed = matches!(p.parse_data_type(), Some(Ok(_)));
+        let Some(span) = parsed.then(|| p.tokens_span(from, p.idx)).flatten() else {
+            p.idx = resume;
+            return None;
+        };
+        types.push(span);
+        match p.words_end(p.idx, &[",", "FOR", "TYPE"]) {
+            Some(next) => p.idx = next,
+            None => return Some(types),
+        }
+    }
+}
+
+/// The options a routine header writes outside MySQL's characteristics,
+/// read by [`Self::take`].
+#[derive(Default)]
+struct HeaderOptionsRead {
+    written: Vec<AstRoutineCharacteristic>,
+    /// The rights the first `EXECUTE AS` or `SECURITY` option gives.
+    security: Option<ExecuteAsMode>,
+    /// Inside T-SQL's `WITH <option> [, …]`: a `,` there separates options.
+    in_with_list: bool,
+}
+
+impl HeaderOptionsRead {
+    /// Consumes one option at the cursor, T-SQL's `WITH` before a list of
+    /// them or a `,` between two, and keeps the option; `false`, consuming
+    /// nothing, where none is written.
+    fn take(&mut self, p: &mut Parser<'_>) -> bool {
+        p.skip_trivia();
+        let at = p.idx;
+        let comma = p
+            .tokens
+            .get(at)
+            .is_some_and(|tok| matches!(tok.kind, TokenKind::Punctuation(Punctuation::Comma)));
+        if self.in_with_list && comma && starts_header_option(p, at + 1) {
+            p.idx = at + 1;
+            return true;
+        }
+        if let Some(mode) = take_execute_as_option(p) {
+            self.security = self.security.or(Some(mode));
+            return true;
+        }
+        if let Some(option) = take_routine_characteristic(p, HeaderOptions::All) {
+            if let crate::ast::AstRoutineCharacteristicKind::Security { mode, .. } = option.kind {
+                self.security = self.security.or(Some(mode));
+            }
+            self.written.push(option);
+            return true;
+        }
+        if p.word_at(at, "WITH") && starts_header_option(p, at + 1) {
+            p.idx = at + 1;
+            self.in_with_list = true;
+            return true;
+        }
+        self.in_with_list = false;
+        false
+    }
+}
+
+/// Header text read as no option, kept as the routine's unread text: each
+/// run of such tokens is one [`crate::ast::UnreadText`].
+#[derive(Default)]
+struct HeaderUnread {
+    runs: Vec<crate::ast::UnreadText>,
+    /// The first token of the run being read.
+    from: Option<usize>,
+}
+
+impl HeaderUnread {
+    /// Consumes the token at the cursor as unread header text.
+    fn take(&mut self, p: &mut Parser<'_>) {
+        p.skip_trivia();
+        self.from = self.from.or(Some(p.idx));
+        p.advance()
+            .expect_invariant("header token consumed after peek");
+    }
+
+    /// Ends the run being read where the token at `at` starts.
+    fn close(&mut self, p: &Parser<'_>, at: usize) {
+        if let Some(from) = self.from.take() {
+            self.runs.extend(
+                p.tokens_span(from, at)
+                    .map(|span| crate::ast::UnreadText { span }),
+            );
+        }
+    }
+}
+
+/// The index past the `< … >` whose `<` is at `open`, nested ones included;
+/// `None` where the statement ends first.
+fn angle_group_end(p: &Parser<'_>, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for at in open..p.tokens.len() {
+        let tok = &p.tokens[at];
+        if ends_statement(tok) {
+            return None;
+        }
+        depth = match tok.lexeme(p.source) {
+            "<" => depth + 1,
+            ">" => depth.checked_sub(1)?,
+            ">>" => depth.checked_sub(2)?,
+            _ => depth,
+        };
+        if depth == 0 {
+            return Some(at + 1);
+        }
+    }
+    None
+}
+
+/// Consumes the type a `RETURNS` names at the cursor: `[@variable] TABLE
+/// [( … ) | < … >]`, `[SETOF] <data type>`, then Snowflake's `[NOT] NULL`;
+/// `false`, the cursor where it was, where no type is read.
+fn take_return_type(p: &mut Parser<'_>) -> bool {
+    p.skip_trivia();
+    let from = p.idx;
+    let table_variable = p.tokens.get(from).is_some_and(|tok| {
+        matches!(
+            tok.kind,
+            TokenKind::Identifier {
+                kind: crate::lexer::IdentifierKind::AtVariable,
+                ..
+            }
+        )
+    });
+    let at = from + usize::from(table_variable);
+    let table = p
+        .tokens
+        .get(at)
+        .is_some_and(|tok| tok.kind == TokenKind::Keyword(Keyword::Table));
+    if table {
+        let columns = at + 1;
+        let past = match paren_group_end(p, columns) {
+            Some(past) => Some(past),
+            None if p.word_at(columns, "<") => angle_group_end(p, columns),
+            None => Some(columns),
+        };
+        let Some(past) = past else {
+            return false;
+        };
+        p.idx = past;
+    } else {
+        p.idx = at + usize::from(!table_variable && p.word_at(at, "SETOF"));
+        if table_variable || !matches!(p.parse_data_type(), Some(Ok(_))) {
+            p.idx = from;
+            return false;
+        }
+        // PostgreSQL's `<column>%TYPE` and `<table>%ROWTYPE`.
+        if let Some(past) = p.any_words_end(p.idx, &[&["%", "TYPE"], &["%", "ROWTYPE"]]) {
+            p.idx = past;
+        }
+        // MySQL's string types take a character set and a collation.
+        loop {
+            let named = p
+                .any_words_end(p.idx, &[&["CHARACTER", "SET"], &["CHARSET"], &["COLLATE"]])
+                .and_then(|name| routine_name_end(p, name));
+            match named {
+                Some(past) => p.idx = past,
+                None => break,
+            }
+        }
+    }
+    if let Some(past) = p
+        .words_end(p.idx, &["NOT", "NULL"])
+        .or_else(|| p.words_end(p.idx, &["NULL"]))
+    {
+        p.idx = past;
+    }
+    true
+}
+
+/// The parenthesis depth after `tok`, from `depth` before it.
+fn paren_depth_after(depth: usize, tok: &Token) -> usize {
+    if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
+        depth + 1
+    } else if matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen)) {
+        depth.saturating_sub(1)
+    } else {
+        depth
+    }
+}
+
+/// Whether a routine header option, or T-SQL's `WITH` before a list of
+/// them, starts at `i`.
+fn starts_header_option(p: &Parser<'_>, i: usize) -> bool {
+    let option = |at: usize| {
+        characteristic_at(p, at, HeaderOptions::All).is_some()
+            || header_option_at(p, at).is_some()
+            || execute_as_option_at(p.tokens, at, p.source).is_some()
+    };
+    option(i)
+        || setting_at(p, i).is_some()
+        || p.words_end(i, &["TRANSFORM", "FOR", "TYPE"]).is_some()
+        || (p.word_at(i, "WITH") && option(i + 1))
+}
+
+/// Consumes one routine header option at the cursor (`which` says which are
+/// read); `None`, consuming nothing, where none starts there. `SET
+/// search_path` is none: the routine keeps it apart.
+fn take_routine_characteristic(
+    p: &mut Parser<'_>,
+    which: HeaderOptions,
+) -> Option<AstRoutineCharacteristic> {
+    use crate::ast::AstRoutineCharacteristicKind as Kind;
+
+    p.skip_trivia();
+    let tokens = p.tokens;
+    let first = p.idx;
+    let start = tokens.get(first)?.span.start;
+    let value = tokens.get(first + 1);
+    let read = match which {
+        HeaderOptions::Characteristics => characteristic_at(p, first, which),
+        HeaderOptions::All => {
+            characteristic_at(p, first, which).or_else(|| header_option_at(p, first))
+        }
+    };
+    let all = which == HeaderOptions::All;
+    let search_path = p.word_at(first + 1, "search_path");
+    let kind = if let Some((past, kind)) = read {
+        p.idx = past;
+        kind
+    } else if let Some((past, name_span, value)) =
+        setting_at(p, first).filter(|_| all && !search_path)
+    {
+        p.idx = past;
+        Kind::Setting { name_span, value }
+    } else if let Some(at) = p
+        .words_end(first, &["TRANSFORM", "FOR", "TYPE"])
+        .filter(|_| all)
+    {
+        Kind::Transform {
+            type_spans: take_transform_types(p, at)?,
+        }
+    } else if value.is_some_and(|value| {
+        matches!(
+            value.kind,
+            TokenKind::Identifier { .. }
+                | TokenKind::Keyword(Keyword::Sql)
+                | TokenKind::Literal(LiteralKind::String)
+        )
+    }) {
+        // `None` where the word before the name is not `LANGUAGE`.
+        Kind::Language(take_language_clause(p)?.0)
+    } else {
+        return None;
+    };
+    let end = p.last_consumed_span()?.end;
+    Some(AstRoutineCharacteristic {
+        span: Span { start, end },
+        kind,
+    })
+}
+
+/// Consumes the options an `ALTER FUNCTION`, `PROCEDURE` or `ROUTINE` sets,
+/// from the cursor: header options, settings (`SET search_path TO DEFAULT`
+/// too), PostgreSQL's `RESET <setting>` and `RESET ALL`, then its
+/// `RESTRICT`. Text after them that ends no statement is kept unread, up to
+/// the statement's end. `None`, consuming nothing, where no option starts
+/// here.
+pub(crate) fn take_routine_alteration(p: &mut Parser<'_>) -> Option<AstRoutineAlteration> {
+    use crate::ast::AstRoutineCharacteristicKind as Kind;
+    p.skip_trivia();
+    let start = p.tokens.get(p.idx)?.span.start;
+    let mut options = Vec::new();
+    let mut search_path = None;
+    loop {
+        if let Some(path) = take_search_path_clause(p) {
+            search_path = Some(path);
+            continue;
+        }
+        if let Some(option) = take_routine_characteristic(p, HeaderOptions::All) {
+            options.push(option);
+            continue;
+        }
+        p.skip_trivia();
+        let first = p.idx;
+        let kind = if let Some((past, name_span, value)) = setting_at(p, first) {
+            p.idx = past;
+            Kind::Setting { name_span, value }
+        } else if p.word_at(first, "RESET") && p.word_at(first + 1, "ALL") {
+            p.idx = first + 2;
+            Kind::Reset { setting_span: None }
+        } else if let Some(past) = p
+            .word_at(first, "RESET")
+            .then(|| routine_name_end(p, first + 1))
+            .flatten()
+        {
+            let setting_span = p.tokens_span(first + 1, past);
+            p.idx = past;
+            Kind::Reset { setting_span }
+        } else {
+            break;
+        };
+        let span = p.tokens_span(first, p.idx)?;
+        options.push(AstRoutineCharacteristic { span, kind });
+    }
+    if options.is_empty() && search_path.is_none() {
+        return None;
+    }
+    p.skip_trivia();
+    let restrict = p.word_at(p.idx, "RESTRICT").then(|| p.tokens[p.idx].span);
+    if restrict.is_some() {
+        p.idx += 1;
+    }
+    let read_end = p.last_consumed_span()?.end;
+    // Text after the options runs to the statement's end, or to where the
+    // recovery from a statement that does not parse resumes.
+    p.skip_trivia();
+    let from = p.idx;
+    let mut past = from;
+    while let Some(tok) = p.tokens.get(past) {
+        if ends_procedure_header(p, tok) || recovery_resumes_at(p, past) {
+            break;
+        }
+        past = p.next_at_statement_level(past);
+    }
+    let unread = p.tokens_span(from, past).map(|span| {
+        p.record_unparsed_secrets(from, past);
+        p.idx = past;
+        crate::ast::UnreadText { span }
+    });
+    let end = unread.as_ref().map_or(read_end, |text| text.span.end);
+    Some(AstRoutineAlteration {
+        span: Span { start, end },
+        options,
+        search_path,
+        restrict_span: restrict,
+        unread,
+    })
+}
+
+/// Consumes MySQL's `USING ( [schema.]library [[AS] alias] [, …] )` at the
+/// cursor; `None`, consuming nothing, where it is not written as that.
+fn take_used_libraries(p: &mut Parser<'_>) -> Option<Vec<AstUsedLibrary>> {
+    let tokens = p.tokens;
+    let next = |at: usize| next_non_trivia_idx(tokens, at);
+    let punctuation =
+        |at: usize, mark: Punctuation| tokens[at].kind == TokenKind::Punctuation(mark);
+    let using =
+        next(p.idx).filter(|&at| matches!(tokens[at].kind, TokenKind::Keyword(Keyword::Using)))?;
+    let open = next(using + 1).filter(|&at| punctuation(at, Punctuation::LParen))?;
+    let mut libraries = Vec::new();
+    let mut at = next(open + 1)?;
+    loop {
+        let (past_name, name_span) = p.name_span_at(at, NamePosition::Object)?;
+        at = next(past_name)?;
+        let named_after_as = matches!(tokens[at].kind, TokenKind::Keyword(Keyword::As));
+        if named_after_as {
+            at = next(at + 1)?;
+        }
+        let alias_span = p
+            .can_be_identifier_token(&tokens[at])
+            .then_some(tokens[at].span);
+        if alias_span.is_some() {
+            at = next(at + 1)?;
+        } else if named_after_as {
+            return None;
+        }
+        libraries.push(AstUsedLibrary {
+            name_span,
+            alias_span,
+        });
+        if punctuation(at, Punctuation::RParen) {
+            p.idx = at + 1;
+            return Some(libraries);
+        }
+        if !punctuation(at, Punctuation::Comma) {
+            return None;
+        }
+        at = next(at + 1)?;
+    }
+}
+
+/// Whether token `at` is the `AS` of a quoted body: one before a dollar
+/// quote, or before a string that ends the statement.
+fn quoted_body_at(p: &Parser<'_>, at: usize) -> bool {
+    let next = |from: usize| next_non_trivia_idx(p.tokens, from).map(|i| &p.tokens[i]);
+    let Some(body) = next(at + 1).filter(|_| p.word_at(at, "AS")) else {
+        return false;
+    };
+    let string = body.kind.is_string_text();
+    let literal = p.one_literal_at(at + 1).filter(|_| string);
+    p.delimits_dollar_quote(body)
+        || literal.is_some_and(|text| next(text.past).is_none_or(ends_statement))
+}
+
+/// Whether the recovery from a statement that does not parse resumes at token
+/// `at`. It counts a `(` as a bracket first, so never at a query's.
+fn recovery_resumes_at(p: &Parser<'_>, at: usize) -> bool {
+    let bracket = p
+        .tokens
+        .get(at)
+        .is_some_and(|tok| matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)));
+    !bracket && p.starts_statement(at, StatementContext::Recovery)
+}
+
+/// How many brackets are open after `tok`, `open` being open before it, as
+/// the recovery from a statement that does not parse counts them.
+fn brackets_after(open: usize, tok: &Token) -> usize {
+    use Punctuation::{LBracket, LParen, RBracket, RParen};
+    if matches!(tok.kind, TokenKind::Punctuation(LParen | LBracket)) {
+        open + 1
+    } else if matches!(tok.kind, TokenKind::Punctuation(RParen | RBracket)) {
+        open.saturating_sub(1)
+    } else {
+        open
+    }
+}
+
+/// Where text in place of a body that is read as no statement ends, from its
+/// first token `from`, its brackets counted as the recovery from a statement
+/// that does not parse counts them: outside them, at the first later token
+/// that ends the header or that recovery resumes at (the next routine's
+/// `CREATE` is one); inside them, at a `;` that any statement follows.
+fn unread_text_end(p: &Parser<'_>, from: usize) -> usize {
+    let mut brackets = 0usize;
+    for (at, tok) in p.tokens.iter().enumerate().skip(from) {
+        brackets = brackets_after(brackets, tok);
+        let semi = matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi));
+        let ends = if brackets > 0 && semi {
+            next_non_trivia_idx(p.tokens, at + 1).is_some_and(|next| p.leads_statement(next))
+        } else {
+            let resumes = brackets == 0 && at > from;
+            ends_procedure_header(p, tok) || (resumes && recovery_resumes_at(p, at))
+        };
+        if ends {
+            return at;
+        }
+    }
+    p.tokens.len()
+}
+
+/// Where a MySQL procedure's body opens past header text at the cursor that
+/// is read as no clause: at a `BEGIN` or the `AS` of a quoted body, where no
+/// other statement starts first. `None` where the body is at the cursor.
+fn body_past_header_text(p: &mut Parser<'_>) -> Option<usize> {
+    let first = p.idx;
+    let tok = p.tokens.get(first)?;
+    if p.word_at(first, "AS") || p.delimits_dollar_quote(tok) || ends_procedure_header(p, tok) {
+        return None;
+    }
+    let routine = next_routine_definition(p, first);
+    let end = unread_text_end(p, first);
+    let quoted = (first..end).find(|&at| quoted_body_at(p, at));
+    let at = quoted.or(Some(end).filter(|&at| p.word_at(at, "BEGIN")))?;
+    // The body may be a statement that writes the word (`XA BEGIN 'x1'`).
+    let mark = read_mark(p);
+    let last_end = last_end_before(p, first, routine);
+    let statement = read_body_statement(p, routine, last_end, tok.span.start);
+    undo_read(p, mark);
+    statement.is_none().then_some(at)
+}
+
+/// What [`undo_read`] restores: the cursor, the parse mode, and how many
+/// errors and routine bodies the reads so far recorded.
+fn read_mark(p: &Parser<'_>) -> (usize, crate::parser::core::ParserMode, [usize; 4]) {
+    let recorded = [
+        p.recovery_errors.len(),
+        p.dollar_bodies.len(),
+        p.read_bodies.len(),
+        p.foreign_bodies.len(),
+    ];
+    (p.idx, p.mode, recorded)
+}
+
+/// Undoes what was read since `mark`. The secrets it recorded stay masked.
+fn undo_read(
+    p: &mut Parser<'_>,
+    (idx, mode, [errors, dollar, sql, foreign]): (
+        usize,
+        crate::parser::core::ParserMode,
+        [usize; 4],
+    ),
+) {
+    p.idx = idx;
+    p.restore_mode(mode);
+    p.recovery_errors.truncate(errors);
+    p.dollar_bodies.truncate(dollar);
+    p.read_bodies.truncate(sql);
+    p.foreign_bodies.truncate(foreign);
+}
+
+/// The last `END` of the tokens `from..routine`: a block opened there closes
+/// only at one.
+fn last_end_before(p: &Parser<'_>, from: usize, routine: usize) -> Option<usize> {
+    (from..routine).rev().find(|&at| p.word_at(at, "END"))
+}
+
+/// Reads the statement at the cursor as a MySQL procedure's body, which
+/// starts at byte `body_start`. `None`, the read undone, at `COMMENT` (a
+/// characteristic with no string), at an assignment without its `SET`, at a
+/// clause with no statement (`AND …`), at text that is only a template or
+/// what was written for one, and at a block or compound statement left open
+/// before the next routine's `CREATE` (`routine`), the last `END` before
+/// which is `last_end`. Nor is one read that the recovery from a statement
+/// that does not parse skips, where text it leaves unread holds a token that
+/// recovery resumes at.
+fn read_body_statement(
+    p: &mut Parser<'_>,
+    routine: usize,
+    last_end: Option<usize>,
+    body_start: u32,
+) -> Option<AstStmt> {
+    let first = p.idx;
+    let mark = read_mark(p);
+    let declares = p.word_at(first, "DECLARE");
+    let closes = if declares || p.word_at(first, "BEGIN") {
+        last_end.is_some_and(|end| end > first)
+    } else {
+        compound_opener_at(p, first).is_none()
+            || compound_statement_end_before(p, first, routine).is_some()
+    };
+    let read = if !closes || p.word_at(first, "COMMENT") {
+        None
+    } else if declares {
+        parse_scripting_block(p)
+    } else {
+        try_parse_scripting_stmt(p, StmtContext::Block, body_start).ok()
+    };
+    let read = read.filter(|stmt| {
+        use AstStmt::{Assign, ClauseFragment as Clause};
+        use AstStmt::{JinjaConditionalStmt as Tags, JinjaPlaceholder as Template};
+        let hides = |text: &Span| {
+            std::iter::successors(Some(first), |&at| Some(p.next_at_statement_level(at)))
+                .take_while(|&at| at < p.idx)
+                .any(|at| recovery_resumes_at(p, at) && text.overlaps(p.tokens[at].span))
+        };
+        !matches!(
+            stmt,
+            Assign { .. } | Clause { .. } | Template { .. } | Tags(_)
+        ) && (first..p.idx).any(|at| !p.span_overlaps_placeholder(p.tokens[at].span))
+            && p.idx <= routine
+            && (recovery_resumes_at(p, first) || !stmt.unread().iter().any(hides))
+    });
+    if read.is_none() {
+        undo_read(p, mark);
+    }
+    read
+}
+
+/// The characteristics of a MySQL procedure and its one `USING ( … )`, which
+/// may stand anywhere among them.
+#[derive(Default)]
+struct CharacteristicClauses {
+    written: Vec<AstRoutineCharacteristic>,
+    libraries: Vec<AstUsedLibrary>,
+    /// The language the last `LANGUAGE` names: the one in force.
+    language: Option<AstRoutineLanguage>,
+    /// The rights the last `SQL SECURITY` gives: the ones in force.
+    security: Option<ExecuteAsMode>,
+}
+
+impl CharacteristicClauses {
+    /// Consumes one of the clauses at the cursor and keeps it; `false`,
+    /// consuming nothing, where none starts there. A second `USING` is none.
+    fn take(&mut self, p: &mut Parser<'_>) -> bool {
+        if let Some(characteristic) = take_routine_characteristic(p, HeaderOptions::Characteristics)
+        {
+            if let AstRoutineCharacteristicKind::Language(named) = &characteristic.kind {
+                self.language = Some(named.clone());
+            } else if let AstRoutineCharacteristicKind::Security { mode, .. } = characteristic.kind
+            {
+                self.security = Some(mode);
+            }
+            self.written.push(characteristic);
+            return true;
+        }
+        if !self.libraries.is_empty() {
+            return false;
+        }
+        self.libraries = take_used_libraries(p).unwrap_or_default();
+        !self.libraries.is_empty()
+    }
 }
 
 /// Reads a routine definition with no enclosing dollar-quoted block in force,
@@ -6260,11 +7236,11 @@ fn read_routine_definition(
 /// (`CREATE` or `ALTER`) and its `OR ALTER`.
 fn definition_verb(
     first: &crate::lexer::Token,
-    or_alter_span: Option<Span>,
+    or_clause: Option<crate::ast::AstOrClause>,
 ) -> crate::ast::AstDefinitionVerb {
     if matches!(first.kind, TokenKind::Keyword(Keyword::Alter)) {
         crate::ast::AstDefinitionVerb::Alter
-    } else if or_alter_span.is_some() {
+    } else if or_clause.is_some_and(|clause| clause.word == AstOrWord::Alter) {
         crate::ast::AstDefinitionVerb::CreateOrAlter
     } else {
         crate::ast::AstDefinitionVerb::Create
@@ -6283,6 +7259,7 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     // T-SQL's `ALTER PROC[EDURE] name … AS body` restates the definition and
     // is read the same way, `create_span` holding its `ALTER`.
     let create_span = p.current_span();
+    let create_idx = p.idx;
     let create_kw = p
         .advance()
         .ok_or_eof(create_span, vec!["CREATE".to_string()])?;
@@ -6305,39 +7282,28 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     let create_kw_span = create_kw.span;
 
     // Optional: OR REPLACE / OR ALTER
-    let mut or_replace_span: Option<Span> = None;
-    let mut or_alter_span: Option<Span> = None;
-    if let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-            let or_tok = p.advance().expect_invariant("OR token should be available");
-            let or_start = or_tok.span.start;
-            if let Some(next_tok) = p.peek_non_trivia() {
-                if matches!(next_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                    let replace = p
-                        .advance()
-                        .expect_invariant("REPLACE token should be available");
-                    or_replace_span = Some(Span {
-                        start: or_start,
-                        end: replace.span.end,
-                    });
-                } else if matches!(next_tok.kind, TokenKind::Keyword(Keyword::Alter)) {
-                    let alter = p
-                        .advance()
-                        .expect_invariant("ALTER token should be available");
-                    or_alter_span = Some(Span {
-                        start: or_start,
-                        end: alter.span.end,
-                    });
-                }
-            }
-        }
-    }
-    let verb = definition_verb(create_kw, or_alter_span);
+    let or_clause = p.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
+    let verb = definition_verb(create_kw, or_clause.clause());
 
     // Optional MySQL `DEFINER = { user | CURRENT_USER }` clause (precedes
     // PROCEDURE). Fully parsed into the typed security-context primitive,
     // not skipped — the body runs under this account's privileges.
     let definer = p.parse_definer_clause();
+
+    // Optional Snowflake `{ TEMP | TEMPORARY }` then `SECURE`
+    let temp_keyword_span = p
+        .peek_non_trivia()
+        .filter(|tok| {
+            matches!(
+                tok.kind,
+                TokenKind::Keyword(Keyword::Temp) | TokenKind::Keyword(Keyword::Temporary)
+            )
+        })
+        .map(|tok| tok.span);
+    if temp_keyword_span.is_some() {
+        p.advance();
+    }
+    let secure_keyword_span = take_secure_keyword(p);
 
     // Expect PROCEDURE keyword
     let proc_span = p.current_span();
@@ -6357,169 +7323,240 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     let procedure_keyword_span = proc_kw.span;
 
     let name_span = p.parse_object_name_span()?;
-    let name_end = name_span.end;
 
     // Parse parameter list in parentheses (optional in MSSQL)
-    let mut params_span;
-    let mut params_end;
-    if let Some(tok) = p.peek_non_trivia() {
-        if matches!(
+    let mut params_span: Option<Span> = None;
+    let opens_list = p.peek_non_trivia().is_some_and(|tok| {
+        matches!(
             tok.kind,
             TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-        ) {
-            let lparen = p.advance().expect_invariant("( confirmed by peek");
-            let params_start = lparen.span.start;
-            params_end = lparen.span.end;
+        )
+    });
+    if opens_list {
+        let lparen = p.advance().expect_invariant("( confirmed by peek");
+        let params_start = lparen.span.start;
+        let mut params_end = lparen.span.end;
 
-            // Collect tokens until closing parenthesis
-            let mut paren_depth = 1;
-            while paren_depth > 0 {
-                let current_span = Span {
-                    start: params_end,
-                    end: params_end,
-                };
-                let tok = p
-                    .advance()
-                    .ok_or_eof(current_span, vec![") to close parameter list".to_string()])?;
-                params_end = tok.span.end;
-                match tok.kind {
-                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen) => paren_depth += 1,
-                    TokenKind::Punctuation(crate::lexer::Punctuation::RParen) => paren_depth -= 1,
-                    _ => {}
-                }
-            }
-            params_span = Span {
-                start: params_start,
+        // Collect tokens until closing parenthesis
+        let mut paren_depth = 1;
+        while paren_depth > 0 {
+            let current_span = Span {
+                start: params_end,
                 end: params_end,
             };
-        } else {
-            // No parenthesized parameter list (MSSQL style).
-            // Params may appear unparenthesized before AS — they'll be consumed
-            // by the "skip until RETURNS/LANGUAGE/AS" loop below.
-            params_end = name_end;
-            params_span = Span {
-                start: name_end,
-                end: name_end,
-            };
+            let tok = p
+                .advance()
+                .ok_or_eof(current_span, vec![") to close parameter list".to_string()])?;
+            params_end = tok.span.end;
+            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
+                paren_depth += 1;
+            } else if matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen)) {
+                paren_depth -= 1;
+            }
         }
-    } else {
-        params_end = name_end;
-        params_span = Span {
-            start: name_end,
-            end: name_end,
-        };
+        params_span = Some(Span {
+            start: params_start,
+            end: params_end,
+        });
     }
 
     // Optional: COPY GRANTS, NOT NULL, and other clauses before RETURNS.
     // For T-SQL unparenthesized params (`@x TYPE, @y TYPE` between
-    // proc name and AS), this loop consumes them — track the end so
-    // the params_span covers the parameter text, so the typed
-    // parameter list can be parsed from it.
-    let was_parenthesized = params_span.end > params_span.start;
+    // proc name and AS), this loop consumes them: the params_span covers
+    // their text, from the first parameter's first token, so the typed
+    // parameter list can be parsed from it and a comment before it stays
+    // the trivia between the name and the parameters.
+    let was_parenthesized = params_span.is_some();
     let clauses_first = p.idx;
+    let number_span = match was_parenthesized {
+        true => None,
+        false => take_procedure_number(p),
+    };
+    if number_span.is_some() {
+        params_span = p.tokens_span(clauses_first, p.idx);
+    }
+    // Where the body follows the characteristics directly, the first token
+    // that is none of them starts it, unless it is header text a body opens
+    // after.
+    let body_follows = p.dialect.procedure_body_follows_characteristics();
+    let mut characteristics = CharacteristicClauses::default();
+    let mut options = HeaderOptionsRead::default();
+    let mut header_unread = HeaderUnread::default();
+    // An option is read: parameters written with no parentheses end before it.
+    let mut options_read = false;
+    let mut starts_statement = false;
+    let mut body_at = None;
+    if body_follows {
+        while characteristics.take(p) {}
+        p.skip_trivia();
+        starts_statement = p.leads_statement(p.idx) || label_prefix_at(p, p.idx).is_some();
+        body_at = match starts_statement {
+            true => Some(p.idx),
+            false => body_past_header_text(p).or(Some(p.idx)),
+        };
+    }
     while let Some(tok) = p.peek_non_trivia() {
-        if matches!(
-            tok.kind,
-            TokenKind::Keyword(Keyword::Returns)
-                | TokenKind::Keyword(Keyword::Language)
-                | TokenKind::Keyword(Keyword::As)
-                | TokenKind::Keyword(Keyword::Begin)
-                | TokenKind::Keyword(Keyword::Declare)
-        ) || execute_as_option_at(p.tokens, p.idx, p.source).is_some()
+        if body_follows
+            || ends_procedure_header(p, tok)
+            || matches!(
+                tok.kind,
+                TokenKind::Keyword(Keyword::Returns)
+                    | TokenKind::Keyword(Keyword::Language)
+                    | TokenKind::Keyword(Keyword::As)
+                    | TokenKind::Keyword(Keyword::Begin)
+                    | TokenKind::Keyword(Keyword::Declare)
+            )
+            || execute_as_option_at(p.tokens, p.idx, p.source).is_some()
         {
             break;
         }
+        // An option ends parameters written with no parentheses (T-SQL's
+        // `WITH RECOMPILE`).
+        let at = p.idx;
+        let params_end = was_parenthesized || options_read;
+        let option = params_end || options.in_with_list || starts_header_option(p, at);
+        if option && options.take(p) {
+            header_unread.close(p, at);
+            options_read = true;
+            continue;
+        }
+        if params_end {
+            header_unread.take(p);
+            continue;
+        }
         if let Some(consumed) = p.advance() {
-            if !was_parenthesized {
-                params_end = consumed.span.end;
-            }
+            params_span = Some(Span {
+                start: params_span.map_or(consumed.span.start, |params| params.start),
+                end: consumed.span.end,
+            });
         }
     }
-    if !was_parenthesized && params_end > params_span.start {
-        params_span = Span {
-            start: params_span.start,
-            end: params_end,
-        };
-    }
+    header_unread.close(p, p.idx);
 
     // Optional: RETURNS clause (required in Snowflake, optional in PostgreSQL)
-    let returns_span;
-    if let Some(tok) = p.peek_non_trivia() {
+    let mut returns_span = None;
+    if let Some(tok) = p.peek_non_trivia().filter(|_| !body_follows) {
         if matches!(tok.kind, TokenKind::Keyword(Keyword::Returns)) {
             let returns_kw = p.advance().expect_invariant("RETURNS keyword");
             let returns_start = returns_kw.span.start;
             let mut returns_end = returns_kw.span.end;
 
             // Parse return type specification (can be simple type or TABLE(...))
-            // Collect tokens until we hit LANGUAGE, AS or an `EXECUTE AS` option
-            while let Some(tok) = p.peek_non_trivia() {
-                if matches!(tok.kind, TokenKind::Keyword(Keyword::Language))
-                    || matches!(tok.kind, TokenKind::Keyword(Keyword::As))
-                    || execute_as_option_at(p.tokens, p.idx, p.source).is_some()
-                {
+            // Collect tokens until we hit the statement's end, or LANGUAGE,
+            // AS or another header option outside the type's parentheses
+            let mut depth = 0usize;
+            if take_return_type(p) {
+                returns_end = p.last_consumed_span().map_or(returns_end, |last| last.end);
+            }
+            while let Some(tok) = p
+                .peek_non_trivia()
+                .filter(|_| returns_end == returns_kw.span.end)
+            {
+                let ends = matches!(
+                    tok.kind,
+                    TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
+                );
+                let stops = matches!(
+                    tok.kind,
+                    TokenKind::Keyword(Keyword::Language | Keyword::As)
+                ) || starts_header_option(p, p.idx);
+                if ends || (depth == 0 && stops) {
                     break;
                 }
+                depth = paren_depth_after(depth, tok);
                 let t = p
                     .advance()
                     .expect_invariant("return type token consumed in CREATE PROCEDURE");
                 returns_end = t.span.end;
             }
-            returns_span = Span {
+            returns_span = Some(Span {
                 start: returns_start,
                 end: returns_end,
-            };
-        } else {
-            // No RETURNS clause (PostgreSQL procedures)
-            returns_span = Span {
-                start: params_end,
-                end: params_end,
-            };
+            });
         }
-    } else {
-        returns_span = Span {
-            start: params_end,
-            end: params_end,
-        };
     }
 
     // The body's language: `Sql` until a `LANGUAGE` clause, before or after
     // the body, names another.
-    let mut language = take_language_clause(p).map_or(AstRoutineLanguage::Sql, |(named, _)| named);
+    let mut language = characteristics
+        .language
+        .take()
+        .unwrap_or(AstRoutineLanguage::Sql);
+    // The mode the first `EXECUTE AS` option names, or MySQL's last
+    // `SQL SECURITY`; `SELF` and a named user name a principal no mode
+    // states.
+    let mut execute_as_mode: Option<ExecuteAsMode> = None;
+    if !body_follows {
+        if let Some((named, _)) = take_language_clause(p) {
+            language = named;
+        }
+    }
 
     // Skip any optional clauses (CALLED ON NULL INPUT, COMMENT, T-SQL's
     // `WITH <procedure_option> [, …]`, etc.) until the body's AS; the `AS`
     // of an `EXECUTE AS` option is the option's.
     let mut found_as = false;
-    // The mode the first `EXECUTE AS` option names; `SELF` and a named user
-    // name a principal no mode states.
-    let mut execute_as_mode: Option<ExecuteAsMode> = None;
     let mut search_path: Option<Vec<Span>> = None;
+    let mut handler_clauses = HandlerClauses::default();
+    // Whether the text skipped here or before the body's statement may set
+    // the rights.
+    let mut skipped_security = false;
     while let Some(tok) = p.peek_non_trivia() {
+        if let Some(body_at) = body_at {
+            if p.idx >= body_at {
+                p.idx = body_at;
+                found_as = p.word_at(body_at, "AS");
+                break;
+            }
+        }
         // If we hit BEGIN or DECLARE directly (without AS), BigQuery-style: body starts here
-        if matches!(
-            tok.kind,
-            TokenKind::Keyword(Keyword::Begin) | TokenKind::Keyword(Keyword::Declare)
-        ) {
+        else if ends_procedure_header(p, tok)
+            || matches!(
+                tok.kind,
+                TokenKind::Keyword(Keyword::Begin) | TokenKind::Keyword(Keyword::Declare)
+            )
+        {
             break;
         }
-        if let Some(mode) = take_execute_as_option(p) {
-            execute_as_mode = execute_as_mode.or(mode);
+        let at = p.idx;
+        if handler_clauses.take(p) {
+            header_unread.close(p, at);
             continue;
         }
+        if body_follows {
+            if let Some(mode) = take_execute_as_option(p).or_else(|| take_sql_security_option(p)) {
+                // MySQL applies the last.
+                execute_as_mode = Some(mode);
+                continue;
+            }
+        }
         if let Some((named, _)) = take_language_clause(p) {
+            header_unread.close(p, at);
             language = named;
             continue;
         }
         if let Some(path) = take_search_path_clause(p) {
+            header_unread.close(p, at);
             search_path = Some(path);
             continue;
         }
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::As)) {
+        if !body_follows && options.take(p) {
+            header_unread.close(p, at);
+            continue;
+        }
+        if body_at.is_none() && matches!(tok.kind, TokenKind::Keyword(Keyword::As)) {
             found_as = true;
             break;
         }
+        if !body_follows {
+            header_unread.take(p);
+            continue;
+        }
+        skipped_security |= p.word_at(p.idx, "SECURITY");
         p.advance();
     }
+    header_unread.close(p, p.idx);
+    execute_as_mode = execute_as_mode.or(options.security);
     p.record_setting_clause_secrets(clauses_first, p.idx);
 
     // Expect AS keyword (optional in BigQuery where BEGIN follows directly)
@@ -6546,7 +7583,26 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     let body_start_tok = p
         .peek_non_trivia()
         .ok_or_eof(body_span, vec!["procedure body".to_string()])?;
-    let mut body_start = body_start_tok.span.start;
+    // A routine whose code a stage holds names its handler and writes no
+    // body: it ends where its clauses do.
+    let staged_handler = handler_clauses
+        .handler
+        .filter(|_| !found_as && ends_statement(body_start_tok));
+    let bodiless = staged_handler.is_some();
+    if !found_as && !bodiless && ends_procedure_header(p, body_start_tok) {
+        return Err(ParseError::new(
+            body_start_tok.span,
+            ParseErrorKind::InvalidSyntax {
+                message: "Expected AS before procedure body".to_string(),
+            },
+        ));
+    }
+    let mut body_start = match bodiless {
+        true => p
+            .last_consumed_span()
+            .map_or(body_start_tok.span.start, |last| last.end),
+        false => body_start_tok.span.start,
+    };
     let mut body_end = body_start;
     let mut body_stmt_opt: Option<Box<AstStmt>> = None;
     let mut body_statements: Vec<AstStmt> = Vec::new();
@@ -6555,10 +7611,26 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     let mut opening_delimiter_token: Option<crate::cst::TokenId> = None;
     let mut closing_delimiter_token: Option<crate::cst::TokenId> = None;
     let mut dollar_body: Option<Span> = None;
+    let mut dollar_statements_at: Option<(usize, usize)> = None;
+    let mut dollar_unread: Option<crate::ast::UnreadText> = None;
+    // The token of a string body read as a dollar-quoted one would be.
+    let mut quoted_at: Option<usize> = None;
+    // Whether the body is read as one statement with no block or `AS`, after
+    // which no clause is the procedure's.
+    let mut one_statement = false;
+    // The `BEGIN` of a labelled block that is a MySQL body, and its label.
+    let labelled_block = (body_follows && !found_as)
+        .then(|| label_prefix_at(p, p.idx))
+        .flatten()
+        .and_then(|(after, label)| Some((next_non_trivia_idx(p.tokens, after)?, label)))
+        .filter(|&(begin, _)| matches!(p.tokens[begin].kind, TokenKind::Keyword(Keyword::Begin)));
 
+    if bodiless {
+        // No body to read.
+    }
     // If body starts with a dollar-quote delimiter (`$$` or `$tag$`), parse the
     // body content and find the matching close tag (same lexeme as the opener).
-    if p.delimits_dollar_quote(body_start_tok) {
+    else if p.delimits_dollar_quote(body_start_tok) {
         had_delimiters = true;
         let opening_delimiter = p
             .advance()
@@ -6575,6 +7647,8 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         closing_delimiter_token = parsed.closing_delimiter_token;
         body_end = parsed.body_end;
         delimiter_end = parsed.delimiter_end;
+        dollar_statements_at = parsed.statements_at;
+        dollar_unread = parsed.unread;
         dollar_body = Some(Span {
             start: opening_delimiter.span.start,
             end: delimiter_end,
@@ -6602,9 +7676,7 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
                 first => {
                     let first = match first {
                         Ok(stmt) => stmt,
-                        Err(err) => {
-                            create_error_and_sync(p, body_start, first_idx, &err, &terminators).0
-                        }
+                        Err(_) => opaque_and_sync(p, body_start, first_idx, &terminators),
                     };
                     let (rest, _errors) =
                         parse_body_with_recovery(p, StmtContext::Block, body_start, &terminators);
@@ -6626,11 +7698,14 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
             }
         }
     }
-    // If body starts with BEGIN or DECLARE, parse it as a scripting block
-    else if matches!(
-        body_start_tok.kind,
-        TokenKind::Keyword(Keyword::Begin) | TokenKind::Keyword(Keyword::Declare)
-    ) {
+    // If body starts with BEGIN (after a MySQL label) or DECLARE, parse it as
+    // a scripting block
+    else if labelled_block.is_some()
+        || matches!(
+            body_start_tok.kind,
+            TokenKind::Keyword(Keyword::Begin) | TokenKind::Keyword(Keyword::Declare)
+        )
+    {
         // Try to parse the block using parse_scripting_block for DECLARE or parse_block_stmt for BEGIN
         // If it fails, fall back to collecting tokens. A `BEGIN` with no
         // `END` after it does not close: the rest of the input is not read
@@ -6638,10 +7713,13 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         let save_idx = p.idx;
         let block_result = if matches!(body_start_tok.kind, TokenKind::Keyword(Keyword::Declare)) {
             parse_scripting_block(p)
-        } else if p.end_written_after(save_idx) {
-            parse_block_stmt(p)
-        } else {
+        } else if !p.end_written_after(save_idx) {
             None
+        } else if let Some((begin, label)) = labelled_block {
+            p.idx = begin;
+            try_parse_block_stmt_with_label(p, Some(label)).ok()
+        } else {
+            parse_block_stmt(p)
         };
         match block_result {
             Some(block_stmt) => {
@@ -6651,60 +7729,106 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
             }
             None => {
                 // A body that does not parse as a block is one statement not
-                // parsed over its tokens to the first `;`, its secrets
+                // parsed over its tokens to the statement end, its secrets
                 // recorded; what follows is read on.
                 p.idx = save_idx;
-                while let Some(tok) = p.peek_non_trivia() {
-                    if matches!(
-                        tok.kind,
-                        TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                    ) {
-                        break;
-                    }
-                    let t = p.advance().expect_invariant(
-                        "procedure body token consumed after block parse failure",
-                    );
-                    body_end = t.span.end;
+                if let Some(rest) = p.consume_statement_rest() {
+                    body_end = rest.end;
                 }
                 p.record_unparsed_secrets(save_idx, p.idx);
-                body_stmt_opt = Some(Box::new(AstStmt::Error {
+                body_stmt_opt = Some(Box::new(AstStmt::OpaqueContent {
                     node_id: p.id_gen.next(),
                     span: Span {
                         start: body_start,
                         end: body_end,
                     },
-                    message: "procedure body does not parse as a block".to_string(),
-                    partial_tokens: p.tokens[save_idx..p.idx]
-                        .iter()
-                        .filter(|t| !is_skippable(t))
-                        .take(10)
-                        .map(|t| format!("{:?}", t.kind))
-                        .collect(),
                 }));
             }
         }
     }
-    // Otherwise, collect until semicolon (for string literal bodies)
-    else {
-        let from = p.idx;
-        while let Some(tok) = p.peek_non_trivia() {
-            if matches!(
-                tok.kind,
-                TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-            ) {
+    // Where the body follows the characteristics, it may be any one SQL
+    // statement. Text read as none is kept as written up to where a statement
+    // starts, which is read as the body in turn, or to the procedure's end.
+    // The script's own loop reads what follows the body.
+    else if body_follows && !found_as {
+        one_statement = true;
+        let first_idx = p.idx;
+        let routine = next_routine_definition(p, first_idx);
+        let last_end = last_end_before(p, first_idx, routine);
+        // A value the body's reader records no secret for (`DO @password :=
+        // 'x'`) is recorded as in text that does not parse, unless that text
+        // opens another body.
+        let skipped_to = unread_text_end(p, create_idx);
+        let opens_body = |at| {
+            ["AS", "BEGIN", "DECLARE"]
+                .iter()
+                .any(|word| p.word_at(at, word))
+        };
+        if !(first_idx..skipped_to).any(opens_body) {
+            p.record_setting_clause_secrets(first_idx, skipped_to);
+            p.record_unparsed_secrets(create_idx, skipped_to);
+        }
+        loop {
+            let from = p.idx;
+            if let Some(stmt) = read_body_statement(p, routine, last_end, body_start) {
+                body_statements.push(stmt);
                 break;
             }
-            let t = p
-                .advance()
-                .expect_invariant("procedure body token consumed for string literal body");
-            body_end = t.span.end;
+            p.idx = unread_text_end(p, from);
+            p.record_unparsed_secrets(from, p.idx);
+            skipped_security |= (from..p.idx).any(|at| p.word_at(at, "SECURITY"));
+            if let Some(span) = p.tokens_span(from, p.idx) {
+                body_statements.push(AstStmt::OpaqueContent {
+                    node_id: p.id_gen.next(),
+                    span,
+                });
+            }
+            if p.idx >= routine || !recovery_resumes_at(p, p.idx) {
+                break;
+            }
+        }
+        // What `SET`s give before the body's first `AS` and what the strings
+        // after it hold, as in a header and a string body.
+        let first_as = (first_idx..p.idx)
+            .find(|&at| matches!(p.tokens[at].kind, TokenKind::Keyword(Keyword::As)))
+            .unwrap_or(p.idx);
+        p.record_setting_clause_secrets(first_idx, first_as);
+        p.record_string_body_secrets(first_as, p.idx);
+        if let Some(body) = p.tokens_span(first_idx, p.idx) {
+            body_end = body.end;
+        }
+    }
+    // A string body where the dialect writes dollar-quoted ones: the string,
+    // and C's link symbol after it. What follows is the procedure's options,
+    // as after a `$$` body; a SQL body is read in place once its language is
+    // known.
+    else if let Some((from, past)) = string_body_at(p) {
+        had_delimiters = true;
+        quoted_at = Some(from);
+        p.idx = past;
+        body_end = p.tokens[past - 1].span.end;
+        delimiter_end = body_end;
+        p.record_string_body_secrets(from, past);
+    }
+    // Otherwise, collect until semicolon (for string literal bodies)
+    else {
+        p.skip_trivia();
+        let from = p.idx;
+        p.idx = p.statement_end(from);
+        if let Some(body) = p.tokens_span(from, p.idx) {
+            body_end = body.end;
         }
         p.record_string_body_secrets(from, p.idx);
     }
-    let body_span = Span {
+    // A `SQL SECURITY` in skipped header text may be the one in force.
+    let mut execute_as_mode = execute_as_mode
+        .or(characteristics.security)
+        .filter(|_| starts_statement || !skipped_security);
+    // A body with no text has no span.
+    let body_span = (body_start < body_end).then_some(Span {
         start: body_start,
         end: body_end,
-    };
+    });
 
     // PostgreSQL puts LANGUAGE after the body: AS $$...body...$$ LANGUAGE plpgsql
     let mut trailing_end = if had_delimiters {
@@ -6714,13 +7838,18 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     };
     if had_delimiters {
         let trailing_first = p.idx;
-        if let Some(end) = take_trailing_routine_options(p, &mut language, &mut search_path) {
+        if let Some(end) =
+            take_trailing_routine_options(p, &mut language, &mut search_path, &mut options)
+        {
             trailing_end = end;
         }
+        execute_as_mode = execute_as_mode.or(options.security);
         p.record_setting_clause_secrets(trailing_first, p.idx);
-    } else if let Some((named, end)) = take_language_clause(p) {
-        language = named;
-        trailing_end = end;
+    } else if !one_statement {
+        if let Some((named, end)) = take_language_clause(p) {
+            language = named;
+            trailing_end = end;
+        }
     }
 
     // Calculate the overall procedure span including delimiters
@@ -6734,62 +7863,96 @@ fn read_create_procedure(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     if let Some(span) = dollar_body {
         p.note_routine_body(span, &language, body_stmt_opt.as_deref());
     }
-    let params = p.read_procedure_params(params_span);
+    // A SQL body that is no block is its statements, read once its language
+    // is known.
+    let mut body_unread = None;
+    if let Some((first, closer)) =
+        dollar_statements_at.filter(|_| language == AstRoutineLanguage::Sql)
+    {
+        (body_statements, body_unread) = dollar_body_statements(p, first, closer);
+    }
+    // A quoted SQL body is read in place, as a dollar-quoted one is.
+    let quoted = quoted_at
+        .filter(|_| language == AstRoutineLanguage::Sql)
+        .and_then(|at| {
+            read_quoted_body(p, at, |reader| {
+                let parsed = read_opened_dollar_block_body(reader)?;
+                let statements = parsed
+                    .statements_at
+                    .map(|(first, closer)| dollar_body_statements(reader, first, closer));
+                Some((parsed, statements))
+            })
+            .flatten()
+        });
+    if let Some((parsed, statements)) = quoted {
+        body_stmt_opt = parsed.body_stmt;
+        dollar_unread = parsed.unread;
+        if let Some((statements, unread)) = statements {
+            body_statements = statements;
+            body_unread = unread;
+        }
+    }
+    let params = params_span.map_or_else(Vec::new, |span| p.read_procedure_params(span));
+    let libraries = handler_clauses.libraries;
+    let code = match staged_handler {
+        Some(handler) => {
+            crate::ast::AstProcedureCode::Staged(crate::ast::AstStagedCode { handler, libraries })
+        }
+        None => crate::ast::AstProcedureCode::Inline {
+            body: crate::ast::AstRoutineBody {
+                span: body_span,
+                stmt: body_stmt_opt,
+                // A body in another language holds no SQL to leave unread.
+                unread: body_unread
+                    .or(dollar_unread)
+                    .filter(|_| language == AstRoutineLanguage::Sql),
+                opening_delimiter_token,
+                closing_delimiter_token,
+                literal: quoted_at.map(|at| p.tokens[at].span),
+            },
+            statements: body_statements,
+            handler: handler_clauses.handler,
+            libraries,
+        },
+    };
     Ok(AstStmt::CreateProcedure(Box::new(
         crate::ast::AstCreateProcedureStmt {
             node_id: p.id_gen.next(),
             span,
             create_span: create_kw_span,
             verb,
-            or_replace_span,
-            or_alter_span,
+            or_clause: or_clause.clause(),
+            temp_keyword_span,
+            secure_keyword_span,
             procedure_keyword_span,
             name_span,
+            number_span,
             params_span,
+            params_parenthesized: was_parenthesized,
             params,
             returns_span,
             language,
-            body_span,
-            body_stmt: body_stmt_opt,
-            body_statements,
-            opening_delimiter_token,
-            closing_delimiter_token,
+            code,
             execute_as_mode,
             definer,
             search_path,
+            characteristics: [characteristics.written, options.written].concat(),
+            header_unread: header_unread.runs,
+            used_libraries: characteristics.libraries,
         },
     )))
 }
 
-/// Reads, at the cursor, the options PostgreSQL lets a routine write after
-/// its body: `LANGUAGE`, `SET` of a setting (`search_path`'s entries kept in
-/// `search_path`), `SECURITY` / `EXTERNAL SECURITY`, volatility,
-/// `[NOT] LEAKPROOF`, the NULL-input forms, `PARALLEL`, `COST`, `ROWS`,
-/// `SUPPORT` and `WINDOW`, each consumed; the end of the last, `None`
-/// where none is written.
+/// Reads, at the cursor, the options a routine writes after its
+/// dollar-quoted body: `LANGUAGE`, `SET search_path` (its entries kept in
+/// `search_path`) and the header options `options` keeps, each consumed;
+/// the end of the last, `None` where none is written.
 fn take_trailing_routine_options(
     p: &mut Parser<'_>,
     language: &mut AstRoutineLanguage,
     search_path: &mut Option<Vec<Span>>,
+    options: &mut HeaderOptionsRead,
 ) -> Option<u32> {
-    // `*` is any one token.
-    const OPTIONS: &[&[&str]] = &[
-        &["SECURITY", "*"],
-        &["EXTERNAL", "SECURITY", "*"],
-        &["IMMUTABLE"],
-        &["STABLE"],
-        &["VOLATILE"],
-        &["STRICT"],
-        &["LEAKPROOF"],
-        &["NOT", "LEAKPROOF"],
-        &["CALLED", "ON", "NULL", "INPUT"],
-        &["RETURNS", "NULL", "ON", "NULL", "INPUT"],
-        &["PARALLEL", "*"],
-        &["COST", "*"],
-        &["ROWS", "*"],
-        &["SUPPORT", "*"],
-        &["WINDOW"],
-    ];
     let mut end = None;
     loop {
         p.skip_trivia();
@@ -6798,79 +7961,12 @@ fn take_trailing_routine_options(
             end = Some(at);
             continue;
         }
-        let start = p.idx;
         if let Some(path) = take_search_path_clause(p) {
             *search_path = Some(path);
-        } else if !take_setting_clause(p) {
-            let past = OPTIONS.iter().find_map(|words| {
-                words
-                    .iter()
-                    .enumerate()
-                    .all(|(k, word)| {
-                        p.tokens.get(start + k).is_some_and(|tok| {
-                            !matches!(tok.kind, TokenKind::Eof | TokenKind::Punctuation(_))
-                                && (*word == "*" || tok.lexeme(p.source).eq_ignore_ascii_case(word))
-                        })
-                    })
-                    .then_some(start + words.len())
-            });
-            match past {
-                Some(past) => p.idx = past,
-                None => return end,
-            }
+        } else if !options.take(p) {
+            return end;
         }
         end = p.tokens.get(p.idx.checked_sub(1)?).map(|tok| tok.span.end);
-    }
-}
-
-/// Consumes a routine's `SET <setting> { TO | = } value [, …]` or `SET
-/// <setting> FROM CURRENT` clause at the current token; false, consuming
-/// nothing, where none starts here.
-fn take_setting_clause(p: &mut Parser<'_>) -> bool {
-    p.skip_trivia();
-    let Some(set) = p.tokens.get(p.idx) else {
-        return false;
-    };
-    if !matches!(set.kind, TokenKind::Keyword(Keyword::Set)) {
-        return false;
-    }
-    let Some(setting) = next_non_trivia_idx(p.tokens, p.idx + 1) else {
-        return false;
-    };
-    let named = p.tokens.get(setting).is_some_and(|tok| {
-        matches!(tok.kind, TokenKind::Identifier { .. }) || p.can_be_identifier_token(tok)
-    });
-    let Some(assign) = next_non_trivia_idx(p.tokens, setting + 1).filter(|_| named) else {
-        return false;
-    };
-    if p.word_at(assign, "FROM") && p.word_at(assign + 1, "CURRENT") {
-        p.idx = assign + 2;
-        return true;
-    }
-    let assigns = p.tokens.get(assign).is_some_and(|tok| {
-        matches!(tok.kind, TokenKind::Keyword(Keyword::To)) || tok.lexeme(p.source) == "="
-    });
-    if !assigns {
-        return false;
-    }
-    let mut at = assign + 1;
-    loop {
-        let value = p
-            .tokens
-            .get(at)
-            .is_some_and(|tok| !matches!(tok.kind, TokenKind::Eof | TokenKind::Punctuation(_)));
-        if !value {
-            return false;
-        }
-        let comma = p
-            .tokens
-            .get(at + 1)
-            .is_some_and(|tok| matches!(tok.kind, TokenKind::Punctuation(Punctuation::Comma)));
-        if !comma {
-            p.idx = at + 1;
-            return true;
-        }
-        at += 2;
     }
 }
 
@@ -6891,7 +7987,7 @@ fn take_language_clause(p: &mut Parser<'_>) -> Option<(AstRoutineLanguage, u32)>
         ) || execute_as_option_at(p.tokens, p.idx, p.source).is_some();
         if !ends_clause {
             let written = name.lexeme(p.source);
-            let value = if matches!(name.kind, TokenKind::Literal(LiteralKind::String)) {
+            let value = if name.kind.is_string_literal() {
                 crate::lexer::decode_string_literal(written, p.dialect)
                     .filter(|string| string.closed)
                     .map_or_else(|| written.to_string(), |string| string.value)
@@ -6907,9 +8003,9 @@ fn take_language_clause(p: &mut Parser<'_>) -> Option<(AstRoutineLanguage, u32)>
 }
 
 /// Whether MySQL's `CREATE [AGGREGATE] FUNCTION [IF NOT EXISTS] name RETURNS
-/// type SONAME` starts at the current `CREATE`.
-pub(crate) fn loadable_function_at(p: &Parser<'_>) -> bool {
-    let mut i = p.idx + 1;
+/// type SONAME` starts at the `CREATE` at token `create`.
+pub(crate) fn loadable_function_at(p: &Parser<'_>, create: usize) -> bool {
+    let mut i = create + 1;
     if p.word_at(i, "AGGREGATE") {
         i += 1;
     }
@@ -6949,12 +8045,7 @@ pub(crate) fn try_parse_mysql_loadable_function(p: &mut Parser<'_>) -> ParseResu
     let soname_span = next(p, "SONAME")?;
     let library = p
         .peek()
-        .filter(|t| {
-            matches!(
-                t.kind,
-                TokenKind::Literal(crate::lexer::LiteralKind::String)
-            )
-        })
+        .filter(|t| t.kind.is_string_literal())
         .map(|t| t.span)
         .ok_or_else(|| {
             ParseError::new(
@@ -6998,6 +8089,16 @@ pub(crate) fn parse_create_function(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
     read_routine_definition(p, read_create_function)
 }
 
+/// Consume Snowflake's `SECURE` routine modifier, where written.
+fn take_secure_keyword(p: &mut Parser<'_>) -> Option<Span> {
+    let span = p
+        .peek_non_trivia()
+        .filter(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::Secure)))
+        .map(|tok| tok.span)?;
+    p.advance();
+    Some(span)
+}
+
 fn read_create_function(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     // Parse: CREATE [OR REPLACE] [TEMP|TEMPORARY] [AGGREGATE] FUNCTION [IF NOT EXISTS]
     //        name(params) RETURNS type LANGUAGE SQL AS body
@@ -7021,34 +8122,8 @@ fn read_create_function(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     let create_span = create_kw.span;
 
     // Optional: OR REPLACE / OR ALTER
-    let mut or_replace_span: Option<Span> = None;
-    let mut or_alter_span: Option<Span> = None;
-    if let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-            let or_tok = p.advance().expect_invariant("OR token should be available");
-            let or_start = or_tok.span.start;
-            if let Some(next_tok) = p.peek_non_trivia() {
-                if matches!(next_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                    let replace = p
-                        .advance()
-                        .expect_invariant("REPLACE token should be available");
-                    or_replace_span = Some(Span {
-                        start: or_start,
-                        end: replace.span.end,
-                    });
-                } else if matches!(next_tok.kind, TokenKind::Keyword(Keyword::Alter)) {
-                    let alter = p
-                        .advance()
-                        .expect_invariant("ALTER token should be available");
-                    or_alter_span = Some(Span {
-                        start: or_start,
-                        end: alter.span.end,
-                    });
-                }
-            }
-        }
-    }
-    let verb = definition_verb(create_kw, or_alter_span);
+    let or_clause = p.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
+    let verb = definition_verb(create_kw, or_clause.clause());
 
     // Optional MySQL `DEFINER = { user | CURRENT_USER }` clause (precedes
     // FUNCTION). Fully parsed into the typed security-context primitive,
@@ -7068,6 +8143,7 @@ fn read_create_function(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
             temp_keyword_span = Some(temp_tok.span);
         }
     }
+    let secure_keyword_span = take_secure_keyword(p);
 
     // Optional: AGGREGATE keyword (BigQuery UDAF — tokenizes as Identifier)
     let mut aggregate_keyword_span: Option<Span> = None;
@@ -7127,6 +8203,98 @@ fn read_create_function(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
 
     let name_span = p.parse_object_name_span()?;
 
+    // Hive-style `AS '<class>' [USING { JAR | FILE | ARCHIVE } '<uri>' [, …]]`:
+    // a function a JVM class implements, with no parameter list.
+    let class_follows = p
+        .peek_non_trivia()
+        .is_some_and(|t| matches!(t.kind, TokenKind::Keyword(Keyword::As)))
+        && p.tokens
+            .get(p.idx + 1)
+            .is_some_and(|t| t.kind.is_string_literal());
+    if class_follows {
+        p.advance(); // AS
+        let class = p
+            .advance()
+            .expect_invariant("class literal confirmed by peek")
+            .span;
+        let mut end = class.end;
+        let mut resources = Vec::new();
+        let mut unread = None;
+        if p.peek_non_trivia()
+            .is_some_and(|t| matches!(t.kind, TokenKind::Keyword(Keyword::Using)))
+        {
+            // Where the words consumed and not read as a resource start.
+            let mut pending = p.advance().map(|using| using.span.start);
+            loop {
+                let kind = match p
+                    .peek_non_trivia()
+                    .map(|t| t.lexeme(p.source).to_ascii_uppercase())
+                {
+                    Some(word) if word == "JAR" => crate::ast::AstResourceKind::Jar,
+                    Some(word) if word == "FILE" => crate::ast::AstResourceKind::File,
+                    Some(word) if word == "ARCHIVE" => crate::ast::AstResourceKind::Archive,
+                    Some(_) | None => break,
+                };
+                if let Some(word) = p.advance() {
+                    pending.get_or_insert(word.span.start);
+                }
+                let uri = p
+                    .peek_non_trivia()
+                    .filter(|t| t.kind.is_string_literal())
+                    .map(|t| t.span);
+                let Some(uri) = uri else { break };
+                p.advance();
+                end = uri.end;
+                pending = None;
+                resources.push(crate::ast::AstFunctionResource { kind, uri });
+                if !p.peek_non_trivia().is_some_and(|t| {
+                    matches!(
+                        t.kind,
+                        TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+                    )
+                }) {
+                    break;
+                }
+                pending = p.advance().map(|comma| comma.span.start);
+            }
+            if let (Some(start), Some(last)) = (pending, p.last_consumed_span()) {
+                end = last.end;
+                unread = Some(crate::ast::UnreadText {
+                    span: Span {
+                        start,
+                        end: last.end,
+                    },
+                });
+            }
+        }
+        return Ok(AstStmt::CreateFunction(Box::new(
+            crate::ast::AstCreateFunctionStmt {
+                node_id: p.id_gen.next(),
+                span: Span {
+                    start: func_start,
+                    end,
+                },
+                create_span,
+                verb,
+                or_clause: or_clause.clause(),
+                temp_keyword_span,
+                secure_keyword_span,
+                aggregate_keyword_span,
+                function_keyword_span,
+                if_not_exists_span,
+                name_span,
+                definer,
+                definition: crate::ast::AstFunctionDefinition::Class(
+                    crate::ast::AstFunctionClass {
+                        class,
+                        resources,
+                        unread,
+                    },
+                ),
+            },
+        )));
+    }
+
     // Parse parameter list in parentheses
     let lparen = p
         .advance()
@@ -7170,7 +8338,14 @@ fn read_create_function(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     // `LANGUAGE` clause, in any place before or after the body, names
     // another.
     let mut language = AstRoutineLanguage::Sql;
+    let mut options = HeaderOptionsRead::default();
+    let mut header_unread = HeaderUnread::default();
     while let Some(tok) = p.peek_non_trivia() {
+        let at = p.idx;
+        if options.take(p) {
+            header_unread.close(p, at);
+            continue;
+        }
         if matches!(
             tok.kind,
             TokenKind::Keyword(Keyword::Returns | Keyword::As | Keyword::Return | Keyword::Begin)
@@ -7179,50 +8354,82 @@ fn read_create_function(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
             break;
         }
         if let Some((named, _)) = take_language_clause(p) {
+            header_unread.close(p, at);
             language = named;
             continue;
         }
-        p.advance();
+        header_unread.take(p);
     }
+    header_unread.close(p, p.idx);
     let returns = read_returns_clause(p);
     if let Some((named, _)) = take_language_clause(p) {
         language = named;
     }
 
-    // Skip any optional clauses (CALLED ON NULL INPUT, COMMENT, MEMOIZABLE,
-    // T-SQL's `WITH <function_option> [, …]`, etc.) until AS
-    // (Snowflake/PostgreSQL/BigQuery), RETURN (Databricks SQL UDF) or a
-    // body's BEGIN; the `AS` of an `EXECUTE AS` option is the option's.
+    // The options up to AS (Snowflake/PostgreSQL/BigQuery), RETURN
+    // (Databricks SQL UDF) or a body's BEGIN; the `AS` of an `EXECUTE AS`
+    // option is the option's.
     let mut search_path: Option<Vec<Span>> = None;
+    let mut handler_clauses = HandlerClauses::default();
     while let Some(tok) = p.peek_non_trivia() {
-        if take_execute_as_option(p).is_some() {
+        if ends_statement(tok) {
+            break;
+        }
+        let at = p.idx;
+        if handler_clauses.take(p) {
+            header_unread.close(p, at);
             continue;
         }
         if let Some((named, _)) = take_language_clause(p) {
+            header_unread.close(p, at);
             language = named;
             continue;
         }
         if let Some(path) = take_search_path_clause(p) {
+            header_unread.close(p, at);
             search_path = Some(path);
             continue;
         }
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::As))
-            || matches!(tok.kind, TokenKind::Keyword(Keyword::Return))
-            || matches!(tok.kind, TokenKind::Keyword(Keyword::Begin))
-        {
+        if options.take(p) {
+            header_unread.close(p, at);
+            continue;
+        }
+        if matches!(
+            tok.kind,
+            TokenKind::Keyword(Keyword::As | Keyword::Return | Keyword::Begin)
+        ) {
             break;
         }
-        p.advance();
+        header_unread.take(p);
     }
+    header_unread.close(p, p.idx);
     p.record_setting_clause_secrets(clauses_first, p.idx);
 
     // Expect AS (traditional function body) or RETURN (Databricks SQL UDF
     // body). A `BEGIN … END` body may follow the clauses directly: T-SQL's
     // `AS` is optional before it, and MySQL and Databricks write none.
-    let body_opens_block = p
-        .peek_non_trivia()
-        .is_some_and(|t| matches!(t.kind, TokenKind::Keyword(Keyword::Begin)));
-    let (is_return_body, body_intro_span) = if body_opens_block {
+    // T-SQL's is optional before an inline function's `RETURN` too.
+    let body_follows = p.peek_non_trivia().is_some_and(|t| {
+        matches!(t.kind, TokenKind::Keyword(Keyword::Begin))
+            || (p.dialect.uses_optional_statement_terminators()
+                && matches!(t.kind, TokenKind::Keyword(Keyword::Return)))
+    });
+    // A routine whose code a stage holds names its handler and writes no
+    // body: it ends where its clauses do.
+    let ends = p.peek_non_trivia().is_none_or(ends_statement);
+    let staged_handler = handler_clauses.handler.filter(|_| ends);
+    // A remote function's code is behind its connection.
+    let remote = options.written.iter().any(|option| {
+        matches!(
+            option.kind,
+            crate::ast::AstRoutineCharacteristicKind::WithConnection { remote: true, .. }
+        )
+    });
+    let bodiless = staged_handler.is_some() || (remote && ends);
+    let (is_return_body, body_intro_span) = if bodiless {
+        let end = p.last_consumed_span().map_or(func_start, |last| last.end);
+        (false, Span { start: end, end })
+    } else if body_follows {
         (false, p.current_span())
     } else {
         let body_intro_kw = p.advance().ok_or_eof(
@@ -7255,22 +8462,51 @@ fn read_create_function(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     let mut opening_delimiter_token: Option<crate::cst::TokenId> = None;
     let mut closing_delimiter_token: Option<crate::cst::TokenId> = None;
     let mut body_stmt: Option<Box<AstStmt>> = None;
+    let mut unread: Option<crate::ast::UnreadText> = None;
+    // Where a SQL body is more than its first statement: the index past that
+    // statement and the closing delimiter's.
+    let mut rest_at: Option<(usize, usize)> = None;
     let mut dollar_open: Option<u32> = None;
+    // The token of a string body read as a dollar-quoted one would be.
+    let mut quoted_at: Option<usize> = None;
 
-    if is_return_body {
-        // Databricks SQL UDF: RETURN <expr>
-        // Keep RETURN token inside body span for exact source preservation.
-        while let Some(tok) = p.peek_non_trivia() {
-            if matches!(
-                tok.kind,
-                TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-            ) {
-                break;
+    if bodiless {
+        // No body to read.
+    } else if is_return_body {
+        // Databricks SQL UDF: `RETURN <expr>`, or `RETURN <query>` for a
+        // table function. Keep RETURN token inside body span for exact
+        // source preservation.
+        let body_first = p.idx;
+        let return_token = Some(p.last_token_id());
+        let parsed = if crate::parser::set_operations::query_starts_at(p, body_first) {
+            try_parse_set_or_select_stmt(p).ok()
+        } else {
+            p.parse_expr().ok().map(|expr| {
+                let end = expr.span().end;
+                AstStmt::Return {
+                    node_id: p.id_gen.next(),
+                    span: Span {
+                        start: body_intro_span.start,
+                        end,
+                    },
+                    semicolon_token: None,
+                    return_span: body_intro_span,
+                    return_token,
+                    expr: Some(Box::new(expr)),
+                }
+            })
+        };
+        match parsed {
+            Some(stmt) => {
+                body_end = stmt.span().end;
+                body_stmt = Some(Box::new(stmt));
             }
-            let t = p
-                .advance()
-                .expect_invariant("function RETURN body token consumed");
-            body_end = t.span.end;
+            None => p.idx = body_first,
+        }
+        // Text left before the statement's end is the body's, unread.
+        if let Some(rest) = p.record_unparsed_secrets_of(Parser::consume_statement_rest) {
+            body_end = rest.end;
+            unread = Some(crate::ast::UnreadText { span: rest });
         }
     } else {
         p.skip_trivia();
@@ -7284,85 +8520,19 @@ fn read_create_function(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         // the matching close tag (same lexeme as the opener).
         if p.delimits_dollar_quote(body_start_tok) {
             had_delimiters = true;
-            let opening_delimiter = p
-                .advance()
-                .expect_invariant("Opening delimiter should be available"); // Skip opening $tag$
-            opening_delimiter_token = Some(p.last_token_id());
-            let open_tag_lo = opening_delimiter.span.start as usize;
-            let open_tag_hi = opening_delimiter.span.end as usize;
-            p.dollar_bodies.push(opening_delimiter.span.start);
-            dollar_open = Some(opening_delimiter.span.start);
-            let body_content_start = opening_delimiter.span.end; // Body starts after opening delimiter
-            let mut body_content_end = body_content_start;
-
-            // Save parser position to parse body content
-            let body_parse_start_idx = p.idx;
-
-            // Find closing delimiter (same tag as the opener)
-            while let Some(_tok) = p.peek_non_trivia() {
-                let t = p.advance().expect_invariant(
-                    "function body token consumed searching for closing delimiter",
-                );
-                if t.lexeme(p.source) == &p.source[open_tag_lo..open_tag_hi] {
-                    // Body ends before the closing delimiter
-                    closing_delimiter_token = Some(p.last_token_id());
-                    delimiter_end = t.span.end; // Save closing delimiter position for overall span
-                    break;
-                }
-                body_content_end = t.span.end;
+            let read = read_function_dollar_body(p);
+            opening_delimiter_token = read.opening_delimiter_token;
+            closing_delimiter_token = read.closing_delimiter_token;
+            dollar_open = Some(read.open_start);
+            if let Some(end) = read.delimiter_end {
+                delimiter_end = end;
             }
-
-            // Set body_span to exclude delimiters (just the content)
-            body_start = body_content_start;
-            body_end = body_content_end;
-
-            // Now try to parse the body content as Snowflake Scripting
-            // Reset parser to start of body content
-            let save_idx = p.idx;
-            let closer_idx = if closing_delimiter_token.is_some() {
-                save_idx - 1
-            } else {
-                save_idx
-            };
-            p.idx = body_parse_start_idx;
-
-            // Try to parse the body content as a typed inner statement.
-            //
-            // Valid `$$ … $$` body shapes:
-            //   - Scripting blocks: `BEGIN … END`, `DECLARE … BEGIN … END`
-            //     (Snowflake Scripting, MySQL/Databricks compound).
-            //   - Single SQL statement: a `SELECT` / DML / `RETURN <expr>`
-            //     etc. — the PG `LANGUAGE SQL` single-statement form
-            //     ("This can either be a single statement `RETURN
-            //     expression` or a block `BEGIN ATOMIC; … END`" — PG
-            //     CREATE FUNCTION docs) and the Snowflake SQL UDF
-            //     "A SQL expression or Snowflake Scripting block" form.
-            //
-            // Picking BEGIN/DECLARE keywords explicitly first preserves
-            // the existing scripting-block routing; everything else
-            // falls through to the generic [`parse_flow_statement`]
-            // dispatch so the body's statements are fully typed.
-            match read_dollar_body_block(p) {
-                Some(Ok(block)) => body_stmt = Some(Box::new(block)),
-                Some(Err(err)) => {
-                    body_stmt = Some(Box::new(failed_dollar_body(
-                        p,
-                        body_parse_start_idx,
-                        closer_idx,
-                        &err,
-                    )));
-                }
-                None => {
-                    if p.peek_non_trivia().is_some() {
-                        if let Ok(stmt) = p.parse_flow_statement() {
-                            body_stmt = Some(Box::new(stmt));
-                        }
-                    }
-                }
-            }
-
-            // Restore parser position to after closing $$
-            p.idx = save_idx;
+            // The body's text excludes its delimiters.
+            body_start = read.body_start;
+            body_end = read.body_end;
+            body_stmt = read.body_stmt;
+            unread = read.unread;
+            rest_at = read.rest_at;
         }
         // If body starts with BEGIN or DECLARE, parse it as a scripting block
         else if matches!(
@@ -7387,56 +8557,32 @@ fn read_create_function(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
                     body_end = block_stmt.span().end;
                     body_stmt = Some(Box::new(block_stmt));
                 }
+                // A block that does not parse is one statement not parsed.
                 None => {
-                    // Restore position and collect tokens instead
                     p.idx = save_idx;
-                    while let Some(tok) = p.peek_non_trivia() {
-                        if matches!(
-                            tok.kind,
-                            TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                        ) {
-                            break;
-                        }
-                        let t = p
-                            .advance()
-                            .expect_invariant("function body token consumed after parse failure");
-                        body_end = t.span.end;
+                    if let Some(body) = p.unparsed_statement_rest() {
+                        body_end = body.span().end;
+                        body_stmt = Some(Box::new(body));
                     }
                 }
             }
         }
-        // T-SQL inline table-valued function: `AS RETURN [(] query [)]`. The
-        // body ends where the query does; it is kept as written, as a
-        // body read to a terminator is.
+        // T-SQL inline table-valued function: `AS RETURN query`, the query
+        // in parentheses or not (`RETURN (SELECT …) UNION ALL SELECT …`).
+        // The body ends where the query does. Where none follows, the text
+        // up to a `;` or a statement is the body's unread text.
         else if matches!(body_start_tok.kind, TokenKind::Keyword(Keyword::Return)) {
+            let return_idx = p.idx;
             body_end = p.advance().expect_invariant("RETURN after peek").span.end;
-            let has_paren = p.peek_non_trivia().is_some_and(|t| {
-                matches!(
-                    t.kind,
-                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                )
-            });
-            if has_paren {
-                body_end = p.advance().expect_invariant("`(` after peek").span.end;
-            }
-            let query_start_idx = p.idx;
-            match p.parse_statement() {
-                Ok(query) => {
-                    body_end = query.span().end;
-                    if has_paren {
-                        if let Some(close) = p.peek_non_trivia() {
-                            if matches!(
-                                close.kind,
-                                TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-                            ) {
-                                let close = p.advance().expect_invariant("`)` after peek");
-                                body_end = close.span.end;
-                            }
-                        }
-                    }
+            p.skip_trivia();
+            match try_take_query(p) {
+                Some(query) => {
+                    body_end = p
+                        .last_consumed_span()
+                        .map_or(query.span().end, |last| last.end);
+                    body_stmt = Some(Box::new(query));
                 }
-                Err(_) => {
-                    p.idx = query_start_idx;
+                None => {
                     while let Some(tok) = p.peek_non_trivia() {
                         if p.should_stop_scan_at_statement_start(tok)
                             || matches!(
@@ -7451,32 +8597,41 @@ fn read_create_function(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
                             .expect_invariant("function body token consumed after query failure");
                         body_end = t.span.end;
                     }
+                    unread = p
+                        .tokens_span(return_idx, p.idx)
+                        .map(|span| crate::ast::UnreadText { span });
                 }
             }
         }
+        // A string body where the dialect writes dollar-quoted ones: the
+        // string, and C's link symbol after it (`AS 'obj_file',
+        // 'link_symbol'`). What follows is the routine's options, as after a
+        // `$$` body; a SQL body is read in place once its language is known.
+        else if let Some((from, past)) = string_body_at(p) {
+            had_delimiters = true;
+            quoted_at = Some(from);
+            p.idx = past;
+            body_end = p.tokens[past - 1].span.end;
+            delimiter_end = body_end;
+            p.record_string_body_secrets(from, past);
+        }
         // Otherwise, collect until semicolon (for string literal bodies)
         else {
+            p.skip_trivia();
             let from = p.idx;
-            while let Some(tok) = p.peek_non_trivia() {
-                if matches!(
-                    tok.kind,
-                    TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                ) {
-                    break;
-                }
-                let t = p
-                    .advance()
-                    .expect_invariant("function body token consumed for string literal body");
-                body_end = t.span.end;
+            p.idx = p.statement_end(from);
+            if let Some(body) = p.tokens_span(from, p.idx) {
+                body_end = body.end;
             }
             p.record_string_body_secrets(from, p.idx);
         }
     }
 
-    let body_span = Span {
+    // A body with no text has no span.
+    let body_span = (body_start < body_end).then_some(Span {
         start: body_start,
         end: body_end,
-    };
+    });
 
     // PostgreSQL puts LANGUAGE after body: AS $$...body...$$ LANGUAGE plpgsql
     // Consume trailing LANGUAGE <name> if present
@@ -7488,7 +8643,9 @@ fn read_create_function(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     // A string body: the routine's options may follow it.
     if had_delimiters {
         let trailing_first = p.idx;
-        if let Some(end) = take_trailing_routine_options(p, &mut language, &mut search_path) {
+        if let Some(end) =
+            take_trailing_routine_options(p, &mut language, &mut search_path, &mut options)
+        {
             trailing_end = end;
         }
         p.record_setting_clause_secrets(trailing_first, p.idx);
@@ -7507,6 +8664,36 @@ fn read_create_function(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
             body_stmt.as_deref(),
         );
     }
+    // A SQL body of more than one statement is its statements: the first,
+    // read already, and the rest, read once the language is known.
+    let mut statements = Vec::new();
+    if let Some((from, closer)) = rest_at.filter(|_| language == AstRoutineLanguage::Sql) {
+        let (rest, rest_unread) = dollar_body_statements(p, from, closer);
+        statements.extend(body_stmt.take().map(|first| *first));
+        statements.extend(rest);
+        unread = rest_unread;
+    }
+    // A quoted SQL body is read in place, as a dollar-quoted one is.
+    let quoted = quoted_at
+        .filter(|_| language == AstRoutineLanguage::Sql)
+        .and_then(|at| {
+            read_quoted_body(p, at, |reader| {
+                let read = read_function_dollar_body(reader);
+                let rest = read
+                    .rest_at
+                    .map(|(from, closer)| dollar_body_statements(reader, from, closer));
+                (read, rest)
+            })
+        });
+    if let Some((read, rest)) = quoted {
+        body_stmt = read.body_stmt;
+        unread = read.unread;
+        if let Some((rest, rest_unread)) = rest {
+            statements.extend(body_stmt.take().map(|first| *first));
+            statements.extend(rest);
+            unread = rest_unread;
+        }
+    }
 
     // BigQuery's `OPTIONS (…)`, before `AS` or after the body.
     p.record_options_clause_secrets(clauses_first, p.idx);
@@ -7519,30 +8706,151 @@ fn read_create_function(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         start: func_start,
         end: func_end,
     };
+    let libraries = handler_clauses.libraries;
+    let code = match staged_handler {
+        Some(handler) => {
+            crate::ast::AstFunctionCode::Staged(crate::ast::AstStagedCode { handler, libraries })
+        }
+        None => crate::ast::AstFunctionCode::Inline {
+            body: crate::ast::AstRoutineBody {
+                span: body_span,
+                // A body in another language is no SQL, whatever its text parsed as.
+                stmt: body_stmt.filter(|_| language == AstRoutineLanguage::Sql),
+                unread,
+                opening_delimiter_token,
+                closing_delimiter_token,
+                literal: quoted_at.map(|at| p.tokens[at].span),
+            },
+            statements,
+            handler: handler_clauses.handler,
+            libraries,
+        },
+    };
+    let node_id = p.id_gen.next();
+    let params = p.read_procedure_params(params_span);
     Ok(AstStmt::CreateFunction(Box::new(
         crate::ast::AstCreateFunctionStmt {
-            node_id: p.id_gen.next(),
+            node_id,
             span,
             create_span,
             verb,
-            or_replace_span,
-            or_alter_span,
+            or_clause: or_clause.clause(),
             temp_keyword_span,
+            secure_keyword_span,
             aggregate_keyword_span,
             function_keyword_span,
             if_not_exists_span,
             name_span,
-            params_span,
-            params: p.read_procedure_params(params_span),
-            returns,
-            body_span,
-            body_stmt,
-            opening_delimiter_token,
-            closing_delimiter_token,
             definer,
-            search_path,
+            definition: crate::ast::AstFunctionDefinition::Routine(Box::new(
+                crate::ast::AstFunctionRoutine {
+                    params_span,
+                    params,
+                    returns,
+                    language,
+                    search_path,
+                    execute_as_mode: options.security,
+                    characteristics: options.written,
+                    header_unread: header_unread.runs,
+                    code,
+                },
+            )),
         },
     )))
+}
+
+/// The clauses of a Snowflake routine that name the code that runs and
+/// what it loads: `HANDLER = '<handler>'`, `IMPORTS = ( '<file>' [, …] )`
+/// and `PACKAGES = ( '<package>' [, …] )`, each string's span as written.
+#[derive(Default)]
+struct HandlerClauses {
+    handler: Option<Span>,
+    libraries: crate::ast::AstRoutineLibraries,
+}
+
+impl HandlerClauses {
+    /// Consumes one of the clauses at the cursor and keeps its strings;
+    /// `false`, consuming nothing, where none starts here.
+    fn take(&mut self, p: &mut Parser<'_>) -> bool {
+        p.skip_trivia();
+        let word = p.idx;
+        let Some(eq) = next_non_trivia_idx(p.tokens, word + 1) else {
+            return false;
+        };
+        let assigned = p
+            .tokens
+            .get(eq)
+            .is_some_and(|tok| tok.lexeme(p.source) == "=");
+        // Databricks writes `HANDLER '<name>'`, with no `=`.
+        if !assigned && !p.word_at(word, "HANDLER") {
+            return false;
+        }
+        let value_from = if assigned { eq + 1 } else { word + 1 };
+        let Some(value) = next_non_trivia_idx(p.tokens, value_from) else {
+            return false;
+        };
+        let string = |at: usize| {
+            p.tokens
+                .get(at)
+                .filter(|tok| tok.kind.is_string_literal())
+                .map(|tok| tok.span)
+        };
+        if p.word_at(word, "HANDLER") {
+            let Some(handler) = string(value) else {
+                return false;
+            };
+            self.handler = Some(handler);
+            p.idx = value + 1;
+            return true;
+        }
+        let list = match (p.word_at(word, "IMPORTS"), p.word_at(word, "PACKAGES")) {
+            (true, _) => &mut self.libraries.imports,
+            (false, true) => &mut self.libraries.packages,
+            (false, false) => return false,
+        };
+        if !p
+            .tokens
+            .get(value)
+            .is_some_and(|tok| matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)))
+        {
+            return false;
+        }
+        // `( '<string>' [, '<string>' …] )`, or `()`.
+        let punctuation = |at: usize, mark: Punctuation| {
+            p.tokens
+                .get(at)
+                .is_some_and(|tok| tok.kind == TokenKind::Punctuation(mark))
+        };
+        let Some(mut at) = next_non_trivia_idx(p.tokens, value + 1) else {
+            return false;
+        };
+        let mut entries = Vec::new();
+        let close = loop {
+            if entries.is_empty() && punctuation(at, Punctuation::RParen) {
+                break at;
+            }
+            let Some(entry) = string(at) else {
+                return false;
+            };
+            entries.push(entry);
+            let Some(after) = next_non_trivia_idx(p.tokens, at + 1) else {
+                return false;
+            };
+            if punctuation(after, Punctuation::RParen) {
+                break after;
+            }
+            if !punctuation(after, Punctuation::Comma) {
+                return false;
+            }
+            let Some(next) = next_non_trivia_idx(p.tokens, after + 1) else {
+                return false;
+            };
+            at = next;
+        };
+        list.extend(entries);
+        p.idx = close + 1;
+        true
+    }
 }
 
 /// Consumes a routine's `SET search_path { TO | = } a [, b …]` clause at
@@ -7601,8 +8909,8 @@ fn take_search_path_clause(p: &mut Parser<'_>) -> Option<Vec<Span>> {
 }
 
 /// The `RETURNS` clause at the parser's position, if one is written: the
-/// return type runs to LANGUAGE, AS, RETURN, a body's BEGIN or an
-/// `EXECUTE AS` option.
+/// return type runs to the statement's end, or to LANGUAGE, AS, RETURN, a
+/// body's BEGIN or another header option outside the type's parentheses.
 fn read_returns_clause(p: &mut Parser<'_>) -> Option<AstReturnsClause> {
     let returns_kw = p
         .peek_non_trivia()
@@ -7610,15 +8918,31 @@ fn read_returns_clause(p: &mut Parser<'_>) -> Option<AstReturnsClause> {
     let start = returns_kw.span.start;
     let mut end = returns_kw.span.end;
     p.advance();
+    p.skip_trivia();
+    let type_first = p.idx;
+    if take_return_type(p) {
+        let word = |k: usize| {
+            p.tokens
+                .get(type_first + k)
+                .filter(|_| type_first + k < p.idx)
+        };
+        let end = p.last_consumed_span().map_or(end, |last| last.end);
+        return Some(AstReturnsClause {
+            span: Span { start, end },
+            kind: function_returns([word(0), word(1)], p.source),
+        });
+    }
     let mut first_words: [Option<&Token>; 2] = [None, None];
+    let mut depth = 0usize;
     while let Some(tok) = p.peek_non_trivia() {
-        if matches!(
+        let stops = matches!(
             tok.kind,
             TokenKind::Keyword(Keyword::Language | Keyword::As | Keyword::Return | Keyword::Begin)
-        ) || execute_as_option_at(p.tokens, p.idx, p.source).is_some()
-        {
+        ) || starts_header_option(p, p.idx);
+        if ends_statement(tok) || (depth == 0 && stops) {
             break;
         }
+        depth = paren_depth_after(depth, tok);
         let t = p
             .advance()
             .expect_invariant("return type token consumed in CREATE FUNCTION");
@@ -7685,24 +9009,7 @@ pub(crate) fn parse_create_table_function(p: &mut Parser<'_>) -> ParseResult<Ast
     let create_span = create_kw.span;
 
     // Optional: OR REPLACE
-    let mut or_replace_span: Option<Span> = None;
-    if let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-            let or_tok = p.advance().expect_invariant("OR token should be available");
-            let or_start = or_tok.span.start;
-            if let Some(replace_tok) = p.peek_non_trivia() {
-                if matches!(replace_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                    let replace = p
-                        .advance()
-                        .expect_invariant("REPLACE token should be available");
-                    or_replace_span = Some(Span {
-                        start: or_start,
-                        end: replace.span.end,
-                    });
-                }
-            }
-        }
-    }
+    let or_clause = p.parse_or_clause(&[AstOrWord::Replace])?;
 
     // Optional: TEMP or TEMPORARY keyword
     let mut temp_keyword_span: Option<Span> = None;
@@ -7813,6 +9120,9 @@ pub(crate) fn parse_create_table_function(p: &mut Parser<'_>) -> ParseResult<Ast
     // Optional: RETURNS TABLE<col_name type [, ...]>
     let mut returns_start = params_end;
     let mut returns_end = params_end;
+    let returns_written = p
+        .peek_non_trivia()
+        .is_some_and(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::Returns)));
     if let Some(tok) = p.peek_non_trivia() {
         if matches!(tok.kind, TokenKind::Keyword(Keyword::Returns)) {
             let ret_kw = p
@@ -7829,31 +9139,20 @@ pub(crate) fn parse_create_table_function(p: &mut Parser<'_>) -> ParseResult<Ast
                     returns_end = t.span.end;
                 }
             }
-            // Expect < and consume until matching >
-            if let Some(lt_tok) = p.peek_non_trivia() {
-                if matches!(lt_tok.kind, TokenKind::Operator(crate::lexer::Operator::Lt)) {
-                    let lt = p.advance().expect_invariant("< in RETURNS TABLE<...>");
-                    returns_end = lt.span.end;
-                    let mut angle_depth = 1;
-                    while angle_depth > 0 {
-                        let t = p
-                            .advance()
-                            .ok_or_eof(p.current_span(), vec![">".to_string()])?;
-                        returns_end = t.span.end;
-                        match t.kind {
-                            TokenKind::Operator(crate::lexer::Operator::Lt) => angle_depth += 1,
-                            TokenKind::Operator(crate::lexer::Operator::Gt) => angle_depth -= 1,
-                            _ => {}
-                        }
-                    }
-                }
+            // `< … >`, nested types' `>>` included, within the statement.
+            if let Some(past) = next_non_trivia_idx(p.tokens, p.idx)
+                .filter(|&lt| p.word_at(lt, "<"))
+                .and_then(|lt| angle_group_end(p, lt))
+            {
+                p.idx = past;
+                returns_end = p.last_consumed_span().map_or(returns_end, |last| last.end);
             }
         }
     }
-    let returns_span = Span {
+    let returns_span = returns_written.then_some(Span {
         start: returns_start,
         end: returns_end,
-    };
+    });
 
     // Optional: OPTIONS (...) — OPTIONS is an Identifier, not a keyword
     if let Some(tok) = p.peek_non_trivia() {
@@ -7916,38 +9215,17 @@ pub(crate) fn parse_create_table_function(p: &mut Parser<'_>) -> ParseResult<Ast
         Err(_) => {
             // Parse failed — fall back to opaque span (consume until semicolon/EOF)
             p.idx = save_idx;
-            let mut body_paren_depth = 0i32;
-            while let Some(tok) = p.peek_non_trivia() {
-                match tok.kind {
-                    TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                        if body_paren_depth <= 0 =>
-                    {
-                        break
-                    }
-                    TokenKind::Eof => break,
-                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen) => {
-                        body_paren_depth += 1;
-                        let t = p.advance().expect_invariant("body token consumed");
-                        body_end = t.span.end;
-                    }
-                    TokenKind::Punctuation(crate::lexer::Punctuation::RParen) => {
-                        body_paren_depth -= 1;
-                        let t = p.advance().expect_invariant("body token consumed");
-                        body_end = t.span.end;
-                    }
-                    _ => {
-                        let t = p.advance().expect_invariant("body token consumed");
-                        body_end = t.span.end;
-                    }
-                }
+            if let Some(rest) = p.consume_statement_rest() {
+                body_end = rest.end;
             }
         }
     }
 
-    let body_span = Span {
+    // A body with no text has no span.
+    let body_span = (body_start < body_end).then_some(Span {
         start: body_start,
         end: body_end,
-    };
+    });
 
     let func_end = body_end;
     let span = Span {
@@ -7960,7 +9238,7 @@ pub(crate) fn parse_create_table_function(p: &mut Parser<'_>) -> ParseResult<Ast
             node_id: p.id_gen.next(),
             span,
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             temp_keyword_span,
             table_keyword_span,
             function_keyword_span,
@@ -8043,6 +9321,8 @@ pub(crate) fn parse_drop_table_function(p: &mut Parser<'_>) -> ParseResult<AstSt
         span,
         keyword_span,
         object_type_span,
+        object_kind: crate::ast::AstObjectKind::TableFunction,
+        temporary: false,
         if_exists_span,
         target_name,
         targets,
@@ -8051,6 +9331,154 @@ pub(crate) fn parse_drop_table_function(p: &mut Parser<'_>) -> ParseResult<AstSt
 }
 
 /// Result-based EXECUTE IMMEDIATE parser with INTO clause support
+/// The arguments of a `USING` clause, the parser past `USING`:
+/// `( expr [AS alias], … )` (Snowflake), or the same written
+/// bare (BigQuery, Databricks), ending at the first token that continues no
+/// argument. Each argument is read whole.
+struct UsingArgs {
+    args: Vec<AstExecuteUsingArg>,
+    lparen_span: Option<Span>,
+    rparen_span: Option<Span>,
+    end: u32,
+}
+
+fn read_using_args(p: &mut Parser<'_>) -> ParseResult<UsingArgs> {
+    let mut args = Vec::new();
+    let mut lparen_span = None;
+    let mut rparen_span = None;
+    let mut end;
+    p.skip_trivia();
+
+    // Check if parentheses are used (Snowflake style) or not (BigQuery style)
+    // Snowflake: USING (expr, expr, ...)
+    // BigQuery:  USING expr, expr, ...
+    let first_tok = p.peek_non_trivia().ok_or_else(|| {
+        ParseError::new(
+            p.current_span(),
+            ParseErrorKind::InvalidStatement {
+                message: "USING clause requires at least one expression".to_string(),
+            },
+        )
+    })?;
+
+    let has_parens = matches!(
+        first_tok.kind,
+        TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+    );
+
+    if has_parens {
+        let lparen_tok = p
+            .advance()
+            .ok_or_eof(p.current_span(), vec!["(".to_string()])?;
+        lparen_span = Some(lparen_tok.span);
+    }
+
+    // Parse comma-separated list of expressions
+    loop {
+        p.skip_trivia();
+        let tok = p.peek_non_trivia().ok_or_else(|| {
+            ParseError::new(
+                p.current_span(),
+                ParseErrorKind::InvalidStatement {
+                    message: "USING clause requires expression".to_string(),
+                },
+            )
+        })?;
+
+        // If we have parens, check for closing paren
+        if has_parens
+            && matches!(
+                tok.kind,
+                TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
+            )
+        {
+            let rparen = p
+                .advance()
+                .expect_invariant("')' consumed after match in EXECUTE USING clause");
+            rparen_span = Some(rparen.span);
+            end = rparen.span.end;
+            break;
+        }
+
+        let arg_expr = try_parse_expr_scripting(p).map_err(|_| {
+            ParseError::invalid_expression(
+                p.current_span(),
+                "USING clause requires expression".to_string(),
+            )
+        })?;
+        end = arg_expr.span().end;
+
+        // BigQuery named binding: `USING expr AS alias`. Only the
+        // explicit AS form is grammar-legal here — gate on AS so a
+        // bare identifier is never mis-read as an implicit alias.
+        p.skip_trivia();
+        let alias = match p.peek_non_trivia() {
+            Some(t) if matches!(t.kind, TokenKind::Keyword(Keyword::As)) => {
+                p.parse_optional_alias()
+            }
+            _ => None,
+        };
+        if let Some(ref a) = alias {
+            end = a.ident.span.end;
+        }
+        args.push(AstExecuteUsingArg {
+            node_id: p.id_gen.next(),
+            expr: arg_expr,
+            alias,
+        });
+
+        p.skip_trivia();
+        let next_tok = match p.peek_non_trivia() {
+            Some(t) => t,
+            None => break, // EOF - end of USING clause (no parens case)
+        };
+
+        match next_tok.kind {
+            TokenKind::Punctuation(crate::lexer::Punctuation::Comma) => {
+                let _ = p.advance();
+                continue;
+            }
+            TokenKind::Punctuation(crate::lexer::Punctuation::RParen) if has_parens => {
+                let rparen = p
+                    .advance()
+                    .expect_invariant("')' consumed in EXECUTE USING clause after expression");
+                rparen_span = Some(rparen.span);
+                end = rparen.span.end;
+                break;
+            }
+            TokenKind::Punctuation(crate::lexer::Punctuation::Semi) if !has_parens => {
+                // End of statement (no parens case) - don't consume semicolon
+                break;
+            }
+            TokenKind::Keyword(Keyword::Into) if !has_parens => {
+                // INTO clause follows (no parens case)
+                break;
+            }
+            _ if has_parens => {
+                return Err(ParseError::new(
+                    next_tok.span,
+                    ParseErrorKind::InvalidStatement {
+                        message: format!(
+                            "Expected ',' or ')' in USING clause, found {}",
+                            Parser::token_description(next_tok, p.source)
+                        ),
+                    },
+                ));
+            }
+            _ => {
+                // Without parens, any other token ends the USING clause
+                break;
+            }
+        }
+    }
+    Ok(UsingArgs {
+        args,
+        lparen_span,
+        rparen_span,
+        end,
+    })
+}
+
 pub(crate) fn try_parse_execute_immediate_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     // Parse: EXECUTE IMMEDIATE <expr> [INTO :var1, :var2, ...] [USING (bind_vars)];
     let execute_kw = p.advance().ok_or_else(|| {
@@ -8156,7 +9584,7 @@ pub(crate) fn try_parse_execute_immediate_stmt(p: &mut Parser<'_>) -> ParseResul
     // dynamic, not a clean literal (same as the `EXEC(...)` dynamic form).
     let sql_expr = p.promote_placeholder_dynamic_sql_arg(sql_expr);
 
-    let mut end = expr_span_end(&sql_expr);
+    let mut end = sql_expr.span().end;
     let mut into_vars: Vec<Span> = Vec::new();
     let mut using_args: Vec<AstExecuteUsingArg> = Vec::new();
     let mut using_lparen_span: Option<Span> = None;
@@ -8288,129 +9716,11 @@ pub(crate) fn try_parse_execute_immediate_stmt(p: &mut Parser<'_>) -> ParseResul
             using_span = Some(using_kw.span);
             parsed_using = true;
             p.skip_trivia();
-
-            // Check if parentheses are used (Snowflake style) or not (BigQuery style)
-            // Snowflake: USING (expr, expr, ...)
-            // BigQuery:  USING expr, expr, ...
-            let first_tok = p.peek_non_trivia().ok_or_else(|| {
-                ParseError::new(
-                    p.current_span(),
-                    ParseErrorKind::InvalidStatement {
-                        message: "USING clause requires at least one expression".to_string(),
-                    },
-                )
-            })?;
-
-            let has_parens = matches!(
-                first_tok.kind,
-                TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-            );
-
-            if has_parens {
-                let lparen_tok = p
-                    .advance()
-                    .ok_or_eof(p.current_span(), vec!["(".to_string()])?;
-                using_lparen_span = Some(lparen_tok.span);
-            }
-
-            // Parse comma-separated list of expressions
-            loop {
-                p.skip_trivia();
-                let tok = p.peek_non_trivia().ok_or_else(|| {
-                    ParseError::new(
-                        p.current_span(),
-                        ParseErrorKind::InvalidStatement {
-                            message: "USING clause requires expression".to_string(),
-                        },
-                    )
-                })?;
-
-                // If we have parens, check for closing paren
-                if has_parens
-                    && matches!(
-                        tok.kind,
-                        TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-                    )
-                {
-                    let rparen = p
-                        .advance()
-                        .expect_invariant("')' consumed after match in EXECUTE USING clause");
-                    using_rparen_span = Some(rparen.span);
-                    end = rparen.span.end;
-                    break;
-                }
-
-                let arg_expr = try_parse_expr_scripting(p).map_err(|_| {
-                    ParseError::invalid_expression(
-                        p.current_span(),
-                        "USING clause requires expression".to_string(),
-                    )
-                })?;
-                end = arg_expr.span().end;
-
-                // BigQuery named binding: `USING expr AS alias`. Only the
-                // explicit AS form is grammar-legal here — gate on AS so a
-                // bare identifier is never mis-read as an implicit alias.
-                p.skip_trivia();
-                let alias = match p.peek_non_trivia() {
-                    Some(t) if matches!(t.kind, TokenKind::Keyword(Keyword::As)) => {
-                        p.parse_optional_alias()
-                    }
-                    _ => None,
-                };
-                if let Some(ref a) = alias {
-                    end = a.ident.span.end;
-                }
-                using_args.push(AstExecuteUsingArg {
-                    node_id: p.id_gen.next(),
-                    expr: arg_expr,
-                    alias,
-                });
-
-                p.skip_trivia();
-                let next_tok = match p.peek_non_trivia() {
-                    Some(t) => t,
-                    None => break, // EOF - end of USING clause (no parens case)
-                };
-
-                match next_tok.kind {
-                    TokenKind::Punctuation(crate::lexer::Punctuation::Comma) => {
-                        let _ = p.advance();
-                        continue;
-                    }
-                    TokenKind::Punctuation(crate::lexer::Punctuation::RParen) if has_parens => {
-                        let rparen = p.advance().expect_invariant(
-                            "')' consumed in EXECUTE USING clause after expression",
-                        );
-                        using_rparen_span = Some(rparen.span);
-                        end = rparen.span.end;
-                        break;
-                    }
-                    TokenKind::Punctuation(crate::lexer::Punctuation::Semi) if !has_parens => {
-                        // End of statement (no parens case) - don't consume semicolon
-                        break;
-                    }
-                    TokenKind::Keyword(Keyword::Into) if !has_parens => {
-                        // INTO clause follows (no parens case)
-                        break;
-                    }
-                    _ if has_parens => {
-                        return Err(ParseError::new(
-                            next_tok.span,
-                            ParseErrorKind::InvalidStatement {
-                                message: format!(
-                                    "Expected ',' or ')' in USING clause, found {}",
-                                    Parser::token_description(next_tok, p.source)
-                                ),
-                            },
-                        ));
-                    }
-                    _ => {
-                        // Without parens, any other token ends the USING clause
-                        break;
-                    }
-                }
-            }
+            let read = read_using_args(p)?;
+            using_lparen_span = read.lparen_span;
+            using_rparen_span = read.rparen_span;
+            using_args = read.args;
+            end = read.end;
             continue; // Try next optional clause
         }
 
@@ -8465,10 +9775,7 @@ fn parse_execute_immediate_from(
             },
         )
     })?;
-    let is_string = matches!(
-        loc_tok.kind,
-        TokenKind::Literal(crate::lexer::LiteralKind::String)
-    );
+    let is_string = loc_tok.kind.is_string_literal();
     let is_dollar = !p.dialect.supports_dollar_quoted_strings() && p.delimits_dollar_quote(loc_tok);
     let loc_tok_span = loc_tok.span;
 
@@ -8735,12 +10042,39 @@ pub(crate) fn try_parse_call_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
             },
         ));
     };
+    // `CALL instance!method(…)`: a method of a class instance, named by the
+    // instance's name, the `!` and the method's name.
+    let method_follows = p
+        .peek_ahead(0)
+        .is_some_and(|bang| matches!(bang.kind, TokenKind::Operator(crate::lexer::Operator::Bang)))
+        && p.peek_ahead(1)
+            .is_some_and(|method| p.can_be_identifier_token(method))
+        && p.peek_ahead(2).is_some_and(|lp| {
+            matches!(
+                lp.kind,
+                TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+            )
+        });
+    let procedure_name_span = if method_follows {
+        // Both tokens are in the name's span.
+        p.advance().expect_invariant("`!` confirmed by peek");
+        let method = p
+            .advance()
+            .expect_invariant("method name confirmed by peek");
+        Span {
+            start: procedure_name_span.start,
+            end: method.span.end,
+        }
+    } else {
+        procedure_name_span
+    };
 
     let mut end = procedure_name_span.end;
     let mut args_span = None;
     let mut lparen_token = None;
     let mut rparen_token = None;
     let mut typed_args: Vec<crate::ast::AstCallArg> = Vec::new();
+    let mut unread_args: Option<crate::ast::UnreadText> = None;
 
     // Optional argument list in parentheses
     if let Some(tok) = p.peek_non_trivia() {
@@ -8752,6 +10086,7 @@ pub(crate) fn try_parse_call_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
                 .advance()
                 .expect_invariant("'(' consumed after match in CALL arguments");
             lparen_token = Some(p.last_token_id());
+            let after_lparen = p.idx;
             let args_start = lparen.span.start;
             let mut args_end = lparen.span.end;
 
@@ -8827,39 +10162,27 @@ pub(crate) fn try_parse_call_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
                 let expr = match p.parse_expr() {
                     Ok(e) => e,
                     Err(_) => {
-                        // Expression parser bailed — fall back to raw
-                        // span coverage by draining tokens up to the
-                        // matching `)`.
-                        p.idx = saved_idx;
-                        let mut depth = 1u32;
-                        while depth > 0 {
-                            let tok = match p.peek_non_trivia() {
-                                Some(t) => t,
-                                None => break,
-                            };
-                            match tok.kind {
-                                TokenKind::Punctuation(crate::lexer::Punctuation::LParen) => {
-                                    depth += 1
-                                }
-                                TokenKind::Punctuation(crate::lexer::Punctuation::RParen) => {
-                                    depth -= 1
-                                }
-                                _ => {}
-                            }
-                            let t = p
-                                .advance()
-                                .expect_invariant("token consumed in CALL fallback");
-                            args_end = t.span.end;
-                            if depth == 0 {
-                                rparen_token = Some(p.last_token_id());
-                                break;
-                            }
+                        // An argument that does not parse leaves the whole
+                        // list unread.
+                        p.idx = after_lparen;
+                        if let Some(text) = p.consume_unread_list_rest() {
+                            args_end = text.end;
+                            unread_args = Some(crate::ast::UnreadText { span: text });
                         }
-                        typed_args.clear();
+                        if let Some(rparen) = p.peek_non_trivia().filter(|t| {
+                            matches!(
+                                t.kind,
+                                TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
+                            )
+                        }) {
+                            let _ = p.advance();
+                            rparen_token = Some(p.last_token_id());
+                            args_end = rparen.span.end;
+                        }
                         break;
                     }
                 };
-                let expr_end = expr_span_end(&expr);
+                let expr_end = expr.span().end;
                 args_end = expr_end;
                 typed_args.push(crate::ast::AstCallArg {
                     node_id: p.id_gen.next(),
@@ -8935,7 +10258,10 @@ pub(crate) fn try_parse_call_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         call_span: call_kw.span,
         procedure_name_span,
         args_span,
-        args: typed_args,
+        args: match unread_args {
+            Some(text) => Err(text),
+            None => Ok(typed_args),
+        },
         syntax_id,
         semicolon_token,
         odbc: None,
@@ -9040,8 +10366,54 @@ pub(crate) fn try_parse_odbc_call_stmt(p: &mut Parser<'_>) -> ParseResult<AstStm
     Ok(stmt)
 }
 
+/// The transaction modes a `BEGIN` or `START TRANSACTION` may write, each a
+/// run of words: PostgreSQL's `ISOLATION LEVEL …`, `READ WRITE`, `READ
+/// ONLY` and `[NOT] DEFERRABLE`; MySQL's `WITH CONSISTENT SNAPSHOT`.
+pub(crate) const TRANSACTION_MODES: &[&[&str]] = &[
+    &["ISOLATION", "LEVEL", "SERIALIZABLE"],
+    &["ISOLATION", "LEVEL", "REPEATABLE", "READ"],
+    &["ISOLATION", "LEVEL", "READ", "COMMITTED"],
+    &["ISOLATION", "LEVEL", "READ", "UNCOMMITTED"],
+    &["READ", "WRITE"],
+    &["READ", "ONLY"],
+    &["NOT", "DEFERRABLE"],
+    &["DEFERRABLE"],
+    &["WITH", "CONSISTENT", "SNAPSHOT"],
+];
+
+/// The transaction modes written from the current token, each consumed:
+/// their spans, and where the last ends (`end` where none is written).
+/// PostgreSQL allows the commas between them to be left out.
+fn read_transaction_modes(p: &mut Parser<'_>, mut end: u32) -> (Vec<Span>, u32) {
+    let mut modes = Vec::new();
+    loop {
+        p.skip_trivia();
+        let Some(after) = p.any_words_end(p.idx, TRANSACTION_MODES) else {
+            break;
+        };
+        let span = Span {
+            start: p.tokens[p.idx].span.start,
+            end: p.tokens[after - 1].span.end,
+        };
+        modes.push(span);
+        end = span.end;
+        p.idx = after;
+        p.skip_trivia();
+        // A comma between two modes is in the statement's span.
+        let comma = p
+            .tokens
+            .get(p.idx)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::Comma)))
+            && p.any_words_end(p.idx + 1, TRANSACTION_MODES).is_some();
+        if comma {
+            p.idx += 1;
+        }
+    }
+    (modes, end)
+}
+
 pub(crate) fn try_parse_begin_transaction_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
-    // Parse: BEGIN [WORK | TRANSACTION] [NAME <name>];
+    // Parse: BEGIN [WORK | TRANSACTION] [transaction_mode [, ...]] [NAME <name>];
     let begin_kw = p.advance().ok_or_else(|| {
         ParseError::new(
             p.current_span(),
@@ -9095,6 +10467,8 @@ pub(crate) fn try_parse_begin_transaction_stmt(p: &mut Parser<'_>) -> ParseResul
         }
     }
     end = consume_tsql_transaction_tail(p, end, after_tran);
+    let (characteristics, modes_end) = read_transaction_modes(p, end);
+    end = modes_end;
 
     // Optional NAME <name>
     if let Some(tok) = p.peek_non_trivia() {
@@ -9137,7 +10511,7 @@ pub(crate) fn try_parse_begin_transaction_stmt(p: &mut Parser<'_>) -> ParseResul
             start: stmt_start,
             end,
         },
-        characteristics: Vec::new(),
+        characteristics,
     })
 }
 
@@ -9172,12 +10546,7 @@ fn consume_tsql_transaction_tail(p: &mut Parser<'_>, mut end: u32, after_tran: b
     let with_end = p
         .words_end(p.idx, &["WITH", "MARK"])
         .map(|k| {
-            let described = p.tokens.get(k).is_some_and(|t| {
-                matches!(
-                    t.kind,
-                    TokenKind::Literal(crate::lexer::LiteralKind::String)
-                )
-            });
+            let described = p.tokens.get(k).is_some_and(|t| t.kind.is_string_literal());
             k + usize::from(described)
         })
         .or_else(|| p.words_end(p.idx, &["WITH"]).and_then(|k| p.parens_end(k)));
@@ -9241,31 +10610,8 @@ pub(crate) fn try_parse_start_transaction_stmt(p: &mut Parser<'_>) -> ParseResul
     let mut end = transaction_kw.span.end;
     p.skip_trivia();
 
-    // MySQL's characteristics, comma-separated.
-    const CHARACTERISTICS: &[&[&str]] = &[
-        &["WITH", "CONSISTENT", "SNAPSHOT"],
-        &["READ", "WRITE"],
-        &["READ", "ONLY"],
-    ];
-    let mut characteristics = Vec::new();
-    while let Some(after) = p.any_words_end(p.idx, CHARACTERISTICS) {
-        let span = Span {
-            start: p.tokens[p.idx].span.start,
-            end: p.tokens[after - 1].span.end,
-        };
-        characteristics.push(span);
-        end = span.end;
-        p.idx = after;
-        let more = p
-            .tokens
-            .get(p.idx)
-            .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::Comma)))
-            && p.any_words_end(p.idx + 1, CHARACTERISTICS).is_some();
-        if !more {
-            break;
-        }
-        p.idx += 1;
-    }
+    let (characteristics, modes_end) = read_transaction_modes(p, end);
+    end = modes_end;
 
     // Optional NAME <name>
     if let Some(tok) = p.peek_non_trivia() {
@@ -9568,9 +10914,9 @@ pub(crate) fn try_parse_scripting_block_from_tokens(
 }
 
 /// One item of a block's declaration section, starting at `first`. An item
-/// that does not parse is an `AstStmt::Error` over the whole declaration,
-/// its `;` included, as a statement of a block's body is, and the section
-/// goes on.
+/// that does not parse is an `AstStmt::OpaqueContent` over the whole
+/// declaration, its `;` included, as a statement of a block's body is, and
+/// the section goes on.
 fn read_declaration_item(p: &mut Parser<'_>, first: &Token) -> AstStmt {
     let start_idx = p.idx;
     let bound = declaration_bound(p);
@@ -9590,9 +10936,9 @@ fn read_declaration_item(p: &mut Parser<'_>, first: &Token) -> AstStmt {
     });
     match parsed {
         Ok(stmt) => stmt,
-        Err(err) => {
+        Err(_) => {
             p.idx = bound;
-            create_error_and_sync(p, first.span.start, start_idx, &err, &[]).0
+            opaque_and_sync(p, first.span.start, start_idx, &[])
         }
     }
 }
@@ -9775,6 +11121,7 @@ fn try_parse_scripting_block_with_label(
                 begin_span,
                 begin_token,
                 atomic_span: None,
+                not_atomic_span: None,
                 decls: [decls, block_decls].concat(),
                 body,
                 exception,
@@ -10645,7 +11992,7 @@ pub(crate) fn try_parse_mysql_admin(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
 /// Parse MSSQL `THROW` statement.
 ///
 /// Two forms:
-/// - Re-throw (inside CATCH): `THROW;`
+/// - Re-throw (inside CATCH): `THROW`, with or without a `;`
 /// - With arguments: `THROW error_number, message, state;`
 pub(crate) fn try_parse_mssql_throw(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     let throw_tok = p
@@ -10654,14 +12001,18 @@ pub(crate) fn try_parse_mssql_throw(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
     let start = throw_tok.span.start;
     let mut end = throw_tok.span.end;
 
-    // Check if this is a re-throw (no arguments — next token is `;` or statement boundary)
+    // THROW's first argument is a number or a variable; anything else (`;`,
+    // `END CATCH`, the next statement) follows a re-throw, which takes none.
     let mut args_span = None;
     if let Some(next) = p.peek_non_trivia() {
-        if !matches!(
+        if matches!(
             next.kind,
-            TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-        ) && !matches!(next.kind, TokenKind::Eof)
-        {
+            TokenKind::Literal(crate::lexer::LiteralKind::Number)
+                | TokenKind::Identifier {
+                    kind: crate::lexer::IdentifierKind::AtVariable,
+                    ..
+                }
+        ) {
             // Has arguments: consume everything until semicolon or statement boundary
             let args_start = next.span.start;
             let expr = try_parse_expr_scripting(p).map_err(|_| {
@@ -11137,7 +12488,10 @@ pub(crate) fn try_parse_drop_mssql_trigger(p: &mut Parser<'_>) -> ParseResult<As
         }
     }
 
-    let mut end = trigger_names.last().unwrap().end;
+    let mut end = trigger_names
+        .last()
+        .expect_invariant("first name pushed above")
+        .end;
 
     // Optional: ON { DATABASE | ALL SERVER }
     let mut scope_span: Option<Span> = None;
@@ -11335,7 +12689,7 @@ pub(crate) fn try_parse_create_mssql_trigger(p: &mut Parser<'_>) -> ParseResult<
     let start = create_tok.span.start;
 
     // Optional: OR ALTER
-    let mut or_alter_span: Option<Span> = None;
+    let mut or_clause: Option<crate::ast::AstOrClause> = None;
     if let Some(tok) = p.peek_non_trivia() {
         if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
             let or_tok = p.advance().expect_invariant("OR token");
@@ -11343,15 +12697,18 @@ pub(crate) fn try_parse_create_mssql_trigger(p: &mut Parser<'_>) -> ParseResult<
             if let Some(next) = p.peek_non_trivia() {
                 if matches!(next.kind, TokenKind::Keyword(Keyword::Alter)) {
                     let alter_tok = p.advance().expect_invariant("ALTER token");
-                    or_alter_span = Some(Span {
-                        start: or_start,
-                        end: alter_tok.span.end,
+                    or_clause = Some(crate::ast::AstOrClause {
+                        word: AstOrWord::Alter,
+                        span: Span {
+                            start: or_start,
+                            end: alter_tok.span.end,
+                        },
                     });
                 }
             }
         }
     }
-    let verb = definition_verb(create_tok, or_alter_span);
+    let verb = definition_verb(create_tok, or_clause);
 
     // TRIGGER keyword
     let trigger_tok = p
@@ -11424,7 +12781,7 @@ pub(crate) fn try_parse_create_mssql_trigger(p: &mut Parser<'_>) -> ParseResult<
         let with = p.advance().expect_invariant("WITH after peek").span;
         loop {
             match take_execute_as_option(p) {
-                Some(mode) => execute_as_mode = execute_as_mode.or(mode),
+                Some(mode) => execute_as_mode = execute_as_mode.or(Some(mode)),
                 None => {
                     p.advance()
                         .ok_or_eof(p.current_span(), vec!["trigger option".to_string()])?;
@@ -11616,7 +12973,7 @@ pub(crate) fn try_parse_create_mssql_trigger(p: &mut Parser<'_>) -> ParseResult<
             node_id: p.id_gen.next(),
             span,
             verb,
-            or_alter_span,
+            or_clause,
             name_span,
             target_span,
             options_span,
@@ -11658,6 +13015,18 @@ pub(crate) fn try_parse_block_stmt_with_label(
     let mut body: Vec<AstStmt> = Vec::new();
     let mut exception_section: Option<AstExceptionSection> = None;
 
+    // Databricks' `BEGIN NOT ATOMIC`, its default written.
+    let not_atomic_span = match p.peek_non_trivia() {
+        Some(_) => p.words_end(p.idx, &["NOT", "ATOMIC"]).map(|past| {
+            let span = Span {
+                start: p.tokens[p.idx].span.start,
+                end: p.tokens[past - 1].span.end,
+            };
+            p.idx = past;
+            span
+        }),
+        None => None,
+    };
     // Check for Databricks BEGIN ATOMIC
     let atomic_span = if let Some(atomic_tok) = p.peek_non_trivia() {
         if atomic_tok.lexeme(p.source).eq_ignore_ascii_case("ATOMIC") {
@@ -11903,11 +13272,10 @@ pub(crate) fn try_parse_block_stmt_with_label(
                             )
                             && !crate::parser::core::is_dollar_quote_delimiter(&lbl.kind))
                     {
-                        let ltok = p
-                            .advance()
-                            .expect_invariant("label identifier consumed after END in block");
-                        end_label_span = Some(ltok.span);
-                        end = ltok.span.end;
+                        let (past, label) = label_at(p, p.idx);
+                        p.idx = past;
+                        end_label_span = Some(label);
+                        end = label.end;
                     }
                 }
 
@@ -11941,6 +13309,7 @@ pub(crate) fn try_parse_block_stmt_with_label(
                     begin_span: begin_tok.span,
                     begin_token: Some(begin_token_id),
                     atomic_span,
+                    not_atomic_span,
                     decls: Vec::new(),
                     body,
                     exception: exception_section,
@@ -11979,19 +13348,13 @@ pub(crate) fn try_parse_block_stmt_with_label(
                             break p.failed_reads.fail(p.idx, e);
                         }
 
-                        // Error recovery: create Error node and sync to next valid point
+                        // Error recovery: keep it as one node and sync to next valid point
                         let block_terminators = &[BodyTerminator::Exception, BodyTerminator::End];
-                        let (error_node, _sync_error) = create_error_and_sync(
-                            p,
-                            stmt_start_pos,
-                            stmt_start_idx,
-                            &e,
-                            block_terminators,
-                        );
-                        let tail = Some(error_node.span());
-                        unterminated =
-                            p.note_statement_read(before, stmt_start_idx, &error_node, tail);
-                        body.push(error_node);
+                        let opaque =
+                            opaque_and_sync(p, stmt_start_pos, stmt_start_idx, block_terminators);
+                        let tail = Some(opaque.span());
+                        unterminated = p.note_statement_read(before, stmt_start_idx, &opaque, tail);
+                        body.push(opaque);
                         // Continue parsing - don't break
                         continue;
                     }
@@ -12500,29 +13863,10 @@ pub(crate) fn try_parse_set_variable_stmt(p: &mut Parser<'_>) -> ParseResult<Ast
             p.record_assigned_secret(name.span, value);
         }
     }
-    // A session's variable or a configuration parameter given a value.
-    // Databricks' `SET VAR` gives a session's variable its value.
-    let setting = match p.dialect.set_assigns() {
-        crate::dialect::SetAssigns::Configuration => Some(!variable_keyword),
-        crate::dialect::SetAssigns::SessionVariable => Some(false),
-        crate::dialect::SetAssigns::ScriptVariable => None,
-    };
-    if let Some(configures) = setting {
-        for value in &values {
-            let name = variable_names
-                .first()
-                .filter(|_| configures && variable_names.len() == 1)
-                .map(|name| name.span);
-            p.record_setting_expression(name, value.span());
-        }
-    }
 
     // Calculate end span
     let end = if !values.is_empty() {
-        values
-            .last()
-            .map(crate::parser::scripting::expr_span_end)
-            .unwrap_or(set_span.end)
+        values.last().map(|e| e.span().end).unwrap_or(set_span.end)
     } else {
         set_span.end
     };
@@ -12649,12 +13993,20 @@ pub(crate) fn is_module_definition_at(tokens: &[Token], idx: usize) -> bool {
 }
 
 /// Lookahead helper: returns `true` when the token at `idx` is an identifier
-/// and the very next non-trivia token is a colon (`:`) that starts no sqlcmd
-/// command line (`t`↵`:r file`).  Used as a match guard to distinguish
-/// `label_name:` declarations from regular identifiers.
+/// or a keyword the dialect does not reserve, and the very next non-trivia
+/// token is a colon (`:`) that starts no sqlcmd command line (`t`↵`:r file`).
+/// Used as a match guard to distinguish `label_name:` declarations from
+/// regular names.
 pub(crate) fn is_mssql_label_at(p: &Parser<'_>, idx: usize) -> bool {
     let tokens = p.tokens;
-    // The token at `idx` is already known to be an Identifier (match guard).
+    let names = tokens.get(idx).is_some_and(|t| {
+        matches!(t.kind, TokenKind::Identifier { .. })
+            || (matches!(t.kind, TokenKind::Keyword(_))
+                && !p.dialect.is_reserved_keyword(t.lexeme(p.source)))
+    });
+    if !names {
+        return false;
+    }
     // Scan forward from idx+1, skipping trivia (comments/EOF), looking for Colon.
     let mut i = idx + 1;
     while i < tokens.len() {
@@ -12834,8 +14186,8 @@ pub(crate) fn is_label_before_loop_at(p: &Parser<'_>, idx: usize) -> bool {
     {
         return false;
     }
-    // Scan forward from idx+1 skipping trivia, looking for Colon.
-    let mut i = idx + 1;
+    // Scan forward from the label's end skipping trivia, looking for Colon.
+    let mut i = label_at(p, idx).0;
     while i < tokens.len() {
         let kind = &tokens[i].kind;
         if matches!(
@@ -13077,47 +14429,11 @@ pub(crate) fn try_parse_mssql_bulk_insert(p: &mut Parser<'_>) -> ParseResult<Ast
                     },
                 ));
             }
-            p.advance(); // consume LParen
-
-            // Consume everything inside parens (balanced), recording each
-            // `name = value` option written at the list's own level.
-            let mut depth: u32 = 1;
-            let mut last_span = p.current_span();
-            let mut item: Vec<crate::lexer::Token> = Vec::new();
-            while depth > 0 {
-                let tok = p.advance().ok_or_eof(
-                    p.current_span(),
-                    vec!["closing ')' for WITH options".to_string()],
-                )?;
-                last_span = tok.span;
-                let ends_item = depth == 1
-                    && matches!(
-                        tok.kind,
-                        TokenKind::Punctuation(
-                            crate::lexer::Punctuation::Comma | crate::lexer::Punctuation::RParen
-                        )
-                    );
-                match tok.kind {
-                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen) => depth += 1,
-                    TokenKind::Punctuation(crate::lexer::Punctuation::RParen) => depth -= 1,
-                    _ => {}
-                }
-                if ends_item {
-                    if let [name, eq, value] = item.as_slice() {
-                        if matches!(eq.kind, TokenKind::Operator(crate::lexer::Operator::Eq)) {
-                            p.bulk_options.push(crate::ast::BulkOption {
-                                name: name.span,
-                                value: value.span,
-                            });
-                        }
-                    }
-                    item.clear();
-                } else {
-                    item.push(tok.clone());
-                }
-            }
-
-            let opts_end = last_span.end;
+            // The options close before their statement or batch ends.
+            p.skip_trivia();
+            let close = p.closing_paren_or_err(p.idx)?;
+            p.idx = close + 1;
+            let opts_end = p.tokens[close].span.end;
             end = opts_end;
             Some(Span {
                 start: with_start,
@@ -13280,32 +14596,12 @@ fn parse_signal_set_clause(p: &mut Parser<'_>, end: &mut u32) -> Option<Span> {
                         }
                     }
 
-                    // Parse value — could be a string literal or a parenthesized expression
-                    p.skip_trivia();
-                    if let Some(val_tok) = p.peek_non_trivia() {
-                        if matches!(val_tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-                            // Parenthesized value — consume balanced parens
-                            let _ = p.advance(); // consume (
-                            let mut depth = 1u32;
-                            while depth > 0 {
-                                if let Some(t) = p.advance() {
-                                    match t.kind {
-                                        TokenKind::Punctuation(Punctuation::LParen) => depth += 1,
-                                        TokenKind::Punctuation(Punctuation::RParen) => depth -= 1,
-                                        TokenKind::Eof => break,
-                                        _ => {}
-                                    }
-                                    set_end = t.span.end;
-                                } else {
-                                    break;
-                                }
-                            }
-                        } else if !matches!(val_tok.kind, TokenKind::Punctuation(Punctuation::Semi))
-                            && !matches!(val_tok.kind, TokenKind::Eof)
-                        {
-                            let v = p.advance().expect_invariant("SET value consumed");
-                            set_end = v.span.end;
-                        }
+                    // The value: a string, a map of message arguments
+                    // (`MAP('k', 'v')`), any expression.
+                    let at = p.idx;
+                    match try_parse_expr_scripting(p) {
+                        Ok(value) => set_end = value.span().end,
+                        Err(_) => p.idx = at,
                     }
 
                     // Check for comma to continue
@@ -13347,7 +14643,7 @@ fn take_word(p: &mut Parser<'_>, words: &[&str]) -> Option<Span> {
 ///       var = item_name [, var = item_name ...]
 /// Databricks's and MySQL's condition form and PL/pgSQL's statement and
 /// exception form.
-fn try_parse_get_diagnostics_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
+pub(crate) fn try_parse_get_diagnostics_stmt(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     let get_tok = p.advance().expect_invariant("GET consumed after match");
     let start = get_tok.span.start;
     let mut end = get_tok.span.end;
@@ -13632,8 +14928,14 @@ fn try_parse_declare_handler_body(
     // know about scripting blocks. We can't use try_parse_scripting_stmt here because
     // it routes DECLARE through try_parse_scripting_block, which can consume unrelated
     // preceding declarations from the enclosing scope.
-    let handler_action = match p.peek_non_trivia().map(|t| t.kind.clone()) {
-        Some(TokenKind::Keyword(Keyword::Begin)) => try_parse_block_stmt(p)?,
+    let handler_action = match p.peek_non_trivia().map(|t| (t.kind.clone(), t.span.start)) {
+        Some((TokenKind::Keyword(Keyword::Begin), _)) => try_parse_block_stmt(p)?,
+        // A labeled block: `div0: BEGIN … END div0`.
+        Some((TokenKind::Identifier { .. } | TokenKind::Keyword(..), label_start))
+            if is_label_before_loop_at(p, p.idx) =>
+        {
+            parse_label_and_dispatch(p, label_start)?
+        }
         _ => p.parse_statement()?,
     };
     end = handler_action.span().end;

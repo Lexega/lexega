@@ -2,10 +2,13 @@ alter_session.rs::parse_session_set_params	session parameter: a word, not an obj
 alter_session.rs::parse_session_unset_params	session parameter: a word, not an object name
 alter_table.rs::null_written	lists the `.` among the tokens it passes over; reads no name
 alter_table.rs::parse_column_alteration	column name: one part
-alter_table.rs::parse_column_definition	column name: one part
+alter_table.rs::parse_column_up_to	column name: one part
 alter_table.rs::parse_rename_action	column names of RENAME COLUMN: one part
 alter_view.rs::parse_alter_view_alter_column_action	column name: one part
 alter_view.rs::parse_alter_view_rename_column	column names of RENAME COLUMN: one part
+core.rs::identifier_name_expression	whether `IDENTIFIER(` or the first part of a name of several starts at the token, so the shared reader runs only there and not at every expression
+core.rs::name_region_step	whether a token goes on a name region a template may write into (CREATE TABLE, CREATE VIEW); the shared reader reads the region (object_ref_of_range)
+core.rs::property_list_items	property key: a name and its dotted parts (delta.appendOnly), held as written
 core.rs::read_object_name	the shared reader
 create_masking_policy.rs::parse_masking_policy_signature	parameter name: one part
 create_row_access_policy.rs::parse_row_access_signature	parameter name: one part
@@ -21,9 +24,10 @@ expr.rs::parse_star_exclude	expression grammar: qualified star and its column li
 expr_functions.rs::parse_function_arg	named argument: one part
 expr_functions.rs::parse_introduced_argument	character set or XML element name a keyword introduces: one part, no object
 expr_functions.rs::pass_call_argument_rest	expression grammar: a lookahead over an argument's tokens
-expr_operators.rs::operator_call_at	expression grammar: OPERATOR(schema.op) lookahead
+expr_operators.rs::operator_schema_end	expression grammar: an operator's schema lookahead
 expr_operators.rs::parse_mul_expr_in_mode	expression grammar: member access
 insert.rs::parse_insert_target_and_columns	the `.` after a rowset function's call; the name after it is read by the shared reader (object_name_end)
+insert.rs::replace_on_condition_end	a lookahead over a REPLACE ON condition: whether the token before a `(` ends an operand, a keyword after a `.` being a name's last part; reads no name
 jinja_expr.rs::parse_jinja_postfix_expr	template expression grammar: attribute access
 jinja_stmt.rs::parse_jinja_set_stmt	template expression grammar: attribute access in a SET target
 mssql_security_object.rs::try_parse_mssql_security_object_stmt	certificate, key or credential name: one part
@@ -34,6 +38,9 @@ mssql_statements.rs::try_parse_mssql_drop_external_model	external model name: a 
 mysql_grant.rs::parse_mysql_grant_object	the `*.*` and `db.*` grant levels after the shared reader's name
 mysql_set.rs::consume_dotted_name_span	system variable name, not an object name
 password_policy.rs::try_parse_create_password_policy	property names: words, not object names
+pg_admin.rs::lock_end	lookahead: where a table's name ends, its parts psql variables (`:sch.t`) or read by the shared reader (object_name_end); no name is kept
+pg_admin.rs::reset_end	lookahead: a `.` after RESET's own words makes them a name (`role.setting`), which the shared reader reads; no name is kept
+pg_admin.rs::setting_parameter_and_value	configuration parameter: a word and its dotted parts (spark.sql.ansi.enabled), not an object name
 pg_admin.rs::try_parse_pg_drop_rule_stmt	rule name: one part (the table is read by the shared reader)
 pg_copy.rs::parse_pg_copy_target	psql variable name after `:`, not an object name
 pg_domain.rs::parse_alter_domain_action	constraint names and the new domain name: one part
@@ -43,10 +50,10 @@ pg_prepare.rs::try_parse_pg_execute_stmt	prepared statement name: a session obje
 pg_prepare.rs::try_parse_pg_prepare_stmt	prepared statement name: a session object, one part
 pg_utility.rs::parse_prefixed_column	column name: one part
 pg_utility.rs::skip_index_key_modifiers	skips an index key's operator class and options
-pg_utility.rs::try_parse_comment_on_stmt	lookahead: where the object kind words end and the name starts
 principal.rs::mysql_account_host_at	MySQL account host (`'u'@host.example`), not an object name
-principal.rs::record_setting_value	lookahead: a column written `t.c` ends a setting's value; no name is kept
+principal.rs::names_routine_or_part	lookahead: a key after a `.` is a part of a dotted name, no key; no name is kept
 principal.rs::setting_name_end	setting key lookahead for secret recording
+principal.rs::setting_value_items	lookahead: a column written `t.c` ends a setting's value; no name is kept
 schema.rs::parse_alter_schema_action	collation name: one part
 schema.rs::try_parse_create_schema	collation name: one part
 scripting.rs::compound_header_end	token scan of a header: names every punctuation kind, reads no name
@@ -72,6 +79,7 @@ snowflake_account_ddl.rs::try_parse_alter_alert	property names: words, not objec
 snowflake_account_ddl.rs::try_parse_alter_network_rule	property names: words, not object names
 snowflake_account_ddl.rs::try_parse_alter_secret	property names: words, not object names
 snowflake_account_ddl.rs::walk_object_properties_until	property names: words, not object names
+sql_stmt.rs::describe_named_end	lookahead: where a name a SnowSQL variable writes part of (`&{db}.t`) ends; any other is read by the shared reader (object_name_end); no name is kept
 sql_stmt.rs::parse_delete_target	the qualified star after the shared reader's name
 sql_stmt.rs::try_parse_merge_stmt_with_parser	the word NAME of UPDATE ALL BY NAME
 table_ref.rs::at_hint_list_without_with	lookahead: a table hint list written without WITH

@@ -4,6 +4,7 @@
 //! Parser for CREATE MASKING POLICY statements.
 //! Follows the same pattern as alter_stage.rs for consistency.
 
+use crate::ast::AstOrWord;
 use crate::ast::AstStmt;
 use crate::ast::{AstCreateMaskingPolicy, AstPolicyParameter};
 use crate::cst::TokenId;
@@ -31,8 +32,8 @@ impl<'a> Parser<'a> {
         let create_token_id = self.last_token_id();
 
         // Optional OR REPLACE
-        let (or_replace_span, or_token_id, replace_token_id) =
-            self.parse_or_replace_clause_masking()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
+        let (or_token_id, replace_token_id) = or_clause.replace_tokens();
 
         // MASKING POLICY (MASKING is identifier, not keyword)
         let masking_tok = self
@@ -189,7 +190,7 @@ impl<'a> Parser<'a> {
             span: stmt_span,
             syntax_id: Some(syntax_id),
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             masking_span,
             policy_span,
@@ -210,45 +211,6 @@ impl<'a> Parser<'a> {
     }
 
     // Helper methods following alter_stage.rs pattern
-
-    fn parse_or_replace_clause_masking(
-        &mut self,
-    ) -> ParseResult<(
-        Option<Span>,
-        Option<crate::cst::TokenId>,
-        Option<crate::cst::TokenId>,
-    )> {
-        if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                let or_tok = self
-                    .advance()
-                    .expect_invariant("OR token available after peek");
-                let or_token_id = Some(self.last_token_id());
-
-                if let Some(replace_tok) = self.peek_non_trivia() {
-                    if matches!(replace_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                        let r = self
-                            .advance()
-                            .expect_invariant("REPLACE token available after peek");
-                        let replace_token_id = Some(self.last_token_id());
-                        let or_replace_span = Some(Span {
-                            start: or_tok.span.start,
-                            end: r.span.end,
-                        });
-                        return Ok((or_replace_span, or_token_id, replace_token_id));
-                    }
-                }
-
-                return Err(ParseError::new(
-                    or_tok.span,
-                    ParseErrorKind::InvalidStatement {
-                        message: "CREATE MASKING POLICY OR requires REPLACE".to_string(),
-                    },
-                ));
-            }
-        }
-        Ok((None, None, None))
-    }
 
     fn parse_if_not_exists_clause_masking(&mut self) -> ParseResult<IfNotExistsClause> {
         if let Some(tok) = self.peek_non_trivia() {

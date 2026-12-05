@@ -9,6 +9,7 @@
 //! statement node. Recognition captures the egress surface: endpoint, API
 //! integration, SECURE, and the request/response translators.
 
+use crate::ast::AstOrWord;
 use crate::ast::{AstCreateExternalFunction, AstStmt};
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Operator, Punctuation, Span, TokenKind};
@@ -33,7 +34,7 @@ impl<'a> Parser<'a> {
         let start = create_kw.span.start;
 
         // OR REPLACE
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
 
         // SECURE (lexes as the reserved keyword `Secure`)
         let secure_span = self.consume_keyword_ident("SECURE");
@@ -98,10 +99,7 @@ impl<'a> Parser<'a> {
                 end = as_kw.span.end;
                 self.skip_trivia();
                 if let Some(url_tok) = self.peek_non_trivia() {
-                    if matches!(
-                        url_tok.kind,
-                        TokenKind::Literal(crate::lexer::LiteralKind::String)
-                    ) {
+                    if url_tok.kind.is_string_literal() {
                         let sp = url_tok.span;
                         endpoint_url_span = Some(sp);
                         end = sp.end;
@@ -175,7 +173,7 @@ impl<'a> Parser<'a> {
         let ast = AstCreateExternalFunction {
             node_id: self.id_gen.next(),
             span: Span { start, end },
-            or_replace_span,
+            or_clause: or_clause.clause(),
             secure_span,
             name_span,
             api_integration_span,

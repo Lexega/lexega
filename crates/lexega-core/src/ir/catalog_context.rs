@@ -23,8 +23,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::context::node_metadata::{IdentKey, TableRef};
 
-use super::column::ColumnId;
-use super::scalar::ScalarExpr;
+use super::column::{ColumnId, ColumnKey};
 
 // ────────────────────────────────────────────────────────────────────────
 // Lookup result types
@@ -56,6 +55,27 @@ impl TableColumns {
         for (name, id) in pairs {
             by_position.push(id);
             by_name.insert(name, id);
+        }
+        Self {
+            by_position,
+            by_name,
+        }
+    }
+
+    /// The columns a scan lists, in order, each under its key: a named
+    /// one in `by_name` too, a position in `by_position` alone, as no
+    /// name reaches it.
+    pub fn of_keys(columns: Vec<(ColumnKey, ColumnId)>) -> Self {
+        let mut by_position = Vec::with_capacity(columns.len());
+        let mut by_name = HashMap::new();
+        for (key, id) in columns {
+            by_position.push(id);
+            match key {
+                ColumnKey::Name(name) => {
+                    by_name.insert(name, id);
+                }
+                ColumnKey::Position(_) => {}
+            }
         }
         Self {
             by_position,
@@ -134,7 +154,7 @@ pub struct FkTarget {
 }
 
 /// Placeholder for a default-value expression. Carries only
-/// the raw display text, not a typed [`ScalarExpr`].
+/// the raw display text, not a typed `ScalarExpr`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefaultExpr {
     pub display: String,
@@ -228,18 +248,6 @@ pub trait CatalogContext {
             .and_then(|cols| cols.by_name.get(name).copied())
     }
 
-    /// Resolve a table-valued function call to its declared output
-    /// columns.
-    ///
-    /// Scaffold for TVF typed-return support.
-    /// Default impl returns `None`; implementations populate this when
-    /// a catalog exposes typed TVF signatures (dbt macros, UDFs with
-    /// declared return schemas). Returning `None` means "TVF outputs
-    /// are opaque / fresh sources" — the current IR lineage default.
-    fn resolve_tvf_columns(&self, _call: &ScalarExpr) -> Option<&TableColumns> {
-        None
-    }
-
     /// Column-level metadata for a resolved [`ColumnId`].
     ///
     /// Returns `None` for ids not sourced from catalog (projection
@@ -326,11 +334,8 @@ impl CatalogContext for EmptyCatalogContext {
 /// Catalog projection populated by an external builder (typically the
 /// IR lowerer).
 ///
-/// Holds three maps:
+/// Holds, among others:
 /// - `tables` — [`TableRef`] → [`TableColumns`] for base tables.
-/// - `tvfs` — function identity key → [`TableColumns`] for TVFs with
-///   catalog-known output schemas. The key is the fully-qualified
-///   function name in [`IdentKey`] form.
 /// - `column_metadata` — [`ColumnId`] → [`ColumnMetadata`] for every
 ///   catalog-sourced column the builder has observed.
 ///
@@ -343,7 +348,6 @@ impl CatalogContext for EmptyCatalogContext {
 #[derive(Debug, Clone, Default)]
 pub struct IndexedCatalogContext {
     tables: HashMap<TableRef, TableColumns>,
-    tvfs: HashMap<IdentKey, TableColumns>,
     column_metadata: HashMap<ColumnId, ColumnMetadata>,
     table_tags: HashMap<TableRef, Vec<TagRef>>,
     /// Per-table catalog-presence outcome recorded at scan-resolution
@@ -391,19 +395,28 @@ pub struct IndexedCatalogContext {
     /// catalog-resolved column. Consumers (e.g. `Q-JOIN-FKVIOL-CENH`)
     /// use this to walk a join's equi-pair column ids back to their
     /// authoritative source tables without searching every table.
-    column_origin: HashMap<ColumnId, (TableRef, IdentKey)>,
-    /// Per-column-id catalog-presence outcome recorded at
-    /// scan-resolution time, *only* for scans whose `TableRef`
-    /// matched a catalog table.
-    /// - Missing entry: no catalog attached, the scan's table was
-    ///   not in the catalog (in which case `table_in_catalog` carries
-    ///   `false`), the catalog does not know the table's columns, or
-    ///   the `ColumnId` was not produced by `seed_catalog_ctx_from_scan`.
-    /// - `Some(true)`: the column's `display_name` matched a
-    ///   declared column on the catalog table.
-    /// - `Some(false)`: the catalog table is known, but the column
-    ///   was alloc-on-first-use for a name the catalog did not
-    ///   declare (e.g. `SELECT typo_col FROM users`).
+    column_origin: HashMap<ColumnId, (TableRef, ColumnKey)>,
+    /// Per-column-id catalog-presence outcome, for each column whose
+    /// presence the lowerer decided:
+    /// - a scan's column, where the scan's table matched a catalog
+    ///   table whose columns the catalog knows
+    ///   (`seed_catalog_ctx_from_scan`);
+    /// - a column an assignment writes by a name of a DML target whose
+    ///   columns the catalog knows;
+    /// - a bare name no source in scope can have, with a table among
+    ///   them: absent;
+    /// - a name read through a CTE or derived-table reference that no
+    ///   column of its body is, where the body lists every column and
+    ///   each table it reads is one whose columns the catalog, or a
+    ///   statement of the script, lists: absent.
+    ///
+    /// - Missing entry: no catalog attached, or no such outcome (a
+    ///   scan's table not in the catalog, in which case
+    ///   `table_in_catalog` carries `false`; a table whose columns the
+    ///   catalog does not know).
+    /// - `Some(true)`: the catalog declares the column.
+    /// - `Some(false)`: the column is a name the catalog does not
+    ///   declare where it would (e.g. `SELECT typo_col FROM users`).
     ///
     /// Drives `CAT-COL-UNKNOWN` via the public
     /// [`crate::facts::query::ColumnReferenceEvent::in_catalog`]
@@ -411,17 +424,17 @@ pub struct IndexedCatalogContext {
     column_in_catalog: HashMap<ColumnId, bool>,
     /// Set of `ColumnId`s allocated at the alloc-on-first-use
     /// branch of `lower_column_ref` for *unqualified* references
-    /// whose name appears in two or more in-scope catalog-known
-    /// tables (`SELECT id FROM users JOIN orders ON …` when both
-    /// tables declare `id`). The reference is structurally
-    /// ambiguous: no unique source can be inferred, so the
-    /// `ColumnId` is orphaned to `current_stmt_node` and the
-    /// catalog presence is unanswerable (`in_catalog: None`).
+    /// whose name two or more in-scope sources are known to have
+    /// (`SELECT id FROM users JOIN orders ON …` when the catalog
+    /// declares `id` on both, or two `VALUES` lists whose column
+    /// lists name it). The reference is structurally ambiguous: no
+    /// unique source can be inferred, so the `ColumnId` is orphaned
+    /// to `current_stmt_node` and the catalog presence is
+    /// unanswerable (`in_catalog: None`).
     ///
     /// Drives `CAT-COL-AMBIGUOUS` via the public
     /// [`crate::facts::query::ColumnReferenceEvent::is_ambiguous`]
-    /// projection. Only populated when a catalog is attached —
-    /// without one, ambiguity cannot be detected.
+    /// projection, with or without an attached catalog.
     column_ambiguous: std::collections::HashSet<ColumnId>,
     /// Per scan-bound column that holds its tagged value only as a
     /// count, a digest or a derived measure, how much of it it holds
@@ -520,12 +533,6 @@ impl IndexedCatalogContext {
     /// Record the catalog-resolved columns for a base table.
     pub fn insert_table_columns(&mut self, table: TableRef, columns: TableColumns) {
         self.tables.insert(table, columns);
-    }
-
-    /// Record the catalog-resolved output columns for a TVF,
-    /// keyed by the TVF's fully-qualified function name.
-    pub fn insert_tvf_columns(&mut self, func: IdentKey, columns: TableColumns) {
-        self.tvfs.insert(func, columns);
     }
 
     /// Record metadata for a single catalog-sourced column.
@@ -702,35 +709,33 @@ impl IndexedCatalogContext {
         self.table_keys.insert(table, keys);
     }
 
-    /// Record the authoritative `(source_table, column_name)`
-    /// origin for a scan-bound `ColumnId`. Last writer wins.
-    pub fn insert_column_origin(&mut self, id: ColumnId, table: TableRef, column_name: IdentKey) {
-        self.column_origin.insert(id, (table, column_name));
+    /// Record the authoritative `(source_table, column_key)` origin for
+    /// a scan-bound `ColumnId`: its name, or its position, which has no
+    /// catalog name. Last writer wins.
+    pub fn insert_column_origin(&mut self, id: ColumnId, table: TableRef, column: ColumnKey) {
+        self.column_origin.insert(id, (table, column));
     }
 
     /// Resolve a `ColumnId` to its authoritative source
-    /// `(TableRef, column_name)`. `None` for derived / projection
+    /// `(TableRef, column_key)`. `None` for derived / projection
     /// outputs / fresh scope columns that were not produced by a
     /// catalog-resolved scan.
-    pub fn column_origin(&self, id: ColumnId) -> Option<&(TableRef, IdentKey)> {
+    pub fn column_origin(&self, id: ColumnId) -> Option<&(TableRef, ColumnKey)> {
         self.column_origin.get(&id)
     }
 
-    /// Record the catalog-presence outcome for a scan-bound
-    /// `ColumnId`. Called by `seed_catalog_ctx_from_scan` for every
-    /// `ColumnId` attached to a Scan whose `TableRef` resolved in
-    /// the catalog: `true` when the column's `display_name`
-    /// matched a catalog column, `false` when it did not. Not called
-    /// at all when no catalog is attached, the table was absent from
-    /// the catalog or the catalog does not know its columns.
+    /// Record the catalog-presence outcome for the column `id`, one whose
+    /// presence the lowerer decided (`column_in_catalog`): `true` where
+    /// the catalog declares it, `false` where it does not. Not called at
+    /// all when no catalog is attached or the outcome is not known.
     pub fn insert_column_in_catalog(&mut self, id: ColumnId, in_catalog: bool) {
         self.column_in_catalog.insert(id, in_catalog);
     }
 
-    /// Look up the catalog-presence outcome for a scan-bound
-    /// `ColumnId`. `None` when no catalog was attached, the table
-    /// was not in the catalog, its columns are not known, or the id
-    /// was not produced by a scan-resolution step. `Some(true)` /
+    /// Look up the catalog-presence outcome for the column `id`. `None`
+    /// when no catalog was attached or the lowerer decided none: a table
+    /// not in the catalog or whose columns are not known, a column of a
+    /// source the catalog does not answer for. `Some(true)` /
     /// `Some(false)` when the lowerer recorded a definite outcome.
     pub fn column_in_catalog(&self, id: ColumnId) -> Option<bool> {
         self.column_in_catalog.get(&id).copied()
@@ -762,18 +767,18 @@ impl IndexedCatalogContext {
         self.column_value_constraints.insert(id, constraints);
     }
 
-    /// Mark a freshly-allocated `ColumnId` as catalog-ambiguous: the
-    /// reference is unqualified, and the catalog declares the
-    /// column name on two or more in-scope source tables. Called
-    /// by `lower_column_ref` at the alloc-on-first-use branch.
+    /// Mark a freshly-allocated `ColumnId` as ambiguous: the
+    /// reference is unqualified, and two or more in-scope sources are
+    /// known to have the column name. Called by `lower_column_ref` at
+    /// the alloc-on-first-use branch.
     pub fn insert_column_ambiguous(&mut self, id: ColumnId) {
         self.column_ambiguous.insert(id);
     }
 
-    /// Whether the given `ColumnId` was recorded as catalog-ambiguous
-    /// at lowering time. `false` when no catalog was attached, the
-    /// reference resolved uniquely, or the id was not produced by an
-    /// unqualified alloc-on-first-use path.
+    /// Whether the given `ColumnId` was recorded as ambiguous at
+    /// lowering time. `false` when the reference resolved uniquely, no
+    /// two sources were known to have the name, or the id was not
+    /// produced by an unqualified alloc-on-first-use path.
     pub fn column_is_ambiguous(&self, id: ColumnId) -> bool {
         self.column_ambiguous.contains(&id)
     }
@@ -781,11 +786,6 @@ impl IndexedCatalogContext {
     /// Number of tables recorded.
     pub fn table_count(&self) -> usize {
         self.tables.len()
-    }
-
-    /// Number of TVFs recorded.
-    pub fn tvf_count(&self) -> usize {
-        self.tvfs.len()
     }
 
     /// Number of columns with recorded metadata.
@@ -833,38 +833,6 @@ impl CatalogContext for IndexedCatalogContext {
     ) -> Option<&crate::ir::constraint_types::IrColumnConstraints> {
         self.column_value_constraints.get(&id)
     }
-
-    /// TVF resolution requires extracting the function's identity key
-    /// from the call expression. Recognises only
-    /// [`ScalarExpr::FuncCall`] with a resolved name; other shapes
-    /// (lambdas, opaque calls) return `None`. Extending to further
-    /// shapes is additive and does not change this method's signature.
-    fn resolve_tvf_columns(&self, call: &ScalarExpr) -> Option<&TableColumns> {
-        let key = tvf_key_from_call(call)?;
-        self.tvfs.get(&key)
-    }
-}
-
-/// Derive the lookup key for a TVF call expression.
-///
-/// Handles [`ScalarExpr::FuncCall`] with an
-/// [`ResolvedFunc::Unresolved`] inner, keying on the raw spelling via
-/// [`IdentKey`] normalization. Resolved calls require cross-checking
-/// against a [`crate::ir::FunctionCatalog`] to recover the display
-/// name; they return `None`. Non-call shapes return `None`.
-fn tvf_key_from_call(call: &ScalarExpr) -> Option<IdentKey> {
-    match call {
-        ScalarExpr::FuncCall { func, .. } => match func {
-            crate::ir::ResolvedFunc::Unresolved { raw_name, .. } => Some(IdentKey::new(raw_name)),
-            // Resolved TVFs need FunctionCatalog access to recover
-            // their canonical name. Returns
-            // `None` rather than falling back to `display_hint()`
-            // (which would yield a synthetic `fn#<id>` tag that no
-            // builder would ever have inserted under).
-            crate::ir::ResolvedFunc::Resolved { .. } => None,
-        },
-        _ => None,
-    }
 }
 
 // ────────────────────────────────────────────────────────────────────────
@@ -875,13 +843,6 @@ fn tvf_key_from_call(call: &ScalarExpr) -> Option<IdentKey> {
 mod tests {
     use super::*;
     use crate::ir::column::ColumnIdAllocator;
-    use crate::ir::scalar::{Lit, ScalarExpr};
-    use crate::ir::ResolvedFunc;
-    use crate::lexer::Span;
-
-    fn sp() -> Span {
-        Span { start: 0, end: 0 }
-    }
 
     fn tref(name: &str) -> TableRef {
         TableRef::new(name.to_string())
@@ -899,17 +860,6 @@ mod tests {
             .resolve_column_by_name(&tref("t"), &IdentKey::new("c"))
             .is_none());
         assert!(ctx.column_metadata(id).is_none());
-
-        // TVF scaffold: a well-formed FuncCall still yields None.
-        let call = ScalarExpr::FuncCall {
-            func: ResolvedFunc::unresolved("flatten", None, sp()),
-            args: vec![],
-            named_args: vec![],
-            distinct: false,
-            span: sp(),
-            non_values: Vec::new(),
-        };
-        assert!(ctx.resolve_tvf_columns(&call).is_none());
     }
 
     #[test]
@@ -997,104 +947,17 @@ mod tests {
     }
 
     #[test]
-    fn indexed_context_roundtrips_tvf_columns() {
-        let _folding = crate::ir::normalize::default_folding();
-        let mut alloc = ColumnIdAllocator::new();
-        let out_id = alloc.fresh_test();
-
-        let mut ctx = IndexedCatalogContext::new();
-        ctx.insert_tvf_columns(
-            IdentKey::new("flatten"),
-            TableColumns::from_pairs(vec![(IdentKey::new("value"), out_id)]),
-        );
-
-        let call = ScalarExpr::FuncCall {
-            func: ResolvedFunc::unresolved("flatten", None, sp()),
-            args: vec![ScalarExpr::Lit {
-                value: Lit::Integer("1".to_string()),
-                span: sp(),
-            }],
-            named_args: vec![],
-            distinct: false,
-            span: sp(),
-            non_values: Vec::new(),
-        };
-
-        let cols = ctx
-            .resolve_tvf_columns(&call)
-            .expect("inserted TVF should resolve");
-        assert_eq!(cols.by_position, vec![out_id]);
-        assert_eq!(
-            cols.by_name.get(&IdentKey::new("value")).copied(),
-            Some(out_id)
-        );
-    }
-
-    #[test]
-    fn indexed_context_missing_tvf_returns_none() {
-        let _folding = crate::ir::normalize::default_folding();
-        let ctx = IndexedCatalogContext::new();
-        let call = ScalarExpr::FuncCall {
-            func: ResolvedFunc::unresolved("absent_tvf", None, sp()),
-            args: vec![],
-            named_args: vec![],
-            distinct: false,
-            span: sp(),
-            non_values: Vec::new(),
-        };
-        assert!(ctx.resolve_tvf_columns(&call).is_none());
-    }
-
-    #[test]
-    fn indexed_context_tvf_key_derives_from_func_display_name() {
-        let _folding = crate::ir::normalize::default_folding();
-        let mut ctx = IndexedCatalogContext::new();
-        let mut alloc = ColumnIdAllocator::new();
-        let id = alloc.fresh_test();
-        ctx.insert_tvf_columns(
-            IdentKey::new("my_udtf"),
-            TableColumns::from_pairs(vec![(IdentKey::new("out"), id)]),
-        );
-
-        // A FuncCall whose func name matches the inserted key should
-        // resolve regardless of how args are shaped.
-        let call = ScalarExpr::FuncCall {
-            func: ResolvedFunc::unresolved("my_udtf", None, sp()),
-            args: vec![ScalarExpr::Lit {
-                value: Lit::Bool(true),
-                span: sp(),
-            }],
-            named_args: vec![],
-            distinct: false,
-            span: sp(),
-            non_values: Vec::new(),
-        };
-        assert!(ctx.resolve_tvf_columns(&call).is_some());
-
-        // Non-FuncCall shapes (e.g. bare column reference) are not TVF
-        // calls and must return None without panicking.
-        let not_a_call = ScalarExpr::Lit {
-            value: Lit::Integer("7".to_string()),
-            span: sp(),
-        };
-        assert!(ctx.resolve_tvf_columns(&not_a_call).is_none());
-    }
-
-    #[test]
     fn indexed_context_counts_reflect_inserts() {
         let _folding = crate::ir::normalize::default_folding();
         let mut alloc = ColumnIdAllocator::new();
         let mut ctx = IndexedCatalogContext::new();
         assert_eq!(ctx.table_count(), 0);
-        assert_eq!(ctx.tvf_count(), 0);
         assert_eq!(ctx.column_metadata_count(), 0);
 
         ctx.insert_table_columns(tref("t"), TableColumns::new());
-        ctx.insert_tvf_columns(IdentKey::new("f"), TableColumns::new());
         ctx.insert_column_metadata(alloc.fresh_test(), ColumnMetadata::default());
 
         assert_eq!(ctx.table_count(), 1);
-        assert_eq!(ctx.tvf_count(), 1);
         assert_eq!(ctx.column_metadata_count(), 1);
     }
 

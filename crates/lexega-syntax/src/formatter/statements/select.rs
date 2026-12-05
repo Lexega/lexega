@@ -4,9 +4,11 @@
 //! SELECT statement formatter
 
 use crate::ast::{
-    AstExpr, AstGroupBy, AstOrderBy, AstProjection, AstProjectionKind, AstSelect, AstStmt,
-    AstTableRef, AstTop, AstWithClause, FromItem, FromItemKind, ProjectionItem, ProjectionItemKind,
+    AstExpr, AstGroupBy, AstOrderBy, AstProjection, AstProjectionKind, AstSelect, AstSelectAlias,
+    AstStmt, AstTableFunctionForm, AstTableRef, AstTableSource, AstTop, AstWithClause, FromItem,
+    FromItemKind, ProjectionItem, ProjectionItemKind,
 };
+use crate::error::ExpectInvariant;
 use crate::formatter::printer::Printer;
 use crate::formatter::FormatterError;
 use crate::lexer::Span;
@@ -84,6 +86,7 @@ pub fn format_select(printer: &mut Printer, stmt: &AstStmt) -> Result<(), Format
     match stmt {
         AstStmt::Select(select) => format_select_inner(printer, select),
         AstStmt::SetSelect(set_select) => super::set_select::format_set_select(printer, set_select),
+        AstStmt::PipeQuery(pipe) => format_pipe_query(printer, pipe),
         // Writable CTEs: DML statements can appear as CTE query bodies
         AstStmt::Insert(insert) => super::dml::format_insert(printer, insert),
         AstStmt::Update(update) => super::dml::format_update(printer, update),
@@ -452,8 +455,20 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
             }
         }
 
-        // WINDOW clause (named window definitions, PostgreSQL)
-        if let Some(ref window_clause) = select.window_clause {
+        // WINDOW clause (named window definitions), printed where it is
+        // written: before the ordering clauses, or after them.
+        let ordering_start = select
+            .order_by
+            .as_ref()
+            .map(|o| o.span.start)
+            .into_iter()
+            .chain(select.pre_limit_extension_clauses.iter().map(|s| s.start))
+            .min();
+        let (window_before, window_after) = match (&select.window_clause, ordering_start) {
+            (Some(window), Some(start)) if window.span.start > start => (None, Some(window)),
+            (window, _) => (window.as_ref(), None),
+        };
+        if let Some(window_clause) = window_before {
             printer.newline_if_needed();
             format_window_clause(printer, window_clause)?;
         }
@@ -462,9 +477,7 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
         if let Some(ref order_by) = select.order_by {
             printer.newline_if_needed();
             // Search after WINDOW or CONNECT BY or QUALIFY or HAVING or GROUP BY or WHERE or FROM or SELECT
-            let search_after = select
-                .window_clause
-                .as_ref()
+            let search_after = window_before
                 .map(|c| c.span.end)
                 .or_else(|| select.connect_by.as_ref().map(|c| c.span.end))
                 .or_else(|| select.qualify.as_ref().map(|c| c.span.end))
@@ -480,6 +493,10 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
         for clause_span in select.pre_limit_extension_clauses.iter() {
             printer.newline_if_needed();
             printer.push_span(*clause_span);
+        }
+        if let Some(window_clause) = window_after {
+            printer.newline_if_needed();
+            format_window_clause(printer, window_clause)?;
         }
 
         // LIMIT / OFFSET / FETCH. `prev_end` is the clause immediately before
@@ -1337,126 +1354,7 @@ fn format_projection(
             }
             Ok(())
         }
-        AstProjectionKind::Columns(items) => {
-            if items.is_empty() {
-                return Ok(());
-            }
-
-            let align_aliases = multiline && printer.config().align_select_aliases;
-            let max_alignment_width = printer.config().alias_align_max_width;
-
-            let leading_comma =
-                printer.config().comma_style == crate::formatter::config::CommaStyle::Leading;
-
-            // Track padding insertion points for post-hoc alignment
-            // Each entry: (insert_position, last_line_width)
-            let mut alignment_points: Vec<(usize, usize)> = Vec::new();
-
-            let item_count = items.len();
-
-            for (i, item) in items.iter().enumerate() {
-                let is_last = i == item_count - 1;
-
-                if i == 0 && leading_comma && multiline && item_count > 1 {
-                    // First item with leading comma style: add padding to align with subsequent ", item" lines
-                    // Padding is 1 (for comma) + 1 (space after comma if enabled)
-                    let padding = if printer.config().space_after_comma {
-                        2
-                    } else {
-                        1
-                    };
-                    printer.push_alignment_padding(padding);
-                } else if i > 0 {
-                    // Check if the previous item is a JinjaBlock with trailing commas in branches.
-                    let prev_item = &items[i - 1];
-                    let prev_has_internal_commas = match &prev_item.kind {
-                        crate::ast::ProjectionItemKind::JinjaBlock(jinja) => {
-                            jinja_block_has_trailing_commas_in_branches(jinja)
-                        }
-                        _ => false,
-                    };
-
-                    if !prev_has_internal_commas {
-                        if leading_comma && multiline {
-                            printer.break_before_comma();
-                            // Leading comma style - emit comma before current item
-                            let prev_span = get_projection_item_span(prev_item);
-                            let curr_span = get_projection_item_span(item);
-                            printer.push_comma_from_source(prev_span.end, curr_span.start);
-                            if printer.config().space_after_comma {
-                                printer.space();
-                            }
-                        } else {
-                            // Trailing comma style - comma was emitted after previous item
-                            if multiline {
-                                printer.break_before_item(get_projection_item_span(item));
-                            } else {
-                                printer.space();
-                            }
-                        }
-                    } else if multiline {
-                        printer.newline_if_needed();
-                    }
-                }
-
-                let alignment_info =
-                    format_projection_item_collect_alignment(printer, item, align_aliases)?;
-                if let Some(info) = alignment_info {
-                    alignment_points.push(info);
-                }
-
-                // Trailing comma style - emit comma after item (not last)
-                // Note: For inline projections (multiline=false), always use trailing comma style
-                // because leading comma only makes sense when items are on separate lines
-                if (!leading_comma || !multiline) && !is_last {
-                    // Check if this item has internal commas (Jinja block with trailing commas)
-                    let has_internal_commas = match &item.kind {
-                        crate::ast::ProjectionItemKind::JinjaBlock(jinja) => {
-                            jinja_block_has_trailing_commas_in_branches(jinja)
-                        }
-                        _ => false,
-                    };
-
-                    if !has_internal_commas {
-                        // Emit comma with its trivia from source
-                        let item_span = get_projection_item_span(item);
-                        let next_span = get_projection_item_span(&items[i + 1]);
-                        printer.push_comma_from_source(item_span.end, next_span.start);
-                    }
-                } else if !leading_comma
-                    && is_last
-                    && (item.has_trailing_comma || printer.config().trailing_commas)
-                {
-                    // Last item: preserve existing trailing comma OR add one if configured
-                    printer.push_comma();
-                }
-            }
-
-            // Post-hoc alignment: insert padding at recorded positions
-            if align_aliases && !alignment_points.is_empty() {
-                // Find the max last-line width, respecting the configured cap
-                let max_width = alignment_points.iter().map(|(_, w)| *w).max().unwrap_or(0);
-
-                // Apply cap if configured (0 = no cap)
-                let target_width = if max_alignment_width > 0 {
-                    max_width.min(max_alignment_width)
-                } else {
-                    max_width
-                };
-
-                // Insert padding at each point (in reverse order to preserve positions)
-                for (insert_pos, last_line_width) in alignment_points.into_iter().rev() {
-                    if last_line_width <= target_width {
-                        let padding_needed = target_width - last_line_width;
-                        if padding_needed > 0 {
-                            printer.insert_padding_at(insert_pos, padding_needed);
-                        }
-                    }
-                }
-            }
-
-            Ok(())
-        }
+        AstProjectionKind::Columns(items) => format_projection_columns(printer, items, multiline),
     }?;
 
     // Redshift projection-level trailing `EXCLUDE (cols)` clause, emitted at its
@@ -1465,6 +1363,135 @@ fn format_projection(
         printer.push(" ");
         format_exclude(printer, excl)?;
     }
+    Ok(())
+}
+
+/// The items of a select list, each after the comma written before it:
+/// one per line where `multiline`, with the aliases aligned where the
+/// configuration asks.
+fn format_projection_columns<T: std::borrow::Borrow<ProjectionItem>>(
+    printer: &mut Printer,
+    items: &[T],
+    multiline: bool,
+) -> Result<(), FormatterError> {
+    if items.is_empty() {
+        return Ok(());
+    }
+
+    let align_aliases = multiline && printer.config().align_select_aliases;
+    let max_alignment_width = printer.config().alias_align_max_width;
+
+    let leading_comma =
+        printer.config().comma_style == crate::formatter::config::CommaStyle::Leading;
+
+    // Track padding insertion points for post-hoc alignment
+    // Each entry: (insert_position, last_line_width)
+    let mut alignment_points: Vec<(usize, usize)> = Vec::new();
+
+    let item_count = items.len();
+
+    for (i, item) in items.iter().enumerate() {
+        let item: &ProjectionItem = item.borrow();
+        let is_last = i == item_count - 1;
+
+        if i == 0 && leading_comma && multiline && item_count > 1 {
+            // First item with leading comma style: add padding to align with subsequent ", item" lines
+            // Padding is 1 (for comma) + 1 (space after comma if enabled)
+            let padding = if printer.config().space_after_comma {
+                2
+            } else {
+                1
+            };
+            printer.push_alignment_padding(padding);
+        } else if i > 0 {
+            // Check if the previous item is a JinjaBlock with trailing commas in branches.
+            let prev_item = items[i - 1].borrow();
+            let prev_has_internal_commas = match &prev_item.kind {
+                crate::ast::ProjectionItemKind::JinjaBlock(jinja) => {
+                    jinja_block_has_trailing_commas_in_branches(jinja)
+                }
+                crate::ast::ProjectionItemKind::SelectItem(_) => false,
+            };
+
+            if !prev_has_internal_commas {
+                if leading_comma && multiline {
+                    printer.break_before_comma();
+                    // Leading comma style - emit comma before current item
+                    let prev_span = get_projection_item_span(prev_item);
+                    let curr_span = get_projection_item_span(item);
+                    printer.push_comma_from_source(prev_span.end, curr_span.start);
+                    if printer.config().space_after_comma {
+                        printer.space();
+                    }
+                } else {
+                    // Trailing comma style - comma was emitted after previous item
+                    if multiline {
+                        printer.break_before_item(get_projection_item_span(item));
+                    } else {
+                        printer.space();
+                    }
+                }
+            } else if multiline {
+                printer.newline_if_needed();
+            }
+        }
+
+        let alignment_info =
+            format_projection_item_collect_alignment(printer, item, align_aliases)?;
+        if let Some(info) = alignment_info {
+            alignment_points.push(info);
+        }
+
+        // Trailing comma style - emit comma after item (not last)
+        // Note: For inline projections (multiline=false), always use trailing comma style
+        // because leading comma only makes sense when items are on separate lines
+        if (!leading_comma || !multiline) && !is_last {
+            // Check if this item has internal commas (Jinja block with trailing commas)
+            let has_internal_commas = match &item.kind {
+                crate::ast::ProjectionItemKind::JinjaBlock(jinja) => {
+                    jinja_block_has_trailing_commas_in_branches(jinja)
+                }
+                crate::ast::ProjectionItemKind::SelectItem(_) => false,
+            };
+
+            if !has_internal_commas {
+                // Emit comma with its trivia from source
+                let item_span = get_projection_item_span(item);
+                let next_span = get_projection_item_span(items[i + 1].borrow());
+                printer.push_comma_from_source(item_span.end, next_span.start);
+            }
+        } else if !leading_comma
+            && is_last
+            && (item.has_trailing_comma || printer.config().trailing_commas)
+        {
+            // Last item: preserve existing trailing comma OR add one if configured
+            printer.push_comma();
+        }
+    }
+
+    // Post-hoc alignment: insert padding at recorded positions
+    if align_aliases && !alignment_points.is_empty() {
+        // Find the max last-line width, respecting the configured cap
+        let max_width = alignment_points.iter().map(|(_, w)| *w).max().unwrap_or(0);
+
+        // Apply cap if configured (0 = no cap)
+        let target_width = if max_alignment_width > 0 {
+            max_width.min(max_alignment_width)
+        } else {
+            max_width
+        };
+
+        // Insert padding at each point (in reverse order to preserve positions)
+        for (insert_pos, last_line_width) in alignment_points.into_iter().rev() {
+            if last_line_width <= target_width {
+                let padding_needed = target_width - last_line_width;
+                if padding_needed > 0 {
+                    printer.insert_padding_at(insert_pos, padding_needed);
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -1493,11 +1520,10 @@ fn format_projection_item(
                 printer.push(" ");
             }
             // T-SQL `column_alias = expression`: the alias and its `=` first.
-            let alias_first = select_item.alias_first.zip(select_item.alias.as_ref());
-            if let Some((eq, alias)) = alias_first {
-                format_identifier(printer, &alias.ident)?;
+            if let Some(AstSelectAlias::First { name, eq_span }) = &select_item.alias {
+                format_identifier(printer, name.ident())?;
                 printer.push(" ");
-                printer.push_span(eq);
+                printer.push_span(*eq_span);
                 printer.push(" ");
             }
 
@@ -1512,22 +1538,25 @@ fn format_projection_item(
             let last_line_width = last_line.trim_start().len();
 
             // Format alias if present
-            if let Some(alias) = select_item.alias.as_ref().filter(|_| alias_first.is_none()) {
-                // Calculate padding for alignment if enabled
-                if max_expr_width > 0 && last_line_width <= max_expr_width {
-                    let padding = max_expr_width - last_line_width + 1; // +1 for minimum space
-                    for _ in 0..padding {
-                        printer.push(" ");
-                    }
-                } else {
-                    printer.push(" ");
+            match &select_item.alias {
+                Some(AstSelectAlias::Bare(name)) => {
+                    push_alias_padding(printer, max_expr_width, last_line_width);
+                    format_identifier(printer, name.ident())?;
                 }
-
-                if let Some(as_span) = alias.as_span {
-                    printer.push_keyword_span(as_span);
+                Some(AstSelectAlias::As { as_span, name }) => {
+                    push_alias_padding(printer, max_expr_width, last_line_width);
+                    printer.push_keyword_span(*as_span);
                     printer.push(" ");
+                    format_identifier(printer, name.ident())?;
                 }
-                format_identifier(printer, &alias.ident)?;
+                // `AS (a, b)`, as written.
+                Some(AstSelectAlias::List(list)) => {
+                    printer.push(" ");
+                    printer.push_keyword_span(list.as_span);
+                    printer.push(" ");
+                    printer.push_span(list.span);
+                }
+                Some(AstSelectAlias::First { .. }) | None => {}
             }
             // Emit trailing Jinja tokens (comments, inline control flow, embedded punctuation)
             // These are preserved from the source to maintain patterns like:
@@ -1566,6 +1595,20 @@ fn format_projection_item(
     }
 }
 
+/// The space before a select item's alias, padded to align the aliases
+/// where `max_expr_width` is set and the expression's last line,
+/// `last_line_width` wide, fits it.
+fn push_alias_padding(printer: &mut Printer, max_expr_width: usize, last_line_width: usize) {
+    if max_expr_width > 0 && last_line_width <= max_expr_width {
+        let padding = max_expr_width - last_line_width + 1; // +1 for minimum space
+        for _ in 0..padding {
+            printer.push(" ");
+        }
+    } else {
+        printer.push(" ");
+    }
+}
+
 /// Like format_projection_item, but collects alignment information for post-hoc padding.
 /// Returns Some((insert_position, last_line_width)) if the item has an alias to align.
 fn format_projection_item_collect_alignment(
@@ -1593,11 +1636,10 @@ fn format_projection_item_collect_alignment(
                 printer.push(" ");
             }
             // T-SQL `column_alias = expression`: the alias and its `=` first.
-            let alias_first = select_item.alias_first.zip(select_item.alias.as_ref());
-            if let Some((eq, alias)) = alias_first {
-                format_identifier(printer, &alias.ident)?;
+            if let Some(AstSelectAlias::First { name, eq_span }) = &select_item.alias {
+                format_identifier(printer, name.ident())?;
                 printer.push(" ");
-                printer.push_span(eq);
+                printer.push_span(*eq_span);
                 printer.push(" ");
             }
 
@@ -1616,7 +1658,12 @@ fn format_projection_item_collect_alignment(
             let mut alignment_info: Option<(usize, usize)> = None;
 
             // Format alias if present
-            if let Some(alias) = select_item.alias.as_ref().filter(|_| alias_first.is_none()) {
+            let as_and_name = match &select_item.alias {
+                Some(AstSelectAlias::Bare(name)) => Some((None, name)),
+                Some(AstSelectAlias::As { as_span, name }) => Some((Some(*as_span), name)),
+                Some(AstSelectAlias::First { .. } | AstSelectAlias::List(_)) | None => None,
+            };
+            if let Some((as_span, name)) = as_and_name {
                 // Record position BEFORE adding the single space (where padding would be inserted)
                 let padding_insert_pos = printer.output_pos();
 
@@ -1630,11 +1677,18 @@ fn format_projection_item_collect_alignment(
                     alignment_info = Some((padding_insert_pos, last_line_width));
                 }
 
-                if let Some(as_span) = alias.as_span {
+                if let Some(as_span) = as_span {
                     printer.push_keyword_span(as_span);
                     printer.push(" ");
                 }
-                format_identifier(printer, &alias.ident)?;
+                format_identifier(printer, name.ident())?;
+            }
+            // `AS (a, b)`, as written.
+            if let Some(AstSelectAlias::List(list)) = &select_item.alias {
+                printer.push(" ");
+                printer.push_keyword_span(list.as_span);
+                printer.push(" ");
+                printer.push_span(list.span);
             }
             // Emit trailing Jinja tokens (comments, inline control flow, embedded punctuation)
             emit_suffix_inline_fragments(printer, &item.suffix_inline_fragments);
@@ -2070,6 +2124,15 @@ fn get_from_item_span(item: &FromItem) -> Span {
     }
 }
 
+/// Whether `table` has joins, or reads a group that has some.
+fn reads_joins(table: &AstTableRef) -> bool {
+    !table.joins.is_empty()
+        || table
+            .source
+            .joined()
+            .is_some_and(|group| reads_joins(&group.table))
+}
+
 fn format_from_clause_tracked(
     printer: &mut Printer,
     items: &[FromItem],
@@ -2085,7 +2148,7 @@ fn format_from_clause_tracked(
     // Check if any table has JOINs - if so, we need indentation for the whole FROM section
     let has_joins = items.iter().any(|item| {
         if let FromItemKind::TableRef(table_ref) = &item.kind {
-            !table_ref.joins.is_empty()
+            reads_joins(table_ref)
         } else {
             false
         }
@@ -2623,140 +2686,18 @@ pub fn format_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<()
     with_recursion_guard!(printer, "table reference", {
         emit_prefix_inline_fragments(printer, &table.prefix_inline_fragments);
 
-        // Paren-group opener: `(t1 a JOIN t2 b ON …)` standard joined_table.
-        // Body+inner-joins format normally; the closing `)` is emitted between
-        // inner joins (count from `ParenGroupInfo::inner_join_count`) and any
-        // outer joins inside the JOIN loop below.
-        if let Some(pg) = table.paren_group.as_deref() {
-            if let Some(lat_span) = table.lateral_keyword_span {
-                printer.push_keyword_span(lat_span);
-                printer.space();
-            }
-            printer.push_span(pg.lparen_span);
-            // ODBC {oj …} form: emit the introducer + explicit separator so
-            // the following table name doesn't token-merge with `oj`.
-            if let Some(oj_span) = pg.odbc_oj_span {
-                printer.push_span(oj_span);
-                printer.space();
-            }
-        }
-
-        // An aliased join group: the group as written, not the `SELECT *`
-        // it is read as.
-        if let Some(group_table) = aliased_group_table(table) {
-            format_table_ref(printer, group_table)?;
-        } else if let Some(ref subquery) = table.subquery {
-            if table.lateral_keyword_span.is_some() {
-                printer.push_keyword("LATERAL");
-                printer.space();
-            }
-
-            // Emit opening paren using CST token ID
-            if let Some(syntax_id) = table.syntax_id {
-                if let Some(syntax) = printer.get_table_ref(syntax_id) {
-                    if let Some(lparen_id) = syntax.subquery_lparen {
-                        printer.push_token_id(lparen_id);
-                    } else {
-                        printer.push("(");
-                    }
-                } else {
-                    printer.push("(");
+        match &table.source {
+            AstTableSource::Joined(joined) => format_joined_source(printer, table, joined)?,
+            AstTableSource::Subquery(subquery) => {
+                if table.lateral_keyword_span.is_some() {
+                    printer.push_keyword("LATERAL");
+                    printer.space();
                 }
-            } else {
-                printer.push("(");
-            }
 
-            // Format the SELECT without additional parentheses (we already emitted them above)
-            if printer.config().indent_subqueries {
-                printer.newline();
-                printer.indent_up();
-            }
-            format_select(printer, subquery.as_ref())?;
-            if printer.config().indent_subqueries {
-                printer.indent_down();
-                printer.newline();
-            }
-
-            // Emit closing paren using CST token ID
-            if let Some(syntax_id) = table.syntax_id {
-                if let Some(syntax) = printer.get_table_ref(syntax_id) {
-                    if let Some(rparen_id) = syntax.subquery_rparen {
-                        printer.push_token_id(rparen_id);
-                    } else {
-                        printer.push(")");
-                    }
-                } else {
-                    printer.push(")");
-                }
-            } else {
-                printer.push(")");
-            }
-        } else if let Some(ref values) = table.values {
-            // Handle VALUES clause: FROM VALUES (...) or FROM (VALUES (...))
-            // Only wrap in parens if the original had wrapping parens (subquery_lparen set)
-            if table.lateral_keyword_span.is_some() {
-                printer.push_keyword("LATERAL");
-                printer.space();
-            }
-
-            // Determine if VALUES was wrapped in parens (subquery-style) or bare
-            let has_wrapper_parens = table
-                .syntax_id
-                .and_then(|id| printer.get_table_ref(id))
-                .and_then(|s| s.subquery_lparen)
-                .is_some();
-
-            // Emit opening paren using CST token ID (only if wrapper parens exist)
-            if has_wrapper_parens {
+                // Emit opening paren using CST token ID
                 if let Some(syntax_id) = table.syntax_id {
                     if let Some(syntax) = printer.get_table_ref(syntax_id) {
                         if let Some(lparen_id) = syntax.subquery_lparen {
-                            printer.push_token_id(lparen_id);
-                        }
-                    }
-                }
-            }
-
-            // Format VALUES body
-            if let Some(id) = values.syntax_id {
-                if let Some(syntax) = printer.get_values(id) {
-                    let keyword_id = syntax.values_keyword;
-                    printer.push_keyword_token_id(keyword_id);
-                } else {
-                    printer.push_keyword("VALUES");
-                }
-            } else {
-                printer.push_keyword("VALUES");
-            }
-
-            let multiline = printer.config().insert_values_on_newlines && values.rows.len() > 1;
-
-            if multiline {
-                printer.newline();
-                printer.indent_up();
-            } else {
-                printer.space();
-            }
-
-            for (idx, row) in values.rows.iter().enumerate() {
-                if idx > 0 {
-                    printer.push_comma();
-                    if multiline {
-                        printer.newline();
-                    } else if printer.config().space_after_comma {
-                        printer.space();
-                    }
-                }
-
-                // MySQL's `ROW` before the row.
-                if let Some(Some(row)) = values.row_keywords.get(idx) {
-                    printer.push_keyword_span(*row);
-                }
-                // Emit row opening paren with trivia from CST
-                if let Some(id) = values.syntax_id {
-                    if let Some(syntax) = printer.get_values(id) {
-                        if idx < syntax.row_lparens.len() {
-                            let lparen_id = syntax.row_lparens[idx];
                             printer.push_token_id(lparen_id);
                         } else {
                             printer.push("(");
@@ -2768,21 +2709,21 @@ pub fn format_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<()
                     printer.push("(");
                 }
 
-                for (i, expr) in row.iter().enumerate() {
-                    if i > 0 {
-                        printer.push_comma();
-                        if printer.config().space_after_comma {
-                            printer.space();
-                        }
-                    }
-                    format_expression(printer, expr)?;
+                // Format the SELECT without additional parentheses (we already emitted them above)
+                if printer.config().indent_subqueries {
+                    printer.newline();
+                    printer.indent_up();
+                }
+                format_select(printer, &subquery.query)?;
+                if printer.config().indent_subqueries {
+                    printer.indent_down();
+                    printer.newline();
                 }
 
-                // Emit row closing paren with trivia from CST
-                if let Some(id) = values.syntax_id {
-                    if let Some(syntax) = printer.get_values(id) {
-                        if idx < syntax.row_rparens.len() {
-                            let rparen_id = syntax.row_rparens[idx];
+                // Emit closing paren using CST token ID
+                if let Some(syntax_id) = table.syntax_id {
+                    if let Some(syntax) = printer.get_table_ref(syntax_id) {
+                        if let Some(rparen_id) = syntax.subquery_rparen {
                             printer.push_token_id(rparen_id);
                         } else {
                             printer.push(")");
@@ -2794,75 +2735,142 @@ pub fn format_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<()
                     printer.push(")");
                 }
             }
+            AstTableSource::Values(values) => {
+                // Handle VALUES clause: FROM VALUES (...) or FROM (VALUES (...))
+                // Only wrap in parens if the original had wrapping parens (subquery_lparen set)
+                if table.lateral_keyword_span.is_some() {
+                    printer.push_keyword("LATERAL");
+                    printer.space();
+                }
 
-            if multiline {
-                printer.indent_down();
-                printer.newline();
-            }
+                // Determine if VALUES was wrapped in parens (subquery-style) or bare
+                let has_wrapper_parens = table
+                    .syntax_id
+                    .and_then(|id| printer.get_table_ref(id))
+                    .and_then(|s| s.subquery_lparen)
+                    .is_some();
 
-            // Emit closing paren using CST token ID (only if wrapper parens exist)
-            if has_wrapper_parens {
-                if let Some(syntax_id) = table.syntax_id {
-                    if let Some(syntax) = printer.get_table_ref(syntax_id) {
-                        if let Some(rparen_id) = syntax.subquery_rparen {
-                            printer.push_token_id(rparen_id);
+                // Emit opening paren using CST token ID (only if wrapper parens exist)
+                if has_wrapper_parens {
+                    if let Some(syntax_id) = table.syntax_id {
+                        if let Some(syntax) = printer.get_table_ref(syntax_id) {
+                            if let Some(lparen_id) = syntax.subquery_lparen {
+                                printer.push_token_id(lparen_id);
+                            }
+                        }
+                    }
+                }
+
+                // Format VALUES body
+                if let Some(id) = values.values.syntax_id {
+                    if let Some(syntax) = printer.get_values(id) {
+                        let keyword_id = syntax.values_keyword;
+                        printer.push_keyword_token_id(keyword_id);
+                    } else {
+                        printer.push_keyword("VALUES");
+                    }
+                } else {
+                    printer.push_keyword("VALUES");
+                }
+
+                let multiline =
+                    printer.config().insert_values_on_newlines && values.values.rows.len() > 1;
+
+                if multiline {
+                    printer.newline();
+                    printer.indent_up();
+                } else {
+                    printer.space();
+                }
+
+                for (idx, row) in values.values.rows.iter().enumerate() {
+                    if idx > 0 {
+                        printer.push_comma();
+                        if multiline {
+                            printer.newline();
+                        } else if printer.config().space_after_comma {
+                            printer.space();
+                        }
+                    }
+
+                    // MySQL's `ROW` before the row.
+                    if let Some(Some(row)) = values.values.row_keywords.get(idx) {
+                        printer.push_keyword_span(*row);
+                    }
+                    // Emit row opening paren with trivia from CST; a row written
+                    // without parentheses has none.
+                    let syntax = values
+                        .values
+                        .syntax_id
+                        .and_then(|id| printer.get_values(id));
+                    let (lparen, rparen) = match syntax {
+                        Some(syntax) => (
+                            syntax.row_lparens.get(idx).copied(),
+                            syntax.row_rparens.get(idx).copied(),
+                        ),
+                        None => (None, None),
+                    };
+                    match lparen {
+                        Some(Some(lparen_id)) => printer.push_token_id(lparen_id),
+                        Some(None) => {}
+                        None => printer.push("("),
+                    }
+
+                    for (i, expr) in row.iter().enumerate() {
+                        if i > 0 {
+                            printer.push_comma();
+                            if printer.config().space_after_comma {
+                                printer.space();
+                            }
+                        }
+                        format_expression(printer, expr)?;
+                    }
+
+                    // Emit row closing paren with trivia from CST.
+                    match rparen {
+                        Some(Some(rparen_id)) => printer.push_token_id(rparen_id),
+                        Some(None) => {}
+                        None => printer.push(")"),
+                    }
+                }
+
+                if multiline {
+                    printer.indent_down();
+                    printer.newline();
+                }
+
+                // Emit closing paren using CST token ID (only if wrapper parens exist)
+                if has_wrapper_parens {
+                    if let Some(syntax_id) = table.syntax_id {
+                        if let Some(syntax) = printer.get_table_ref(syntax_id) {
+                            if let Some(rparen_id) = syntax.subquery_rparen {
+                                printer.push_token_id(rparen_id);
+                            }
                         }
                     }
                 }
             }
-        } else if let Some(ref table_func) = table.table_function {
-            let source = printer.source();
-            let name_text = if (table.name.span.end as usize) <= source.len()
-                && (table.name.span.start as usize) <= (table.name.span.end as usize)
-            {
-                &source[table.name.span.start as usize..table.name.span.end as usize]
-            } else {
-                ""
-            };
-
-            // Databricks/Spark generator form: LATERAL VIEW [OUTER] explode(...)
-            // Keep the original phrase from source instead of rewriting to TABLE(...).
-            if table.lateral_keyword_span.is_none()
-                && name_text.to_ascii_uppercase().contains("LATERAL VIEW")
-            {
-                printer.push_span(table.name.span);
-            } else if table.lateral_keyword_span.is_some() {
-                // LATERAL UDTF (e.g., LATERAL FLATTEN(...)) — emit LATERAL keyword then function
-                printer.push_keyword("LATERAL");
-                printer.space();
-                format_expression(printer, table_func)?;
-            } else {
-                // Check if the function is a dialect-recognized table-valued function
-                // (e.g., UNNEST in BigQuery) — these are emitted directly without TABLE() wrapper
-                let func_name = name_text;
-                // Extract just the first word (function name) from the span
-                let first_word = func_name
-                    .split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .next()
-                    .unwrap_or("");
-                let is_tvf = printer.dialect().is_table_valued_function(first_word);
-                if is_tvf || table.name.parts.is_some() {
-                    // Direct table-valued function call (e.g., UNNEST([1,2,3])),
-                    // or one called after its name (`dbo.fn(1)`)
-                    format_expression(printer, table_func)?;
-                } else {
-                    // Non-lateral UDTF uses TABLE(...) wrapper (Snowflake style)
-                    printer.push_keyword("TABLE");
-                    printer.push("(");
-                    format_expression(printer, table_func)?;
-                    printer.push(")");
+            AstTableSource::RowsFrom(rows_from) => {
+                // `[LATERAL] ROWS FROM (…)` as written.
+                if let Some(lateral) = table.lateral_keyword_span {
+                    printer.push_keyword_span(lateral);
+                    printer.space();
                 }
+                printer.push_span(rows_from.rows_from.span);
             }
-        } else {
-            // Regular table name
-            if let Some(only_span) = table.only_span {
-                printer.push_keyword_span(only_span);
-                printer.space();
-            }
-            match table.stream_span {
-                Some(stream_span) => printer.push_span(stream_span),
-                None => format_object_ref(printer, &table.name)?,
-            }
+            AstTableSource::TableFunction(function) => match &function.call {
+                Some(call) => format_table_function_call(printer, table, function, call)?,
+                // What `TABLE( … )` holds, not read, as written.
+                None => format_table_name(printer, table, function.span),
+            },
+            AstTableSource::Named(name) => format_table_name(printer, table, name.span),
+            AstTableSource::Stage(stage) => format_table_name(printer, table, stage.name.span),
+        }
+
+        // Databricks `WITH ( … )` options, as written.
+        if let Some(ref options) = table.options {
+            printer.space();
+            printer.push_span(options.span);
         }
 
         // Format MySQL partition selection: tbl PARTITION (p0, p1) — between
@@ -2871,23 +2879,37 @@ pub fn format_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<()
             printer.push(" ");
             printer.push_span(ps.span);
         }
+        // SQL Server's `FOR PATH`, before the alias.
+        if let Some(for_path) = table.for_path {
+            printer.space();
+            printer.push_keyword_span(for_path);
+        }
+        // Databricks `WATERMARK … DELAY OF …`, as written.
+        if let Some(ref watermark) = table.watermark {
+            printer.space();
+            printer.push_span(watermark.span);
+        }
+
+        let tail = function_tail(&table.source);
 
         // Format TVF schema clause: OPENJSON(...) WITH (colName type path, ...)
-        if let Some(schema_span) = table.tvf_schema_span {
+        if let Some(schema_span) = tail.and_then(|tail| tail.schema_span) {
             printer.push(" ");
             printer.push_span(schema_span);
         }
 
         // PostgreSQL `WITH ORDINALITY`.
-        if let Some(ordinality_span) = table.with_ordinality_span {
+        if let Some(ordinality_span) = tail.and_then(|tail| tail.with_ordinality_span) {
             printer.space();
             printer.push_keyword_span(ordinality_span);
         }
 
         // Format stage options: ( FILE_FORMAT => '...', PATTERN => '...' )
-        if let Some(ref stage_opts) = table.stage_options {
-            printer.space();
-            printer.push_span(stage_opts.span);
+        if let AstTableSource::Stage(stage) = &table.source {
+            if let Some(ref stage_opts) = stage.options {
+                printer.space();
+                printer.push_span(stage_opts.span);
+            }
         }
 
         // Determine which aliases to output and when
@@ -2904,18 +2926,40 @@ pub fn format_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<()
             && table.result_alias.is_some()
             && (table.pivot.is_some() || table.unpivot.is_some());
 
-        // Format alias if present and NOT deferred; an aliased join group's
-        // is written after its `)`.
-        if !defer_alias && aliased_group_table(table).is_none() {
+        // Databricks writes `t VERSION AS OF 3 AS old`: a time-travel clause
+        // written before the alias is printed before it.
+        let time_travel_first = table
+            .time_travel
+            .as_deref()
+            .zip(table.alias.as_deref())
+            .is_some_and(|(clause, alias)| time_travel_span(clause).start < alias.span.start);
+        if time_travel_first {
+            format_table_time_travel(printer, table)?;
+        }
+        // Databricks and BigQuery write `TABLESAMPLE (…)` before the alias.
+        let sample_first = table
+            .sample
+            .as_deref()
+            .zip(table.alias.as_deref())
+            .is_some_and(|(sample, alias)| sample.span.start < alias.span.start);
+        if sample_first {
+            if let Some(ref sample) = table.sample {
+                printer.push(" ");
+                format_sample_clause(printer, sample)?;
+            }
+        }
+
+        // Format alias if present and NOT deferred
+        if !defer_alias {
             format_table_alias_helper(printer, table)?;
             // A table function's column-definition list, as written.
-            if let Some(definitions) = table.column_definitions_span {
+            if let Some(definitions) = tail.and_then(|tail| tail.column_definitions_span) {
                 printer.push_span(definitions);
             }
         }
 
         // Format WITH OFFSET [AS alias] (BigQuery UNNEST modifier)
-        if let Some(ref with_offset) = table.with_offset {
+        if let Some(with_offset) = tail.and_then(|tail| tail.with_offset.as_ref()) {
             printer.space();
             printer.push_keyword_span(with_offset.with_span);
             printer.space();
@@ -2944,24 +2988,12 @@ pub fn format_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<()
             }
         }
 
-        // Format time travel clause: AT (TIMESTAMP => expr) or BEFORE (...) or FOR SYSTEM_TIME AS OF
-        if let Some(ref time_travel) = table.time_travel {
-            printer.push(" ");
-            match time_travel.as_ref() {
-                crate::ast::AstTimeTravelClause::SnowflakeAtBefore(tt) => {
-                    format_time_travel(printer, tt)?;
-                }
-                crate::ast::AstTimeTravelClause::ForSystemTime(fst) => {
-                    printer.push_span(fst.span);
-                }
-                crate::ast::AstTimeTravelClause::DatabricksAsOf(dbx) => {
-                    printer.push_span(dbx.span);
-                }
-            }
+        if !time_travel_first {
+            format_table_time_travel(printer, table)?;
         }
 
         // Format sample clause: SAMPLE BERNOULLI (10) SEED (42)
-        if let Some(ref sample) = table.sample {
+        if let Some(sample) = table.sample.as_ref().filter(|_| !sample_first) {
             printer.push(" ");
             format_sample_clause(printer, sample)?;
         }
@@ -3054,33 +3086,11 @@ pub fn format_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<()
             (0, 0)
         };
 
-        // Format JOINs. For paren-grouped table-refs, the closing `)` is emitted
-        // between the inner-joins (first N) and any outer joins. When the count
-        // equals `table.joins.len()` (all joins inside), the `)` is emitted after
-        // the loop ends.
-        let paren_inner_count = table
-            .paren_group
-            .as_deref()
-            .map(|pg| pg.inner_join_count as usize);
-        for (idx, join) in table.joins.iter().enumerate() {
-            if Some(idx) == paren_inner_count {
-                if let Some(pg) = table.paren_group.as_deref() {
-                    printer.push_span(pg.rparen_span);
-                    push_group_alias(printer, pg);
-                }
-            }
+        for join in table.joins.iter() {
             if printer.config().joins_on_newlines {
                 printer.newline_if_needed();
             }
             format_join(printer, join, max_join_keyword_width, max_table_width)?;
-        }
-        // All joins were inside the parens (or there were none) — close after loop.
-        if let Some(pg) = table.paren_group.as_deref() {
-            let inner_count = paren_inner_count.unwrap_or(0);
-            if inner_count >= table.joins.len() {
-                printer.push_span(pg.rparen_span);
-                push_group_alias(printer, pg);
-            }
         }
 
         emit_suffix_inline_fragments(printer, &table.suffix_inline_fragments);
@@ -3089,31 +3099,140 @@ pub fn format_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<()
     })
 }
 
-/// The tables of an aliased join group (`(a JOIN b ON …) AS j`), which the
-/// reference holds as the `SELECT *` over them it is read as.
-fn aliased_group_table(table: &AstTableRef) -> Option<&AstTableRef> {
-    table.paren_group.as_deref()?.alias_span?;
-    let Some(crate::ast::AstStmt::Select(select)) = table.subquery.as_deref() else {
-        return None;
-    };
-    match &select.from.first()?.kind {
-        crate::ast::FromItemKind::TableRef(group_table) => Some(group_table),
-        crate::ast::FromItemKind::JinjaBlock(_) | crate::ast::FromItemKind::JinjaTableName(_) => {
-            None
+/// A table reference read with its joins as one source, as written: the
+/// group's delimiters around it, `LATERAL` before them.
+fn format_joined_source(
+    printer: &mut Printer,
+    table: &AstTableRef,
+    joined: &crate::ast::AstJoinedSource,
+) -> Result<(), FormatterError> {
+    if let Some(lateral) = table.lateral_keyword_span {
+        printer.push_keyword_span(lateral);
+        printer.space();
+    }
+    match joined.delimiters {
+        crate::ast::AstJoinedDelimiters::Parens(parens) => {
+            printer.push_span(parens.lparen);
+            format_table_ref(printer, &joined.table)?;
+            printer.push_span(parens.rparen);
         }
+        // The introducer, then a space so the table name does not run into
+        // `oj`.
+        crate::ast::AstJoinedDelimiters::OdbcEscape { braces, oj } => {
+            printer.push_span(braces.lparen);
+            printer.push_span(oj);
+            printer.space();
+            format_table_ref(printer, &joined.table)?;
+            printer.push_span(braces.rparen);
+        }
+        crate::ast::AstJoinedDelimiters::Unwritten => format_table_ref(printer, &joined.table)?,
+    }
+    Ok(())
+}
+
+/// What a table function's call is read with, where the source is a table
+/// function or a `ROWS FROM`.
+fn function_tail(source: &AstTableSource) -> Option<&crate::ast::AstTableFunctionTail> {
+    match source {
+        AstTableSource::TableFunction(function) => Some(&function.tail),
+        AstTableSource::RowsFrom(rows_from) => Some(&rows_from.tail),
+        AstTableSource::Named(_)
+        | AstTableSource::Subquery(_)
+        | AstTableSource::Values(_)
+        | AstTableSource::Stage(_)
+        | AstTableSource::Joined(_) => None,
     }
 }
 
-/// The alias written after a join group's `)`, as written.
-fn push_group_alias(printer: &mut Printer, group: &crate::ast::ParenGroupInfo) {
-    if let Some(alias_span) = group.alias_span {
+/// A table function's call `call`, as its form writes it: `LATERAL VIEW …`
+/// as written, `[LATERAL] call`, or `TABLE( call )`; after the `STREAM` of
+/// a streaming read.
+fn format_table_function_call(
+    printer: &mut Printer,
+    table: &AstTableRef,
+    function: &crate::ast::AstTableFunctionSource,
+    call: &crate::ast::AstExpr,
+) -> Result<(), FormatterError> {
+    if let Some(stream) = table.stream_span {
+        printer.push_keyword_span(stream);
         printer.space();
-        printer.push_span(alias_span);
+    }
+    match (&function.form, table.lateral_keyword_span) {
+        // Databricks/Spark generator form: keep the phrase as written.
+        (AstTableFunctionForm::LateralView, _) => printer.push_span(function.span),
+        // LATERAL UDTF (e.g., LATERAL FLATTEN(...)) — emit LATERAL keyword then function
+        (
+            AstTableFunctionForm::Table
+            | AstTableFunctionForm::Named(_)
+            | AstTableFunctionForm::Call,
+            Some(_),
+        ) => {
+            printer.push_keyword("LATERAL");
+            printer.space();
+            format_expression(printer, call)?;
+        }
+        // A call alone (`UNNEST([1,2,3])`, `dbo.fn(1)`).
+        (AstTableFunctionForm::Named(_) | AstTableFunctionForm::Call, None) => {
+            format_expression(printer, call)?
+        }
+        // Snowflake's `TABLE( … )` wrapper.
+        (AstTableFunctionForm::Table, None) => {
+            printer.push_keyword("TABLE");
+            printer.push("(");
+            format_expression(printer, call)?;
+            printer.push(")");
+        }
+    }
+    Ok(())
+}
+
+/// A source written as a name at `span` (a table, a stage, what `TABLE( …
+/// )` holds unread), after `ONLY`, or the `STREAM` read of it as written.
+fn format_table_name(printer: &mut Printer, table: &AstTableRef, span: Span) {
+    if let Some(only_span) = table.only_span {
+        printer.push_keyword_span(only_span);
+        printer.space();
+    }
+    match table.stream_span {
+        Some(stream_span) => printer.push_span(stream_span),
+        None => printer.push_identifier_span_v2(span),
     }
 }
 
 /// Format AT/BEFORE time travel clause
 /// Syntax: {AT | BEFORE} (TIMESTAMP => expr | OFFSET => expr | STATEMENT => expr | STREAM => expr)
+/// The span of a time-travel clause.
+fn time_travel_span(clause: &crate::ast::AstTimeTravelClause) -> Span {
+    match clause {
+        crate::ast::AstTimeTravelClause::SnowflakeAtBefore(tt) => tt.span,
+        crate::ast::AstTimeTravelClause::ForSystemTime(fst) => fst.span,
+        crate::ast::AstTimeTravelClause::DatabricksAsOf(dbx) => dbx.span,
+    }
+}
+
+/// A table's time-travel clause: `AT (TIMESTAMP => expr)`, `BEFORE (…)`,
+/// `FOR SYSTEM_TIME AS OF …`, `VERSION AS OF …`.
+fn format_table_time_travel(
+    printer: &mut Printer,
+    table: &AstTableRef,
+) -> Result<(), FormatterError> {
+    if let Some(ref time_travel) = table.time_travel {
+        printer.push(" ");
+        match time_travel.as_ref() {
+            crate::ast::AstTimeTravelClause::SnowflakeAtBefore(tt) => {
+                format_time_travel(printer, tt)?;
+            }
+            crate::ast::AstTimeTravelClause::ForSystemTime(fst) => {
+                printer.push_span(fst.span);
+            }
+            crate::ast::AstTimeTravelClause::DatabricksAsOf(dbx) => {
+                printer.push_span(dbx.span);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn format_time_travel(
     printer: &mut Printer,
     time_travel: &crate::ast::AstTimeTravel,
@@ -3122,6 +3241,357 @@ fn format_time_travel(
     // This preserves exact syntax including parentheses, spacing, etc.
     printer.push_span(time_travel.span);
     Ok(())
+}
+
+/// A pipe query: its `WITH`, its input, then each operator on a line of
+/// its own after its arrow.
+pub fn format_pipe_query(
+    printer: &mut Printer,
+    pipe: &crate::ast::AstPipeQuery,
+) -> Result<(), FormatterError> {
+    use crate::ast::AstPipeInput;
+    if let Some(with) = pipe.with_clause.as_deref() {
+        format_with_clause(printer, with)?;
+        printer.end_line();
+    }
+    match &pipe.input {
+        AstPipeInput::From {
+            from_span, items, ..
+        } => format_from_clause_tracked(printer, items, from_span.start)?,
+        AstPipeInput::Query(query) => format_select(printer, query)?,
+    }
+    for operator in &pipe.operators {
+        printer.end_line();
+        printer.push_span(operator.arrow_span);
+        format_pipe_operator(printer, operator)?;
+    }
+    Ok(())
+}
+
+/// One pipe operator after its arrow, each clause by its formatter.
+fn format_pipe_operator(
+    printer: &mut Printer,
+    operator: &crate::ast::AstPipeOperator,
+) -> Result<(), FormatterError> {
+    use crate::ast::{AstPipeLimit, AstPipeOperatorKind, AstPipeQuantifier};
+    // A join formatter writes the space before its keyword itself where joins
+    // share a line.
+    let joins_space_themselves = !printer.config().joins_on_newlines;
+    if !matches!(operator.kind, AstPipeOperatorKind::Join(_)) || !joins_space_themselves {
+        printer.space();
+    }
+    match &operator.kind {
+        AstPipeOperatorKind::Select(select) => {
+            printer.push_keyword_span(select.select_span);
+            match select.quantifier {
+                Some(AstPipeQuantifier::All(span) | AstPipeQuantifier::Distinct(span)) => {
+                    printer.space();
+                    printer.push_keyword_span(span);
+                }
+                None => {}
+            }
+            if let Some(qualifier) = select.as_qualifier {
+                printer.space();
+                printer.push_keywords_span(qualifier);
+            }
+            printer.space();
+            format_projection_columns(printer, &select.items, false)?;
+            if let Some(grouping) = &select.group_by {
+                format_pipe_grouping(printer, grouping)?;
+            }
+            if let Some(window) = &select.window {
+                printer.space();
+                format_window_clause(printer, window)?;
+            }
+        }
+        AstPipeOperatorKind::Extend(extend) => {
+            printer.push_keyword_span(extend.extend_span);
+            printer.space();
+            format_projection_columns(printer, &extend.items, false)?;
+            if let Some(window) = &extend.window {
+                printer.space();
+                format_window_clause(printer, window)?;
+            }
+        }
+        AstPipeOperatorKind::Set {
+            set_span,
+            assignments,
+        } => {
+            printer.push_keyword_span(*set_span);
+            printer.space();
+            let mut previous: Option<u32> = None;
+            for assignment in assignments {
+                push_list_comma(printer, previous, assignment.span.start);
+                format_expression(printer, &assignment.column)?;
+                printer.space();
+                printer.push_span(assignment.equals_span);
+                printer.space();
+                format_expression(printer, &assignment.value)?;
+                previous = Some(assignment.span.end);
+            }
+        }
+        AstPipeOperatorKind::Drop { drop_span, columns } => {
+            printer.push_keyword_span(*drop_span);
+            printer.space();
+            let mut previous: Option<u32> = None;
+            for column in columns {
+                push_list_comma(printer, previous, column.span.start);
+                format_identifier(printer, column)?;
+                previous = Some(column.span.end);
+            }
+        }
+        AstPipeOperatorKind::Rename { rename_span, items } => {
+            printer.push_keyword_span(*rename_span);
+            printer.space();
+            let mut previous: Option<u32> = None;
+            for item in items {
+                push_list_comma(printer, previous, item.from.span.start);
+                format_identifier(printer, &item.from)?;
+                printer.space();
+                if let Some(as_span) = item.as_span {
+                    printer.push_keyword_span(as_span);
+                    printer.space();
+                }
+                format_identifier(printer, &item.to)?;
+                previous = Some(item.to.span.end);
+            }
+        }
+        AstPipeOperatorKind::As { as_span, alias } => {
+            printer.push_keyword_span(*as_span);
+            printer.space();
+            format_identifier(printer, alias)?;
+        }
+        AstPipeOperatorKind::Where {
+            where_span,
+            predicate,
+        } => {
+            printer.push_keyword_span(*where_span);
+            printer.space();
+            format_expression(printer, predicate)?;
+        }
+        AstPipeOperatorKind::Limit(limit) => {
+            let offset = match limit {
+                AstPipeLimit::Limit {
+                    limit_span,
+                    count,
+                    offset,
+                } => {
+                    printer.push_keyword_span(*limit_span);
+                    printer.space();
+                    format_expression(printer, count)?;
+                    if offset.is_some() {
+                        printer.space();
+                    }
+                    offset.as_ref()
+                }
+                AstPipeLimit::Offset(offset) => Some(offset),
+            };
+            if let Some(offset) = offset {
+                printer.push_keyword_span(offset.offset_span);
+                printer.space();
+                format_expression(printer, &offset.skip)?;
+            }
+        }
+        AstPipeOperatorKind::Aggregate(aggregate) => {
+            printer.push_keyword_span(aggregate.aggregate_span);
+            if !aggregate.items.is_empty() {
+                printer.space();
+                format_pipe_aggregate_items(printer, &aggregate.items)?;
+            }
+            if let Some(grouping) = &aggregate.grouping {
+                format_pipe_grouping(printer, grouping)?;
+            }
+        }
+        AstPipeOperatorKind::Distinct { distinct_span } => {
+            printer.push_keyword_span(*distinct_span);
+        }
+        AstPipeOperatorKind::OrderBy(order_by) => {
+            format_order_by_clause_tracked(printer, order_by, operator.span.start)?;
+        }
+        AstPipeOperatorKind::Join(joins) => {
+            for (i, join) in joins.iter().enumerate() {
+                if i > 0 && !joins_space_themselves {
+                    printer.newline();
+                }
+                format_join(printer, join, 0, 0)?;
+            }
+        }
+        AstPipeOperatorKind::SetOperation(set) => {
+            super::set_select::format_set_operator_of(
+                printer,
+                Some(set.set_op_syntax_id),
+                &set.op,
+                set.modifier,
+            );
+            let mut previous: Option<u32> = None;
+            for query in &set.queries {
+                match previous {
+                    Some(end) => {
+                        printer.push_comma_from_source(end, query.span().start);
+                        printer.space();
+                    }
+                    None => printer.space(),
+                }
+                format_select(printer, query)?;
+                previous = Some(query.span().end);
+            }
+        }
+        AstPipeOperatorKind::Call {
+            call_span,
+            call,
+            alias,
+        } => {
+            printer.push_keyword_span(*call_span);
+            printer.space();
+            format_expression(printer, call)?;
+            format_pipe_result_alias(printer, alias.as_ref())?;
+        }
+        AstPipeOperatorKind::TableSample(sample) => format_sample_clause(printer, sample)?,
+        AstPipeOperatorKind::With(with) => format_with_clause(printer, with)?,
+        AstPipeOperatorKind::Pivot { pivot, alias } => {
+            format_pivot_clause(printer, pivot)?;
+            format_pipe_result_alias(printer, alias.as_ref())?;
+        }
+        AstPipeOperatorKind::Unpivot { unpivot, alias } => {
+            format_unpivot_clause(printer, unpivot)?;
+            format_pipe_result_alias(printer, alias.as_ref())?;
+        }
+        AstPipeOperatorKind::MatchRecognize(recognize) => {
+            format_match_recognize(printer, recognize)?;
+        }
+    }
+    Ok(())
+}
+
+/// The comma written between two items of a list, the one before ending at
+/// `previous`, and the space after it; nothing before the first item.
+fn push_list_comma(printer: &mut Printer, previous: Option<u32>, next_start: u32) {
+    if let Some(end) = previous {
+        printer.push_comma_from_source(end, next_start);
+        printer.space();
+    }
+}
+
+/// `[AS] alias` after a pipe operator's table, where one is written.
+fn format_pipe_result_alias(
+    printer: &mut Printer,
+    alias: Option<&crate::ast::AstIdentifierWithAs>,
+) -> Result<(), FormatterError> {
+    let Some(alias) = alias else {
+        return Ok(());
+    };
+    printer.space();
+    if let Some(as_span) = alias.as_span {
+        printer.push_keyword_span(as_span);
+        printer.space();
+    }
+    format_identifier(printer, &alias.ident)
+}
+
+/// The aggregates or keys of a pipe operator, each with its alias and sort.
+fn format_pipe_aggregate_items(
+    printer: &mut Printer,
+    items: &[crate::ast::AstPipeAggregateItem],
+) -> Result<(), FormatterError> {
+    let mut previous: Option<u32> = None;
+    for item in items {
+        push_list_comma(printer, previous, item.span.start);
+        format_expression(printer, &item.expr)?;
+        match &item.alias {
+            Some(AstSelectAlias::Bare(name)) => {
+                printer.space();
+                format_identifier(printer, name.ident())?;
+            }
+            Some(AstSelectAlias::As { as_span, name }) => {
+                printer.space();
+                printer.push_keyword_span(*as_span);
+                printer.space();
+                format_identifier(printer, name.ident())?;
+            }
+            Some(AstSelectAlias::List(list)) => {
+                printer.space();
+                printer.push_keyword_span(list.as_span);
+                printer.space();
+                printer.push_span(list.span);
+            }
+            Some(AstSelectAlias::First { .. }) | None => {}
+        }
+        if let Some(sort) = &item.sort {
+            format_order_suffix(printer, sort);
+        }
+        previous = Some(item.span.end);
+    }
+    Ok(())
+}
+
+/// `[ASC | DESC] [NULLS {FIRST | LAST}]`, from its tokens.
+fn format_order_suffix(printer: &mut Printer, sort: &crate::ast::AstOrderSuffix) {
+    let Some(syntax) = printer.get_order_item(sort.syntax_id) else {
+        printer.space();
+        printer.push_keywords_span(sort.span);
+        return;
+    };
+    for token in [
+        syntax.direction_keyword,
+        syntax.nulls_keyword,
+        syntax.nulls_order_keyword,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        printer.space();
+        printer.push_keyword_token_id(token);
+    }
+}
+
+/// `GROUP [AND ORDER] BY …` of a pipe operator.
+fn format_pipe_grouping(
+    printer: &mut Printer,
+    grouping: &crate::ast::AstPipeGrouping,
+) -> Result<(), FormatterError> {
+    use crate::ast::AstPipeGrouping;
+    printer.space();
+    match grouping {
+        AstPipeGrouping::Keys {
+            group_span,
+            and_order_span,
+            by_span,
+            keys,
+            ..
+        } => {
+            printer.push_keyword_span(*group_span);
+            if let Some(and_order) = and_order_span {
+                printer.space();
+                printer.push_keywords_span(*and_order);
+            }
+            printer.space();
+            printer.push_keyword_span(*by_span);
+            printer.space();
+            format_pipe_aggregate_items(printer, keys)
+        }
+        AstPipeGrouping::Shared {
+            group_by,
+            and_order_span,
+        } => {
+            let words = group_by
+                .syntax_id
+                .and_then(|id| printer.syntax_arena().map(|arena| *arena.get_group_by(id)));
+            match words {
+                Some(words) => printer.push_keyword_token_id(words.group_keyword),
+                None => printer.push_keyword_after("GROUP", group_by.span.start),
+            }
+            if let Some(and_order) = and_order_span {
+                printer.space();
+                printer.push_keywords_span(*and_order);
+            }
+            printer.space();
+            match words {
+                Some(words) => printer.push_keyword_token_id(words.by_keyword),
+                None => printer.push_keyword("BY"),
+            }
+            format_group_by_body(printer, group_by)
+        }
+    }
 }
 
 /// Format SAMPLE clause
@@ -4280,36 +4750,45 @@ fn format_semi_or_anti_join(printer: &mut Printer, side: &str) -> usize {
 fn format_join_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<(), FormatterError> {
     emit_prefix_inline_fragments(printer, &table.prefix_inline_fragments);
 
-    if let Some(ref subquery) = table.subquery {
-        super::format_select(printer, subquery.as_ref())?;
-    } else if let Some(ref table_func) = table.table_function {
-        // Check dialect for table-valued function handling
-        let source = printer.source();
-        let func_name = &source[table.name.span.start as usize..table.name.span.end as usize];
-        let first_word = func_name
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .next()
-            .unwrap_or("");
-        let is_tvf = printer.dialect().is_table_valued_function(first_word);
-        if table.lateral_keyword_span.is_some() {
-            printer.push_keyword("LATERAL");
-            printer.push(" ");
-            format_expression(printer, table_func)?;
-        } else if is_tvf || table.name.parts.is_some() {
-            // A built-in table function, or one called after its name.
-            format_expression(printer, table_func)?;
-        } else {
-            printer.push_keyword("TABLE");
-            printer.push("(");
-            format_expression(printer, table_func)?;
-            printer.push(")");
+    match &table.source {
+        AstTableSource::Subquery(subquery) => super::format_select(printer, &subquery.query)?,
+        AstTableSource::TableFunction(function) => {
+            match (&function.call, &function.form, table.lateral_keyword_span) {
+                (Some(_), AstTableFunctionForm::LateralView, _) | (None, _, _) => {
+                    printer.push_identifier_span_v2(function.span)
+                }
+                (
+                    Some(call),
+                    AstTableFunctionForm::Table
+                    | AstTableFunctionForm::Named(_)
+                    | AstTableFunctionForm::Call,
+                    Some(_),
+                ) => {
+                    printer.push_keyword("LATERAL");
+                    printer.push(" ");
+                    format_expression(printer, call)?;
+                }
+                // A built-in table function, or one called after its name.
+                (Some(call), AstTableFunctionForm::Named(_) | AstTableFunctionForm::Call, None) => {
+                    format_expression(printer, call)?
+                }
+                (Some(call), AstTableFunctionForm::Table, None) => {
+                    printer.push_keyword("TABLE");
+                    printer.push("(");
+                    format_expression(printer, call)?;
+                    printer.push(")");
+                }
+            }
         }
-    } else {
-        format_object_ref(printer, &table.name)?;
+        AstTableSource::Named(name) => format_object_ref(printer, name)?,
+        AstTableSource::Stage(stage) => format_object_ref(printer, &stage.name)?,
+        AstTableSource::Values(_) | AstTableSource::RowsFrom(_) | AstTableSource::Joined(_) => {
+            printer.push_identifier_span_v2(table.source.span())
+        }
     }
 
     // Format TVF schema clause: OPENJSON(...) WITH (colName type path, ...)
-    if let Some(schema_span) = table.tvf_schema_span {
+    if let Some(schema_span) = function_tail(&table.source).and_then(|tail| tail.schema_span) {
         printer.push(" ");
         printer.push_span(schema_span);
     }
@@ -4362,6 +4841,18 @@ fn format_join(
     if join.directed_keyword_span.is_some() {
         printer.push_keyword("DIRECTED");
         printer.push(" ");
+    }
+
+    // `LATERAL VIEW [OUTER] generator(…) [alias] [AS col, …]`: no join
+    // keyword; the clause as written, its keywords cased.
+    if let (Some(lateral), Some(view)) = (join.lateral_keyword_span, join.lateral_view_span) {
+        printer.push_keyword_span(lateral);
+        printer.space();
+        printer.push_keywords_span(view);
+        printer.space();
+        printer.push_words_span(join.right.span);
+        emit_suffix_inline_fragments(printer, &join.suffix_inline_fragments);
+        return Ok(());
     }
 
     // Emit LATERAL keyword if present (comes before join type)
@@ -4647,7 +5138,7 @@ fn format_join(
                 printer.indent_down();
             }
         }
-        AstJoinConstraint::Using(columns) => {
+        AstJoinConstraint::Using(using) => {
             // Check if USING clause should be on newline
             if printer.config().join_on_clause_on_newline {
                 printer.newline();
@@ -4659,17 +5150,20 @@ fn format_join(
             }
 
             printer.push_keyword("USING");
-            printer.push(" (");
-            for (i, col) in columns.iter().enumerate() {
-                if i > 0 {
-                    printer.push_comma();
+            printer.space();
+            printer.push_span(using.lparen_span);
+            let mut prev_end: Option<u32> = None;
+            for col in &using.columns {
+                if let Some(end) = prev_end {
+                    printer.push_comma_from_source(end, col.span.start);
                     if printer.config().space_after_comma {
                         printer.space();
                     }
                 }
                 format_identifier(printer, col)?;
+                prev_end = Some(col.span.end);
             }
-            printer.push(")");
+            printer.push_span(using.rparen_span);
 
             // Restore indent if we added it
             if printer.config().join_on_clause_on_newline && printer.config().indent_join_on_clause
@@ -4764,8 +5258,13 @@ fn format_group_by_clause_tracked(
     let use_cst = group_by.syntax_id.is_some() && printer.syntax_arena().is_some();
 
     if use_cst {
-        let syntax_id = group_by.syntax_id.unwrap();
-        let syntax_node = *printer.syntax_arena().unwrap().get_group_by(syntax_id);
+        let syntax_id = group_by
+            .syntax_id
+            .expect_invariant("syntax_id checked in use_cst");
+        let syntax_node = *printer
+            .syntax_arena()
+            .expect_invariant("arena checked in use_cst")
+            .get_group_by(syntax_id);
         printer.push_keyword_token_id(syntax_node.group_keyword);
         printer.push(" ");
         printer.push_keyword_token_id(syntax_node.by_keyword);
@@ -5135,6 +5634,11 @@ fn format_order_by_body(
     printer: &mut Printer,
     order_by: &AstOrderBy,
 ) -> Result<(), FormatterError> {
+    if let Some(all) = order_by.all {
+        printer.push(" ");
+        printer.push_span(all.span);
+        return Ok(());
+    }
     let multiline = printer.config().order_by_items_on_newlines && order_by.items.len() > 1;
     // Indent when items are on newlines (unless explicitly disabled)
     let should_indent = multiline && printer.config().indent_order_by_items;
@@ -5226,20 +5730,38 @@ fn format_within_group_clause(
     printer.push_keyword_span(wg.within_span);
     printer.push(" ");
     printer.push_keyword_span(wg.group_span);
-    printer.push(" (");
-    printer.push_keyword("ORDER");
-    printer.push(" ");
-    printer.push_keyword("BY");
-    printer.push(" ");
+    printer.space();
+    printer.push_span(wg.lparen_span);
+    match wg.order {
+        crate::ast::AstWithinGroupOrder::OrderBy {
+            order_span,
+            by_span,
+        } => {
+            printer.push_keyword_span(order_span);
+            printer.push(" ");
+            printer.push_keyword_span(by_span);
+            printer.push(" ");
+        }
+        crate::ast::AstWithinGroupOrder::GraphPath {
+            graph_span,
+            path_span,
+        } => {
+            printer.push_keyword_span(graph_span);
+            printer.push(" ");
+            printer.push_keyword_span(path_span);
+        }
+    }
 
     // Format order by items
-    for (i, item) in wg.order_by.iter().enumerate() {
-        if i > 0 {
-            printer.push_comma();
+    let mut prev_end: Option<u32> = None;
+    for item in &wg.order_by {
+        if let Some(end) = prev_end {
+            printer.push_comma_from_source(end, item.span.start);
             if printer.config().space_after_comma {
                 printer.space();
             }
         }
+        prev_end = Some(item.span.end);
 
         // Format expression
         format_expression(printer, &item.expr)?;
@@ -5259,7 +5781,7 @@ fn format_within_group_clause(
         }
     }
 
-    printer.push(")");
+    printer.push_span(wg.rparen_span);
     Ok(())
 }
 
@@ -5684,36 +6206,40 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
             Ok(())
         }
 
-        AstExpr::InListOpaque {
+        AstExpr::InUnnest {
             expr,
             not_span,
             in_span,
-            list_span,
+            unnest_span,
             ..
         } => {
-            // IN list with Jinja - preserve list as-is
             format_expression(printer, expr)?;
-
-            if not_span.is_some() {
-                printer.push(" ");
-                printer.push_keyword("NOT");
+            if let Some(not_span) = not_span {
+                printer.space();
+                printer.push_keyword_span(*not_span);
             }
-
-            printer.push(" ");
-            let in_text = printer.extract_span(*in_span).to_string();
-            printer.push_keyword(&in_text);
-            printer.push(" ");
-
-            printer.push_span(*list_span);
+            printer.space();
+            printer.push_keyword_span(*in_span);
+            printer.space();
+            // The array is kept as written.
+            printer.push_span(*unnest_span);
             Ok(())
         }
 
-        AstExpr::ExplSnowIdent { ident_span, arg, .. } => {
-            // Emit IDENTIFIER(...) using span for the keyword
-            printer.push_span(*ident_span);
-            printer.push("(");
-            format_expression(printer, arg)?;
-            printer.push(")");
+        AstExpr::GraphMatch {
+            match_span,
+            pattern_span,
+            ..
+        } => {
+            printer.push_keyword_span(*match_span);
+            // The pattern is kept as written.
+            printer.push_span(*pattern_span);
+            Ok(())
+        }
+
+        // A name written with `IDENTIFIER(…)`, as written.
+        AstExpr::IdentifierName { span, .. } => {
+            printer.push_span(*span);
             Ok(())
         }
 
@@ -6055,7 +6581,7 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
 
             printer.push(" ");
             // Emit opening paren with trivia
-            printer.push_token_id(syntax_over.l_paren.unwrap());
+            printer.push_token_id(syntax_over.l_paren.expect_invariant("l_paren checked above"));
 
             // Emit existing window name reference if present: OVER (w ORDER BY ...)
             if let Some(name_span) = window.existing_window_name {
@@ -6090,7 +6616,9 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
             }
 
             // Emit closing paren with trivia
-            printer.push_token_id(syntax_over.r_paren.unwrap());
+            printer.push_token_id(syntax_over.r_paren.ok_or_else(|| {
+                FormatterError::MissingSyntaxNode("OVER closing paren".to_string())
+            })?);
 
             Ok(())
         }
@@ -6123,7 +6651,7 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
             }
 
             printer.push(" ");
-            printer.push_token_id(syntax_over.l_paren.unwrap());
+            printer.push_token_id(syntax_over.l_paren.expect_invariant("l_paren checked above"));
 
             // Emit existing window name reference if present
             if let Some(name_span) = window.existing_window_name {
@@ -6155,7 +6683,9 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
                 printer.newline();
             }
 
-            printer.push_token_id(syntax_over.r_paren.unwrap());
+            printer.push_token_id(syntax_over.r_paren.ok_or_else(|| {
+                FormatterError::MissingSyntaxNode("OVER closing paren".to_string())
+            })?);
 
             Ok(())
         }
@@ -6171,47 +6701,24 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
             Ok(())
         }
 
+        AstExpr::QuantifiedArray {
+            left,
+            syntax_id,
+            array,
+            ..
+        } => {
+            format_quantifier(printer, left, *syntax_id)?;
+            format_expression(printer, array)
+        }
+
         AstExpr::QuantifiedSubquery {
             left,
-            operator,
             syntax_id,
-            quantifier: _,
             subquery,
             ..
         } => {
-            use crate::ast::BinaryOperator;
-            format_expression(printer, left)?;
-
-            printer.push(" ");
-            // Emit operator token with trivia
-            if let Some(syntax) = printer.get_quantified_subquery(*syntax_id) {
-                printer.push_token_id(syntax.op_token);
-            } else {
-                // Fallback: reconstruct operator text
-                let op_str = match operator {
-                    BinaryOperator::Equal => "=",
-                    BinaryOperator::NotEqual => "!=",
-                    BinaryOperator::LessThan => "<",
-                    BinaryOperator::LessThanOrEqual => "<=",
-                    BinaryOperator::GreaterThan => ">",
-                    BinaryOperator::GreaterThanOrEqual => ">=",
-                    _ => "=", // Default to equality for other ops
-                };
-                printer.push(op_str);
-            }
-            printer.push(" ");
-
-            // Emit quantifier keyword with trivia
-            if let Some(syntax) = printer.get_quantified_subquery(*syntax_id) {
-                printer.push_keyword_token_id(syntax.quantifier_keyword);
-            } else {
-                // Fallback based on AstQuantifier enum
-                printer.push_keyword("ANY"); // or ALL - we don't have access to quantifier here
-            }
-            printer.push(" ");
-
-            format_subquery(printer, subquery)?;
-            Ok(())
+            format_quantifier(printer, left, *syntax_id)?;
+            format_subquery(printer, subquery)
         }
 
         AstExpr::ScriptingVarRef {
@@ -6944,7 +7451,11 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
             }
             // Emit type name (as identifier, not keyword — lexer tokenizes as Identifier)
             printer.push_identifier_span(*type_name_span);
-            printer.push(" ");
+            // The string stays against its type where it is written so
+            // (`DATE'2026-01-01'`).
+            if type_name_span.end != value_span.start {
+                printer.push(" ");
+            }
             // Emit string literal
             printer.push_span(*value_span);
             Ok(())
@@ -7337,6 +7848,9 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
             let syntax_subscript = printer
                 .get_array_subscript(*syntax_id)
                 .ok_or_else(|| FormatterError::MissingSyntaxNode("SyntaxArraySubscript".to_string()))?;
+            if let Some(colon) = syntax_subscript.colon {
+                printer.push_token_id(colon);
+            }
             printer.push_token_id(syntax_subscript.l_bracket);
             format_expression(printer, index)?;
             printer.push_token_id(syntax_subscript.r_bracket);
@@ -7372,6 +7886,9 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
             let syntax_bracket = printer
                 .get_bracket_field(*syntax_id)
                 .ok_or_else(|| FormatterError::MissingSyntaxNode("SyntaxObjectFieldBracket".to_string()))?;
+            if let Some(colon) = syntax_bracket.colon {
+                printer.push_token_id(colon);
+            }
             // Emit [ token via syntax layer
             printer.push_token_id(syntax_bracket.l_bracket);
             format_expression(printer, field)?;
@@ -8058,7 +8575,9 @@ fn format_type_argument(
             printer.push_span(*scale_span);
             printer.push_token_id(syntax.r_paren);
         }
-        AstDataType::Parameterized { .. } | AstDataType::CompoundInterval { .. } => {
+        AstDataType::Parameterized { .. }
+        | AstDataType::CompoundInterval { .. }
+        | AstDataType::Compound { .. } => {
             format_data_type(printer, data_type)?;
         }
     }
@@ -8120,6 +8639,10 @@ fn format_data_type(
         }
         AstDataType::CompoundInterval { span, .. } => {
             // Emit compound interval types (e.g., INTERVAL YEAR TO MONTH) as raw source.
+            printer.push_raw_source(*span);
+        }
+        AstDataType::Compound { span, .. } => {
+            // Emit types of several words and arrays as raw source.
             printer.push_raw_source(*span);
         }
     }
@@ -8407,6 +8930,24 @@ fn format_window_clause(
         printer.indent_down();
     }
 
+    Ok(())
+}
+
+/// `<left> <op> {ANY | SOME | ALL} `, up to what is compared.
+fn format_quantifier(
+    printer: &mut Printer,
+    left: &AstExpr,
+    syntax_id: crate::syntax::SyntaxQuantifiedSubqueryId,
+) -> Result<(), FormatterError> {
+    let syntax = printer
+        .get_quantified_subquery(syntax_id)
+        .ok_or_else(|| FormatterError::MissingSyntaxNode("SyntaxQuantifiedSubquery".to_string()))?;
+    format_expression(printer, left)?;
+    printer.space();
+    printer.push_token_id(syntax.op_token);
+    printer.space();
+    printer.push_keyword_token_id(syntax.quantifier_keyword);
+    printer.space();
     Ok(())
 }
 

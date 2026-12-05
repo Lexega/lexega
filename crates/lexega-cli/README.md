@@ -10,7 +10,7 @@ covers Snowflake, T-SQL, BigQuery, PostgreSQL, Redshift, Databricks and MySQL.
 | Command | What it does |
 |---------|--------------|
 | `lexega analyze <FILE\|DIR>` | Analyze a file, standard input or a directory (`-r`) against the built-in rule corpus and any custom rules. Output as text, JSON, YAML, Markdown, SARIF or GitLab SAST. |
-| `lexega review <BASE..HEAD>` | Analyze the SQL files a commit range changes, as of its head commit. `--pr-comment` posts the result to the pull or merge request. |
+| `lexega review <BASE..HEAD>` | Analyze the SQL files a commit range changes, as of its head commit, and show the findings the change introduces: a finding the file's base version raises too is left out and counted. `--pr-comment` posts the result to the pull or merge request. |
 | `lexega ci` | CI entry point: `review` on pull-request events, `analyze` on pushes, picked from the pipeline's own environment. |
 | `lexega catalog` | Pull, inspect and diff catalog snapshots; `analyze --catalog` reads one. |
 | `lexega fmt` | Format SQL. |

@@ -3,15 +3,13 @@
 
 //! The shapes PostgreSQL names are written in, each read whole as the name it is.
 
-mod name_shapes;
-
+use crate::name_shapes::reads_whole;
 use lexega_syntax::ast::{AlterDomainAction, AstGrantShape, AstRevokeShape, AstUnloadSource};
 use lexega_syntax::dialect;
 use lexega_syntax::{
     format_sql_with_config, parse_sql_with_dialect, verify_formatting_safe_with_dialect, AstStmt,
     DialectRef, FormatterConfig, Span,
 };
-use name_shapes::reads_whole;
 
 fn one_statement(sql: &str, dialect: &DialectRef) -> AstStmt {
     let script = parse_sql_with_dialect(sql, &**dialect).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
@@ -235,15 +233,40 @@ fn postgres_create_schema_keeps_the_authorization_role() {
     }
 }
 
+/// `CREATE SCHEMA AUTHORIZATION role` writes no schema name: the schema is
+/// named after the role, which owns it.
 #[test]
-fn postgres_create_schema_authorization_without_a_schema_name_reads_as_before() {
+fn postgres_create_schema_authorization_without_a_schema_name_is_named_after_the_owner() {
     let pg = dialect::postgres();
-    let sql = "CREATE SCHEMA AUTHORIZATION app_owner;";
-    let AstStmt::CreateSchema(schema) = one_statement(sql, &pg) else {
-        panic!("{sql}: not CREATE SCHEMA");
-    };
-    assert_eq!(at(sql, schema.name_span), "AUTHORIZATION");
-    assert!(schema.authorization.is_none(), "{schema:?}");
+    for name in ["app_owner", "\"APP_OWNER X\"", "app_owner_{{ var('env') }}"] {
+        for sql in [
+            format!("CREATE SCHEMA AUTHORIZATION {name};"),
+            format!("CREATE SCHEMA IF NOT EXISTS AUTHORIZATION {name}"),
+            format!("CREATE SCHEMA AUTHORIZATION {name} CREATE TABLE t (a int);"),
+        ] {
+            let script =
+                parse_sql_with_dialect(&sql, &*pg).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            let Some(AstStmt::CreateSchema(schema)) = script.stmts.first() else {
+                panic!("{sql}: {:?}", script.stmts);
+            };
+            assert_eq!(at(&sql, schema.name_span), name, "{sql}");
+            assert_eq!(schema.authorization, Some(schema.name_span), "{sql}");
+            formats_without_loss(&sql, &pg);
+        }
+    }
+    // A schema named `authorization` is followed by its own clauses.
+    let snowflake = dialect::snowflake();
+    for sql in [
+        "CREATE SCHEMA authorization CLONE src;",
+        "CREATE SCHEMA authorization COMMENT = 'x';",
+        "CREATE SCHEMA authorization;",
+    ] {
+        let AstStmt::CreateSchema(schema) = one_statement(sql, &snowflake) else {
+            panic!("{sql}: not CREATE SCHEMA");
+        };
+        assert_eq!(at(sql, schema.name_span), "authorization", "{sql}");
+        assert!(schema.authorization.is_none(), "{sql}: {schema:?}");
+    }
 }
 
 #[test]
@@ -524,9 +547,11 @@ fn postgres_grant_role_membership_keeps_the_roles_and_grantees() {
             let AstStmt::Grant(grant) = one_statement(&sql, &pg) else {
                 panic!("{sql}: not GRANT");
             };
-            let AstGrantShape::Membership { roles, grantees } = &grant.shape else {
+            let AstGrantShape::Membership(m) = &grant.shape else {
                 panic!("{sql}: {:?}", grant.shape);
             };
+            let (roles, grantees) = (&m.roles, &m.grantees);
+            assert!(m.unread.is_none(), "{sql}");
             let read: Vec<&str> = roles.iter().map(|&span| at(&sql, span)).collect();
             assert_eq!(read, [role, "auditors"], "{sql}");
             assert_eq!(grantees.len(), 2, "{sql}");
@@ -545,9 +570,11 @@ fn postgres_revoke_role_membership_keeps_the_roles_and_grantees() {
             let AstStmt::Revoke(revoke) = one_statement(&sql, &pg) else {
                 panic!("{sql}: not REVOKE");
             };
-            let AstRevokeShape::Membership { roles, grantees } = &revoke.shape else {
+            let AstRevokeShape::Membership(m) = &revoke.shape else {
                 panic!("{sql}: {:?}", revoke.shape);
             };
+            let (roles, grantees) = (&m.roles, &m.grantees);
+            assert!(m.unread.is_none(), "{sql}");
             let read: Vec<&str> = roles.iter().map(|&span| at(&sql, span)).collect();
             assert_eq!(read, [role], "{sql}");
             assert_eq!(grantees.len(), 1, "{sql}");
@@ -589,9 +616,9 @@ fn unload_query(sql: &str) -> Option<AstStmt> {
     };
     formats_without_loss(sql, &rs);
     match source {
-        Some(AstUnloadSource::Subquery(query)) => Some(*query),
-        Some(AstUnloadSource::Table { name_span, .. }) => panic!("{sql}: a table {name_span:?}"),
-        None => None,
+        Ok(AstUnloadSource::Subquery(query)) => Some(*query),
+        Ok(AstUnloadSource::Table { name_span, .. }) => panic!("{sql}: a table {name_span:?}"),
+        Err(_) => None,
     }
 }
 
@@ -657,7 +684,7 @@ fn redshift_unload_in_an_unload_query_is_read_to_the_depth_its_quotes_allow() {
         "UNLOAD ('UNLOAD (''SELECT id FROM crm.orders'') TO ''s3://b/in/''') {UNLOAD_TAIL}"
     );
     let Some(AstStmt::Unload {
-        source: Some(AstUnloadSource::Subquery(inner)),
+        source: Ok(AstUnloadSource::Subquery(inner)),
         ..
     }) = unload_query(&sql)
     else {
@@ -749,6 +776,42 @@ fn set_search_path_lists_the_schemas_it_names() {
         let named: Vec<&str> = set.search_path.iter().map(|span| at(sql, *span)).collect();
         assert_eq!(named, want, "{sql}");
     }
+}
+
+#[test]
+fn a_set_names_its_parameter_in_every_form() {
+    let pg = dialect::postgres();
+    let cases: [(&str, Option<&str>, Option<&str>); 7] = [
+        ("SET ROLE admin;", Some("ROLE"), Some("admin")),
+        (
+            "SET SESSION AUTHORIZATION 'bob';",
+            Some("SESSION AUTHORIZATION"),
+            Some("'bob'"),
+        ),
+        (
+            "SET LOCAL search_path TO a, b;",
+            Some("search_path"),
+            Some("a, b"),
+        ),
+        ("SET TIME ZONE 'UTC';", Some("TIME ZONE"), Some("'UTC'")),
+        ("SET work_mem = '64MB';", Some("work_mem"), Some("'64MB'")),
+        ("RESET ROLE;", Some("ROLE"), None),
+        ("RESET ALL;", None, None),
+    ];
+    for (sql, parameter, value) in cases {
+        let AstStmt::PgSet(set) = one_statement(sql, &pg) else {
+            panic!("{sql}: not a SET");
+        };
+        assert_eq!(set.parameter.map(|span| at(sql, span)), parameter, "{sql}");
+        assert_eq!(set.value.map(|given| at(sql, given.span)), value, "{sql}");
+    }
+    let AstStmt::PgSet(set) = one_statement("SET enable_seqscan = false;", &pg) else {
+        panic!("not a SET");
+    };
+    assert_eq!(
+        set.value.map(|given| given.kind),
+        Some(lexega_syntax::ast::AstSettingValueKind::Boolean)
+    );
 }
 
 #[test]

@@ -4,6 +4,7 @@
 lists:
   credential_dummies:
     values: ["", REPLACE_ME, CHANGEME, CHANGE_ME, PLACEHOLDER, TODO, DUMMY, XXX, TBD]
+    patterns: ["<*>"]
   credential_references:
     patterns: ["${*}", "{{*}}", "$(*)", "vault:*", "arn:aws:secretsmanager:*", "arn:aws:ssm:*"]
 
@@ -16,6 +17,18 @@ rules:
       all_of:
         - kind: grant
         - privilege.with_grant_option: true
+
+  - id: GRT-WITH-ADMIN-OPT
+    risk_level: high
+    message: "Avoid WITH ADMIN OPTION. The grantee can grant this role to others and can lead to privilege escalation."
+    triggers:
+      all_of:
+        - kind: grant
+        - privilege.role_options:
+            exists:
+              all_of:
+                - option: admin
+                - value: true
 
   - id: GRT-UNMASK
     risk_level: critical
@@ -42,7 +55,7 @@ rules:
 
   - id: GRT-TO-PUBLIC
     risk_level: critical
-    message: "Avoid granting privileges to PUBLIC. Every user receives what PUBLIC is granted, which may expose data unintentionally."
+    message: "Avoid granting privileges to PUBLIC. Every user receives what PUBLIC is granted, which may expose data unintentionally. On Databricks the `account users` group is every user of the account."
     triggers:
       all_of:
         - kind: grant
@@ -53,6 +66,14 @@ rules:
                     in: [PUBLIC, ALLUSERS, ALLAUTHENTICATEDUSERS, "ACCOUNT USERS"]
                 - name.raw:
                     in: ["'%'@'%'", "''@'%'"]
+        # BROWSE shows that an object exists and its metadata, no data.
+        - not:
+            all_of:
+              - privilege.privileges:
+                  contains: browse
+              - privilege.privileges:
+                  count:
+                    eq: 1
 
   - id: GRT-TO-SHARE
     risk_level: critical
@@ -64,6 +85,66 @@ rules:
             exists:
               kind: share
 
+  - id: DBX-ADD-JAR
+    risk_level: medium
+    message: "ADD JAR loads a JAR file into the session. Its code runs with the session's access to data and credentials. Verify the file's origin."
+    triggers:
+      kind: dbx_add_jar
+
+  - id: DBX-FN-USING-JAR
+    risk_level: medium
+    message: "Function implemented by a class loaded from a file (USING JAR). Its code runs with the access of whoever calls the function. Verify the file's origin."
+    triggers:
+      all_of:
+        - kind: create_function
+        - ddl.function.resources:
+            exists:
+              kind: jar
+
+  - id: DBX-POLICY-DROP
+    risk_level: critical
+    message: "Access policy dropped. A row filter or column mask policy stops filtering or masking every table it covers at once; a grant policy stops granting."
+    triggers:
+      kind: dbx_drop_policy
+
+  - id: DBX-POLICY-GRANT
+    risk_level: medium
+    message: "GRANT policy: {ddl.abac_policy.privileges.0} is granted on every object of the securable that matches the policy, including objects created later. Verify the principals and the condition."
+    triggers:
+      all_of:
+        - kind: dbx_create_policy
+        - ddl.abac_policy.kind: grant
+
+  - id: DBX-POLICY-EXCEPT
+    risk_level: low
+    message: "Row filter or column mask policy with EXCEPT: the principals listed see every row or unmasked values. Verify that each exemption is approved."
+    triggers:
+      all_of:
+        - kind: dbx_create_policy
+        - ddl.abac_policy.kind: { in: [row_filter, column_mask] }
+        - ddl.abac_policy.except:
+            count:
+              gte: 1
+
+  - id: DBX-GRT-TO-RECIPIENT
+    risk_level: critical
+    message: "Data sharing boundary crossed: granting a share to a recipient gives an organization outside the account read access to its data. Verify data classification and approval."
+    triggers:
+      all_of:
+        - kind: grant
+        - privilege.grantees:
+            exists:
+              kind: recipient
+
+  - id: DBX-RECIPIENT-OPEN
+    risk_level: medium
+    message: "Recipient created without USING ID: an open-sharing recipient, which reads the shares granted to it with a bearer token that anyone holding its activation link can obtain. A recipient on Databricks is named by its sharing identifier instead."
+    triggers:
+      all_of:
+        - kind: dbx_create_recipient
+        - not:
+            ddl.recipient.using_id: true
+
   - id: GRT-OWNER-XFER
     risk_level: medium
     message: "Ownership transfer detected. Verify approval and ensure proper access controls remain in place."
@@ -72,6 +153,13 @@ rules:
         - kind: grant
         - privilege.privileges:
             contains: ownership
+
+  - id: GRT-OWNER-TO-PUBLIC
+    risk_level: critical
+    message: "OWNER TO makes {ddl.new_owner.name.raw} the owner of {ddl.target.name.written}. That group includes every user, so every user gets all privileges on it, including DROP. Verify that everyone should own it."
+    triggers:
+      ddl.new_owner.name.normalized:
+        in: [PUBLIC, ALLUSERS, ALLAUTHENTICATEDUSERS, "ACCOUNT USERS"]
 
   - id: SNW-GRT-PRIV-ROLE
     risk_level: critical
@@ -225,6 +313,14 @@ rules:
             contains: modify
         - privilege.target.kind: catalog
 
+  - id: DBX-GRT-ANY-FILE
+    risk_level: high
+    message: "GRANT ON ANY FILE lets the grantee read and write storage paths directly, around the permissions on catalogs, schemas, tables and views. GRANT ON ANONYMOUS FUNCTION lets it run functions that are not stored in the catalog. Grant table and function privileges instead."
+    triggers:
+      all_of:
+        - kind: grant
+        - privilege.target.kind: { in: [any_file, anonymous_function] }
+
   - id: DBX-GRT-SCHEMA-MANAGE
     risk_level: high
     message: "GRANT MANAGE ON SCHEMA detected. MANAGE allows delegated privilege administration within the schema. Ensure least-privilege scope and approval."
@@ -319,6 +415,160 @@ rules:
         - kind: grant
         - privilege.privileges:
             contains: set_share_permission
+
+  - id: DBX-GRT-OBJ-MANAGE
+    risk_level: high
+    message: "GRANT MANAGE on a table, view, function or other object lets the grantee change its grants, rename it, drop it and give it to another owner. ALL PRIVILEGES does not include MANAGE, so the grant names it on purpose."
+    triggers:
+      all_of:
+        - kind: grant
+        - privilege.privileges:
+            contains: manage
+        - not:
+            any_of:
+              - privilege.target.kind: { in: [catalog, schema, volume] }
+              - privilege.target_plural_kind: schema
+
+  - id: DBX-GRT-CAT-CREATE
+    risk_level: high
+    message: "GRANT CREATE CATALOG lets the grantee create catalogs in the metastore, each a new top-level namespace the grantee owns."
+    triggers:
+      all_of:
+        - kind: grant
+        - privilege.privileges:
+            contains: create_catalog
+
+  - id: DBX-GRT-CONN-CREATE
+    risk_level: high
+    message: "GRANT CREATE CONNECTION lets the grantee create connections from the metastore to external databases and services, with the credentials each one holds."
+    triggers:
+      all_of:
+        - kind: grant
+        - privilege.privileges:
+            contains: create_connection
+
+  - id: DBX-GRT-SVCCRED-CREATE
+    risk_level: high
+    message: "GRANT CREATE SERVICE CREDENTIAL lets the grantee create credentials in the metastore that reach external cloud services."
+    triggers:
+      all_of:
+        - kind: grant
+        - privilege.privileges:
+            contains: create_service_credential
+
+  - id: DBX-GRT-SVCCRED-ACCESS
+    risk_level: medium
+    message: "GRANT ACCESS ON SERVICE CREDENTIAL lets the grantee use the credential to reach the external cloud service it is for."
+    triggers:
+      all_of:
+        - kind: grant
+        - privilege.privileges:
+            contains: access
+        - privilege.target.kind: service_credential
+
+  - id: DBX-GRT-ALLOWLIST-MANAGE
+    risk_level: high
+    message: "GRANT MANAGE ALLOWLIST lets the grantee change which init scripts, JARs and Maven coordinates may run on compute with standard access mode."
+    triggers:
+      all_of:
+        - kind: grant
+        - privilege.privileges:
+            contains: manage_allowlist
+
+  - id: DBX-GRT-CAT-SELECT
+    risk_level: medium
+    message: "GRANT SELECT ON CATALOG lets the grantee read every table and view in the catalog, those created later too. Grant SELECT on the schemas or tables the grantee needs."
+    triggers:
+      all_of:
+        - kind: grant
+        - privilege.privileges:
+            contains: select
+        - privilege.target.kind: catalog
+
+  - id: DBX-GRT-APPLY-TAG
+    risk_level: low
+    message: "GRANT APPLY TAG lets the grantee add and change tags on the object. Where a policy decides by tag who sees a row or a column, a tag change changes that."
+    triggers:
+      all_of:
+        - kind: grant
+        - privilege.privileges:
+            contains: apply_tag
+        - privilege.target.kind: { in: [catalog, schema, table, view, volume, function] }
+
+  - id: GRT-TO-USER
+    risk_level: low
+    emission: per_witness
+    message: "Privileges granted to a single user, login or service principal, or to a principal whose kind the script does not show. Grant them to a group or a role instead, so that access follows membership."
+    triggers:
+      all_of:
+        - kind: grant
+        # A role granted to a user is membership, the way to give a user access.
+        # A database role granted is a target of kind role too.
+        - not:
+            privilege.target.kind: { in: [role] }
+        # A login signs in one person, or a Windows group the statement does not
+        # tell apart. A service principal is one identity, an application's.
+        # A principal of unknown kind may be a user.
+        - privilege.grantees:
+            each:
+              kind: { in: [user, login, service_principal, unknown] }
+
+  - id: INFO-GRT-REVOKE-PRINCIPAL
+    risk_level: info
+    message: "Privileges revoked from a user, a group, a service principal or a principal whose kind the script does not show, on a schema, table, view, volume or function."
+    triggers:
+      all_of:
+        - kind: revoke
+        - privilege.target.kind: { in: [schema, table, view, volume, function] }
+        # A principal of unknown kind may be a user.
+        - privilege.grantees:
+            exists:
+              kind: { in: [user, group, service_principal, unknown] }
+
+  - id: DBX-INSERT-DIRECTORY
+    risk_level: medium
+    message: "INSERT OVERWRITE DIRECTORY writes the rows of its query as files to a path and replaces what the path held. The files are not a table: whoever can read the path can read the rows, whatever the grants on the tables they came from."
+    triggers:
+      kind: dbx_insert_directory
+
+  - id: DBX-FN-HTTP-REQUEST
+    risk_level: high
+    message: "http_request sends an HTTP request from SQL to an external service through a connection. Every value passed in its arguments leaves the platform."
+    triggers:
+      query.function_calls:
+        exists:
+          name.normalized: { in: [http_request] }
+
+  - id: DBX-FN-AI-MODEL
+    risk_level: medium
+    message: "An AI function sends the values passed to it to a model serving endpoint, which may be a model hosted outside the platform. Check what the columns passed to it hold."
+    triggers:
+      query.function_calls:
+        exists:
+          name.normalized:
+            in: [ai_query, ai_gen, ai_classify, ai_extract, ai_summarize, ai_translate, ai_analyze_sentiment, ai_fix_grammar, ai_mask, ai_similarity, ai_parse_document]
+
+  - id: DBX-READ-PATH
+    risk_level: medium
+    message: "The query reads files straight from a path, with read_files or a format.`path` table. A table's grants, row filters and column masks do not apply to the files; only the privileges on the external location or volume do."
+    triggers:
+      any_of:
+        - query.function_calls:
+            exists:
+              name.normalized: { in: [read_files] }
+        - query.reads_table:
+            exists:
+              all_of:
+                - table.schema.normalized: { in: [csv, json, parquet, delta, text, avro, orc, binaryfile, xml] }
+                - table.name.normalized: { matches: "*/*" }
+
+  - id: DBX-FN-REMOTE-QUERY
+    risk_level: medium
+    message: "remote_query runs the query it is given on an external database through a connection. That query is not checked here, and its rows come from outside Unity Catalog."
+    triggers:
+      query.function_calls:
+        exists:
+          name.normalized: { in: [remote_query] }
 
   - id: DBX-RVK-CAT-ALLPRIV
     risk_level: medium
@@ -513,7 +763,7 @@ rules:
                 exists:
                   all_of:
                     - key.normalized:
-                        in: [AWS_KEY_ID, AWS_ACCESS_KEY_ID, ACCESS_KEY_ID]
+                        in: [AWS_KEY_ID, AWS_ACCESS_KEY_ID, ACCESS_KEY_ID, AWS_ACCESS_KEY]
                     - any_of:
                         - value_literal:
                             matches: "AKIA*"
@@ -530,7 +780,7 @@ rules:
                 exists:
                   all_of:
                     - key.normalized:
-                        in: [AWS_SECRET_KEY, AWS_SECRET_ACCESS_KEY, SECRET_ACCESS_KEY, AWS_TOKEN, SESSION_TOKEN]
+                        in: [AWS_SECRET_KEY, AWS_SECRET_ACCESS_KEY, SECRET_ACCESS_KEY, AWS_TOKEN, SESSION_TOKEN, AWS_SESSION_TOKEN]
                     - value_literal:
                         exists: true
                     - value_literal:
@@ -564,6 +814,27 @@ rules:
                     # secrets → CRED-APIKEY-LEAK. One secret, one finding.
                     - key.normalized:
                         in: [PASSWORD]
+                    - value_literal:
+                        exists: true
+                    - value_literal:
+                        not_in_list: [credential_dummies, credential_references]
+        # A data source's `OPTIONS (… password '…')` (Databricks / Spark JDBC).
+        - all_of:
+            - kind: create_table
+            - ddl.table.source_options:
+                exists:
+                  all_of:
+                    - key: { in: [password, pwd] }
+                    - value_literal:
+                        exists: true
+                    - value_literal:
+                        not_in_list: [credential_dummies, credential_references]
+        - all_of:
+            - kind: create_view
+            - ddl.view.source_options:
+                exists:
+                  all_of:
+                    - key: { in: [password, pwd] }
                     - value_literal:
                         exists: true
                     - value_literal:
@@ -637,6 +908,17 @@ rules:
                         exists: true
                     - value_literal:
                         not_in_list: [credential_dummies, credential_references]
+        # A connection's `OPTIONS (… password '…')` (Databricks Lakehouse Federation).
+        - all_of:
+            - kind: { in: [create_connection, alter_connection] }
+            - ddl.connection.options:
+                exists:
+                  all_of:
+                    - key: { in: [password] }
+                    - value_literal:
+                        exists: true
+                    - value_literal:
+                        not_in_list: [credential_dummies, credential_references]
 
   - id: CRED-APIKEY-LEAK
     risk_level: critical
@@ -663,7 +945,36 @@ rules:
             - integration.variant.set_properties:
                 exists:
                   all_of:
-                    - name: OAUTH_CLIENT_SECRET
+                    - key: OAUTH_CLIENT_SECRET
+                    - value_normalized:
+                        exists: true
+                    - value_normalized:
+                        not_in_list: [credential_dummies, credential_references]
+        # An OAuth client secret or bearer token in a catalog integration's
+        # authentication list, `REST_AUTHENTICATION = ( … )`.
+        - all_of:
+            - kind:
+                in: [create_catalog_integration, alter_catalog_integration]
+            - integration.variant.set_properties:
+                exists:
+                  settings:
+                    exists:
+                      all_of:
+                        - key.normalized:
+                            in: [OAUTH_CLIENT_SECRET, BEARER_TOKEN]
+                        - value_normalized:
+                            exists: true
+                        - value_normalized:
+                            not_in_list: [credential_dummies, credential_references]
+        # An OAuth client secret in an API integration's
+        # `API_USER_AUTHENTICATION = ( … )`.
+        - all_of:
+            - kind:
+                in: [create_api_integration, alter_api_integration]
+            - integration.variant.user_authentication:
+                exists:
+                  all_of:
+                    - key: OAUTH_CLIENT_SECRET
                     - value_normalized:
                         exists: true
                     - value_normalized:
@@ -685,6 +996,15 @@ rules:
         exists:
           name.normalized:
             in: [LO_EXPORT, LO_IMPORT]
+
+  - id: PG-FILE-READ
+    risk_level: high
+    message: "PostgreSQL server file access: `pg_read_file` and `pg_read_binary_file` return a file on the database server, `pg_stat_file` its size and times, and `pg_ls_dir` what a directory holds. These functions skip the database's own privilege checks. A superuser, or a role granted pg_read_server_files, can read any file the server process can, such as its configuration or keys."
+    triggers:
+      query.function_calls:
+        exists:
+          name.normalized:
+            in: [pg_read_file, pg_read_binary_file, pg_stat_file, pg_ls_dir]
 
   - id: MYSQL-UDF-SONAME
     risk_level: critical
@@ -805,6 +1125,8 @@ rules:
                           - AWS_KEY_ID
                           - AWS_ACCESS_KEY_ID
                           - ACCESS_KEY_ID
+                          - AWS_ACCESS_KEY
+                          - AWS_SESSION_TOKEN
                     - value_literal:
                         in_list: credential_dummies
         - all_of:
@@ -843,7 +1165,7 @@ rules:
             - integration.variant.set_properties:
                 exists:
                   all_of:
-                    - name: OAUTH_CLIENT_SECRET
+                    - key: OAUTH_CLIENT_SECRET
                     - value_normalized:
                         in_list: credential_dummies
         - all_of:
@@ -976,17 +1298,18 @@ rules:
   # owns credential changes on an existing stage.
   - id: CRED-INLINE-AUTH
     risk_level: low
-    message: "Authentication is embedded inline via CREDENTIALS=(...). Even with injected values, inline auth bypasses the platform's managed mechanism — prefer a storage integration (Snowflake) or an attached IAM role (Redshift) so credentials never travel through SQL text."
+    message: "Authentication is written inline in the statement (CREDENTIALS = (...), or Databricks' WITH (CREDENTIAL (...))). Even with injected values, inline auth bypasses the platform's managed mechanism — prefer a storage integration (Snowflake), an attached IAM role (Redshift) or a storage credential or external location (Databricks) so credentials never travel through SQL text."
     triggers:
       all_of:
         - kind:
             in: [create_stage, copy_into_location, copy_into_table, redshift_unload, redshift_copy]
         # A role the cluster assumes (Redshift IAM_ROLE, CREDENTIALS
-        # 'aws_iam_role=…') carries no credential in the SQL.
+        # 'aws_iam_role=…') carries no credential in the SQL; a client-side
+        # encryption key (ENCRYPTION = (MASTER_KEY = …)) authenticates nothing.
         - ddl.stage.credentials:
             exists:
               key.normalized:
-                not_in: [iam_role, IAM_ROLE, aws_iam_role, AWS_IAM_ROLE]
+                not_in: [iam_role, IAM_ROLE, aws_iam_role, AWS_IAM_ROLE, master_key, MASTER_KEY]
 
   - id: DBX-CRED-NEW
     risk_level: medium
@@ -996,7 +1319,7 @@ rules:
 
   - id: DBX-CRED-OWNER-CHG
     risk_level: medium
-    message: "Storage credential ownership transferred. The new owner gains full control over cloud storage access. Verify this transfer is authorized."
+    message: "OWNER TO makes {ddl.new_owner.name.raw} the owner of the storage credential. The new owner has full control of it and of the cloud storage access it gives. Verify that this is authorized."
     triggers:
       all_of:
         - kind: alter_storage_credential
@@ -1021,9 +1344,12 @@ rules:
     triggers:
       all_of:
         - kind: alter_stage
+        # SET ENCRYPTION = (MASTER_KEY = …) changes a key the files are
+        # encrypted with, not what the stage signs in with.
         - ddl.stage.credentials:
-            count:
-              gt: 0
+            exists:
+              key.normalized:
+                not_in: [master_key, MASTER_KEY]
 
 
   - id: SNW-STG-ENC-OFF
@@ -1119,8 +1445,8 @@ rules:
               all_of:
                 - key.normalized: ON_ERROR
                 - any_of:
-                    - value.normalized: CONTINUE
-                    - value.normalized:
+                    - value_normalized: CONTINUE
+                    - value_normalized:
                         matches: "SKIP_FILE*"
 
   - id: SNW-COPY-PURGE
@@ -1133,7 +1459,7 @@ rules:
             exists:
               all_of:
                 - key.normalized: PURGE
-                - value.normalized: "TRUE"
+                - value_normalized: "TRUE"
 
 
   - id: SNW-UNKNOWN
@@ -2599,7 +2925,7 @@ rules:
         - kind: grant
         - privilege.privileges:
             contains: ownership
-        - privilege.target.kind: api_integration
+        - privilege.target.kind: integration
 
   - id: SNW-EXTACC-CHG
     risk_level: info
@@ -2616,11 +2942,14 @@ rules:
 
   - id: SNW-NETRULE-INGRESS-ANY
     risk_level: high
-    message: "Network rule permits inbound access from all IPv4 addresses (MODE = INGRESS with 0.0.0.0/0 in VALUE_LIST). Any network policy that allows this rule imposes no source-IP restriction, exposing the account to the entire internet. Restrict the rule to the specific corporate/VPN CIDR blocks."
+    message: "Network rule allows all IPv4 addresses (0.0.0.0/0 in VALUE_LIST), and it is an ingress rule (MODE = INGRESS, the default) or one whose MODE the script does not show. Any network policy that allows an ingress rule like this imposes no source-IP restriction, exposing the account to the entire internet. Restrict the rule to the specific corporate/VPN CIDR blocks."
     triggers:
       all_of:
         - kind: { in: [create_network_rule, alter_network_rule] }
-        - ddl.network_rule.mode: INGRESS
+        # A rule whose MODE no statement of the script shows is reported.
+        - any_of:
+            - ddl.network_rule.mode_in_effect.mode: INGRESS
+            - ddl.network_rule.mode_in_effect.known_from: unknown
         - ddl.network_rule.value_entries:
             exists:
               is_zero_route: true
@@ -2870,12 +3199,16 @@ rules:
 
   - id: SNW-LISTING-PUBLISH
     risk_level: low
-    message: "Listing published (PUBLISH = TRUE) — it is live and consumable by its target audience. Confirm the listing is ready to expose its data/app."
+    message: "Listing published (PUBLISH, or PUBLISH = TRUE) — it is live and consumable by its target audience. Confirm the listing is ready to expose its data/app."
     triggers:
       all_of:
         - kind:
             in: [create_listing, alter_listing]
-        - ddl.listing.publish: true
+        - any_of:
+            - ddl.listing.publish: true
+            - ddl.listing.actions:
+                exists:
+                  kind: publish
 
   - id: SNW-MANAGED-ACCOUNT-NEW
     risk_level: medium
@@ -2889,27 +3222,31 @@ rules:
     triggers:
       kind: create_account
 
-  - id: SNW-STAGE-GET
+  - id: STAGE-GET
+    former_ids: [SNW-STAGE-GET]
     risk_level: medium
-    message: "GET downloads files from a stage to the client running this command — data leaves Snowflake to a local machine. Confirm this egress is intended and the destination is controlled; GET is a data-exfiltration primitive."
+    message: "GET downloads files from a stage or volume to the client running this command — data leaves the platform to a local machine. Confirm this egress is intended and the destination is controlled; GET is a data-exfiltration primitive."
     triggers:
       kind: stage_get
 
-  - id: SNW-STAGE-REMOVE
+  - id: STAGE-REMOVE
+    former_ids: [SNW-STAGE-REMOVE]
     risk_level: medium
-    message: "REMOVE deletes files from a stage. Confirm the deletion is intended — staged data (loads, unloads, app artifacts) is destroyed."
+    message: "REMOVE deletes files from a stage or volume. Confirm the deletion is intended — the files (loads, unloads, app artifacts) are destroyed."
     triggers:
       kind: stage_remove
 
-  - id: INFO-SNW-STAGE-PUT
+  - id: INFO-STAGE-PUT
+    former_ids: [INFO-SNW-STAGE-PUT]
     risk_level: info
-    message: "PUT uploads a local file to a stage. Confirm the uploaded content is intended — it becomes available to loads and services that read the stage."
+    message: "PUT uploads a local file to a stage or volume. Confirm the uploaded content is intended — it becomes available to loads and services that read from there."
     triggers:
       kind: stage_put
 
-  - id: INFO-SNW-STAGE-LIST
+  - id: INFO-STAGE-LIST
+    former_ids: [INFO-SNW-STAGE-LIST]
     risk_level: info
-    message: "LIST enumerates the files on a stage. Typically reconnaissance/inspection; confirm the access is expected."
+    message: "LIST enumerates the files on a stage or volume. Typically reconnaissance/inspection; confirm the access is expected."
     triggers:
       kind: stage_list
 
@@ -3060,8 +3397,8 @@ rules:
         - kind: alter_account
         - ddl.account.parameters_set:
             exists:
-              name: PREVENT_UNLOAD_TO_INLINE_URL
-              value: "FALSE"
+              key: PREVENT_UNLOAD_TO_INLINE_URL
+              value_normalized: "FALSE"
 
   - id: SNW-ACCT-STAGE-INTEG-OFF
     risk_level: critical
@@ -3072,12 +3409,12 @@ rules:
         - any_of:
             - ddl.account.parameters_set:
                 exists:
-                  name: REQUIRE_STORAGE_INTEGRATION_FOR_STAGE_CREATION
-                  value: "FALSE"
+                  key: REQUIRE_STORAGE_INTEGRATION_FOR_STAGE_CREATION
+                  value_normalized: "FALSE"
             - ddl.account.parameters_set:
                 exists:
-                  name: REQUIRE_STORAGE_INTEGRATION_FOR_STAGE_OPERATION
-                  value: "FALSE"
+                  key: REQUIRE_STORAGE_INTEGRATION_FOR_STAGE_OPERATION
+                  value_normalized: "FALSE"
 
   - id: SNW-ACCT-RETENTION-ZERO
     risk_level: high
@@ -3087,8 +3424,8 @@ rules:
         - kind: alter_account
         - ddl.account.parameters_set:
             exists:
-              name: DATA_RETENTION_TIME_IN_DAYS
-              value: "0"
+              key: DATA_RETENTION_TIME_IN_DAYS
+              value_normalized: "0"
 
   - id: SNW-ACCT-MIN-RETENTION-ZERO
     risk_level: medium
@@ -3098,8 +3435,8 @@ rules:
         - kind: alter_account
         - ddl.account.parameters_set:
             exists:
-              name: MIN_DATA_RETENTION_TIME_IN_DAYS
-              value: "0"
+              key: MIN_DATA_RETENTION_TIME_IN_DAYS
+              value_normalized: "0"
 
   - id: SNW-ACCT-NETPOL-UNSET
     risk_level: critical
@@ -3109,7 +3446,7 @@ rules:
         - kind: alter_account
         - ddl.account.parameters_unset:
             exists:
-              name: NETWORK_POLICY
+              key: NETWORK_POLICY
 
   - id: SNW-ACCT-NETPOL-SET
     risk_level: medium
@@ -3119,7 +3456,7 @@ rules:
         - kind: alter_account
         - ddl.account.parameters_set:
             exists:
-              name: NETWORK_POLICY
+              key: NETWORK_POLICY
 
   - id: SNW-ACCT-REKEY-OFF
     risk_level: medium
@@ -3129,8 +3466,8 @@ rules:
         - kind: alter_account
         - ddl.account.parameters_set:
             exists:
-              name: PERIODIC_DATA_REKEYING
-              value: "FALSE"
+              key: PERIODIC_DATA_REKEYING
+              value_normalized: "FALSE"
 
   - id: SNW-ACCT-UNREDACTED-ERR
     risk_level: medium
@@ -3140,8 +3477,8 @@ rules:
         - kind: alter_account
         - ddl.account.parameters_set:
             exists:
-              name: ENABLE_UNREDACTED_QUERY_SYNTAX_ERROR
-              value: "TRUE"
+              key: ENABLE_UNREDACTED_QUERY_SYNTAX_ERROR
+              value_normalized: "TRUE"
 
 
   - id: SNW-SECRET-NEW
@@ -3191,9 +3528,10 @@ rules:
       kind: drop_secret
 
 
-  - id: SNW-SHARE-NEW
+  - id: SHARE-NEW
+    former_ids: [SNW-SHARE-NEW]
     risk_level: info
-    message: "Share created. Cross-account data sharing container configured — objects granted to it become shareable outside the account."
+    message: "Share created. Cross-account data sharing container configured — objects granted or added to it become shareable outside the account."
     triggers:
       kind: create_share
 
@@ -3234,9 +3572,10 @@ rules:
             - ddl.share.had_set_properties: true
             - ddl.share.had_unset_properties: true
 
-  - id: SNW-SHARE-DROP
+  - id: SHARE-DROP
+    former_ids: [SNW-SHARE-DROP]
     risk_level: medium
-    message: "Share dropped. All consumer accounts lose access to the shared data."
+    message: "Share dropped. Every consumer of the share loses access to the shared data."
     triggers:
       kind: drop_share
 
@@ -3310,7 +3649,7 @@ rules:
         - kind: { in: [create_security_integration, alter_security_integration] }
         - integration.variant.set_properties:
             exists:
-              name: OAUTH_ALLOW_NON_TLS_REDIRECT_URI
+              key: OAUTH_ALLOW_NON_TLS_REDIRECT_URI
               value_normalized: "TRUE"
 
   - id: SNW-SECINTG-EXTOAUTH-ANY-ROLE
@@ -3321,7 +3660,7 @@ rules:
         - kind: { in: [create_security_integration, alter_security_integration] }
         - integration.variant.set_properties:
             exists:
-              name: EXTERNAL_OAUTH_ANY_ROLE_MODE
+              key: EXTERNAL_OAUTH_ANY_ROLE_MODE
               value_normalized: ENABLE
 
   - id: SNW-SECINTG-SCIM-RUN-AS-PRIV
@@ -3332,7 +3671,7 @@ rules:
         - kind: { in: [create_security_integration, alter_security_integration] }
         - integration.variant.set_properties:
             exists:
-              name: RUN_AS_ROLE
+              key: RUN_AS_ROLE
               value_normalized:
                 in: [ACCOUNTADMIN, SECURITYADMIN, SYSADMIN, ORGADMIN, USERADMIN]
 
@@ -3344,7 +3683,7 @@ rules:
         - kind: { in: [create_security_integration, alter_security_integration] }
         - integration.variant.set_properties:
             exists:
-              name: SAML2_SIGN_REQUEST
+              key: SAML2_SIGN_REQUEST
               value_normalized: "FALSE"
 
   - id: SNW-SECINTG-SCIM-SYNC-PASSWORD
@@ -3355,7 +3694,7 @@ rules:
         - kind: { in: [create_security_integration, alter_security_integration] }
         - integration.variant.set_properties:
             exists:
-              name: SYNC_PASSWORD
+              key: SYNC_PASSWORD
               value_normalized: "TRUE"
 
   - id: SNW-NOTIFINTG-NEW
@@ -3391,10 +3730,11 @@ rules:
                     each:
                       all_of:
                         - root.kind: subquery
+                        # The cross join is the witness, as in the first arm.
                         - root.subquery.inner_facts.scopes:
-                            exists:
+                            each:
                               joins:
-                                exists:
+                                each:
                                   all_of:
                                     - kind: cross
                                     - cartesian_estimate:
@@ -3522,6 +3862,31 @@ rules:
                         count:
                           eq: 0
 
+  - id: DML-MERGE-ON-RANDOM
+    risk_level: medium
+    message: "The MERGE's ON condition calls a function that returns a new value each time it runs. Which target rows match changes from one run to the next, and a source row can match no row or several."
+    triggers:
+      all_of:
+        - kind: merge
+        - query.function_calls:
+            exists:
+              all_of:
+                - site: merge_on
+                - name.normalized: { in: [rand, random, randn, uniform, uuid, uuid_string, random_uuid, gen_random_uuid, newid, newsequentialid] }
+
+  - id: DML-WRITE-LIMIT-UNORDERED
+    risk_level: low
+    message: "The query this statement writes from has LIMIT without ORDER BY. Which rows it keeps is not fixed, so each run can write different rows."
+    triggers:
+      all_of:
+        - kind: { in: [insert, create_table, merge] }
+        - query.scopes:
+            exists:
+              all_of:
+                - limit: { exists: true }
+                - order_by:
+                    count: { eq: 0 }
+
   - id: Q-NULL-NOTIN
     risk_level: high
     message: "NULL-logic hazard: NOT IN with a subquery that may return NULL. If the subquery returns any NULL, the NOT IN evaluates to UNKNOWN and filters all rows. Use NOT EXISTS or ensure the subquery has WHERE ... IS NOT NULL."
@@ -3565,58 +3930,7 @@ rules:
                                       - catalog_non_nullable
                                       - derived_non_nullable
                                       - filtered_non_nullable
-                # The NOT IN as one conjunct of the predicate: of a run of
-                # ANDs, or of one AND.
-                - all_of:
-                    - root.kind: binary_op
-                    - root.binary_op.op: and
-                    - any_of:
-                        - all_of:
-                            - root.binary_op.left.kind: quantified_cmp
-                            - root.binary_op.left.quantified_cmp.rhs.kind: subquery
-                            - any_of:
-                                - all_of:
-                                    - root.binary_op.left.quantified_cmp.op: eq
-                                    - root.binary_op.left.quantified_cmp.quantifier: any
-                                    - root.binary_op.left.quantified_cmp.negated: true
-                                - all_of:
-                                    - root.binary_op.left.quantified_cmp.op: not_eq
-                                    - root.binary_op.left.quantified_cmp.quantifier: all
-                                    - root.binary_op.left.quantified_cmp.negated: false
-                            - root.binary_op.left.quantified_cmp.rhs.subquery.inner_facts.scopes:
-                                exists:
-                                  all_of:
-                                    - kind: outer
-                                    - projections:
-                                        exists:
-                                          nullability:
-                                            not_in:
-                                              - catalog_non_nullable
-                                              - derived_non_nullable
-                                              - filtered_non_nullable
-                        - all_of:
-                            - root.binary_op.right.kind: quantified_cmp
-                            - root.binary_op.right.quantified_cmp.rhs.kind: subquery
-                            - any_of:
-                                - all_of:
-                                    - root.binary_op.right.quantified_cmp.op: eq
-                                    - root.binary_op.right.quantified_cmp.quantifier: any
-                                    - root.binary_op.right.quantified_cmp.negated: true
-                                - all_of:
-                                    - root.binary_op.right.quantified_cmp.op: not_eq
-                                    - root.binary_op.right.quantified_cmp.quantifier: all
-                                    - root.binary_op.right.quantified_cmp.negated: false
-                            - root.binary_op.right.quantified_cmp.rhs.subquery.inner_facts.scopes:
-                                exists:
-                                  all_of:
-                                    - kind: outer
-                                    - projections:
-                                        exists:
-                                          nullability:
-                                            not_in:
-                                              - catalog_non_nullable
-                                              - derived_non_nullable
-                                              - filtered_non_nullable
+                # The NOT IN as one conjunct of the predicate's AND.
                 - all_of:
                     - root.kind: logical_chain
                     - root.logical_chain.op: and
@@ -3917,36 +4231,42 @@ rules:
       kind: drop_file_format
 
 
-  - id: INFO-SNW-SESSION-PARAM-SET
+  - id: SESSION-PARAM-SET
+    former_ids: [INFO-SNW-SESSION-PARAM-SET, PG-SESSION-SET]
     risk_level: info
     message: "Session parameter(s) set. The change applies to the current session only and is not persisted."
     triggers:
       all_of:
-        - kind: alter_session
-        - ddl.session.set_params:
-            exists: true
+        - kind: set_parameter
+        - ddl.session_parameter.parameters:
+            exists:
+              key:
+                not_in: [role, session_authorization, "session authorization", search_path]
 
-  - id: INFO-SNW-SESSION-PARAM-UNSET
+  - id: SESSION-PARAM-RESET
+    former_ids: [INFO-SNW-SESSION-PARAM-UNSET]
     risk_level: info
     message: "Session parameter(s) reset to default for the current session."
     triggers:
       all_of:
-        - kind: alter_session
-        - ddl.session.unset_params:
-            exists: true
+        - kind: reset_parameter
+        - ddl.session_parameter.parameters:
+            exists:
+              key:
+                not_in: [role, session_authorization, "session authorization", search_path]
 
   - id: SNW-SESSION-STMT-TIMEOUT-OFF
     risk_level: low
     message: "Statement timeout disabled for the session (STATEMENT_TIMEOUT_IN_SECONDS = 0). Queries in this session can run unbounded — review for runaway-cost exposure."
     triggers:
       all_of:
-        - kind: alter_session
-        - ddl.session.set_params:
+        - kind: set_parameter
+        - ddl.session_parameter.parameters:
             exists:
               all_of:
-                - name:
+                - key:
                     in: [STATEMENT_TIMEOUT_IN_SECONDS]
-                - value:
+                - value_normalized:
                     in: ["0"]
 
   - id: SNW-SESSION-KEEPALIVE-ON
@@ -3954,13 +4274,13 @@ rules:
     message: "Client session keep-alive enabled (CLIENT_SESSION_KEEP_ALIVE = TRUE). The session no longer expires on inactivity, weakening session-expiration and re-authentication controls."
     triggers:
       all_of:
-        - kind: alter_session
-        - ddl.session.set_params:
+        - kind: set_parameter
+        - ddl.session_parameter.parameters:
             exists:
               all_of:
-                - name:
+                - key:
                     in: [CLIENT_SESSION_KEEP_ALIVE]
-                - value:
+                - value_normalized:
                     in: ["TRUE"]
 
   - id: SNW-SESSION-NONDETERMINISTIC-DML
@@ -3968,13 +4288,13 @@ rules:
     message: "Nondeterministic MERGE/UPDATE error disabled. The session silently allows MERGE/UPDATE statements with ambiguous row matches, risking nondeterministic writes and data corruption."
     triggers:
       all_of:
-        - kind: alter_session
-        - ddl.session.set_params:
+        - kind: set_parameter
+        - ddl.session_parameter.parameters:
             exists:
               all_of:
-                - name:
+                - key:
                     in: [ERROR_ON_NONDETERMINISTIC_MERGE, ERROR_ON_NONDETERMINISTIC_UPDATE]
-                - value:
+                - value_normalized:
                     in: ["FALSE"]
 
   - id: SNW-SESSION-GRANT-UNDER-ACCOUNTADMIN
@@ -4078,12 +4398,17 @@ rules:
 
   - id: SNW-SCHEMA-RETENTION-ZERO
     risk_level: high
-    message: "ALTER SCHEMA SET DATA_RETENTION_TIME_IN_DAYS = 0 disables Time Travel for every object in the schema that uses the schema default. Dropped or modified data cannot be restored with UNDROP or AT/BEFORE queries — there is no recovery window for accidental or malicious data loss."
+    message: "Schema set with DATA_RETENTION_TIME_IN_DAYS = 0, disabling Time Travel for every object in the schema that uses the schema default. Dropped or modified data cannot be restored with UNDROP or AT/BEFORE queries — there is no recovery window for accidental or malicious data loss."
     triggers:
       all_of:
-        - kind: alter_schema
         - ddl.schema.data_retention_days:
             eq: 0
+        - any_of:
+            - kind: alter_schema
+            - all_of:
+                - kind: create_schema
+                - not:
+                    ddl.options.transient: true
 
   - id: SNW-SCHEMA-SWAP
     risk_level: medium
@@ -4112,13 +4437,59 @@ rules:
 
   - id: DBX-SCHEMA-OWNER-CHG
     risk_level: medium
-    message: "Schema ownership transferred via OWNER TO. New owner gains full control including DROP privileges. Verify authorization."
+    message: "OWNER TO makes {ddl.new_owner.name.raw} the owner of the schema. The new owner has full control of it, including DROP. Verify that this is authorized."
     triggers:
       all_of:
         - kind: alter_schema
         - ddl.schema.actions:
             exists:
               kind: owner_to
+
+  - id: TBL-OWNER-CHG
+    risk_level: medium
+    message: "OWNER TO makes {ddl.new_owner.name.raw} the owner of the table. An owner has all privileges on it, including DROP, and can grant them to others. Verify that this is authorized."
+    triggers:
+      all_of:
+        - kind: alter_table
+        - ddl.new_owner:
+            exists: true
+
+  - id: VIEW-OWNER-CHG
+    risk_level: medium
+    message: "OWNER TO makes {ddl.new_owner.name.raw} the owner of the view. An owner has all privileges on it, including changing its definition, and can grant them to others. Verify that this is authorized."
+    triggers:
+      all_of:
+        - kind: { in: [alter_view, alter_materialized_view] }
+        - ddl.new_owner:
+            exists: true
+
+  - id: FUNC-OWNER-CHG
+    risk_level: medium
+    message: "OWNER TO makes {ddl.new_owner.name.raw} the owner of the function. An owner has all privileges on it, including replacing it, and can grant them to others. Verify that this is authorized. ALTER ROUTINE can name a procedure as well as a function."
+    triggers:
+      all_of:
+        - kind:
+            in: [alter_function, alter_routine]
+        - ddl.new_owner:
+            exists: true
+
+  - id: PROC-OWNER-CHG
+    risk_level: medium
+    message: "OWNER TO makes {ddl.new_owner.name.raw} the owner of the procedure. An owner has all privileges on it, including replacing it, and can grant them to others. Verify that this is authorized."
+    triggers:
+      all_of:
+        - kind: alter_procedure
+        - ddl.new_owner:
+            exists: true
+
+  - id: SHARE-OWNER-CHG
+    risk_level: medium
+    message: "OWNER TO makes {ddl.new_owner.name.raw} the owner of the share. An owner has all privileges on it, including changing what it shares. Verify that this is authorized."
+    triggers:
+      all_of:
+        - kind: alter_share
+        - ddl.new_owner:
+            exists: true
 
   - id: DBX-SCHEMA-PREDOPT-CHG
     risk_level: info
@@ -4159,9 +4530,17 @@ rules:
       all_of:
         - kind: create_catalog
 
+  - id: DBX-CAT-FOREIGN-NEW
+    risk_level: medium
+    message: "CREATE FOREIGN CATALOG shows a database of an external system as a catalog, through a connection. A query on it reads that system with the connection's credentials."
+    triggers:
+      all_of:
+        - kind: create_catalog
+        - ddl.catalog.foreign: true
+
   - id: DBX-CAT-OWNER-CHG
     risk_level: medium
-    message: "ALTER CATALOG ... OWNER TO transfers full administrative control of the catalog. The new owner gains MANAGE permissions on all objects within. Verify the target principal is authorized."
+    message: "OWNER TO makes {ddl.new_owner.name.raw} the owner of the catalog. The new owner has full control of it and can manage every object in it. Verify that this is authorized."
     triggers:
       all_of:
         - kind: alter_catalog
@@ -4226,7 +4605,7 @@ rules:
 
   - id: DBX-VOL-OWNER-CHG
     risk_level: medium
-    message: "ALTER VOLUME ... OWNER TO transfers full administrative control of the volume. The new owner gains MANAGE permissions on the volume and its contents."
+    message: "OWNER TO makes {ddl.new_owner.name.raw} the owner of the volume. The new owner has full control of it and its files. Verify that this is authorized."
     triggers:
       all_of:
         - kind: alter_volume
@@ -4306,6 +4685,14 @@ rules:
       all_of:
         - kind: create_external_location
 
+  - id: DBX-EXTLOC-BUCKET-ROOT
+    risk_level: medium
+    message: "The external location is the root of a bucket or container. READ FILES or WRITE FILES on it covers every path in the bucket, and Unity Catalog lets no other external location sit inside it."
+    triggers:
+      all_of:
+        - kind: { in: [create_external_location, alter_external_location] }
+        - ddl.external_location.url.path_depth: 0
+
   - id: DBX-EXTLOC-URL-CHG
     risk_level: medium
     message: "External location URL changed (SET URL): the location now maps a different cloud storage path, and the grants on the location apply to the new path."
@@ -4338,7 +4725,7 @@ rules:
 
   - id: DBX-EXTLOC-OWNER-CHG
     risk_level: medium
-    message: "External location ownership transferred. The new owner gains administrative control over the location and its storage mapping. Verify this transfer is authorized."
+    message: "OWNER TO makes {ddl.new_owner.name.raw} the owner of the external location. The new owner controls the location and the storage path it maps. Verify that this is authorized."
     triggers:
       all_of:
         - kind: alter_external_location
@@ -4403,7 +4790,7 @@ rules:
 
   - id: DBX-CONN-OWNER-CHG
     risk_level: medium
-    message: "External connection ownership transferred. The new owner gains full control over the federated connection and its credentials. Verify this transfer is authorized."
+    message: "OWNER TO makes {ddl.new_owner.name.raw} the owner of the connection. The new owner has full control of it and its credentials. Verify that this is authorized."
     triggers:
       all_of:
         - kind: alter_connection
@@ -4459,10 +4846,19 @@ rules:
 
   - id: DBX-FLOW-NEW
     risk_level: info
-    message: "CREATE FLOW defines a Lakeflow CDC pipeline (AUTO CDC INTO or APPLY CHANGES INTO). Verify keys, sequencing, and SCD mode align with data governance expectations."
+    message: "CREATE FLOW defines a pipeline flow into a table: a change flow (AUTO CDC INTO or APPLY CHANGES INTO) or an INSERT INTO … BY NAME flow. For a change flow, verify keys, sequencing, and SCD mode align with data governance expectations."
     triggers:
       all_of:
         - kind: create_flow
+
+  - id: DBX-FLOW-APPLY-TRUNCATE
+    risk_level: medium
+    message: "This change flow has APPLY AS TRUNCATE WHEN: one source row that matches the condition empties {ddl.flow.target.canonical}."
+    triggers:
+      all_of:
+        # A CREATE FLOW, an APPLY CHANGES INTO, or a streaming table's FLOW clause.
+        - kind: { in: [create_flow, create_table] }
+        - ddl.flow.apply_as_truncate: true
 
 
   - id: SNW-ROLE-PRIV-USE
@@ -4606,6 +5002,8 @@ rules:
                   - prepare
                   - mssql_exec_proc_call
                   - call_proc_call
+                  - routine_argument
+                  - job_step
         - dynamic_sql_calls:
             exists:
               all_of:
@@ -4689,6 +5087,8 @@ rules:
                   - prepare
                   - mssql_exec_proc_call
                   - call_proc_call
+                  - routine_argument
+                  - job_step
         - dynamic_sql_calls:
             exists:
               all_of:
@@ -4757,7 +5157,7 @@ rules:
         - all_of:
             - kind:
                 in: [create_procedure, alter_procedure]
-            - ddl.procedure.body.execute_as_mode: caller
+            - ddl.procedure.runs_as: caller
 
   - id: PROC-EXECAS-RESTRICT
     risk_level: info
@@ -4774,7 +5174,45 @@ rules:
         - all_of:
             - kind:
                 in: [create_procedure, alter_procedure]
-            - ddl.procedure.body.execute_as_mode: restricted_caller
+            - ddl.procedure.runs_as: restricted_caller
+
+  - id: PROC-EXECAS-USER
+    risk_level: low
+    message: "Procedure runs as a named database user (EXECUTE AS '<user>') or as the user who created or last altered it (EXECUTE AS SELF). Callers run it with that user's permissions, so a caller can do through it what that user can do. EXECUTE AS CALLER keeps each caller to their own permissions."
+    triggers:
+      all_of:
+        - kind:
+            in: [create_procedure, alter_procedure]
+        - ddl.procedure.runs_as:
+            in: [user, self]
+
+  - id: FUNC-EXECAS-OWNER
+    risk_level: low
+    message: "Function runs as its owner (SECURITY DEFINER, SQL SECURITY DEFINER or EXECUTE AS OWNER). Callers run it with the owner's privileges, so a caller can do through it what the owner's role can do. SECURITY INVOKER or EXECUTE AS CALLER keeps each caller to their own privileges. ALTER ROUTINE can name a procedure as well as a function."
+    triggers:
+      all_of:
+        - kind:
+            in: [create_function, alter_function, alter_routine]
+        - ddl.function.runs_as: owner
+
+  - id: FUNC-EXECAS-CALLER
+    risk_level: info
+    message: "Function set to run as its caller (SECURITY INVOKER, SQL SECURITY INVOKER or EXECUTE AS CALLER): each caller runs it with their own privileges. ALTER ROUTINE can name a procedure as well as a function."
+    triggers:
+      all_of:
+        - kind:
+            in: [create_function, alter_function, alter_routine]
+        - ddl.function.runs_as: caller
+
+  - id: FUNC-EXECAS-USER
+    risk_level: low
+    message: "Function runs as a named database user (EXECUTE AS '<user>') or as the user who created or last altered it (EXECUTE AS SELF). Callers run it with that user's permissions, so a caller can do through it what that user can do. EXECUTE AS CALLER keeps each caller to their own permissions."
+    triggers:
+      all_of:
+        - kind:
+            in: [create_function, alter_function]
+        - ddl.function.runs_as:
+            in: [user, self]
 
   - id: PROC-EXTACC-CFG
     risk_level: medium
@@ -4836,16 +5274,23 @@ rules:
 
   - id: SNW-DB-RETENTION-ZERO
     risk_level: high
-    message: "ALTER DATABASE SET DATA_RETENTION_TIME_IN_DAYS = 0 disables Time Travel for every object in the database that uses the database default. Dropped or modified data cannot be restored with UNDROP or AT/BEFORE queries — there is no recovery window for accidental or malicious data loss."
+    message: "Database set with DATA_RETENTION_TIME_IN_DAYS = 0, disabling Time Travel for every object in the database that uses the database default. Dropped or modified data cannot be restored with UNDROP or AT/BEFORE queries — there is no recovery window for accidental or malicious data loss."
     triggers:
-      all_of:
-        - kind: alter_database
-        - ddl.database.actions:
-            exists:
-              all_of:
-                - kind: set_properties
-                - properties.data_retention_days:
-                    eq: 0
+      any_of:
+        - all_of:
+            - kind: alter_database
+            - ddl.database.actions:
+                exists:
+                  all_of:
+                    - kind: set_properties
+                    - properties.data_retention_days:
+                        eq: 0
+        - all_of:
+            - kind: create_database
+            - ddl.database.properties.data_retention_days:
+                eq: 0
+            - not:
+                ddl.options.transient: true
 
   - id: SNW-TBL-RETENTION-ZERO
     risk_level: medium
@@ -5091,7 +5536,7 @@ rules:
 
   - id: TBL-DROP
     risk_level: critical
-    message: "DROP TABLE detected. Table and all data will be permanently deleted."
+    message: "DROP TABLE removes the table and its data. Snowflake, within the table's Time Travel retention, and Databricks Unity Catalog, for 7 days, can bring a dropped table back with UNDROP. On other platforms the data is gone."
     triggers:
       all_of:
         - kind: drop_table
@@ -5100,7 +5545,7 @@ rules:
 
   - id: TBL-TRUNCATE
     risk_level: critical
-    message: "TRUNCATE TABLE detected. All rows will be permanently deleted."
+    message: "TRUNCATE TABLE deletes every row of the table. A Delta table can be restored to an earlier version until VACUUM removes the old files, and a Snowflake table within its Time Travel retention. On other platforms the rows are gone."
     triggers:
       all_of:
         - kind: truncate
@@ -5109,11 +5554,35 @@ rules:
 
   - id: TBL-OVERWRITE
     risk_level: critical
-    message: "INSERT OVERWRITE replaces every row of {query.writes_table.0.table.canonical}: rows the inserted query does not return are deleted."
+    message: "INSERT OVERWRITE, or a REPLACE WHERE whose condition holds for every row, replaces every row of {query.writes_table.0.table.canonical}: rows the inserted query does not return are deleted."
     triggers:
       all_of:
         - kind: insert
         - query.overwrite: table
+
+  - id: DBX-LOAD-OVERWRITE
+    risk_level: critical
+    message: "LOAD DATA … OVERWRITE replaces the rows of {ddl.target.name.canonical} with the files at the path: every row the files do not hold is deleted."
+    triggers:
+      all_of:
+        - kind: dbx_load_data
+        - ddl.options.overwrite: true
+
+  - id: TBL-OVERWRITE-PARTITION
+    risk_level: high
+    message: "INSERT OVERWRITE with a PARTITION clause deletes the rows in the named partitions of {query.writes_table.0.table.canonical} and writes the query's rows in their place. A partition column given without a value means every partition. With dynamic partition overwrite on, it means each partition the query returns rows for."
+    triggers:
+      all_of:
+        - kind: insert
+        - query.overwrite: partitions
+
+  - id: TBL-OVERWRITE-WHERE
+    risk_level: high
+    message: "INSERT with REPLACE WHERE, REPLACE USING or REPLACE ON deletes the rows of {query.writes_table.0.table.canonical} that match and writes the query's rows in their place. REPLACE WHERE deletes the rows its condition matches. REPLACE USING and REPLACE ON delete the rows that match a row of the query."
+    triggers:
+      all_of:
+        - kind: insert
+        - query.overwrite: matching_rows
 
   - id: TBL-REPLACE
     risk_level: high
@@ -5121,7 +5590,7 @@ rules:
     triggers:
       all_of:
         - kind: create_table
-        - ddl.table.or_replace: true
+        - ddl.options.or_replace: true
         - not:
             ddl.options.temporary: true
 
@@ -5151,7 +5620,7 @@ rules:
 
   - id: TBL-MASK-ADD
     risk_level: info
-    message: "Column masking or projection policy added."
+    message: "A masking policy, column mask or projection policy is attached to a column."
     triggers:
       all_of:
         - kind: alter_table
@@ -5159,7 +5628,7 @@ rules:
 
   - id: TBL-MASK-RMV
     risk_level: critical
-    message: "Masking or Projection Policy removed from column. This exposes PII or sensitive data."
+    message: "A masking policy, column mask or projection policy is removed from a column. Everyone who can read the column then sees its values."
     triggers:
       all_of:
         - kind: alter_table
@@ -5167,7 +5636,7 @@ rules:
 
   - id: TBL-RAP-ADD
     risk_level: info
-    message: "Row Access Policy added to table."
+    message: "A row access policy or row filter is attached to the table."
     triggers:
       all_of:
         - kind: alter_table
@@ -5175,7 +5644,7 @@ rules:
 
   - id: TBL-RAP-RMV
     risk_level: critical
-    message: "Row Access Policy removed from table. This may expose sensitive data to unauthorized users."
+    message: "A row access policy or row filter is removed from the table. Everyone who can read the table then sees the rows it hid."
     triggers:
       all_of:
         - kind: alter_table
@@ -5249,17 +5718,21 @@ rules:
     risk_level: info
     message: "Tag added to object."
     triggers:
-      all_of:
-        - kind: alter_table
-        - ddl.table.tag_set: true
+      any_of:
+        - all_of:
+            - kind: alter_table
+            - ddl.table.tag_set: true
+        - kind: dbx_set_tag
 
   - id: TBL-TAG-RMV
     risk_level: medium
     message: "Tag removed from object. Governance metadata may be incomplete."
     triggers:
-      all_of:
-        - kind: alter_table
-        - ddl.table.tag_unset: true
+      any_of:
+        - all_of:
+            - kind: alter_table
+            - ddl.table.tag_unset: true
+        - kind: dbx_unset_tag
 
 
   - id: DBX-TBL-PROPS-CHG
@@ -5281,6 +5754,116 @@ rules:
         - ddl.table.actions:
             exists:
               kind: unset_tbl_properties
+
+  - id: DBX-TBL-RETENTION-LOW
+    risk_level: high
+    message: "Table property delta.deletedFileRetentionDuration is set below 7 days (168 hours). A VACUUM with no RETAIN clause takes its retention from this property, so it then deletes data files that time travel, RESTORE and running readers may still need."
+    triggers:
+      all_of:
+        - kind: { in: [alter_table, create_table] }
+        - ddl.table.properties:
+            exists:
+              all_of:
+                - key: delta.deletedfileretentionduration
+                - value_hours: { lt: 168 }
+
+  - id: DBX-TBL-LOGRET-LOW
+    risk_level: medium
+    message: "Table property delta.logRetentionDuration is set below 30 days (720 hours), the default. The table keeps its history for less time, so time travel and RESTORE reach fewer versions."
+    triggers:
+      all_of:
+        - kind: { in: [alter_table, create_table] }
+        - ddl.table.properties:
+            exists:
+              all_of:
+                - key: delta.logretentionduration
+                - value_hours: { lt: 720 }
+
+  - id: DBX-TBL-APPENDONLY-OFF
+    risk_level: medium
+    message: "Table property delta.appendOnly is set to false or removed. Rows of the table can then be updated and deleted."
+    triggers:
+      all_of:
+        - kind: alter_table
+        - ddl.table.properties:
+            exists:
+              all_of:
+                - key: delta.appendonly
+                - any_of:
+                    - unset: true
+                    - value_normalized: "FALSE"
+
+  - id: DBX-TBL-CDF-OFF
+    risk_level: medium
+    message: "Table property delta.enableChangeDataFeed is set to false or removed. The table stops recording its row changes: readers of its change data feed get no changes for the time it is off, and that interval cannot be queried later."
+    triggers:
+      all_of:
+        - kind: alter_table
+        - ddl.table.properties:
+            exists:
+              all_of:
+                - key: delta.enablechangedatafeed
+                - any_of:
+                    - unset: true
+                    - value_normalized: "FALSE"
+
+  - id: DBX-TBL-RESET-ALLOWED
+    risk_level: medium
+    message: "Table property pipelines.reset.allowed is set to true or removed. A full refresh of the pipeline can then clear the table and rebuild it from its sources."
+    triggers:
+      all_of:
+        - kind: alter_table
+        - ddl.table.properties:
+            exists:
+              all_of:
+                - key: pipelines.reset.allowed
+                - any_of:
+                    - unset: true
+                    - value_normalized: "TRUE"
+
+  - id: DBX-EXPECT-DROP-ROW
+    risk_level: low
+    emission: per_witness
+    per_statement: true
+    message: "Expectation {witness.name} drops each row that fails it (ON VIOLATION DROP ROW), and the update goes on. The table then holds fewer rows than its source with no error; the pipeline's data quality metrics count the dropped rows."
+    triggers:
+      any_of:
+        - all_of:
+            - kind: create_table
+            - ddl.table.expectations:
+                each:
+                  on_violation: drop_row
+        # A pipeline materialized view's expectations, in its column list.
+        - all_of:
+            - kind: create_materialized_view
+            - ddl.view.expectations:
+                each:
+                  on_violation: drop_row
+
+  - id: DBX-EXPECT-ALWAYS-TRUE
+    risk_level: low
+    emission: per_witness
+    per_statement: true
+    message: "Expectation {witness.name} holds for every row: its condition is always true, so it checks nothing and no row ever fails it."
+    triggers:
+      any_of:
+        - all_of:
+            - kind: create_table
+            - ddl.table.expectations:
+                each:
+                  all_of:
+                    - condition.kind: literal
+                    - condition.literal.kind: bool
+                    - condition.literal.value: true
+        # A pipeline materialized view's expectations, in its column list.
+        - all_of:
+            - kind: create_materialized_view
+            - ddl.view.expectations:
+                each:
+                  all_of:
+                    - condition.kind: literal
+                    - condition.literal.kind: bool
+                    - condition.literal.value: true
 
   - id: DBX-TBL-CLUSTER-OFF
     risk_level: low
@@ -5304,7 +5887,7 @@ rules:
 
   - id: INFO-TBL-CLONE
     risk_level: info
-    message: "Table cloned. CLONE creates a copy of a table. In Snowflake, clones are zero-copy and share storage until modified. In Databricks, SHALLOW clones share data files while DEEP clones duplicate them."
+    message: "Table cloned. A Snowflake clone and a Databricks SHALLOW CLONE share the source's data files until one of them changes. A Databricks DEEP CLONE copies them."
     triggers:
       all_of:
         - kind: create_table
@@ -5384,6 +5967,17 @@ rules:
             exists:
               object_kind: { in: [table, schema] }
 
+  - id: DBX-SHARE-OBJ-ADD
+    risk_level: high
+    emission: per_witness
+    message: "The {witness.kind} {witness.name.canonical} is added to a share. Every recipient the share is granted to reads it from outside the account, and a schema shares each object later created in it too. Verify the object is cleared for sharing."
+    triggers:
+      all_of:
+        - kind: alter_share
+        - ddl.share.objects_added:
+            each:
+              kind: { in: [table, schema, view, materialized_view, volume, model] }
+
   - id: RS-DATASHARE-INCLUDENEW
     risk_level: medium
     message: "Datashare set to auto-include newly created objects (INCLUDENEW) for a schema — future tables/views are shared with consumers automatically, with no per-object review. Verify implicit sharing of future objects is intended."
@@ -5430,15 +6024,43 @@ rules:
         - kind: dbx_vacuum
         - ddl.table_maintenance.vacuum.retain_hours:
             eq: 0
+        # DRY RUN lists the files and deletes none.
+        - ddl.table_maintenance.vacuum.dry_run: false
+
+  - id: DBX-SET-RETENTION-CHECK-OFF
+    risk_level: medium
+    message: "SET spark.databricks.delta.retentionDurationCheck.enabled = false turns off the check that stops VACUUM from deleting files newer than 7 days. A later VACUUM with a short RETAIN can then remove files that time travel and running queries still need."
+    triggers:
+      all_of:
+        - kind: set_parameter
+        - ddl.session_parameter.parameters:
+            exists:
+              all_of:
+                - key:
+                    in: [spark.databricks.delta.retentionDurationCheck.enabled]
+                - value_normalized:
+                    in: ["FALSE"]
 
   - id: DBX-VACUUM-LOWRET
     risk_level: high
-    message: "VACUUM with retention period below 7 days (168 hours). This may delete data files needed for time travel or concurrent operations, leading to data loss or query failures."
+    message: "VACUUM with retention period below 7 days (168 hours), from its RETAIN clause or, where it has none, from the table's delta.deletedFileRetentionDuration set earlier in the script. This may delete data files needed for time travel or concurrent operations, leading to data loss or query failures."
     triggers:
       all_of:
         - kind: dbx_vacuum
-        - ddl.table_maintenance.vacuum.retain_hours:
-            lt: 168
+        - any_of:
+            - ddl.table_maintenance.vacuum.retain_hours:
+                lt: 168
+            # With no RETAIN, VACUUM keeps the files the table's own
+            # retention property says.
+            - all_of:
+                - ddl.table_maintenance.vacuum.retain_hours:
+                    exists: false
+                - script_context.target_properties:
+                    exists:
+                      all_of:
+                        - key: delta.deletedfileretentionduration
+                        - value_hours: { lt: 168 }
+        - ddl.table_maintenance.vacuum.dry_run: false
 
   - id: INFO-DBX-TBL-HIST
     risk_level: info
@@ -5977,7 +6599,7 @@ rules:
 
   - id: Q-NULL-COUNT-CENH
     risk_level: low
-    message: "COUNT({column}) on confirmed nullable column excludes NULL values. This column is nullable per catalog metadata. If counting all rows including NULLs, use COUNT(*) instead. [Catalog-enhanced]"
+    message: "COUNT on a confirmed nullable column excludes NULL values. This column is nullable per catalog metadata. If counting all rows including NULLs, use COUNT(*) instead. [Catalog-enhanced]"
     triggers:
       all_of:
         - query.scopes:
@@ -6011,7 +6633,7 @@ rules:
 
   - id: CAT-COL-UNKNOWN
     risk_level: medium
-    message: "Query references column {witness.column.name.raw}, which is not declared on its table per the attached catalog. The column may be misspelled, dropped, or added in a schema the catalog snapshot does not cover."
+    message: "Query references column {witness.column.name.raw}, which no source it is read from has per the attached catalog. The column may be misspelled, dropped, left out of the CTE or subquery it is read through, or added in a schema the catalog snapshot does not cover."
     per_statement: true
     triggers:
       all_of:
@@ -6021,7 +6643,7 @@ rules:
 
   - id: CAT-COL-AMBIGUOUS
     risk_level: medium
-    message: "Query contains an unqualified column reference, {witness.column.name.raw}, that resolves to two or more in-scope tables per the attached catalog. Qualify the column with its source table to avoid surprising binding behavior."
+    message: "Query contains an unqualified column reference, {witness.column.name.raw}, that two or more in-scope tables are known to have. Qualify the column with its source table to avoid surprising binding behavior."
     per_statement: true
     triggers:
       all_of:
@@ -6085,8 +6707,8 @@ rules:
                 - null_effects:
                     each:
                       all_of:
-                        - null_literal_compared: true
-                        - inequality_compared: false
+                        - null_literal_operators:
+                            contains_any: [eq, lt, lt_eq, gt, gt_eq]
                         - null_addressed: false
                 - all_of:
                     - root.kind: subquery
@@ -6097,8 +6719,8 @@ rules:
                               null_effects:
                                 each:
                                   all_of:
-                                    - null_literal_compared: true
-                                    - inequality_compared: false
+                                    - null_literal_operators:
+                                        contains_any: [eq, lt, lt_eq, gt, gt_eq]
                                     - null_addressed: false
 
   - id: Q-JOIN-FKVIOL-CENH
@@ -6343,6 +6965,8 @@ rules:
             # `x = x`, or disjuncts that cover every value of `x`, spare
             # only the rows where `x` is NULL.
             - query.has_non_null_tautology_where: true
+            # A WHERE not read whole may pass every row.
+            - query.where_unparsed: true
         # A join, or the query a table is written through, bounds the
         # rows of every table the statement writes.
         - not:
@@ -6350,7 +6974,10 @@ rules:
               all:
                 any_of:
                   - join: matched_rows
-                  - through_query.where_filters: true
+                  - all_of:
+                      - through_query.where_filters: true
+                      - not:
+                          through_query.where_unparsed: true
                   - through_query.caps:
                       exists:
                         all_of:
@@ -6431,6 +7058,16 @@ rules:
         - kind: { in: [delete, update, insert, merge] }
         - query.writes_table:
             count: { gte: 2 }
+
+  # A table named by IDENTIFIER(:p) whose value the check is not given.
+  - id: DML-WRITE-TARGET-UNKNOWN
+    risk_level: high
+    message: "Lexega can't tell which table this statement writes, so no policy or exception scoped to tables applies to it. Write the table's full name, and send the value of any IDENTIFIER parameter with the statement."
+    triggers:
+      query.writes_table:
+        each:
+          table.unknown.cause:
+            exists: true
 
 
   - id: MSSQL-HINT-DIRTYREAD
@@ -7188,7 +7825,8 @@ rules:
     message: "Materialized view refreshed. This rebuilds the cached data from the underlying query."
     triggers:
       all_of:
-        - kind: pg_refresh_matview
+        - kind: refresh
+        - ddl.object_kind: materialized_view
 
 
   - id: PG-IDX-REBUILD
@@ -7405,29 +8043,32 @@ rules:
     message: "SET ROLE or SET SESSION AUTHORIZATION changes the current session identity. This can escalate privileges or impersonate other users."
     triggers:
       all_of:
-        - kind: pg_set
-        - any_of:
-            - ddl.pg_session.action.kind: set_role
-            - ddl.pg_session.action.kind: set_session_authorization
+        - kind: set_parameter
+        - ddl.session_parameter.parameters:
+            exists:
+              key:
+                in: [role, session_authorization, "session authorization"]
 
 
   - id: PG-SESSION-CHG
     risk_level: low
     message: "SET or RESET modifies session configuration (search_path, etc.). search_path changes can enable schema hijacking attacks."
     triggers:
-      all_of:
-        - kind: pg_set
-        - any_of:
-            - ddl.pg_session.action.kind: set_search_path
-            - ddl.pg_session.action.kind: reset
-
-  - id: PG-SESSION-SET
-    risk_level: info
-    message: "SET modifies a session configuration parameter."
-    triggers:
-      all_of:
-        - kind: pg_set
-        - ddl.pg_session.action.kind: set_parameter
+      any_of:
+        - all_of:
+            - kind: set_parameter
+            - ddl.session_parameter.parameters:
+                exists:
+                  key:
+                    in: [search_path]
+        - all_of:
+            - kind: reset_parameter
+            - any_of:
+                - ddl.session_parameter.all: true
+                - ddl.session_parameter.parameters:
+                    exists:
+                      key:
+                        in: [role, session_authorization, "session authorization", search_path]
 
   - id: PG-SESSION-DISCARD
     risk_level: info
@@ -7956,7 +8597,8 @@ rules:
     message: "The view names an explicit DEFINER. Under SQL SECURITY DEFINER (the MySQL default), the view's query runs with that account's privileges regardless of who selects from it, so the view can expose rows the caller could not read directly — a privilege-delegation surface. Confirm the definer account's privilege level is appropriate. (Pin privileged-account names in policy via ddl.view.definer.user to raise the severity.)"
     triggers:
       all_of:
-        - kind: create_view
+        - kind:
+            in: [create_view, alter_view]
         - ddl.view.definer.explicit: true
 
   - id: MYSQL-VIEW-SQL-SECURITY-DEFINER
@@ -7964,7 +8606,8 @@ rules:
     message: "The view explicitly declares SQL SECURITY DEFINER: its query runs with the definer account's privileges, not the caller's, so any user with SELECT on the view reads through the definer's rights and can see data they are not otherwise authorized for. Prefer SQL SECURITY INVOKER unless definer-rights access is intended and the definer is suitably constrained."
     triggers:
       all_of:
-        - kind: create_view
+        - kind:
+            in: [create_view, alter_view]
         - ddl.view.sql_security: definer
 
   - id: PG-VIEW-SECINV-OFF
@@ -7972,7 +8615,8 @@ rules:
     message: "The view explicitly sets security_invoker = false: its query runs with the view owner's privileges, and row-level security policies on the underlying tables are evaluated against the owner rather than the caller. Any user granted SELECT on the view reads through the owner's rights — the standard shape for exposing RLS-protected rows through a view. Set security_invoker = true unless owner-rights access is intended."
     triggers:
       all_of:
-        - kind: create_view
+        - kind:
+            in: [create_view, alter_view]
         - ddl.view.security_invoker: false
 
 
@@ -8117,15 +8761,21 @@ rules:
               cloud_scheme:
                 in: [aws, google_cloud, azure]
 
-  - id: BQ-EXTTBL-EXTSTORE
+  - id: EXTTBL-EXTSTORE
+    former_ids: [BQ-EXTTBL-EXTSTORE]
     risk_level: low
-    message: "CREATE EXTERNAL TABLE/SCHEMA references external cloud storage (GCS/S3/Azure). Verify source integrity and access boundaries."
+    message: "External table or schema names a location in cloud storage (an s3://, gs://, gcs://, azure://, abfss://, abfs://, wasbs:// or wasb:// URI). Verify the source's integrity and who can write to it."
     triggers:
-      all_of:
-        - kind: { in: [create_external_table, create_external_schema] }
-        - ddl.bq_options.all_literal_values:
-            exists:
-              cloud_scheme:
+      any_of:
+        - all_of:
+            - kind: { in: [create_external_table, create_external_schema] }
+            - ddl.bq_options.all_literal_values:
+                exists:
+                  cloud_scheme:
+                    in: [aws, google_cloud, azure]
+        - all_of:
+            - kind: create_table
+            - ddl.table.location.cloud_scheme:
                 in: [aws, google_cloud, azure]
 
   - id: BQ-MODEL-EXPORT-EXTSTORE
@@ -8159,7 +8809,7 @@ rules:
         - ddl.schema.actions:
             exists:
               kind:
-                in: [set_properties, unset_properties, set_db_properties, opaque]
+                in: [set_properties, unset_properties, set_db_properties, transfer, opaque]
 
   - id: SCHEMA-TAG-ADD
     risk_level: info
@@ -8214,10 +8864,14 @@ rules:
 
   - id: EXTTBL-NEW
     risk_level: info
-    message: "External table created. Federated data source registered for querying."
+    message: "External table created. Its data is kept at a location outside the storage the database manages."
     triggers:
-      all_of:
+      any_of:
         - kind: create_external_table
+        - all_of:
+            - kind: create_table
+            - ddl.table.location:
+                exists: true
 
   - id: SPECTRUM-EXTDATA-NEW
     risk_level: low
@@ -8289,6 +8943,8 @@ rules:
                         - prepare
                         - mssql_exec_proc_call
                         - call_proc_call
+                        - routine_argument
+                        - job_step
 
   - id: DYNSQL-CONCAT
     risk_level: critical
@@ -8343,6 +8999,8 @@ rules:
                         - prepare
                         - mssql_exec_proc_call
                         - call_proc_call
+                        - routine_argument
+                        - job_step
 
   - id: DYNSQL-PARAM-CLEAN
     risk_level: info
@@ -8438,14 +9096,19 @@ rules:
         - kind: undrop_schema
 
 
-  - id: INFO-PG-MAINT-VACUUM
+  - id: INFO-MAINT-VACUUM
+    former_ids: [INFO-PG-MAINT-VACUUM]
     risk_level: info
-    message: "VACUUM reclaims storage and updates statistics. Routine maintenance operation."
+    message: "VACUUM removes data the table no longer needs: dead rows in PostgreSQL, where it can also update statistics, and data files no version within the retention period uses in Delta. Routine maintenance operation."
     triggers:
       all_of:
         - kind: dbx_vacuum
+        - not:
+            ddl.table_maintenance.vacuum.retain_hours:
+              lt: 168
 
-  - id: INFO-PG-MAINT-ANALYZE
+  - id: INFO-MAINT-ANALYZE
+    former_ids: [INFO-PG-MAINT-ANALYZE]
     risk_level: info
     message: "ANALYZE updates table statistics for the query planner. Routine maintenance operation."
     triggers:
@@ -8618,15 +9281,16 @@ rules:
 
   - id: MSSQL-AGENTJOB-CMDEXEC
     risk_level: critical
-    message: "SQL Agent job step created with @subsystem = 'CmdExec'. A CmdExec step runs an arbitrary operating-system command under the SQL Server Agent service account (or a proxy), giving SQL-level access an OS-command channel that bypasses xp_cmdshell controls. It is a primary persistence and lateral-movement vector. Verify the command, the proxy account, and who can create or run the job."
+    message: "SQL Agent job step created or changed with @subsystem = 'CmdExec'. A CmdExec step runs an arbitrary operating-system command under the SQL Server Agent service account (or a proxy), giving SQL-level access an OS-command channel that bypasses xp_cmdshell controls. It is a primary persistence and lateral-movement vector. Verify the command, the proxy account, and who can create or run the job."
     triggers:
       all_of:
         - kind: mssql_exec
-        - mssql_exec.procedure_name: sp_add_jobstep
+        - mssql_exec.procedure_name: { in: [sp_add_jobstep, sp_update_jobstep] }
+        # The parameter an argument is given to, by name or by position.
         - mssql_exec.args:
             exists:
               all_of:
-                - name: subsystem
+                - parameter: subsystem
                 - value_literal: cmdexec
 
   - id: MSSQL-XP-FILESYSTEM
@@ -8845,18 +9509,18 @@ rules:
 
   - id: MSSQL-EXECAS-LOGIN
     risk_level: medium
-    message: "EXECUTE AS LOGIN switches the session to another server login's security context. Every subsequent statement runs with that login's permissions across the whole instance — a server-level impersonation. Verify the caller is entitled to impersonate this login and that a REVERT follows."
+    message: "EXECUTE AS LOGIN, or EXEC (…) AS LOGIN, runs statements in another server login's security context: after EXECUTE AS, every later statement of the session; after EXEC (…) AS, the text it runs. They run with that login's permissions across the whole instance — a server-level impersonation. Verify the caller is entitled to impersonate this login, and that a REVERT follows an EXECUTE AS."
     triggers:
       all_of:
-        - kind: mssql_execute_as
+        - kind: { in: [mssql_execute_as, mssql_exec] }
         - impersonation.principal_kind: login
 
   - id: MSSQL-EXECAS-USER
     risk_level: medium
-    message: "EXECUTE AS USER switches the session to another database user's security context. Subsequent statements run with that user's permissions in the current database. Verify the impersonation is intended and that a REVERT follows."
+    message: "EXECUTE AS USER, or EXEC (…) AS USER, runs statements in another database user's security context: after EXECUTE AS, every later statement of the session; after EXEC (…) AS, the text it runs. They run with that user's permissions in the current database. Verify the impersonation is intended, and that a REVERT follows an EXECUTE AS."
     triggers:
       all_of:
-        - kind: mssql_execute_as
+        - kind: { in: [mssql_execute_as, mssql_exec] }
         - impersonation.principal_kind: user
 
   - id: MSSQL-EXECAS-NO-REVERT
@@ -9036,13 +9700,21 @@ rules:
 
   - id: MSSQL-DB-TRUSTWORTHY-ON
     risk_level: critical
-    message: "ALTER DATABASE ... SET TRUSTWORTHY ON marks the database as trusted by the instance. Combined with db_owner membership, TRUSTWORTHY allows escalation to sysadmin via modules signed by the database owner. Microsoft recommends leaving it OFF; verify the requirement and prefer certificate signing."
+    message: "TRUSTWORTHY ON, set by ALTER DATABASE or CREATE DATABASE, marks the database as trusted by the instance. Combined with db_owner membership, TRUSTWORTHY allows escalation to sysadmin via modules signed by the database owner. Microsoft recommends leaving it OFF; verify the requirement and prefer certificate signing."
     triggers:
-      all_of:
-        - kind: alter_database
-        - ddl.database.actions:
-            exists:
-              properties.switches:
+      any_of:
+        - all_of:
+            - kind: alter_database
+            - ddl.database.actions:
+                exists:
+                  properties.switches:
+                    exists:
+                      all_of:
+                        - key: trustworthy
+                        - value: "on"
+        - all_of:
+            - kind: create_database
+            - ddl.database.properties.switches:
                 exists:
                   all_of:
                     - key: trustworthy
@@ -9050,13 +9722,21 @@ rules:
 
   - id: MSSQL-DB-CHAINING-ON
     risk_level: high
-    message: "ALTER DATABASE ... SET DB_CHAINING ON enables cross-database ownership chaining for this database. Permission checks are skipped across the database boundary, so a low-privilege database can become a path into this one. Verify the dependency that requires chaining."
+    message: "DB_CHAINING ON, set by ALTER DATABASE or CREATE DATABASE, enables cross-database ownership chaining for this database. Permission checks are skipped across the database boundary, so a low-privilege database can become a path into this one. Verify the dependency that requires chaining."
     triggers:
-      all_of:
-        - kind: alter_database
-        - ddl.database.actions:
-            exists:
-              properties.switches:
+      any_of:
+        - all_of:
+            - kind: alter_database
+            - ddl.database.actions:
+                exists:
+                  properties.switches:
+                    exists:
+                      all_of:
+                        - key: db_chaining
+                        - value: "on"
+        - all_of:
+            - kind: create_database
+            - ddl.database.properties.switches:
                 exists:
                   all_of:
                     - key: db_chaining
@@ -9240,7 +9920,7 @@ rules:
     message: "CREATE OR REPLACE VIEW detected. Existing view definition is replaced and downstream logic may change."
     triggers:
       all_of:
-        - kind: create_view
+        - kind: { in: [create_view, create_materialized_view] }
         - ddl.options.or_replace: true
 
   - id: VIEW-CHG
@@ -9321,14 +10001,14 @@ rules:
     message: "DROP VIEW removes a view. Dependent queries and applications will break. Check for CASCADE to identify cascading object removal."
     triggers:
       all_of:
-        - kind: drop_view
+        - kind: { in: [drop_view, drop_materialized_view] }
 
   - id: VIEW-CASCADE-DROP
     risk_level: medium
     message: "DROP VIEW ... CASCADE removes the view AND all dependent objects (other views, rules). Cascading drops can silently remove data access controls."
     triggers:
       all_of:
-        - kind: drop_view
+        - kind: { in: [drop_view, drop_materialized_view] }
         - ddl.options.cascade: true
 
 
@@ -9489,6 +10169,62 @@ rules:
                 in: [left, semi, anti]
             - head_kind: inner
 
+  - id: DIFF-EXPECT-RELAX
+    risk_level: medium
+    message: "Expectation {witness.name} acts less on a row that fails it: {witness.baseline} became {witness.head}. Rows it used to stop the update for or drop can now reach the table."
+    triggers:
+      diff.events:
+        each:
+          kind: expectation_relaxed
+
+  - id: DIFF-EXPECT-RMV
+    risk_level: medium
+    message: "Expectation {witness.name} was removed. The pipeline no longer checks its condition, counts the rows that fail it, or acts on them ({witness.on_violation})."
+    triggers:
+      diff.events:
+        each:
+          kind: expectation_removed
+
+  - id: DIFF-FLOW-SRC-CHG
+    risk_level: medium
+    message: "The pipeline flow into {witness.target} now reads from a different source. Verify that the rows it writes should come from there."
+    triggers:
+      diff.events:
+        each:
+          kind: flow_source_changed
+
+  - id: DIFF-FLOW-RMV
+    risk_level: medium
+    message: "Pipeline flow definition removed. The pipeline no longer runs it, so its target stops receiving the rows it wrote."
+    triggers:
+      any_of:
+        - diff.events:
+            each:
+              kind: flow_removed
+        - diff.events:
+            each:
+              all_of:
+                - kind: statement_removed
+                - statement_kind: create_flow
+
+  # The principals every user holds are GRT-TO-PUBLIC's.
+  - id: DIFF-GRT-WIDEN
+    risk_level: critical
+    message: "The change grants {witness.privilege} on {witness.target.name} to {witness.grantee.name.raw}, which includes every user. The base did not grant it to every user. Verify that everyone should have it."
+    triggers:
+      diff.events:
+        each:
+          all_of:
+            - kind: privilege_granted
+            - any_of:
+                - grantee.name.normalized:
+                    in: [PUBLIC, ALLUSERS, ALLAUTHENTICATEDUSERS, "ACCOUNT USERS"]
+                - grantee.name.raw:
+                    in: ["'%'@'%'", "''@'%'"]
+            # BROWSE shows that an object exists and its metadata, no data.
+            - not:
+                privilege: browse
+
   - id: DIFF-HAVING-RMV
     risk_level: medium
     message: "HAVING clause removed. Aggregate filtering lost."
@@ -9543,6 +10279,30 @@ rules:
       diff.events:
         each:
           kind: where_condition_changed
+
+  - id: DIFF-MERGE-ON-CHG
+    risk_level: medium
+    message: "The MERGE's ON condition changed. Which target rows match which source rows is different: rows that were updated or deleted may now be inserted again, or the other way round."
+    triggers:
+      diff.events:
+        exists:
+          kind: merge_condition_changed
+
+  - id: DIFF-MERGE-BRANCH-RMV
+    risk_level: low
+    message: "A MERGE branch was removed. Rows that branch updated, deleted or inserted are now left as they are, or fall to a later branch."
+    triggers:
+      diff.events:
+        exists:
+          kind: merge_branch_removed
+
+  - id: DIFF-MERGE-BRANCH-ADD
+    risk_level: info
+    message: "A MERGE branch was added."
+    triggers:
+      diff.events:
+        exists:
+          kind: merge_branch_added
 
   - id: DIFF-WIN-PART-CHG
     risk_level: info
@@ -9921,14 +10681,39 @@ rules:
 
   - id: DIFF-MODEL-BUILD-CHG
     risk_level: medium
-    message: "Model config {witness.key} changed (was '{witness.baseline}', now '{witness.head}'; empty where not set). How the model's table is built and refreshed changed: an incremental run may now add duplicate rows, miss changed rows or rebuild the table."
+    message: "Model config {witness.key} changed: was {witness.baseline|\"not set\"}, now {witness.head|\"not set\"}. How the model's table is built and refreshed changed: an incremental run may now add duplicate rows, miss changed rows or rebuild the table."
     triggers:
       diff.events:
         each:
           all_of:
             - kind: model_config_changed
+            # How the model's table is built and refreshed: what an
+            # incremental run replaces (partition_by under insert_overwrite)
+            # and which target rows a merge reaches (incremental_predicates);
+            # for a snapshot, how it tells a row changed and what it does
+            # with a deleted one.
             - key:
-                in: [materialized, incremental_strategy, unique_key, on_schema_change, full_refresh]
+                in: [materialized, incremental_strategy, unique_key, on_schema_change, full_refresh, partition_by, incremental_predicates, strategy, check_cols, updated_at, hard_deletes, invalidate_hard_deletes]
+
+  # A model now builds into another relation: what read the old one (a
+  # job, a dashboard, a grant) no longer sees its rows, and the old one stays.
+  - id: DIFF-MODEL-TARGET-CHG
+    risk_level: medium
+    message: "The model now builds {witness.head} instead of {witness.baseline}. Jobs, dashboards and grants that read {witness.baseline} don't see its new rows, and {witness.baseline} stays where it was."
+    triggers:
+      diff.events:
+        each:
+          kind: model_relation_changed
+
+  # A source the model reads now names another table: the model reads
+  # other rows.
+  - id: DIFF-SOURCE-TARGET-CHG
+    risk_level: medium
+    message: "Source {witness.source} now reads {witness.head} instead of {witness.baseline}: the model reads other rows."
+    triggers:
+      diff.events:
+        each:
+          kind: source_relation_changed
 
   - id: DIFF-WRITE-TARGET-CHG
     risk_level: medium
@@ -10078,7 +10863,7 @@ rules:
 
   - id: DIFF-AGG-ARG-SHAPE-CHG
     risk_level: info
-    message: "Expression wrapping shape inside the input of aggregate {witness.function} changed (e.g. bare column wrapped in COALESCE/function). NULL or coercion semantics altered."
+    message: "The expression inside the input of aggregate {witness.function} changed shape, for example a comparison became an IN list or a column was wrapped in COALESCE. Which rows it counts, or how it treats NULLs, may differ."
     triggers:
       diff.events:
         each:

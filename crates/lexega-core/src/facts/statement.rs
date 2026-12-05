@@ -147,8 +147,9 @@ pub struct StatementFacts {
     pub declare: Option<super::ddl::DeclareFacts>,
 
     /// Execution-context impersonation properties. Populated for
-    /// statements with [`StatementKind::MssqlExecuteAs`] (`EXECUTE AS
-    /// LOGIN/USER = …`).
+    /// `EXECUTE AS LOGIN/USER = …` ([`StatementKind::MssqlExecuteAs`]),
+    /// `SETUSER` ([`StatementKind::MssqlSetuser`]) and a dynamic `EXEC (…)
+    /// AS LOGIN/USER = …` ([`StatementKind::MssqlExec`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impersonation: Option<super::ddl::ImpersonationFacts>,
 
@@ -202,6 +203,8 @@ pub enum StatementKind {
     /// `UNDROP TABLE name` — Snowflake Time Travel recovery of a
     /// previously-dropped table.
     UndropTable,
+    /// Databricks `UNDROP VOLUME { <name> | WITH ID '<id>' }`.
+    UndropVolume,
     /// `DROP ALL ROW ACCESS POLICIES <table>` — removes all row access policies
     /// attached to a table in a single operation.
     DropAllRowAccessPolicies,
@@ -308,9 +311,6 @@ pub enum StatementKind {
     CreateSessionPolicy,
     AlterSessionPolicy,
     DropSessionPolicy,
-    /// `ALTER SESSION { SET | UNSET }` — session-parameter mutation
-    /// (distinct from altering a session-policy object).
-    AlterSession,
     CreatePasswordPolicy,
     AlterPasswordPolicy,
     DropPasswordPolicy,
@@ -335,6 +335,9 @@ pub enum StatementKind {
     DropProcedure,
     CreateFunction,
     AlterFunction,
+    /// PostgreSQL's `ALTER ROUTINE`: of a function, a procedure or an
+    /// aggregate. Its facts are in `ddl.function`.
+    AlterRoutine,
     DropFunction,
     /// Snowflake `CREATE EXTERNAL FUNCTION` — a UDF that ships row data to an
     /// external HTTPS endpoint via an API integration (data egress).
@@ -411,6 +414,14 @@ pub enum StatementKind {
     CreateCortexSearchService,
     AlterCortexSearchService,
     DropCortexSearchService,
+    /// Snowflake `CREATE [OR REPLACE] MCP SERVER [IF NOT EXISTS] <name> FROM SPECIFICATION …`
+    CreateMcpServer,
+    /// Snowflake `DROP MCP SERVER [IF EXISTS] <name>`
+    DropMcpServer,
+    /// Snowflake `CREATE EXTERNAL MCP SERVER <name> WITH … URL = … API_INTEGRATION = …`
+    CreateExternalMcpServer,
+    /// Snowflake `DROP EXTERNAL MCP SERVER [IF EXISTS] <name>`
+    DropExternalMcpServer,
     CreateApplication,
     AlterApplication,
     DropApplication,
@@ -489,6 +500,12 @@ pub enum StatementKind {
     DropSecurityIntegration,
     /// Snowflake `ALTER SECURITY INTEGRATION [IF EXISTS] <name> …`
     AlterSecurityIntegration,
+    /// Snowflake `CREATE [OR REPLACE] CATALOG INTEGRATION [IF NOT EXISTS] <name> …`
+    CreateCatalogIntegration,
+    /// Snowflake `ALTER CATALOG INTEGRATION [IF EXISTS] <name> SET …`
+    AlterCatalogIntegration,
+    /// Snowflake `DROP CATALOG INTEGRATION [IF EXISTS] <name>`
+    DropCatalogIntegration,
     /// Snowflake `ALTER REPLICATION GROUP [IF EXISTS] <name> …`
     AlterReplicationGroup,
     /// Snowflake `ALTER FAILOVER GROUP [IF EXISTS] <name> …`
@@ -522,6 +539,16 @@ pub enum StatementKind {
     Describe,
     Set,
     Reset,
+    /// Session parameters set: Snowflake `ALTER SESSION SET`, and `SET` as
+    /// PostgreSQL, Databricks and Redshift write it. The parameters are in
+    /// `ddl.session_parameter`.
+    SetParameter,
+    /// Session parameters reset to their defaults: `ALTER SESSION UNSET`,
+    /// `RESET`.
+    ResetParameter,
+    /// Session parameters' values shown, none changed: Databricks `SET`,
+    /// `SET -v`, `SET <key>`.
+    ShowParameter,
     BeginTransaction,
     Commit,
     Rollback,
@@ -579,6 +606,23 @@ pub enum StatementKind {
     /// `UNDROP TYPE name` — Snowflake Time Travel recovery of a
     /// previously-dropped user-defined type.
     UndropType,
+    /// Snowflake `CREATE SNAPSHOT`: a copy of a service's block storage
+    /// volume.
+    CreateSnapshot,
+    /// Snowflake `ALTER SNAPSHOT`.
+    AlterSnapshot,
+    /// Snowflake `DROP SNAPSHOT`.
+    DropSnapshot,
+    /// A `DROP` of an object whose kind has no statement kind of its own,
+    /// such as `DROP DBT PROJECT p`: `ddl.object_kind` and `ddl.target`
+    /// name what it drops, `generic` where Lexega does not know the kind.
+    DropObject,
+    /// Snowflake `CREATE CONTACT`: whom to reach about an object.
+    CreateContact,
+    /// Snowflake `ALTER CONTACT`.
+    AlterContact,
+    /// Snowflake `DROP CONTACT`.
+    DropContact,
     /// PostgreSQL `DROP SEQUENCE [IF EXISTS] name [, ...] [CASCADE |
     /// RESTRICT]`.
     PgDropSequence,
@@ -640,8 +684,6 @@ pub enum StatementKind {
     PgAlterRole,
     /// PostgreSQL `DROP { ROLE | USER } [IF EXISTS] name [, ...]`.
     PgDropRole,
-    /// PostgreSQL `SET [LOCAL | SESSION] parameter { TO | = } value` — session parameter assignment.
-    PgSet,
     /// PostgreSQL `DISCARD { ALL | PLANS | SEQUENCES | TEMP }` —
     /// resets session state.
     PgDiscard,
@@ -653,8 +695,11 @@ pub enum StatementKind {
     /// PostgreSQL `DROP POLICY [IF EXISTS] name ON table [CASCADE | RESTRICT]` — row-level
     /// security policy removal.
     PgDropPolicy,
-    /// PostgreSQL `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]`.
-    PgRefreshMatview,
+    /// `REFRESH …`: a materialized view, streaming table or foreign object
+    /// brought up to date, or the cached data of a table, function or path
+    /// reloaded. `ddl.object_kind` says which, and `ddl.options.full_refresh`
+    /// is set by `FULL`.
+    Refresh,
     /// PostgreSQL `REINDEX { INDEX | TABLE | SCHEMA | DATABASE | SYSTEM } name`.
     PgReindex,
     /// PostgreSQL `DO [LANGUAGE name] $$ ... $$` — anonymous procedural code block.
@@ -739,6 +784,68 @@ pub enum StatementKind {
     DbxCacheTable,
     /// `UNCACHE TABLE [IF EXISTS] <table>` — Spark cache eviction.
     DbxUncacheTable,
+    /// `SET TAG ON <object> <key> [= <value>]`: a tag set on a catalog,
+    /// schema, table, view, column, function, volume or secret.
+    DbxSetTag,
+    /// `UNSET TAG ON <object> <key>`: a tag removed.
+    DbxUnsetTag,
+    /// `CREATE WIDGET …`: a notebook parameter, its `CHOICES` query run.
+    DbxCreateWidget,
+    /// `REMOVE WIDGET <name>`.
+    DbxRemoveWidget,
+    /// `CACHE SELECT …`: the data of a query loaded into the disk cache.
+    DbxCacheSelect,
+    /// `CLEAR CACHE`.
+    DbxClearCache,
+    /// `INSERT OVERWRITE [LOCAL] DIRECTORY …`: the rows of a query or of
+    /// `VALUES` written as files to a path, replacing what it held.
+    DbxInsertDirectory,
+    /// `CONVERT TO DELTA <table>`: a Parquet or Iceberg table converted in
+    /// place.
+    DbxConvertToDelta,
+    /// `REORG TABLE <table> …`: a Delta table's files rewritten.
+    DbxReorg,
+    /// `SYNC { SCHEMA | TABLE } <target> FROM <source>`: Hive metastore
+    /// tables upgraded to Unity Catalog.
+    DbxSync,
+    /// `GENERATE <mode> FOR TABLE <table>`: manifest files written.
+    DbxGenerate,
+    /// `CREATE RECIPIENT …`: a Delta Sharing recipient made, an organization
+    /// shares can be granted to. `ddl.recipient.using_id` is set where it is
+    /// named by a Databricks sharing identifier.
+    DbxCreateRecipient,
+    /// `ALTER RECIPIENT …`.
+    DbxAlterRecipient,
+    /// `ALTER PROVIDER …`.
+    DbxAlterProvider,
+    /// `FSCK REPAIR TABLE <table> …`: the entries of files that cannot be
+    /// read removed from a Delta table's log, with the rows they held.
+    DbxFsckRepair,
+    /// `MSCK REPAIR { TABLE | SCHEMA | ANONYMOUS FUNCTION } … PRIVILEGES`:
+    /// privileges held on objects no longer there removed.
+    DbxRepairPrivileges,
+    /// `LOAD DATA [LOCAL] INPATH '<path>' [OVERWRITE] INTO TABLE <table>`:
+    /// files loaded into a table, its rows replaced where
+    /// `ddl.options.overwrite` is set.
+    DbxLoadData,
+    /// `CREATE [OR REPLACE] POLICY … ON …`: an attribute-based access
+    /// policy, its row filter, column mask or grant in `ddl.abac_policy`.
+    DbxCreatePolicy,
+    /// `DROP POLICY … ON …`.
+    DbxDropPolicy,
+    /// `ADD JAR <path> […]`: JAR files loaded into the session, whose code
+    /// it can run.
+    DbxAddJar,
+    /// `ADD FILE <path> […]`: files made available to the session.
+    DbxAddFile,
+    /// `ADD ARCHIVE <path> […]`: archives unpacked for the session.
+    DbxAddArchive,
+    /// `LIST JAR [<path> …]`: the JAR files the session has loaded.
+    DbxListJar,
+    /// `LIST FILE [<path> …]`: the files the session has loaded.
+    DbxListFile,
+    /// `LIST ARCHIVE [<path> …]`: the archives the session has loaded.
+    DbxListArchive,
 
     /// Cross-dialect `CALL <procedure>(args)` — Snowflake, BigQuery,
     /// PostgreSQL, MySQL, Databricks. Dialect-neutral counterpart to
@@ -827,6 +934,16 @@ pub enum StatementKind {
     /// T-SQL `DROP { SERVER AUDIT [SPECIFICATION] | DATABASE AUDIT
     /// SPECIFICATION }`.
     MssqlDropAudit,
+    /// T-SQL `CREATE EVENT SESSION <name> ON { SERVER | DATABASE }`: a new
+    /// Extended Events session. `ddl.target` is the session.
+    MssqlCreateEventSession,
+    /// T-SQL `ALTER EVENT SESSION <name> ON { SERVER | DATABASE }`: a
+    /// session's events, targets or options changed, or the session
+    /// started or stopped.
+    MssqlAlterEventSession,
+    /// T-SQL `CREATE EVENT NOTIFICATION <name> ON { SERVER | DATABASE |
+    /// QUEUE <queue> }`. `ddl.target` is the notification.
+    MssqlCreateEventNotification,
     /// T-SQL `CREATE { MASTER KEY | SYMMETRIC KEY | ASYMMETRIC KEY |
     /// CERTIFICATE | [DATABASE SCOPED] CREDENTIAL }`.
     MssqlCreateSecurityObject,
@@ -865,6 +982,42 @@ pub enum StatementKind {
     /// `DECLARE { EXIT | CONTINUE } HANDLER FOR condition_value [, ...]
     /// statement` — Databricks/MySQL scripting exception handler.
     DeclareHandler,
+    /// `DECLARE <name> CONDITION [FOR SQLSTATE '…']`: an error condition named.
+    DeclareCondition,
+    /// `SIGNAL …`: an error raised (Databricks, MySQL).
+    Signal,
+    /// `RESIGNAL [...]`: the error being handled raised again.
+    Resignal,
+    /// `RAISE [...]`: an error raised (Snowflake, PL/pgSQL, BigQuery).
+    Raise,
+    /// `GET [CURRENT | STACKED] DIAGNOSTICS …`: error details read into
+    /// variables.
+    GetDiagnostics,
+    /// `RETURN [<expr>]`.
+    Return,
+    /// `BREAK`, `EXIT` or `LEAVE <label>`: a loop or block left.
+    Break,
+    /// `CONTINUE` or `ITERATE <label>`: a loop's next round started.
+    Continue,
+    /// `x := <expr>` or `LET x [<type>] := <expr>`: a variable assigned.
+    Assign,
+    /// `NULL;`: a statement that does nothing.
+    Null,
+    /// `AWAIT <job>`: wait for an asynchronous child job.
+    Await,
+    /// `CANCEL <job>`: stop an asynchronous child job.
+    Cancel,
+    /// T-SQL `GOTO <label>`.
+    Goto,
+    /// T-SQL `<label>:`.
+    Label,
+    /// `DROP [TEMPORARY] VARIABLE [IF EXISTS] <name>`: a session variable
+    /// dropped.
+    DropVariable,
+    /// MySQL `UNLOCK TABLES`.
+    UnlockTables,
+    /// T-SQL `CREATE RULE`: a value rule bound to columns or types.
+    MssqlCreateRule,
     /// `ASSERT condition [, message]` outside BigQuery (PL/pgSQL's
     /// assertion). BigQuery's `ASSERT` is `bq_assert`.
     Assert,
@@ -1006,9 +1159,7 @@ impl StatementFacts {
         if let Some(ddl) = &mut self.ddl {
             if let Some(stage) = &mut ddl.stage {
                 for opt in &mut stage.credentials {
-                    if let Some(v) = &mut opt.value_literal {
-                        f(v);
-                    }
+                    opt.for_each_value_mut(f);
                 }
                 for password in &mut stage.url_password_literals {
                     f(&mut password.value);
@@ -1022,9 +1173,7 @@ impl StatementFacts {
             if let Some(um) = &mut ddl.user_mapping {
                 for opt in &mut um.options {
                     if lexega_syntax::secrets::is_secret_name(&opt.key.raw) {
-                        if let Some(v) = &mut opt.value_literal {
-                            f(v);
-                        }
+                        opt.for_each_value_mut(f);
                     }
                 }
             }
@@ -1034,13 +1183,15 @@ impl StatementFacts {
                 let mut secrets = Vec::new();
                 for opt in &mut bq.options {
                     if lexega_syntax::secrets::is_secret_name(&opt.key.raw) {
-                        secrets.push(opt.value_literal.clone());
-                        f(&mut opt.value_literal);
+                        if let Some(literal) = &opt.value_literal {
+                            secrets.push(literal.text.clone());
+                        }
+                        opt.for_each_value_mut(f);
                     }
                 }
                 for lit in &mut bq.all_literal_values {
-                    if secrets.contains(&lit.value) {
-                        f(&mut lit.value);
+                    if secrets.contains(&lit.value.text) {
+                        f(&mut lit.value.text);
                     }
                     for password in &mut lit.url_password_literals {
                         f(&mut password.value);
@@ -1056,23 +1207,22 @@ impl StatementFacts {
                     match &mut provider.variant {
                         V::AzureServicePrincipal { client_secret, .. } => {
                             if let Some(v) = client_secret {
-                                f(v);
+                                f(&mut v.text);
                             }
                         }
                         V::CloudflareApiToken {
                             secret_access_key, ..
                         } => {
                             if let Some(v) = secret_access_key {
-                                f(v);
+                                f(&mut v.text);
                             }
                         }
                         V::AwsIamRole { .. }
                         | V::AzureManagedIdentity { .. }
-                        | V::DatabricksGcpServiceAccount
-                        | V::Unparsed => {}
+                        | V::DatabricksGcpServiceAccount => {}
                     }
                     for lit in &mut provider.all_literal_values {
-                        f(&mut lit.value);
+                        f(&mut lit.value.text);
                     }
                     for password in &mut provider.url_password_literals {
                         f(&mut password.value);
@@ -1090,7 +1240,7 @@ impl StatementFacts {
             for entry in entries {
                 if lexega_syntax::secrets::is_secret_name(&entry.key.raw) {
                     if let Some(v) = &mut entry.value_literal {
-                        f(v);
+                        f(&mut v.text);
                     }
                 }
             }
@@ -1121,237 +1271,24 @@ impl StatementFacts {
             f(&mut literal.value);
         }
         if let Some(intg) = &mut self.integration {
-            if let super::integration::IntegrationVariantFacts::Security(s) = &mut intg.variant {
-                for p in &mut s.set_properties {
-                    // The same credential-property predicate the parser's
-                    // redaction uses (OAUTH_CLIENT_SECRET yes,
-                    // SAML2_FORCE_AUTHN no).
+            // The same credential-property predicate the parser's redaction
+            // uses (OAUTH_CLIENT_SECRET yes, SAML2_FORCE_AUTHN no), at every
+            // depth of a list.
+            fn credentials(
+                properties: &mut [super::ddl::SettingFacts],
+                f: &mut dyn FnMut(&mut String),
+            ) {
+                for p in properties {
                     if crate::parser::core::is_credential_value_property(
-                        &p.name.raw.to_ascii_uppercase(),
+                        &p.key.raw.to_ascii_uppercase(),
                     ) {
-                        if let Some(v) = &mut p.value {
-                            f(v);
-                        }
-                        if let Some(v) = &mut p.value_normalized {
-                            f(v);
-                        }
+                        p.for_each_value_mut(f);
                     }
+                    credentials(&mut p.settings, f);
                 }
             }
-        }
-    }
-
-    /// Visit each string these facts hold that is made of the text of a
-    /// string literal of the statement and records no place of its own: a
-    /// setting's value, a URL, a path, a host, a tag's value, an option's
-    /// literal, a value a column is compared with or holds. Each is made
-    /// of the statement's text, so a report masks it wherever the
-    /// statement holds a literal it does not show.
-    pub(crate) fn for_each_literal_text_mut(&mut self, f: &mut dyn FnMut(&mut String)) {
-        fn each(text: &mut Option<String>, f: &mut dyn FnMut(&mut String)) {
-            if let Some(text) = text {
-                f(text);
-            }
-        }
-        if let Some(ddl) = &mut self.ddl {
-            if let Some(account) = &mut ddl.account {
-                for parameter in account
-                    .parameters_set
-                    .iter_mut()
-                    .chain(&mut account.parameters_unset)
-                {
-                    f(&mut parameter.value);
-                }
-            }
-            if let Some(assert) = &mut ddl.bq_assert {
-                each(&mut assert.description, f);
-            }
-            let bodies = [
-                ddl.bq_create_model.as_mut().and_then(|model| {
-                    each(&mut model.remote_connection, f);
-                    model.body.as_mut()
-                }),
-                ddl.bq_export_data
-                    .as_mut()
-                    .and_then(|export| export.body.as_mut()),
-            ];
-            for body in bodies.into_iter().flatten() {
-                each(&mut body.where_clause, f);
-                each(&mut body.having_clause, f);
-                each(&mut body.qualify_clause, f);
-            }
-            if let Some(options) = &mut ddl.bq_options {
-                for option in &mut options.options {
-                    f(&mut option.value_literal);
-                }
-                for literal in &mut options.all_literal_values {
-                    f(&mut literal.value);
-                }
-            }
-            if let Some(service) = &mut ddl.cortex_search_service {
-                each(&mut service.embedding_model, f);
-            }
-            let definers = [
-                ddl.view.as_mut().and_then(|v| v.definer.as_mut()),
-                ddl.create_trigger.as_mut().and_then(|t| t.definer.as_mut()),
-                ddl.event.as_mut().and_then(|e| e.definer.as_mut()),
-                ddl.function.as_mut().and_then(|g| g.definer.as_mut()),
-                ddl.procedure.as_mut().and_then(|p| p.definer.as_mut()),
-            ];
-            for definer in definers.into_iter().flatten() {
-                each(&mut definer.user, f);
-                each(&mut definer.host, f);
-            }
-            if let Some(function) = &mut ddl.function {
-                each(&mut function.loadable_library, f);
-            }
-            if let Some(external) = &mut ddl.external_function {
-                each(&mut external.endpoint_url, f);
-            }
-            if let Some(repository) = &mut ddl.git_repository {
-                each(&mut repository.origin, f);
-            }
-            if let Some(load) = &mut ddl.mysql_load_data {
-                each(&mut load.infile_path, f);
-            }
-            if let Some(rule) = &mut ddl.network_rule {
-                rule.value_list.iter_mut().for_each(&mut *f);
-                for entry in &mut rule.value_entries {
-                    f(&mut entry.raw);
-                }
-            }
-            if let Some(principal) = &mut ddl.principal {
-                each(&mut principal.mysql_host, f);
-            }
-            if let Some(session) = &mut ddl.session {
-                for parameter in &mut session.set_params {
-                    f(&mut parameter.value);
-                }
-            }
-            if let Some(tag) = &mut ddl.tag {
-                tag.allowed_values
-                    .iter_mut()
-                    .chain(&mut tag.allowed_values_removed)
-                    .for_each(&mut *f);
-            }
-            if let Some(mapping) = &mut ddl.user_mapping {
-                for option in &mut mapping.options {
-                    each(&mut option.value_literal, f);
-                }
-            }
-            if let Some(application) = &mut ddl.application {
-                each(&mut application.source_name, f);
-            }
-            if let Some(listing) = &mut ddl.listing {
-                each(&mut listing.shared_object, f);
-            }
-            if let Some(volume) = &mut ddl.volume {
-                for location in &mut volume.storage_locations {
-                    each(&mut location.provider, f);
-                    each(&mut location.encryption_type, f);
-                }
-            }
-            if let Some(credential) = &mut ddl.storage_credential {
-                each(&mut credential.comment, f);
-                if let Some(provider) = &mut credential.provider {
-                    for literal in &mut provider.all_literal_values {
-                        f(&mut literal.value);
-                    }
-                    use super::ddl::StorageCredentialProviderVariantFacts as V;
-                    match &mut provider.variant {
-                        V::AwsIamRole { role_arn } => each(role_arn, f),
-                        V::AzureManagedIdentity {
-                            managed_identity_id,
-                            access_connector_id,
-                        } => {
-                            each(managed_identity_id, f);
-                            each(access_connector_id, f);
-                        }
-                        V::AzureServicePrincipal {
-                            directory_id,
-                            application_id,
-                            client_secret,
-                        } => {
-                            each(directory_id, f);
-                            each(application_id, f);
-                            each(client_secret, f);
-                        }
-                        V::CloudflareApiToken {
-                            account_id,
-                            access_key_id,
-                            secret_access_key,
-                        } => {
-                            each(account_id, f);
-                            each(access_key_id, f);
-                            each(secret_access_key, f);
-                        }
-                        V::DatabricksGcpServiceAccount | V::Unparsed => {}
-                    }
-                }
-            }
-        }
-        if let Some(from) = &mut self.execute_immediate_from {
-            each(&mut from.location, f);
-        }
-        if let Some(integration) = &mut self.integration {
-            for tag in &mut integration.set_tags {
-                each(&mut tag.value, f);
-            }
-            if let super::integration::IntegrationVariantFacts::Security(security) =
-                &mut integration.variant
-            {
-                for property in &mut security.set_properties {
-                    each(&mut property.value, f);
-                    each(&mut property.value_normalized, f);
-                }
-            }
-        }
-        if let Some(policy) = &mut self.policy {
-            for tag in &mut policy.set_tags {
-                each(&mut tag.value, f);
-            }
-            if let super::policy::PolicyVariantFacts::Network(network) = &mut policy.variant {
-                for entry in network
-                    .allowed_ip_lists
-                    .iter_mut()
-                    .chain(&mut network.blocked_ip_lists)
-                {
-                    f(&mut entry.raw);
-                }
-            }
-        }
-        if let Some(query) = &mut self.query {
-            for export in &mut query.file_exports {
-                f(&mut export.file_path);
-            }
-            for call in query
-                .openrowset_calls
-                .iter_mut()
-                .chain(&mut query.opendatasource_calls)
-            {
-                for argument in &mut call.string_args {
-                    f(&mut argument.value);
-                    for entry in &mut argument.connection_string {
-                        each(&mut entry.value_literal, f);
-                    }
-                }
-            }
-            for constraint in &mut query.column_constraints {
-                constraint
-                    .eq_values
-                    .iter_mut()
-                    .chain(&mut constraint.not_eq_values)
-                    .for_each(&mut *f);
-                for bound in constraint
-                    .lower_bounds
-                    .iter_mut()
-                    .chain(&mut constraint.upper_bounds)
-                {
-                    f(&mut bound.value);
-                }
-            }
-            for column in &mut query.output_columns {
-                column.constraints.for_each_literal_text_mut(f);
+            if let Some(properties) = intg.variant.properties_mut() {
+                credentials(properties, f);
             }
         }
     }

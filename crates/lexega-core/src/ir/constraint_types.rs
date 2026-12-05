@@ -14,7 +14,7 @@
 //! - [`IrColumnConstraints`] — the constraints recorded for one column.
 //! - [`IrConstraintSet`] — `IdentKey`-keyed map of column constraints,
 //!   the wire shape carried on `CteColumnSchema.constraint_set` /
-//!   `DerivedTableSchema.constraint_set` / `ResolvedModel.constraint_set`.
+//!   `ResolvedModel.constraint_set`.
 //! - [`pred_to_col_key`] — the binding-aware key predicates are bucketed
 //!   by.
 //! - [`detect_tautologies_in_scope`] — always-true OR-branch patterns,
@@ -117,13 +117,12 @@ impl IrColumnConstraints {
 }
 
 // ────────────────────────────────────────────────────────────────────────
-// IrConstraintSet — IdentKey-keyed surface (CTE / DT / model wire shape)
+// IrConstraintSet — IdentKey-keyed surface (CTE / model wire shape)
 // ────────────────────────────────────────────────────────────────────────
 
-/// Constraints for all columns visible at a CTE / derived-table / model
-/// boundary. Wire-shape for `CteColumnSchema.constraint_set` /
-/// `DerivedTableSchema.constraint_set` / `ResolvedModel.constraint_set` /
-/// `ModelEntry.constraint_set`.
+/// Constraints for all columns visible at a CTE or model boundary.
+/// Wire-shape for `CteColumnSchema.constraint_set` /
+/// `ResolvedModel.constraint_set` / `ModelEntry.constraint_set`.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct IrConstraintSet {
     /// Per-column constraints (AND-connected within same OR branch).
@@ -218,40 +217,80 @@ pub fn column_id_to_col_key(
     column_id.map(|cid| IdentKey::new(&format!("cid:{}", cid.as_u32())))
 }
 
-/// User-visible column display string. `T.col` when the column
-/// resolves to a base table; falls back to `alias.col` / `col` when
-/// the lineage didn't reach a base table. Used for the `column`
-/// field on the customer-facing `ColumnConstraintEvent`.
+/// User-visible column display string, each part folded. `T.col` when
+/// the column resolves to a base table; falls back to `alias.col` / `col`
+/// when the lineage didn't reach a base table. The folded form of the
+/// `column` field on the customer-facing `ColumnConstraintEvent`.
 pub fn pred_column_identity(col: &crate::context::node_metadata::ColumnRef) -> String {
     let name = normalize_identifier(&col.name);
+    match pred_column_qualifier(col, normalize_identifier) {
+        Some(qualifier) => format!("{qualifier}.{name}"),
+        None => name,
+    }
+}
+
+/// What [`pred_column_identity`] puts before a column's name, each part
+/// spelled by `part`: the table the column resolves to, else the
+/// reference's qualifier.
+fn pred_column_qualifier(
+    col: &crate::context::node_metadata::ColumnRef,
+    part: impl Fn(&str) -> String,
+) -> Option<String> {
     if let Some(t) = &col.resolved_table {
-        let tkey = resolved_table_identity(t);
-        return format!("{}.{}", tkey, name);
+        let name = part(&t.name);
+        return Some(match (&t.db, &t.schema) {
+            (Some(d), Some(s)) => format!("{}.{}.{}", part(d), part(s), name),
+            (None, Some(s)) => format!("{}.{}", part(s), name),
+            (Some(d), None) => format!("{}..{}", part(d), name),
+            (None, None) => name,
+        });
     }
-    if let Some(q) = &col.qualifier {
-        return format!("{}.{}", normalize_identifier(q), name);
-    }
-    name
+    col.qualifier.as_deref().map(part)
 }
 
-fn resolved_table_identity(t: &crate::context::node_metadata::TableRef) -> String {
-    let name = normalize_identifier(&t.name);
-    match (&t.db, &t.schema) {
-        (Some(d), Some(s)) => format!(
-            "{}.{}.{}",
-            normalize_identifier(d),
-            normalize_identifier(s),
-            name
-        ),
-        (None, Some(s)) => format!("{}.{}", normalize_identifier(s), name),
-        (Some(d), None) => format!("{}..{}", normalize_identifier(d), name),
-        (None, None) => name,
-    }
+/// A predicate's column as the statement writes it: what
+/// [`pred_column_identity`] puts before its name, each part as written,
+/// and the column, by its id where the predicate reads it whole and by its
+/// name as the predicate holds it (with the path of a field it reads).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WrittenPredicateColumn {
+    pub qualifier: Option<String>,
+    pub column: Option<crate::ir::column::ColumnId>,
+    pub name: String,
 }
 
-// ────────────────────────────────────────────────────────────────────────
-// Always-true OR-branch patterns
-// ────────────────────────────────────────────────────────────────────────
+impl WrittenPredicateColumn {
+    /// The column `pred` reads.
+    pub fn of(pred: &PredicateFact) -> Self {
+        Self {
+            qualifier: pred_column_qualifier(&pred.column, str::to_string),
+            column: pred.column_id.filter(|_| pred.field_path.is_empty()),
+            name: pred.column.name.clone(),
+        }
+    }
+
+    /// A variable or a name with nothing before it, as written.
+    pub fn named(name: &str) -> Self {
+        Self {
+            qualifier: None,
+            column: None,
+            name: name.to_string(),
+        }
+    }
+
+    /// `qualifier.name`, the column named by `spell` where it spells it,
+    /// else by the name the predicate holds.
+    pub fn spelled(&self, spell: impl Fn(crate::ir::column::ColumnId) -> Option<String>) -> String {
+        let name = self
+            .column
+            .and_then(spell)
+            .unwrap_or_else(|| self.name.clone());
+        match &self.qualifier {
+            Some(qualifier) => format!("{qualifier}.{name}"),
+            None => name,
+        }
+    }
+}
 
 /// One always-true OR-branch pattern found by
 /// [`detect_tautologies_in_scope`].
@@ -261,6 +300,8 @@ pub struct TautologyFinding {
     pub message: String,
     /// Bucket key of the column the pattern sits on ([`pred_to_col_key`]).
     pub column: String,
+    /// The column as the statement writes it, or the variable.
+    pub written: WrittenPredicateColumn,
     /// Typed identity of that column, when the predicates carry one.
     pub column_id: Option<crate::ir::column::ColumnId>,
     /// Leftmost witness predicate.
@@ -331,6 +372,14 @@ pub fn detect_tautologies_in_scope(
             AtomKey::Column(col) => col.as_str(),
             AtomKey::Variable(_) => preds.first().map_or("", |p| p.column.name.as_str()),
         };
+        let written = match key {
+            AtomKey::Column(_) => preds
+                .first()
+                .map_or_else(WrittenPredicateColumn::default, |p| {
+                    WrittenPredicateColumn::of(p)
+                }),
+            AtomKey::Variable(_) => WrittenPredicateColumn::named(col),
+        };
         // All predicates in this bucket are equivalent under
         // `pred_to_col_key`'s BindingTable-driven canonicalization;
         // pick any predicate's `column_id` to stamp on emitted
@@ -364,6 +413,7 @@ pub fn detect_tautologies_in_scope(
                                     col, ev, col, nv
                                 ),
                                 column: col.to_string(),
+                                written: written.clone(),
                                 column_id: col_id,
                                 span: witness_span(eq.span, neq.span),
                             });
@@ -393,6 +443,7 @@ pub fn detect_tautologies_in_scope(
                                 col, col
                             ),
                             column: col.to_string(),
+                            written: written.clone(),
                             column_id: col_id,
                             span: witness_span(null_p.span, not_null_p.span),
                         });
@@ -462,6 +513,7 @@ pub fn detect_tautologies_in_scope(
                             b_val
                         ),
                         column: col.to_string(),
+                        written: written.clone(),
                         column_id: col_id,
                         span: witness_span(up.span, lo.span),
                     });
@@ -510,6 +562,7 @@ pub fn detect_tautologies_in_scope(
                             col, col
                         ),
                         column: col.to_string(),
+                        written: written.clone(),
                         column_id: col_id,
                         span: witness_span(inp.span, notinp.span),
                     });
@@ -546,6 +599,7 @@ pub fn detect_tautologies_in_scope(
                     col
                 ),
                 column: col.to_string(),
+                written: written.clone(),
                 column_id: col_id,
                 span: rp.span,
             });
@@ -607,6 +661,7 @@ pub fn detect_tautologies_in_scope(
                         col, b.low, b.high, col, b.low, b.high
                     ),
                     column: col.to_string(),
+                    written: written.clone(),
                     column_id: col_id,
                     span: nb.span,
                 });
@@ -655,6 +710,7 @@ pub fn detect_tautologies_in_scope(
                                 col, col, col
                             ),
                             column: col.to_string(),
+                            written: written.clone(),
                             column_id: col_id,
                             span: leftmost,
                         });

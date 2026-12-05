@@ -9,13 +9,319 @@ use lexega_core::analyzer::PlaceholderStats;
 
 use super::color::Palette;
 
-/// Truncate message for table display
-pub fn truncate_for_table(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max_len - 3])
+/// `text` as a Markdown table cell holds it: on the row's one line, `|`
+/// written `\|` and each line break `<br>`, so the cell keeps the lines the
+/// text report prints.
+pub(crate) fn markdown_cell(text: &str) -> String {
+    text.lines()
+        .map(|line| line.replace('|', "\\|"))
+        .collect::<Vec<_>>()
+        .join("<br>")
+}
+
+/// The findings a threshold applies to, and the option that sets it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Thresholded {
+    /// The findings `--min-severity` sets the threshold of.
+    #[default]
+    Findings,
+    /// The change findings `--min-change-severity` sets the threshold of.
+    ChangeFindings,
+}
+
+impl Thresholded {
+    /// `count` of the findings, as a report says it.
+    fn findings(self, count: usize) -> String {
+        let noun = match (self, count) {
+            (Thresholded::Findings, 1) => "finding",
+            (Thresholded::Findings, _) => "findings",
+            (Thresholded::ChangeFindings, 1) => "change finding",
+            (Thresholded::ChangeFindings, _) => "change findings",
+        };
+        format!("{count} {noun}")
     }
+
+    /// `count` context entries of the kind, as a report says it.
+    fn context(self, count: usize) -> String {
+        let noun = match (self, count) {
+            (Thresholded::Findings, 1) => "context entry",
+            (Thresholded::Findings, _) => "context entries",
+            (Thresholded::ChangeFindings, 1) => "change context entry",
+            (Thresholded::ChangeFindings, _) => "change context entries",
+        };
+        format!("{count} {noun}")
+    }
+
+    /// The option that sets the threshold.
+    fn option(self) -> &'static str {
+        match self {
+            Thresholded::Findings => "--min-severity",
+            Thresholded::ChangeFindings => "--min-change-severity",
+        }
+    }
+}
+
+/// The findings of one kind a threshold left out of what a run shows:
+/// none, or how many and the lowest level among them; and how many of the
+/// kind's context entries it left out.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BelowThreshold {
+    kind: Thresholded,
+    hidden: Option<Hidden>,
+    context: usize,
+}
+
+/// Findings a threshold left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hidden {
+    count: usize,
+    lowest: analyzer::RiskLevel,
+}
+
+impl BelowThreshold {
+    /// None yet of the findings `kind` names.
+    fn of(kind: Thresholded) -> Self {
+        Self {
+            kind,
+            hidden: None,
+            context: 0,
+        }
+    }
+
+    /// Count each of `findings` below `threshold`.
+    pub fn count<'f>(
+        &mut self,
+        findings: impl IntoIterator<Item = &'f analyzer::RuleMatch>,
+        threshold: analyzer::RiskLevel,
+    ) {
+        for level in findings
+            .into_iter()
+            .map(analyzer::RuleMatch::risk_level)
+            .filter(|level| *level < threshold)
+        {
+            self.hidden = Some(match self.hidden {
+                Some(Hidden { count, lowest }) => Hidden {
+                    count: count + 1,
+                    lowest: lowest.min(level),
+                },
+                None => Hidden {
+                    count: 1,
+                    lowest: level,
+                },
+            });
+        }
+    }
+
+    /// Count each of `entries`, context entries, below `threshold`.
+    pub fn count_context<'f>(
+        &mut self,
+        entries: impl IntoIterator<Item = &'f analyzer::RuleMatch>,
+        threshold: analyzer::RiskLevel,
+    ) {
+        self.context += entries
+            .into_iter()
+            .filter(|entry| entry.risk_level() < threshold)
+            .count();
+    }
+
+    /// Whether the threshold left out any finding.
+    pub fn hid_any(&self) -> bool {
+        self.hidden.is_some()
+    }
+
+    /// How many findings `threshold` left out and what lists them, `quote`
+    /// around the option; `None` where it left out none.
+    fn said(&self, threshold: analyzer::RiskLevel, quote: &str) -> Option<String> {
+        let Hidden { count, lowest } = self.hidden?;
+        let them = if count == 1 { "it" } else { "them" };
+        Some(format!(
+            "{} below {} not shown: {quote}{} {}{quote} lists {them}.",
+            self.kind.findings(count),
+            threshold.as_str(),
+            self.kind.option(),
+            lowest.as_str(),
+        ))
+    }
+
+    /// How many context entries the threshold left out and what lists
+    /// them, `quote` around the option; `None` where it left out none.
+    fn context_said(&self, quote: &str) -> Option<String> {
+        let them = match self.context {
+            0 => return None,
+            1 => "it",
+            _ => "them",
+        };
+        Some(format!(
+            "{} not shown: {quote}{} {}{quote} lists {them}.",
+            self.kind.context(self.context),
+            self.kind.option(),
+            analyzer::RiskLevel::Info.as_str(),
+        ))
+    }
+
+    /// What the threshold left out, a sentence of a text report each: the
+    /// findings, then the context entries.
+    pub fn sentences(&self, threshold: analyzer::RiskLevel) -> Vec<String> {
+        [self.said(threshold, ""), self.context_said("")]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// [`sentences`](Self::sentences), as lines of a Markdown report.
+    pub fn markdown(&self, threshold: analyzer::RiskLevel) -> Vec<String> {
+        [self.said(threshold, "`"), self.context_said("`")]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// What a JSON report gives of it under `threshold`, `None` where the
+    /// run shows every level.
+    pub fn json(&self, threshold: Option<analyzer::RiskLevel>) -> serde_json::Value {
+        match threshold {
+            Some(threshold) => serde_json::json!({
+                "threshold": threshold.as_str(),
+                "count": self.hidden.map_or(0, |hidden| hidden.count),
+                "lowest": self.hidden.map(|hidden| hidden.lowest.as_str()),
+                "context_count": self.context,
+            }),
+            None => serde_json::Value::Null,
+        }
+    }
+}
+
+/// The levels a review shows findings at: a source's own findings at
+/// `--min-severity`, its change findings at `--min-change-severity`, which
+/// is `--min-severity`'s where not given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Thresholds {
+    pub findings: analyzer::RiskLevel,
+    pub change: analyzer::RiskLevel,
+}
+
+impl Thresholds {
+    /// The level `finding` is shown at.
+    fn of(&self, finding: &analyzer::RuleMatch) -> analyzer::RiskLevel {
+        if finding.is_change() {
+            self.change
+        } else {
+            self.findings
+        }
+    }
+
+    /// Whether `finding` is at or above the level it is shown at.
+    pub fn shows(&self, finding: &analyzer::RuleMatch) -> bool {
+        finding.risk_level() >= self.of(finding)
+    }
+}
+
+/// The findings and the change findings [`Thresholds`] left out of what a
+/// run shows, each apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BelowThresholds {
+    findings: BelowThreshold,
+    change: BelowThreshold,
+}
+
+impl Default for BelowThresholds {
+    fn default() -> Self {
+        Self {
+            findings: BelowThreshold::of(Thresholded::Findings),
+            change: BelowThreshold::of(Thresholded::ChangeFindings),
+        }
+    }
+}
+
+impl BelowThresholds {
+    /// Count each of `report`'s findings and context entries below the
+    /// level `thresholds` shows it at.
+    pub fn count(&mut self, report: &analyzer::AnalysisReport, thresholds: Thresholds) {
+        self.findings.count(
+            report
+                .findings
+                .iter()
+                .filter(|finding| !finding.is_change()),
+            thresholds.findings,
+        );
+        self.change.count(
+            report.findings.iter().filter(|finding| finding.is_change()),
+            thresholds.change,
+        );
+        self.findings.count_context(
+            report.context.iter().filter(|entry| !entry.is_change()),
+            thresholds.findings,
+        );
+        self.change.count_context(
+            report.context.iter().filter(|entry| entry.is_change()),
+            thresholds.change,
+        );
+    }
+
+    /// Whether either threshold left out any finding.
+    pub fn hid_any(&self) -> bool {
+        self.findings.hid_any() || self.change.hid_any()
+    }
+
+    /// What each threshold left out, `quote` around the options: the
+    /// findings of each kind, then the context entries of each.
+    fn said(&self, thresholds: Thresholds, quote: &str) -> Vec<String> {
+        [
+            self.findings.said(thresholds.findings, quote),
+            self.change.said(thresholds.change, quote),
+            self.findings.context_said(quote),
+            self.change.context_said(quote),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// What each threshold left out, a sentence of a text report each.
+    pub fn sentences(&self, thresholds: Thresholds) -> Vec<String> {
+        self.said(thresholds, "")
+    }
+
+    /// What each threshold left out, a line of a Markdown report each.
+    pub fn markdown(&self, thresholds: Thresholds) -> Vec<String> {
+        self.said(thresholds, "`")
+    }
+
+    /// What a JSON report gives of them: the findings and the context
+    /// entries left out in all, under `--min-severity`'s threshold, then
+    /// each kind apart.
+    pub fn json(&self, thresholds: Thresholds) -> serde_json::Value {
+        let hidden = [self.findings.hidden, self.change.hidden];
+        serde_json::json!({
+            "threshold": thresholds.findings.as_str(),
+            "count": hidden.iter().flatten().map(|hidden| hidden.count).sum::<usize>(),
+            "lowest": hidden.iter().flatten().map(|hidden| hidden.lowest).min().map(|level| level.as_str()),
+            "context_count": self.findings.context + self.change.context,
+            "findings": self.findings.json(Some(thresholds.findings)),
+            "change_findings": self.change.json(Some(thresholds.change)),
+        })
+    }
+}
+
+/// What a review left out as raised at the range's base too, a sentence of
+/// a text or Markdown report each: the findings, then the context entries;
+/// none where it left out nothing.
+pub(crate) fn already_at_base_sentences(left_out: analyzer::AlreadyAtBase) -> Vec<String> {
+    let mut sentences = Vec::new();
+    if left_out.findings > 0 {
+        let them = if left_out.findings == 1 { "it" } else { "them" };
+        sentences.push(format!(
+            "{} already at the base not shown: the change did not introduce {them}.",
+            Thresholded::Findings.findings(left_out.findings)
+        ));
+    }
+    if left_out.context > 0 {
+        sentences.push(format!(
+            "{} already at the base not shown.",
+            Thresholded::Findings.context(left_out.context)
+        ));
+    }
+    sentences
 }
 
 /// The Markdown marker of a level.
@@ -29,12 +335,31 @@ pub fn risk_icon(level: analyzer::RiskLevel) -> &'static str {
     }
 }
 
-/// Text lines for entries: each one's level and message, then up to
-/// `evidence_shown` evidence lines, previews on one line each.
+/// How many places of each finding a report lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacesListed {
+    /// Every place.
+    Every,
+    /// The first `n`, then how many more there are.
+    First(usize),
+}
+
+impl PlacesListed {
+    /// How many of `count` places are listed.
+    pub fn of(self, count: usize) -> usize {
+        match self {
+            PlacesListed::Every => count,
+            PlacesListed::First(n) => n.min(count),
+        }
+    }
+}
+
+/// Text lines for entries: each one's level and message, then the evidence
+/// lines `places` lists, previews on one line each.
 pub fn write_text_entries(
     out: &mut String,
     entries: &[analyzer::RuleMatch],
-    evidence_shown: usize,
+    places: PlacesListed,
     palette: &Palette,
 ) {
     for entry in entries {
@@ -42,11 +367,13 @@ pub fn write_text_entries(
         let tag = palette.severity(level, &format!("[{}]", level.as_str().to_uppercase()));
         out.push_str(&format!("  {} {}\n", tag, entry.message()));
         let evidence = entry.evidence();
-        for ev in evidence.iter().take(evidence_shown) {
+        let listed = places.of(evidence.len());
+        for ev in evidence.iter().take(listed) {
             let analyzer::RiskEvidence::RuleMatch {
                 statement_preview,
                 rule_id,
                 location,
+                message,
                 ..
             } = ev
             else {
@@ -71,13 +398,17 @@ pub fn write_text_entries(
             if !parts.is_empty() {
                 out.push_str(&format!("    {} {}\n", palette.dim("↳"), parts.join(" • ")));
             }
+            // A merged finding whose places differ in message: this one's.
+            if let Some(own) = message.as_deref() {
+                out.push_str(&format!("      {}\n", own));
+            }
         }
-        if evidence.len() > evidence_shown {
+        if evidence.len() > listed {
             out.push_str(&format!(
                 "    {}\n",
                 palette.dim(&format!(
                     "↳ (+{} more occurrences)",
-                    evidence.len() - evidence_shown
+                    evidence.len() - listed
                 ))
             ));
         }
@@ -102,8 +433,12 @@ pub fn print_analyze_markdown(
         "🟠"
     } else if summary.medium_count > 0 {
         "🟡"
-    } else if !run_notes.is_empty() {
-        // Not all clear: the notes say what was not checked.
+    } else if !run_notes.is_empty()
+        || summary.statements_skipped > 0
+        || !report.not_read().is_empty()
+    {
+        // Not all clear: the notes say what was not checked, or a statement
+        // was not read whole.
         "⚠️"
     } else {
         "🟢"
@@ -177,7 +512,7 @@ pub fn print_analyze_markdown(
         println!("|--------|----------|");
         for finding in &critical_findings {
             let location = get_finding_location(finding);
-            let message = truncate_for_table(finding.message(), 60);
+            let message = markdown_cell(finding.message());
             println!("| {} | {} |", message, location);
         }
         println!();
@@ -199,7 +534,7 @@ pub fn print_analyze_markdown(
         println!("|--------|----------|");
         for finding in &high_findings {
             let location = get_finding_location(finding);
-            let message = truncate_for_table(finding.message(), 60);
+            let message = markdown_cell(finding.message());
             println!("| {} | {} |", message, location);
         }
         println!();
@@ -221,7 +556,7 @@ pub fn print_analyze_markdown(
         println!("|--------|----------|");
         for finding in &medium_findings {
             let location = get_finding_location(finding);
-            let message = truncate_for_table(finding.message(), 60);
+            let message = markdown_cell(finding.message());
             println!("| {} | {} |", message, location);
         }
         println!();
@@ -247,7 +582,7 @@ pub fn print_analyze_markdown(
         println!("|--------|----------|");
         for finding in &low_findings {
             let location = get_finding_location(finding);
-            let message = truncate_for_table(finding.message(), 60);
+            let message = markdown_cell(finding.message());
             println!("| {} | {} |", message, location);
         }
         println!();
@@ -289,20 +624,15 @@ pub fn print_analyze_markdown(
         "| SQL Statements Analyzed | {} |",
         summary.statements_analyzed
     );
-    // The sqlcmd commands that run what was not read count among the
-    // skipped, apart from what did not parse.
-    let not_read = report.unread_sqlcmd().count();
-    let unrecognized = summary.statements_skipped.saturating_sub(not_read);
-    if unrecognized > 0 {
+    // The statements not read whole, by what became of each.
+    for line in crate::cmd_analyze::NotReadTally::of(report).lines() {
+        let place = match line.places {
+            [] => String::new(),
+            places => format!(" ({})", places.join("; ")),
+        };
         println!(
-            "| Unrecognized (could not parse, no analysis) | {} |",
-            unrecognized
-        );
-    }
-    if not_read > 0 {
-        println!(
-            "| Not read (sqlcmd commands that run SQL or commands the analysis did not read) | {} |",
-            not_read
+            "| {} ({}) | {}{} |",
+            line.label, line.meaning, line.count, place
         );
     }
     if summary.jinja_blocks > 0 {
@@ -353,6 +683,7 @@ fn print_entry_details(finding: &lexega_core::analyzer::RuleMatch) {
                 statement_preview,
                 rule_id: finding_value,
                 location,
+                message,
                 ..
             } = ev
             {
@@ -375,6 +706,10 @@ fn print_entry_details(finding: &lexega_core::analyzer::RuleMatch) {
                 if !parts.is_empty() {
                     println!("- {}", parts.join(" • "));
                 }
+                // A merged finding whose places differ in message: this one's.
+                if let Some(own) = message.as_deref() {
+                    println!("  {own}");
+                }
             }
         }
         if evidence.len() > 5 {
@@ -386,7 +721,7 @@ fn print_entry_details(finding: &lexega_core::analyzer::RuleMatch) {
 
 /// The line an evidence item is shown at: its line in the file the user
 /// wrote where it is placed there, else the template line where the render
-/// carries one, else the line of the analyzed text.
+/// carries one, else its `line_number`.
 pub(crate) fn source_line(evidence: &analyzer::RiskEvidence) -> Option<usize> {
     match evidence {
         analyzer::RiskEvidence::RuleMatch {
@@ -460,8 +795,8 @@ pub fn print_finding_explanation(report: &analyzer::AnalysisReport, source: &str
         for evidence in entry.evidence() {
             let (line, column) = match evidence {
                 analyzer::RiskEvidence::RuleMatch {
-                    line_number: Some(line),
-                    column_number: Some(column),
+                    rendered_line_number: Some(line),
+                    rendered_column_number: Some(column),
                     ..
                 } => (*line, *column),
                 analyzer::RiskEvidence::RuleMatch { .. }
@@ -497,7 +832,7 @@ pub fn print_finding_explanation(report: &analyzer::AnalysisReport, source: &str
             }
         };
 
-        if format == "json" {
+        if format == "json" || format == "yaml" {
             let statements: Vec<_> = by_span
                 .iter()
                 .map(|((start, end), (preview, rules))| {
@@ -509,33 +844,13 @@ pub fn print_finding_explanation(report: &analyzer::AnalysisReport, source: &str
                     })
                 })
                 .collect();
-            let output = serde_json::json!({
-                "mode": "statement_explanations",
-                "statements": statements,
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&output).unwrap_or_else(|e| {
-                    eprintln!("Error serializing explanation JSON: {}", e);
-                    std::process::exit(1);
-                })
+            print_explanation_document(
+                &serde_json::json!({
+                    "mode": "statement_explanations",
+                    "statements": statements,
+                }),
+                format == "yaml",
             );
-        } else if format == "yaml" {
-            println!("mode: statement_explanations");
-            println!("statements:");
-            for ((start, end), (preview, rules)) in &by_span {
-                println!("  - line: {}", line_for(*start, *end));
-                println!("    source_span: {{ start: {}, end: {} }}", start, end);
-                println!("    preview: {:?}", preview);
-                if rules.is_empty() {
-                    println!("    matched_rules: []");
-                } else {
-                    println!("    matched_rules:");
-                    for r in rules {
-                        println!("      - {}", r);
-                    }
-                }
-            }
         } else {
             println!("Finding Explanation (by Statement)");
             println!("==================================");
@@ -559,26 +874,35 @@ pub fn print_finding_explanation(report: &analyzer::AnalysisReport, source: &str
         // No per-statement data — the explain surface lives entirely
         // in `statement_explanations` (trace-mode populated). Nothing
         // to render outside trace mode.
-        if format == "json" {
-            let output = serde_json::json!({
-                "mode": "global_findings",
-                "note": "Run with --trace for per-statement breakdown",
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&output).unwrap_or_else(|e| {
-                    eprintln!("Error serializing explanation JSON: {}", e);
-                    std::process::exit(1);
-                })
+        if format == "json" || format == "yaml" {
+            print_explanation_document(
+                &serde_json::json!({
+                    "mode": "global_findings",
+                    "note": "Run with --trace for per-statement breakdown",
+                }),
+                format == "yaml",
             );
-        } else if format == "yaml" {
-            println!("mode: global_findings");
-            println!("note: Run with --trace for per-statement breakdown");
         } else {
             println!("Finding Explanation (Global View)");
             println!("=================================");
             println!();
             println!("Note: For per-statement breakdown, run with --trace");
+        }
+    }
+}
+
+/// Print an explanation's `document`: as YAML where `yaml`, else as JSON.
+fn print_explanation_document(document: &serde_json::Value, yaml: bool) {
+    let printed = if yaml {
+        super::io::yaml_text(document).map_err(|e| e.to_string())
+    } else {
+        serde_json::to_string_pretty(document).map_err(|e| e.to_string())
+    };
+    match printed {
+        Ok(text) => println!("{}", text.trim_end()),
+        Err(e) => {
+            eprintln!("Error serializing explanation: {}", e);
+            std::process::exit(1);
         }
     }
 }

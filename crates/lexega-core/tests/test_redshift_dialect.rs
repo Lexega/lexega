@@ -580,7 +580,7 @@ fn test_spectrum_external_table_s3_fires_extstore() {
         "CREATE EXTERNAL TABLE s.t (id INT) STORED AS PARQUET LOCATION 's3://bucket/p/';",
     );
     assert!(
-        ids.contains(&"BQ-EXTTBL-EXTSTORE".to_string()),
+        ids.contains(&"EXTTBL-EXTSTORE".to_string()),
         "S3 LOCATION should fire external-storage finding; ids={:?}",
         ids
     );
@@ -1000,4 +1000,80 @@ fn test_unload_query_not_parsed_is_judged_by_its_text() {
 fn test_unload_unbounded_does_not_fire_the_snowflake_rule() {
     let sql = format!("UNLOAD ('SELECT * FROM sales') TO 's3://b/o/' {ROLE};");
     assert!(!rs_rule_ids(&sql).contains(&"SNW-EXPORT-UNBOUNDED".to_string()));
+}
+
+// `ASSUMEROLE ON default` is on the cluster's default IAM role: the facts
+// say so with no target named, and a rule can match it.
+#[test]
+fn test_assumerole_on_default_is_on_the_default_role() {
+    use lexega_core::rules::{build_v1_rule_corpus, load_v1_rules};
+    let sql = "GRANT ASSUMEROLE ON default TO etl FOR COPY;";
+    let custom = load_v1_rules(
+        r#"
+rules:
+  - id: TEST-ASSUMEROLE-DEFAULT
+    risk_level: info
+    message: "the default IAM role"
+    triggers:
+      all_of:
+        - kind: grant
+        - privilege.on_default: true
+"#,
+    )
+    .expect("custom rules parse");
+    let cfg = AnalysisConfig {
+        dialect: Some(redshift()),
+        trace_mode: true,
+        custom_rules: Some(
+            build_v1_rule_corpus(custom, true)
+                .expect("merge against built-ins succeeds")
+                .into(),
+        ),
+        ..Default::default()
+    };
+    let report = analyze_risk_with_policy_config(sql, &cfg).expect("analysis should succeed");
+    let privilege = report
+        .statement_traces
+        .first()
+        .and_then(|trace| trace.facts.as_ref())
+        .and_then(|facts| facts.privilege.as_ref())
+        .expect("privilege facts");
+    assert!(privilege.on_default && !privilege.on_all, "{privilege:?}");
+    assert!(
+        privilege.target.is_none() && privilege.targets.is_empty(),
+        "{privilege:?}"
+    );
+    let ids: Vec<String> = report
+        .entries()
+        .map(|RuleMatch::Analysis(g)| g.matched_rule.clone())
+        .collect();
+    assert!(
+        ids.contains(&"TEST-ASSUMEROLE-DEFAULT".to_string()),
+        "{ids:?}"
+    );
+    // A grant on a named role is not on the default one.
+    let report = analyze_risk_with_policy_config(
+        "GRANT ASSUMEROLE ON 'arn:aws:iam::1:role/r' TO etl FOR COPY;",
+        &cfg,
+    )
+    .expect("analysis should succeed");
+    let ids: Vec<String> = report
+        .entries()
+        .map(|RuleMatch::Analysis(g)| g.matched_rule.clone())
+        .collect();
+    assert!(
+        !ids.contains(&"TEST-ASSUMEROLE-DEFAULT".to_string()),
+        "{ids:?}"
+    );
+}
+
+// `GRANT ASSUMEROLE` is read whole: its grantees reach the grant rules, and
+// the IAM roles and the `FOR` list are not left for another statement.
+#[test]
+fn test_assumerole_grant_is_read_whole() {
+    let ids = rs_rule_ids("GRANT ASSUMEROLE ON ALL TO PUBLIC FOR ALL;");
+    assert!(ids.contains(&"GRT-TO-PUBLIC".to_string()), "{ids:?}");
+    let ids = rs_rule_ids("GRANT ASSUMEROLE ON 'arn:aws:iam::1:role/r' TO etl FOR COPY;");
+    assert!(!ids.contains(&"GRT-TO-PUBLIC".to_string()), "{ids:?}");
+    format_and_verify("GRANT ASSUMEROLE ON 'arn:aws:iam::1:role/r', 'arn:aws:iam::1:role/s' TO ROLE etl FOR COPY, UNLOAD;");
 }

@@ -157,6 +157,8 @@ fn lower_account_action(
         // Generic property changes are not policy attachments.
         AstAlterAccountActionKind::SetPolicy { .. }
         | AstAlterAccountActionKind::Set { .. }
-        | AstAlterAccountActionKind::Unset { .. } => None,
+        | AstAlterAccountActionKind::Unset { .. }
+        | AstAlterAccountActionKind::RenameTo { .. }
+        | AstAlterAccountActionKind::DropOldUrl { .. } => None,
     }
 }

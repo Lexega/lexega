@@ -105,6 +105,7 @@ pub mod mysql_rename_table;
 pub mod mysql_set;
 pub mod mysql_trigger;
 pub mod notification_integration;
+pub(crate) mod object_kind;
 pub mod output;
 pub mod password_policy;
 pub mod pg_admin;
@@ -114,13 +115,13 @@ pub mod pg_default_privileges;
 pub mod pg_domain;
 pub mod pg_policy;
 pub mod pg_prepare;
-pub mod pg_refresh_matview;
 pub mod pg_utility;
 pub mod pipe;
 pub mod principal;
 pub mod procedure_params;
 pub mod projection_policy;
 pub mod redshift_copy;
+pub mod refresh;
 pub mod restore;
 pub mod returning;
 pub mod schema;
@@ -224,6 +225,22 @@ pub fn try_parse_script_with_placeholders(
         None => core::Parser::new(source, tokens),
     };
     parser.set_placeholder_spans(placeholder_spans);
+    let script = parser.try_parse_script()?;
+    parser.verify_all_tokens_consumed()?;
+    Ok(script)
+}
+
+/// [`try_parse_script_with_dialect`] of text a script builds, where each of
+/// `unknown_text` stands for what the script writes there when it runs. It
+/// may hold a comma or a sort direction between two items of an `ORDER BY`.
+pub fn try_parse_script_with_unknown_text(
+    source: &str,
+    tokens: &[Token],
+    dialect: &dyn crate::dialect::Dialect,
+    unknown_text: &[crate::lexer::token::Span],
+) -> ParseResult<AstScript> {
+    let mut parser = core::Parser::with_dialect(source, tokens, dialect);
+    parser.unknown_text = unknown_text.to_vec();
     let script = parser.try_parse_script()?;
     parser.verify_all_tokens_consumed()?;
     Ok(script)

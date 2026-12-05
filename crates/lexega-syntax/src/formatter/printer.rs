@@ -1131,12 +1131,11 @@ impl<'a> Printer<'a> {
         self.syntax_arena.map(|arena| arena.get_pg_prepare_stmt(id))
     }
 
-    pub fn get_pg_refresh_matview_stmt(
+    pub fn get_refresh_stmt(
         &self,
-        id: crate::syntax::SyntaxPgRefreshMatviewStmtId,
-    ) -> Option<&'a crate::syntax::SyntaxPgRefreshMatviewStmt> {
-        self.syntax_arena
-            .map(|arena| arena.get_pg_refresh_matview_stmt(id))
+        id: crate::syntax::SyntaxRefreshStmtId,
+    ) -> Option<&'a crate::syntax::SyntaxRefreshStmt> {
+        self.syntax_arena.map(|arena| arena.get_refresh_stmt(id))
     }
 
     pub fn get_position(
@@ -1667,7 +1666,7 @@ impl<'a> Printer<'a> {
                 } else if !self.output.ends_with(' ') && !self.output.ends_with('\n') {
                     self.output.push(' ');
                 }
-                self.output.push_str(text.trim());
+                self.output.push_str(line_comment_text(text));
                 self.at_line_start = false;
                 self.end_line_as_required(); // MANDATORY - line comment extends to EOL
             }
@@ -1920,6 +1919,14 @@ impl<'a> Printer<'a> {
     /// Uses the new source_position-based trivia emission.
     #[inline]
     pub fn push_identifier_span_v2(&mut self, span: Span) {
+        self.push_identifier_span_leaving_trailing(span);
+        self.emit_trivia_until(span.end, true);
+    }
+
+    /// [`Self::push_identifier_span_v2`] without the comments after the
+    /// identifier, which stay next for the caller to print with what
+    /// follows ([`Self::push_source_until`]).
+    pub(crate) fn push_identifier_span_leaving_trailing(&mut self, span: Span) {
         use crate::formatter::config::IdentifierCase;
 
         // Step 1: Emit all trivia in the gap
@@ -1953,7 +1960,6 @@ impl<'a> Printer<'a> {
 
         // Advance source position
         self.source_position = span.end;
-        self.emit_trivia_until(span.end, true);
     }
 
     // =========================================================================
@@ -2187,6 +2193,56 @@ impl<'a> Printer<'a> {
         self.emit_trivia_until(span.end, true);
     }
 
+    /// Push a run of keywords from source, each with keyword casing, one
+    /// space where the source has space between two. Without a CST the span
+    /// is pushed as one keyword.
+    pub fn push_keywords_span(&mut self, span: Span) {
+        let Some(cst) = self.cst else {
+            self.push_keyword_span(span);
+            return;
+        };
+        let mut previous_end: Option<u32> = None;
+        for token in cst.tokens.iter().filter(|t| {
+            t.span.start >= span.start && t.span.end <= span.end && t.span.start < t.span.end
+        }) {
+            if previous_end.is_some_and(|end| end < token.span.start) {
+                self.space();
+            }
+            self.push_keyword_span(token.span);
+            previous_end = Some(token.span.end);
+        }
+    }
+
+    /// Push a run of words from source, token by token: a keyword the
+    /// dialect never takes as an unquoted name with keyword casing, every
+    /// other token (a name, a keyword that may be one, a string) as written,
+    /// one space where the source has space between two tokens. Without a
+    /// CST the span is pushed as written.
+    pub fn push_words_span(&mut self, span: Span) {
+        let Some(cst) = self.cst else {
+            self.push_span(span);
+            return;
+        };
+        let mut previous_end: Option<u32> = None;
+        for token in cst.tokens.iter().filter(|t| {
+            t.span.start >= span.start && t.span.end <= span.end && t.span.start < t.span.end
+        }) {
+            if previous_end.is_some_and(|end| end < token.span.start) {
+                self.space();
+            }
+            let reserved = matches!(token.kind, crate::lexer::TokenKind::Keyword(_))
+                && !self
+                    .dialect()
+                    .keyword_can_be_unquoted_identifier(self.extract_span(token.span));
+            if reserved {
+                self.push_keyword_span(token.span);
+            } else {
+                self.push_span(token.span);
+            }
+            previous_end = Some(token.span.end);
+        }
+    }
+
     /// Push identifier from source span with case conversion and trivia emission
     ///
     /// Extracts text from span, emits leading and trailing trivia, applies identifier casing.
@@ -2400,7 +2456,12 @@ impl<'a> Printer<'a> {
     /// end of the line.
     pub fn end_line(&mut self) {
         let kept = self.output.trim_end_matches([' ', '\t']).len();
-        if kept > 0 && !self.output[..kept].ends_with(['\n', '\r']) {
+        // Spaces after a backslash stay: they keep a Databricks `--`
+        // comment from running on to the next line.
+        if kept > 0
+            && !self.output[..kept].ends_with(['\n', '\r'])
+            && !self.output[..kept].ends_with('\\')
+        {
             self.output.truncate(kept);
         }
         self.newline();
@@ -3250,6 +3311,18 @@ impl<'a> Printer<'a> {
         self.push_token_id(interp.close_expr);
 
         Ok(())
+    }
+}
+
+/// A line comment's text as printed: without the white space around it, but
+/// for spaces after a backslash that ends it, which keep a Databricks `--`
+/// comment from running on to the next line (`-- note \ `).
+fn line_comment_text(text: &str) -> &str {
+    let text = text.trim_start();
+    let trimmed = text.trim_end();
+    match trimmed.ends_with('\\') {
+        true => text.trim_end_matches(['\n', '\r']),
+        false => trimmed,
     }
 }
 

@@ -31,7 +31,7 @@ use crate::ast::types::{
     AlterExternalLocationAction, AstAlterExternalLocation, AstCreateExternalLocation,
     AstDropExternalLocation, AstStmt,
 };
-use crate::error::{ParseError, ParseErrorKind, ParseResult, ParseResultExt};
+use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Punctuation, Span, TokenKind};
 use crate::parser::core::Parser;
 
@@ -150,20 +150,12 @@ impl<'a> Parser<'a> {
         }
         let clause_start = lparen_tok.span.start;
 
-        // STORAGE keyword
-        let storage_tok = self
-            .advance()
-            .ok_or_eof(self.current_span(), vec!["STORAGE".to_string()])?;
-        if !matches!(storage_tok.kind, TokenKind::Keyword(Keyword::Storage)) {
-            return Err(ParseError::new(
-                storage_tok.span,
-                ParseErrorKind::InvalidStatement {
-                    message: format!(
-                        "Expected STORAGE keyword, found '{}'",
-                        storage_tok.lexeme(self.source)
-                    ),
-                },
-            ));
+        // [STORAGE]: the docs also write `WITH (CREDENTIAL name)`.
+        if self
+            .peek_non_trivia()
+            .is_some_and(|t| matches!(t.kind, TokenKind::Keyword(Keyword::Storage)))
+        {
+            self.advance();
         }
 
         // CREDENTIAL (Identifier, NOT Keyword)
@@ -215,7 +207,7 @@ impl<'a> Parser<'a> {
 
         if let Some(tok) = self.peek_non_trivia() {
             if matches!(tok.kind, TokenKind::Keyword(Keyword::Comment)) {
-                let com_kw = self.advance().unwrap();
+                let com_kw = self.advance().expect_invariant("COMMENT peeked above");
                 comment_keyword_span = Some(com_kw.span);
 
                 let com_val = self
@@ -331,7 +323,7 @@ impl<'a> Parser<'a> {
 
         let (action, end) = if matches!(next_tok.kind, TokenKind::Keyword(Keyword::Rename)) {
             // RENAME TO new_name
-            let rename_tok = self.advance().unwrap(); // consume RENAME
+            let rename_tok = self.advance().expect_invariant("RENAME peeked above"); // consume RENAME
             let to_tok = self
                 .advance()
                 .ok_or_eof(self.current_span(), vec!["TO".to_string()])?;
@@ -357,7 +349,7 @@ impl<'a> Parser<'a> {
             )
         } else if matches!(next_tok.kind, TokenKind::Keyword(Keyword::Owner)) {
             // OWNER TO principal (without SET prefix)
-            let owner_tok = self.advance().unwrap(); // consume OWNER
+            let owner_tok = self.advance().expect_invariant("OWNER peeked above"); // consume OWNER
             let to_tok = self
                 .advance()
                 .ok_or_eof(self.current_span(), vec!["TO".to_string()])?;
@@ -372,7 +364,7 @@ impl<'a> Parser<'a> {
                     },
                 ));
             }
-            let owner_name_span = self.parse_qualified_name_span()?;
+            let owner_name_span = self.parse_principal_span()?;
             (
                 AlterExternalLocationAction::OwnerTo {
                     set_span: None,
@@ -384,7 +376,7 @@ impl<'a> Parser<'a> {
             )
         } else if matches!(next_tok.kind, TokenKind::Keyword(Keyword::Set)) {
             // SET URL | SET STORAGE CREDENTIAL | SET OWNER TO
-            let set_tok = self.advance().unwrap(); // consume SET
+            let set_tok = self.advance().expect_invariant("SET peeked above"); // consume SET
             let set_span = set_tok.span;
 
             let set_target = self.peek_non_trivia().ok_or_else(|| {
@@ -400,7 +392,7 @@ impl<'a> Parser<'a> {
 
             if matches!(set_target.kind, TokenKind::Keyword(Keyword::Url)) {
                 // SET URL 'url' [FORCE]
-                let url_kw_tok = self.advance().unwrap(); // consume URL
+                let url_kw_tok = self.advance().expect_invariant("URL peeked above"); // consume URL
                 let url_val_tok = self
                     .advance()
                     .ok_or_eof(self.current_span(), vec!["URL string literal".to_string()])?;
@@ -412,7 +404,7 @@ impl<'a> Parser<'a> {
                     if matches!(force_tok.kind, TokenKind::Identifier { .. })
                         && force_tok.lexeme(self.source).eq_ignore_ascii_case("FORCE")
                     {
-                        let f = self.advance().unwrap();
+                        let f = self.advance().expect_invariant("FORCE peeked above");
                         end = f.span.end;
                         Some(f.span)
                     } else {
@@ -432,7 +424,7 @@ impl<'a> Parser<'a> {
                 )
             } else if matches!(set_target.kind, TokenKind::Keyword(Keyword::Storage)) {
                 // SET STORAGE CREDENTIAL credential_name
-                let storage_tok = self.advance().unwrap(); // consume STORAGE
+                let storage_tok = self.advance().expect_invariant("STORAGE peeked above"); // consume STORAGE
 
                 // CREDENTIAL (Identifier)
                 let cred_kw_tok = self
@@ -464,7 +456,7 @@ impl<'a> Parser<'a> {
                 )
             } else if matches!(set_target.kind, TokenKind::Keyword(Keyword::Owner)) {
                 // SET OWNER TO principal
-                let owner_tok = self.advance().unwrap(); // consume OWNER
+                let owner_tok = self.advance().expect_invariant("OWNER peeked above"); // consume OWNER
                 let to_tok = self
                     .advance()
                     .ok_or_eof(self.current_span(), vec!["TO".to_string()])?;
@@ -479,7 +471,7 @@ impl<'a> Parser<'a> {
                         },
                     ));
                 }
-                let owner_name_span = self.parse_qualified_name_span()?;
+                let owner_name_span = self.parse_principal_span()?;
                 (
                     AlterExternalLocationAction::OwnerTo {
                         set_span: Some(set_span),

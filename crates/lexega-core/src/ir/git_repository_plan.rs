@@ -13,6 +13,7 @@
 //! `EXECUTE IMMEDIATE FROM`, so the origin, integration, and credential
 //! reference are the recognition surface; which origins are trusted is YAML.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     types::AstGitRepositoryAction, AstAlterGitRepository, AstCreateGitRepository, AstDrop, NodeId,
 };
@@ -29,7 +30,7 @@ pub struct GitRepositoryPlan {
     /// and `ALTER … SET`.
     pub api_integration: Option<String>,
     /// `ORIGIN = '<url>'` (dequoted, case preserved — it is a URL).
-    pub origin: Option<String>,
+    pub origin: Option<(String, Span)>,
     /// `GIT_CREDENTIALS = <secret>` present — the repo references a secret.
     pub has_git_credentials: bool,
     /// `ALTER GIT REPOSITORY` action variants in source order. Empty on
@@ -62,8 +63,8 @@ pub struct GitRepositoryTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct GitRepositoryOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -76,12 +77,11 @@ pub fn lower_create_git_repository_to_git_repository_plan(
         action: GitRepositoryAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: GitRepositoryOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         api_integration: upper_text(source, s.api_integration_span),
-        origin: dequote_text(source, s.origin_span),
+        origin: dequote_text(source, s.origin_span).zip(s.origin_span),
         has_git_credentials: s.git_credentials_span.is_some(),
         actions: Vec::new(),
         node_id: s.node_id,
@@ -98,8 +98,7 @@ pub fn lower_alter_git_repository_to_git_repository_plan(
         action: GitRepositoryAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: GitRepositoryOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         api_integration: upper_text(source, s.api_integration_span),
@@ -124,8 +123,7 @@ pub fn lower_drop_git_repository_to_git_repository_plan(
             .as_ref()
             .map(|name| target_from_span(source, name.span)),
         options: GitRepositoryOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         api_integration: None,

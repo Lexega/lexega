@@ -21,12 +21,39 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
+use crate::options::{Choice, Fold, ValueSet};
+
 use lexega_core::analyzer::{self, AnalysisReport, ToolRun};
 
 use super::io::{is_cloud_uri, is_web_uri, write_uri};
 
 /// Format for findings artifacts (risk reports, batch summaries, review
 /// reports). SARIF is allowed here because findings have a SARIF schema.
+/// The values `--report-artifact-format` takes.
+pub const REPORT_ARTIFACT_FORMATS: ValueSet<ReportArtifactFormat> = ValueSet::new(
+    Fold::TrimAsciiLowercase,
+    &[
+        (ReportArtifactFormat::Json, Choice::new("json")),
+        (
+            ReportArtifactFormat::Yaml,
+            Choice::new("yaml").aliases(&["yml"]),
+        ),
+        (ReportArtifactFormat::Sarif, Choice::new("sarif")),
+    ],
+);
+
+/// The values `--decision-artifact-format` takes.
+pub const DECISION_ARTIFACT_FORMATS: ValueSet<DecisionArtifactFormat> = ValueSet::new(
+    Fold::TrimAsciiLowercase,
+    &[
+        (DecisionArtifactFormat::Json, Choice::new("json")),
+        (
+            DecisionArtifactFormat::Yaml,
+            Choice::new("yaml").aliases(&["yml"]),
+        ),
+    ],
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportArtifactFormat {
     Json,
@@ -44,12 +71,9 @@ impl ReportArtifactFormat {
     }
 
     pub fn from_cli_arg(s: &str) -> Result<Self, String> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "json" => Ok(ReportArtifactFormat::Json),
-            "yaml" | "yml" => Ok(ReportArtifactFormat::Yaml),
-            "sarif" => Ok(ReportArtifactFormat::Sarif),
-            _ => Err("--report-artifact-format must be json, yaml, or sarif".to_string()),
-        }
+        REPORT_ARTIFACT_FORMATS
+            .read(s)
+            .ok_or_else(|| "--report-artifact-format must be json, yaml, or sarif".to_string())
     }
 
     /// The format a file's extension names, or none for a directory or an
@@ -85,18 +109,16 @@ impl DecisionArtifactFormat {
     }
 
     pub fn from_cli_arg(s: &str) -> Result<Self, String> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "json" => Ok(DecisionArtifactFormat::Json),
-            "yaml" | "yml" => Ok(DecisionArtifactFormat::Yaml),
-            _ => Err("--decision-artifact-format must be json or yaml".to_string()),
-        }
+        DECISION_ARTIFACT_FORMATS
+            .read(s)
+            .ok_or_else(|| "--decision-artifact-format must be json or yaml".to_string())
     }
 }
 
 /// A `--report-artifact-format` that names another format than the
 /// `--report-out` file's extension does.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ReportFormatConflict {
+pub struct ReportFormatConflict {
     pub format: ReportArtifactFormat,
     pub target: String,
     pub by_extension: ReportArtifactFormat,
@@ -120,7 +142,7 @@ impl std::error::Error for ReportFormatConflict {}
 /// a batch alike: `explicit`, the `--report-artifact-format` given, else the
 /// one `target`'s extension names, else `fallback`. An explicit format that
 /// contradicts the extension is an error.
-pub(crate) fn resolve_report_format(
+pub fn resolve_report_format(
     target: &str,
     explicit: Option<ReportArtifactFormat>,
     fallback: ReportArtifactFormat,
@@ -215,7 +237,7 @@ fn write_serialized<T: serde::Serialize>(
             eprintln!("Error serializing artifact JSON: {}", e);
             process::exit(1);
         }),
-        DecisionArtifactFormat::Yaml => serde_yaml_ng::to_string(value).unwrap_or_else(|e| {
+        DecisionArtifactFormat::Yaml => super::io::yaml_text(value).unwrap_or_else(|e| {
             eprintln!("Error serializing artifact YAML: {}", e);
             process::exit(1);
         }),

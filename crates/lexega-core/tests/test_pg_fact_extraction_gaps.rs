@@ -312,18 +312,19 @@ fn test_update_returning_basic() {
 // ============================================================================
 
 #[test]
-fn test_explain_select_extracts_tables() {
+fn test_explain_select_reads_no_table() {
+    // Without ANALYZE the statement is only planned: no table is read.
     let sql = "EXPLAIN SELECT * FROM customers WHERE region = 'US';";
     let report = pg_analyze(sql);
 
     assert!(
-        has_table_accessed(&report, "customers"),
-        "EXPLAIN should extract tables from inner SELECT. Found: {:?}",
+        !has_table_accessed(&report, "customers"),
+        "EXPLAIN without ANALYZE runs nothing. Found: {:?}",
         tables_accessed_list(&report)
     );
-    assert!(
-        report.summary.tables_read >= 1,
-        "EXPLAIN SELECT should count tables_read"
+    assert_eq!(
+        report.summary.tables_read, 0,
+        "EXPLAIN SELECT without ANALYZE reads no table"
     );
 }
 
@@ -345,18 +346,19 @@ fn test_explain_analyze_select() {
 }
 
 #[test]
-fn test_explain_insert() {
+fn test_explain_insert_writes_nothing() {
+    // Without ANALYZE the INSERT is only planned: nothing is written or read.
     let sql = "EXPLAIN INSERT INTO archive SELECT * FROM recent_data WHERE age > 365;";
     let report = pg_analyze(sql);
 
     assert!(
-        has_table_accessed(&report, "archive"),
-        "EXPLAIN INSERT should extract target table 'archive'. Found: {:?}",
+        !has_table_accessed(&report, "archive"),
+        "EXPLAIN INSERT without ANALYZE writes nothing. Found: {:?}",
         tables_accessed_list(&report)
     );
     assert!(
-        has_table_accessed(&report, "recent_data"),
-        "EXPLAIN INSERT should extract source table 'recent_data'. Found: {:?}",
+        !has_table_accessed(&report, "recent_data"),
+        "EXPLAIN INSERT without ANALYZE reads nothing. Found: {:?}",
         tables_accessed_list(&report)
     );
 }
@@ -488,9 +490,9 @@ fn test_values_query_standalone() {
 #[test]
 fn test_multi_explain_no_collision() {
     let sql = r#"
-        EXPLAIN SELECT * FROM table_a;
-        EXPLAIN SELECT * FROM table_b;
-        EXPLAIN SELECT * FROM table_c;
+        EXPLAIN ANALYZE SELECT * FROM table_a;
+        EXPLAIN ANALYZE SELECT * FROM table_b;
+        EXPLAIN ANALYZE SELECT * FROM table_c;
     "#;
     let report = pg_analyze(sql);
 
@@ -542,7 +544,7 @@ fn test_multi_prepare_no_collision() {
 fn test_mixed_pg_statements_no_collision() {
     let sql = r#"
         COPY src_table TO '/tmp/export.csv';
-        EXPLAIN SELECT count(*) FROM metrics;
+        EXPLAIN ANALYZE SELECT count(*) FROM metrics;
         PREPARE ins AS INSERT INTO logs (msg) VALUES ($1);
         EXECUTE ins('hello');
         DEALLOCATE ins;
@@ -561,7 +563,7 @@ fn test_mixed_pg_statements_no_collision() {
     );
     assert!(
         has_table_accessed(&report, "metrics"),
-        "metrics should be extracted from EXPLAIN SELECT"
+        "metrics should be extracted from the SELECT EXPLAIN ANALYZE runs"
     );
     assert!(
         has_table_accessed(&report, "logs"),

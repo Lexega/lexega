@@ -6,7 +6,8 @@
 //! Unit tests with inline SQL and AST structure validation: they verify
 //! specific AST node types.
 
-use lexega_syntax::{try_parse_stmt_from_str, AstStmt};
+use lexega_syntax::ast::{AstCopyOption, AstSettingValueKind};
+use lexega_syntax::{dialect, parse_sql_with_dialect, try_parse_stmt_from_str, AstStmt};
 
 #[test]
 fn test_copy_into_table_basic() {
@@ -141,4 +142,70 @@ fn test_copy_into_complex_options() {
             _ => panic!("Expected CopyIntoTable, got {:?}", stmt),
         }
     }
+}
+
+// A Databricks `COPY_OPTIONS (…)` is read as a property list: each entry
+// a copy option, its value kind that of its one token, `List` for a
+// parenthesised value and `Other` for any other.
+
+fn copy_options(sql: &str) -> Vec<AstCopyOption> {
+    let script = parse_sql_with_dialect(sql, &*dialect::databricks())
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let [AstStmt::CopyIntoTable { copy_options, .. }] = <[AstStmt; 1]>::try_from(script.stmts)
+        .unwrap_or_else(|stmts| panic!("{sql}: expected one statement, got {stmts:?}"))
+    else {
+        panic!("{sql}: not read as COPY INTO <table>");
+    };
+    copy_options
+}
+
+/// Each option the list holds: its key, its value and the value's kind.
+fn listed(sql: &str) -> Vec<(&str, &str, AstSettingValueKind)> {
+    let list_start = sql.find("COPY_OPTIONS").expect("a COPY_OPTIONS list") as u32;
+    copy_options(sql)
+        .into_iter()
+        .filter(|option| option.span.start > list_start)
+        .map(|option| {
+            let text = |span: lexega_syntax::Span| &sql[span.start as usize..span.end as usize];
+            (
+                text(option.name_span),
+                text(option.value_span),
+                option.value_kind,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn each_entry_is_a_copy_option() {
+    let sql = "COPY INTO t FROM 's3://b/p/' FILEFORMAT = CSV \
+               COPY_OPTIONS ('force' = 'true', 'mergeSchema' 'false')";
+    assert_eq!(
+        listed(sql),
+        [
+            ("'force'", "'true'", AstSettingValueKind::String),
+            ("'mergeSchema'", "'false'", AstSettingValueKind::String),
+        ]
+    );
+}
+
+#[test]
+fn a_value_of_more_than_one_token_is_a_list_or_other() {
+    let sql = "COPY INTO t FROM 's3://b/p/' FILEFORMAT = CSV \
+               COPY_OPTIONS ('a' = 1, 'b' = x, 'c' = (1, 2), 'd' = -1)";
+    assert_eq!(
+        listed(sql),
+        [
+            ("'a'", "1", AstSettingValueKind::Number),
+            ("'b'", "x", AstSettingValueKind::Name),
+            ("'c'", "(1, 2)", AstSettingValueKind::List),
+            ("'d'", "-1", AstSettingValueKind::Other),
+        ]
+    );
+}
+
+#[test]
+fn a_list_with_an_entry_of_no_value_holds_no_copy_option() {
+    let sql = "COPY INTO t FROM 's3://b/p/' FILEFORMAT = CSV COPY_OPTIONS ('force', 'a' = 1)";
+    assert_eq!(listed(sql), []);
 }

@@ -6,14 +6,17 @@
 //! DATABASE is Identifier, NOT Keyword.
 //! Must use lexeme matching with eq_ignore_ascii_case().
 
+use crate::ast::AstOrWord;
 use crate::ast::{
     AstAlterDatabase, AstAlterDatabaseAction, AstAlterDatabaseActionKind, AstCreateDatabase,
-    AstCreateDatabaseVariant, AstDropDatabase, AstStmt, AstTagRef, AstUndropDatabase,
-    AstUnknownClause, UnknownKind,
+    AstCreateDatabaseVariant, AstDatabaseFiles, AstDatabaseFilesOf, AstDropDatabase, AstStmt,
+    AstTagRef, AstUndropDatabase, AstUnknownClause, UnknownKind,
 };
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Operator, Punctuation, Span, TokenKind};
-use crate::parser::core::Parser;
+use crate::parser::core::{
+    ends_statement, NamePosition, Parser, PropertyListItem, StatementContext,
+};
 use crate::parser::tag::TagListShape;
 
 impl<'a> Parser<'a> {
@@ -30,7 +33,7 @@ impl<'a> Parser<'a> {
         let create_span = create_tok.span;
 
         // Optional OR REPLACE
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
 
         // Optional TRANSIENT
         let transient_span = if let Some(tok) = self.peek_non_trivia() {
@@ -80,25 +83,51 @@ impl<'a> Parser<'a> {
         let mut tag_span: Option<Span> = None;
         let mut tags: Vec<AstTagRef> = Vec::new();
 
-        let variant = self.parse_create_database_variant(&mut extras)?;
+        let mut variant = self.parse_create_database_variant(&mut extras)?;
 
-        // Parse properties AFTER variant (CLONE and AS REPLICA allow properties)
-        // FROM SHARE/FROM LISTING/FROM BACKUP do NOT allow properties
-        let properties_span = match &variant {
+        // Properties follow the variant (CLONE and AS REPLICA take them;
+        // FROM SHARE / LISTING / BACKUP / DATASHARE do not), in any order
+        // with COMMENT and TAG. T-SQL's files come among them.
+        let takes_properties = match &variant {
             AstCreateDatabaseVariant::Standard
+            | AstCreateDatabaseVariant::Attach { .. }
+            | AstCreateDatabaseVariant::Snapshot { .. }
+            | AstCreateDatabaseVariant::Copy { .. }
             | AstCreateDatabaseVariant::Clone { .. }
-            | AstCreateDatabaseVariant::AsReplica { .. } => {
-                self.parse_database_properties(&mut extras)?
-            }
-            _ => None,
+            | AstCreateDatabaseVariant::AsReplica { .. } => true,
+            AstCreateDatabaseVariant::FromShare { .. }
+            | AstCreateDatabaseVariant::FromDatashare { .. }
+            | AstCreateDatabaseVariant::FromListing { .. }
+            | AstCreateDatabaseVariant::FromBackup { .. } => false,
         };
-
-        // Parse trailing COMMENT and TAG
-        self.parse_database_trailing_clauses(&mut comment_span, &mut tag_span, &mut tags)?;
+        let mut files: Vec<AstDatabaseFiles> = Vec::new();
+        let mut properties: Vec<Span> = Vec::new();
+        loop {
+            let before = self.idx;
+            if takes_properties {
+                self.parse_database_files(&mut files);
+                if matches!(variant, AstCreateDatabaseVariant::Standard) {
+                    if let Some(origin) = self.parse_database_files_origin(&files, &mut properties)
+                    {
+                        variant = origin;
+                    }
+                }
+                self.parse_database_properties(&mut properties, &mut extras)?;
+            }
+            self.parse_database_trailing_clauses(
+                &mut comment_span,
+                &mut tag_span,
+                &mut tags,
+                &mut extras,
+            )?;
+            if self.idx == before {
+                break;
+            }
+        }
 
         // Calculate final span
         let mut span_end = name_span.end;
-        if let Some(s) = &properties_span {
+        if let Some(s) = properties.last() {
             span_end = span_end.max(s.end);
         }
         if let Some(s) = &comment_span {
@@ -108,11 +137,26 @@ impl<'a> Parser<'a> {
             span_end = span_end.max(s.end);
         }
         for extra in &extras {
-            span_end = span_end.max(extra.span.end);
+            span_end = span_end.max(extra.text.span.end);
+        }
+        if let Some(list) = files.last() {
+            span_end = span_end.max(list.span.end);
         }
         // Check variant spans
         match &variant {
             AstCreateDatabaseVariant::Standard => {}
+            AstCreateDatabaseVariant::Attach {
+                for_attach_span, ..
+            } => {
+                span_end = span_end.max(for_attach_span.end);
+            }
+            AstCreateDatabaseVariant::Snapshot { source_span, .. }
+            | AstCreateDatabaseVariant::Copy { source_span, .. } => {
+                span_end = span_end.max(source_span.end);
+            }
+            AstCreateDatabaseVariant::FromDatashare { producer_span, .. } => {
+                span_end = span_end.max(producer_span.end);
+            }
             AstCreateDatabaseVariant::Clone {
                 source_span,
                 time_travel,
@@ -161,13 +205,14 @@ impl<'a> Parser<'a> {
             node_id: self.id_gen.next(),
             span,
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             transient_span,
             database_span,
             if_not_exists_span,
             name_span,
             variant,
-            properties_span,
+            files,
+            properties,
             comment_span,
             tag_span,
             tags,
@@ -175,11 +220,347 @@ impl<'a> Parser<'a> {
         })))
     }
 
+    /// Redshift's `[WITH PERMISSIONS] FROM DATASHARE share OF [ACCOUNT id]
+    /// NAMESPACE id` at the cursor, consumed. `None`, consuming nothing,
+    /// where it is not written whole.
+    fn parse_database_from_datashare(&mut self) -> Option<AstCreateDatabaseVariant> {
+        self.skip_trivia();
+        let first = self.idx;
+        let from = self
+            .words_end(first, &["WITH", "PERMISSIONS"])
+            .unwrap_or(first);
+        let share = self.words_end(from, &["FROM", "DATASHARE"])?;
+        let (named, share_name_span) = self.name_span_at(share, NamePosition::Object)?;
+        let producer = self.words_end(named, &["OF"])?;
+        let account = self
+            .words_end(producer, &["ACCOUNT"])
+            .and_then(|id| self.option_value_end(id))
+            .unwrap_or(producer);
+        let namespace = self.words_end(account, &["NAMESPACE"])?;
+        let past = self.option_value_end(namespace)?;
+        let variant = AstCreateDatabaseVariant::FromDatashare {
+            permissions_span: self.tokens_span(first, from),
+            from_datashare_span: self.tokens_span(from, share)?,
+            share_name_span,
+            producer_span: self.tokens_span(producer, past)?,
+        };
+        self.idx = past;
+        Some(variant)
+    }
+
+    /// `AS <word> OF source` at the cursor, consumed: the span of the words
+    /// and the source's. `None`, consuming nothing, where it is not written.
+    fn parse_database_as_of(&mut self, word: &str) -> Option<(Span, Span)> {
+        self.skip_trivia();
+        let first = self.idx;
+        let source = self.words_end(first, &["AS", word, "OF"])?;
+        let (past, source_span) = self.name_span_at(source, NamePosition::Object)?;
+        let words = self.tokens_span(first, source)?;
+        self.idx = past;
+        Some((words, source_span))
+    }
+
+    /// T-SQL's `ON [PRIMARY] (…), … [, FILEGROUP name … (…), …] [LOG ON (…),
+    /// …]` at the cursor, consumed, each list into `files`.
+    fn parse_database_files(&mut self, files: &mut Vec<AstDatabaseFiles>) {
+        self.skip_trivia();
+        let Some(list) = self.any_words_end(self.idx, &[&["ON", "PRIMARY"], &["ON"]]) else {
+            return;
+        };
+        if !self.take_database_files(self.idx, list, AstDatabaseFilesOf::Primary, files) {
+            return;
+        }
+        while let Some((name_at, name_end, name_span)) = self
+            .tokens
+            .get(self.idx)
+            .filter(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::Comma)))
+            .and_then(|_| self.words_end(self.idx + 1, &["FILEGROUP"]))
+            .and_then(|name| {
+                let (end, span) = self.name_span_at(name, NamePosition::Object)?;
+                Some((name, end, span))
+            })
+        {
+            let contains = self.any_words_end(
+                name_end,
+                &[
+                    &["CONTAINS", "FILESTREAM"],
+                    &["CONTAINS", "MEMORY_OPTIMIZED_DATA"],
+                ],
+            );
+            let described = contains.unwrap_or(name_end);
+            let default = self.words_end(described, &["DEFAULT"]);
+            let of = AstDatabaseFilesOf::Filegroup {
+                name_span,
+                contains_span: self.tokens_span(name_end, described),
+                is_default: default.is_some(),
+            };
+            let list = default.unwrap_or(described);
+            if !self.take_database_files(name_at - 1, list, of, files) {
+                break;
+            }
+        }
+        if let Some(list) = self.words_end(self.idx, &["LOG", "ON"]) {
+            self.take_database_files(self.idx, list, AstDatabaseFilesOf::Log, files);
+        }
+    }
+
+    /// The files `(…) [, (…)]*` at token `list`, consumed into `files`, their
+    /// text starting at token `first`; false, consuming nothing, where none
+    /// is written.
+    fn take_database_files(
+        &mut self,
+        first: usize,
+        list: usize,
+        of: AstDatabaseFilesOf,
+        files: &mut Vec<AstDatabaseFiles>,
+    ) -> bool {
+        let file = |at: usize| self.assigned_list(at).map(|(_, end)| end);
+        let written = self
+            .comma_list_end(list, file)
+            .and_then(|past| Some((past, self.tokens_span(first, past)?)));
+        let Some((past, span)) = written else {
+            return false;
+        };
+        let mut specs = Vec::new();
+        let mut at = list;
+        while let Some(end) = file(at).filter(|&end| end <= past) {
+            specs.extend(self.tokens_span(at, end));
+            // Past the comma before the next one.
+            at = end + 1;
+        }
+        files.push(AstDatabaseFiles {
+            span,
+            of,
+            files: specs,
+        });
+        self.idx = past;
+        true
+    }
+
+    /// What T-SQL makes of the database's files, at the cursor after them,
+    /// consumed: `FOR ATTACH [WITH option, …]`, its options into
+    /// `properties`, `FOR ATTACH_REBUILD_LOG` or `AS SNAPSHOT OF source`.
+    /// `None`, consuming nothing, where none is written.
+    fn parse_database_files_origin(
+        &mut self,
+        files: &[AstDatabaseFiles],
+        properties: &mut Vec<Span>,
+    ) -> Option<AstCreateDatabaseVariant> {
+        if files.is_empty() {
+            return None;
+        }
+        if let Some((as_snapshot_span, source_span)) = self.parse_database_as_of("SNAPSHOT") {
+            return Some(AstCreateDatabaseVariant::Snapshot {
+                as_snapshot_span,
+                source_span,
+            });
+        }
+        self.skip_trivia();
+        let rebuild = self.words_end(self.idx, &["FOR", "ATTACH_REBUILD_LOG"]);
+        let past = rebuild.or_else(|| self.words_end(self.idx, &["FOR", "ATTACH"]))?;
+        let for_attach_span = self.tokens_span(self.idx, past)?;
+        self.idx = past;
+        // The options of a rebuilt log are those of any `CREATE DATABASE`.
+        let with = self
+            .words_end(past, &["WITH"])
+            .filter(|_| rebuild.is_none());
+        let options = with.and_then(|at| self.comma_list_end(at, |o| self.attach_option_end(o)));
+        if let (Some(mut at), Some(end)) = (with, options) {
+            while let Some(next) = self.attach_option_end(at).filter(|&next| next <= end) {
+                properties.extend(self.tokens_span(at, next));
+                // Past the comma before the next one.
+                at = next + 1;
+            }
+            self.idx = end;
+        }
+        Some(AstCreateDatabaseVariant::Attach {
+            for_attach_span,
+            rebuild_log: rebuild.is_some(),
+        })
+    }
+
+    /// The index past one option of `FOR ATTACH WITH` at `i`: one only it
+    /// takes, or any of a `CREATE DATABASE`'s.
+    fn attach_option_end(&self, i: usize) -> Option<usize> {
+        const OWN: &[&[&str]] = &[
+            &["ENABLE_BROKER"],
+            &["NEW_BROKER"],
+            &["ERROR_BROKER_CONVERSATIONS"],
+            &["RESTRICTED_USER"],
+        ];
+        self.any_words_end(i, OWN)
+            .or_else(|| self.create_database_option_end(i))
+    }
+
+    /// The index past one option of a `CREATE DATABASE` at `i`: T-SQL's
+    /// switches and `FILESTREAM (…)`, PostgreSQL's and Redshift's options,
+    /// whose `=` is optional, and any other as `name = value [(name = value,
+    /// …)]`.
+    fn create_database_option_end(&self, i: usize) -> Option<usize> {
+        self.create_database_option_with(i, Self::database_value_end)
+    }
+
+    /// The index past an option's value at `i`. A word that starts a
+    /// statement is a value only where the dialect takes it as a name and
+    /// the statement ends or an option follows (`OWNER update`): a missing
+    /// value does not take the next statement's first word, nor a `WITH`.
+    fn database_value_end(&self, i: usize) -> Option<usize> {
+        if self.word_at(i, "WITH") {
+            return None;
+        }
+        let end = self
+            .option_value_end(i)
+            .or_else(|| self.template_word_end(i))?;
+        if !self.next_statement_at(i) {
+            return Some(end);
+        }
+        let name = !self.starts_statement(i, StatementContext::Unterminated)
+            && !self
+                .dialect
+                .is_reserved_keyword(self.tokens.get(i)?.lexeme(self.source));
+        let follows = self.tokens.get(end).is_none_or(ends_statement)
+            || self
+                .create_database_option_with(end, Self::option_value_end)
+                .is_some();
+        (name && follows).then_some(end)
+    }
+
+    /// Whether the next statement starts at `at`, where the `;` before it is
+    /// missing: at a word that leads one, at `COMMENT [IF EXISTS] ON`, or at
+    /// the `WITH` of a common table expression.
+    fn next_statement_at(&self, at: usize) -> bool {
+        if let Some(named) = self.any_words_end(at, &[&["WITH", "RECURSIVE"], &["WITH"]]) {
+            return self
+                .option_item_end(named)
+                .is_some_and(|end| self.word_at(end, "AS"));
+        }
+        self.comment_on_end(at).is_some()
+            || self.starts_statement(at, StatementContext::Unterminated)
+            || self.starts_statement(at, StatementContext::OptionTail)
+    }
+
+    /// Whether the word at `at` is `COMMENT`, `TAG` or `WITH`: a clause's,
+    /// never an option's name.
+    fn database_clause_at(&self, at: usize) -> bool {
+        self.tokens.get(at).is_some_and(|t| {
+            matches!(
+                t.kind,
+                TokenKind::Keyword(Keyword::Comment | Keyword::Tag | Keyword::With)
+            )
+        })
+    }
+
+    /// The entries of the `(name = value, …)` at `i`, one at least, and the
+    /// index past its `)`.
+    fn assigned_list(&self, i: usize) -> Option<(Vec<PropertyListItem>, usize)> {
+        let assigned = |item: &PropertyListItem| item.value_at > item.key_end && item.has_value();
+        self.property_list_items(i)
+            .filter(|(items, _)| !items.is_empty() && items.iter().all(assigned))
+    }
+
+    /// As [`Self::create_database_option_end`], its value read by `value`.
+    fn create_database_option_with(
+        &self,
+        i: usize,
+        value: fn(&Self, usize) -> Option<usize>,
+    ) -> Option<usize> {
+        const SWITCHES: &[&[&str]] = &[&["TRUSTWORTHY"], &["DB_CHAINING"]];
+        const WHOLE: &[&[&str]] = &[
+            &["ISOLATION", "LEVEL", "SNAPSHOT"],
+            &["ISOLATION", "LEVEL", "SERIALIZABLE"],
+        ];
+        const VALUED: &[&[&str]] = &[
+            &["OWNER"],
+            &["TEMPLATE"],
+            &["ENCODING"],
+            &["STRATEGY"],
+            &["LOCALE"],
+            &["LC_COLLATE"],
+            &["LC_CTYPE"],
+            &["BUILTIN_LOCALE"],
+            &["ICU_LOCALE"],
+            &["ICU_RULES"],
+            &["LOCALE_PROVIDER"],
+            &["TABLESPACE"],
+            &["ALLOW_CONNECTIONS"],
+            &["CONNECTION", "LIMIT"],
+            &["IS_TEMPLATE"],
+            &["OID"],
+        ];
+        let assigned = |at: usize| {
+            let past = self.words_end(at, &["="])?;
+            value(self, past)
+        };
+        if let Some(state) = self.any_words_end(i, SWITCHES) {
+            return self.any_words_end(state, &[&["ON"], &["OFF"]]);
+        }
+        if let Some(end) = self.any_words_end(i, WHOLE) {
+            return Some(end);
+        }
+        if let Some(list) = self.words_end(i, &["FILESTREAM"]) {
+            return self.assigned_list(list).map(|(_, end)| end);
+        }
+        if let Some(named) = self.any_words_end(i, VALUED) {
+            return assigned(named).or_else(|| value(self, named));
+        }
+        if !self.is_word_at(i) || self.database_clause_at(i) {
+            return None;
+        }
+        let end = assigned(i + 1)?;
+        Some(self.assigned_list(end).map_or(end, |(_, past)| past))
+    }
+
+    /// The options at the cursor, consumed, each one's span into
+    /// `properties`: `option [[,] option]*` or `(name = value, …)`, after
+    /// `WITH` or not, or Snowflake's `WITH CONTACT (…)`. False, consuming
+    /// nothing, where none is written.
+    fn parse_create_database_options(&mut self, properties: &mut Vec<Span>) -> bool {
+        self.skip_trivia();
+        let first = self.idx;
+        let contact = self
+            .words_end(first, &["WITH", "CONTACT"])
+            .and_then(|list| self.assigned_list(list));
+        if let Some((_, past)) = contact {
+            properties.extend(self.tokens_span(first, past));
+            self.idx = past;
+            return true;
+        }
+        let start = self.words_end(first, &["WITH"]).unwrap_or(first);
+        if let Some((items, past)) = self.assigned_list(start) {
+            let spans = items
+                .iter()
+                .filter_map(|item| self.tokens_span(item.first, item.end));
+            properties.extend(spans);
+            self.idx = past;
+            return true;
+        }
+        let mut at = start;
+        while let Some(end) = self.create_database_option_end(at) {
+            properties.extend(self.tokens_span(at, end));
+            self.idx = end;
+            let comma = self
+                .tokens
+                .get(end)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::Comma)));
+            at = end + usize::from(comma);
+        }
+        self.idx > first
+    }
+
     /// Parse the CREATE DATABASE variant (CLONE, FROM SHARE, etc.)
     fn parse_create_database_variant(
         &mut self,
         extras: &mut Vec<AstUnknownClause>,
     ) -> ParseResult<AstCreateDatabaseVariant> {
+        if let Some(share) = self.parse_database_from_datashare() {
+            return Ok(share);
+        }
+        if let Some((as_copy_span, source_span)) = self.parse_database_as_of("COPY") {
+            return Ok(AstCreateDatabaseVariant::Copy {
+                as_copy_span,
+                source_span,
+            });
+        }
         let tok = match self.peek_non_trivia() {
             Some(t) => t,
             None => {
@@ -269,7 +650,9 @@ impl<'a> Parser<'a> {
                     end: backup_tok.span.end,
                 };
                 // Consume remaining backup specification until statement end
-                let backup_end = self.consume_until_semi_or_eof()?;
+                let backup_end = self
+                    .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                    .end;
                 let backup_spec_span = Span {
                     start: backup_tok.span.end,
                     end: backup_end,
@@ -284,50 +667,27 @@ impl<'a> Parser<'a> {
             // Unknown FROM variant - add as extra
             extras.push(AstUnknownClause {
                 introducer: Some(from_tok.span),
-                span: Span {
-                    start: from_start,
-                    end: next.span.end,
+                text: crate::ast::UnreadText {
+                    span: Span {
+                        start: from_start,
+                        end: next.span.end,
+                    },
                 },
                 kind: UnknownKind::Clause,
                 node_id: self.id_gen.next(),
             });
         }
 
-        // AS REPLICA OF
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::As)) {
-            let as_tok = self
-                .advance()
-                .expect_invariant("AS keyword consumed after match");
-            let as_start = as_tok.span.start;
-
-            if let Some(next) = self.peek_non_trivia() {
-                if next.lexeme(self.source).eq_ignore_ascii_case("REPLICA") {
-                    #[allow(unused_variables)]
-                    let replica_tok = self
-                        .advance()
-                        .expect_invariant("REPLICA identifier consumed after lexeme match");
-
-                    // Expect OF
-                    let of_tok = self
-                        .peek_non_trivia()
-                        .ok_or_eof(self.current_span(), vec!["OF".to_string()])?;
-                    if matches!(of_tok.kind, TokenKind::Keyword(Keyword::Of)) {
-                        self.advance();
-                    }
-
-                    let as_replica_span = Span {
-                        start: as_start,
-                        end: self.previous_span_end(),
-                    };
-
-                    let source_db_span = self.parse_qualified_name_span()?;
-
-                    return Ok(AstCreateDatabaseVariant::AsReplica {
-                        as_replica_span,
-                        source_db_span,
-                    });
-                }
-            }
+        let replica = self
+            .words_end(self.idx, &["AS", "REPLICA", "OF"])
+            .and_then(|source| Some((source, self.tokens_span(self.idx, source)?)));
+        if let Some((source, as_replica_span)) = replica {
+            self.idx = source;
+            let source_db_span = self.parse_qualified_name_span()?;
+            return Ok(AstCreateDatabaseVariant::AsReplica {
+                as_replica_span,
+                source_db_span,
+            });
         }
 
         // Standard variant - no special clause
@@ -476,33 +836,6 @@ impl<'a> Parser<'a> {
 
     // ========== Helper functions for DATABASE/SCHEMA parsing ==========
 
-    /// Parse OR REPLACE
-    pub(crate) fn parse_optional_or_replace(&mut self) -> ParseResult<Option<Span>> {
-        if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                let or_tok = self
-                    .advance()
-                    .expect_invariant("OR keyword consumed after match");
-                let replace_tok = self
-                    .advance()
-                    .ok_or_eof(self.current_span(), vec!["REPLACE".to_string()])?;
-                if !matches!(replace_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                    return Err(ParseError::new(
-                        replace_tok.span,
-                        ParseErrorKind::InvalidStatement {
-                            message: "Expected REPLACE after OR".to_string(),
-                        },
-                    ));
-                }
-                return Ok(Some(Span {
-                    start: or_tok.span.start,
-                    end: replace_tok.span.end,
-                }));
-            }
-        }
-        Ok(None)
-    }
-
     /// Parse IF NOT EXISTS
     pub(crate) fn parse_optional_if_not_exists(&mut self) -> ParseResult<Option<Span>> {
         if let Some(tok) = self.peek_non_trivia() {
@@ -596,184 +929,134 @@ impl<'a> Parser<'a> {
     /// MySQL CREATE DATABASE / CREATE SCHEMA tail:
     /// `[DEFAULT] {CHARACTER SET | CHARSET | COLLATE | ENCRYPTION} [=] value`.
     /// Consumes one such clause and returns its (start, end) byte bounds, or
-    /// `None` (consuming nothing) when the cursor isn't at one.
+    /// `None` (consuming nothing) when the cursor isn't at a whole one.
     pub(crate) fn try_consume_mysql_charset_property(&mut self) -> ParseResult<Option<(u32, u32)>> {
-        let Some(tok) = self.peek_non_trivia() else {
-            return Ok(None);
-        };
-        let prop_start = tok.span.start;
-        let lex_up_head = tok.lexeme(self.source).to_uppercase();
-        let head_after_default = if lex_up_head == "DEFAULT" {
-            self.peek_ahead(1)
-                .map(|t| t.lexeme(self.source).to_uppercase())
-        } else {
-            None
-        };
-        let head = head_after_default
-            .as_deref()
-            .unwrap_or(lex_up_head.as_str());
-        if !matches!(head, "CHARACTER" | "CHARSET" | "COLLATE" | "ENCRYPTION") {
-            return Ok(None);
-        }
-        if lex_up_head == "DEFAULT" {
-            self.advance(); // DEFAULT
-        }
-        let head_tok = self
-            .advance()
-            .ok_or_eof(self.current_span(), vec![head.to_string()])?;
-        let mut last_end = head_tok.span.end;
-        if head == "CHARACTER" {
-            if let Some(next) = self.peek_non_trivia() {
-                if next.lexeme(self.source).eq_ignore_ascii_case("SET") {
-                    let t = self
-                        .advance()
-                        .expect_invariant("SET consumed after CHARACTER peek");
-                    last_end = t.span.end;
-                }
-            }
-        }
-        if let Some(next) = self.peek_non_trivia() {
-            if matches!(next.kind, TokenKind::Operator(crate::lexer::Operator::Eq)) {
-                let t = self.advance().expect_invariant("= consumed after peek");
-                last_end = t.span.end;
-            }
-        }
-        // Charset/collation names are identifiers; ENCRYPTION takes 'Y'/'N'.
-        if let Some(next) = self.peek_non_trivia() {
-            if matches!(
-                next.kind,
+        const NAMES: &[&[&str]] = &[
+            &["CHARACTER", "SET"],
+            &["CHARSET"],
+            &["COLLATE"],
+            &["ENCRYPTION"],
+        ];
+        self.skip_trivia();
+        let first = self.idx;
+        let name = self.words_end(first, &["DEFAULT"]).unwrap_or(first);
+        let clause = self.any_words_end(name, NAMES).and_then(|named| {
+            let value = self.words_end(named, &["="]).unwrap_or(named);
+            // A name or a literal, or a template's text.
+            let written = matches!(
+                self.tokens.get(value)?.kind,
                 TokenKind::Identifier { .. } | TokenKind::Literal(_)
-            ) {
-                let t = self.advance().expect_invariant("value consumed after peek");
-                last_end = t.span.end;
+            );
+            if !written && self.template_word_end(value).is_none() {
+                return None;
             }
-        }
-        Ok(Some((prop_start, last_end)))
+            let past = self.database_value_end(value)?;
+            Some((past, self.tokens_span(first, past)?))
+        });
+        Ok(clause.map(|(past, span)| {
+            self.idx = past;
+            (span.start, span.end)
+        }))
+    }
+
+    /// Keeps the text at the cursor as not read
+    /// ([`Self::keep_unread_database_text`]) where it starts as a clause of
+    /// [`Self::try_consume_mysql_charset_property`] does, for a caller that
+    /// found no whole one. False, consuming nothing, where it does not.
+    pub(crate) fn keep_unread_mysql_charset(&mut self, extras: &mut Vec<AstUnknownClause>) -> bool {
+        const FIRST: &[&[&str]] = &[&["CHARACTER"], &["CHARSET"], &["COLLATE"], &["ENCRYPTION"]];
+        self.skip_trivia();
+        let name = self.words_end(self.idx, &["DEFAULT"]).unwrap_or(self.idx);
+        self.any_words_end(name, FIRST).is_some() && self.keep_unread_database_text(extras)
+    }
+
+    /// The index of the `(` of the `[WITH] TAG (…)` at `i`.
+    fn database_tag_list(&self, i: usize) -> Option<usize> {
+        let list = self.any_words_end(i, &[&["WITH", "TAG"], &["TAG"]])?;
+        self.parens_end(list).map(|_| list)
     }
 
     /// Parse database properties (DATA_RETENTION_TIME_IN_DAYS = value, etc.)
     fn parse_database_properties(
         &mut self,
+        properties: &mut Vec<Span>,
         extras: &mut Vec<AstUnknownClause>,
-    ) -> ParseResult<Option<Span>> {
-        let mut props_start: Option<u32> = None;
-        let mut props_end: u32 = 0;
-
+    ) -> ParseResult<()> {
         while let Some(tok) = self.peek_non_trivia() {
             // Stop conditions
-            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-                break;
-            }
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Comment))
-                || matches!(tok.kind, TokenKind::Keyword(Keyword::Tag))
-                || tok.lexeme(self.source).eq_ignore_ascii_case("WITH")
+            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi))
+                || matches!(
+                    tok.kind,
+                    TokenKind::Keyword(Keyword::Comment | Keyword::Tag)
+                )
+                || self.database_tag_list(self.idx).is_some()
+                || self.next_statement_at(self.idx)
             {
                 break;
             }
 
-            let prop_start = tok.span.start;
-
-            if let Some((s, e)) = self.try_consume_mysql_charset_property()? {
-                if props_start.is_none() {
-                    props_start = Some(s);
-                }
-                props_end = e;
+            if let Some((start, end)) = self.try_consume_mysql_charset_property()? {
+                properties.push(Span { start, end });
+                continue;
+            }
+            if self.parse_create_database_options(properties)
+                || self.keep_unread_mysql_charset(extras)
+            {
                 continue;
             }
 
-            // Check if this is a known property (match lexeme like session_policy.rs)
-            if matches!(tok.kind, TokenKind::Identifier { .. }) {
-                let lex_up = tok.lexeme(self.source).to_uppercase();
-                match lex_up.as_str() {
-                    "DATA_RETENTION_TIME_IN_DAYS"
-                    | "MAX_DATA_EXTENSION_TIME_IN_DAYS"
-                    | "EXTERNAL_VOLUME"
-                    | "CATALOG"
-                    | "REPLACE_INVALID_CHARACTERS"
-                    | "DEFAULT_DDL_COLLATION"
-                    | "STORAGE_SERIALIZATION_POLICY"
-                    | "LOG_LEVEL"
-                    | "TRACE_LEVEL"
-                    | "CATALOG_SYNC" => {
-                        self.advance(); // consume property name
-                        let _eq_tok = self
-                            .advance()
-                            .ok_or_eof(self.current_span(), vec!["=".to_string()])?;
-                        let value_tok = self
-                            .advance()
-                            .ok_or_eof(self.current_span(), vec!["value".to_string()])?;
-                        if props_start.is_none() {
-                            props_start = Some(prop_start);
-                        }
-                        props_end = value_tok.span.end;
-                    }
-                    _ => {
-                        // Unknown property - defensive design
-                        let unknown_tok = self
-                            .advance()
-                            .expect_invariant("unknown property consumed after identifier match");
-                        // Consume until next known property or semicolon
-                        while let Some(next) = self.peek_non_trivia() {
-                            if matches!(next.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-                                break;
-                            }
-                            if matches!(
-                                next.kind,
-                                TokenKind::Keyword(Keyword::Comment | Keyword::Tag)
-                            ) {
-                                break;
-                            }
-                            if matches!(next.kind, TokenKind::Identifier { .. }) {
-                                let next_up = next.lexeme(self.source).to_uppercase();
-                                if next_up == "DATA_RETENTION_TIME_IN_DAYS"
-                                    || next_up == "MAX_DATA_EXTENSION_TIME_IN_DAYS"
-                                    || next_up == "EXTERNAL_VOLUME"
-                                    || next_up == "CATALOG"
-                                    || next_up == "WITH"
-                                {
-                                    break;
-                                }
-                            }
-                            self.advance();
-                        }
-                        let end_pos = if self.idx > 0 {
-                            self.tokens[self.idx - 1].span.end
-                        } else {
-                            unknown_tok.span.end
-                        };
-                        extras.push(AstUnknownClause {
-                            introducer: Some(unknown_tok.span),
-                            span: Span {
-                                start: prop_start,
-                                end: end_pos,
-                            },
-                            kind: UnknownKind::Property,
-                            node_id: self.id_gen.next(),
-                        });
-                    }
-                }
-            } else {
-                // Unexpected token type - stop
+            // A word that is no property, or `OWNER` with no value.
+            let unknown = matches!(
+                tok.kind,
+                TokenKind::Identifier { .. } | TokenKind::Keyword(Keyword::Owner)
+            );
+            if !unknown || !self.keep_unread_database_text(extras) {
                 break;
             }
         }
-
-        if let Some(start) = props_start {
-            Ok(Some(Span {
-                start,
-                end: props_end,
-            }))
-        } else {
-            Ok(None)
-        }
+        Ok(())
     }
 
-    /// Parse trailing COMMENT and TAG clauses
+    /// Keeps the text at the cursor, consumed, as not read: up to the next
+    /// option, `COMMENT`, `TAG` or `WITH`, `;`, or statement
+    /// ([`Self::next_statement_at`]). False, consuming nothing, where there
+    /// is none.
+    fn keep_unread_database_text(&mut self, extras: &mut Vec<AstUnknownClause>) -> bool {
+        let first = self.idx;
+        let mut past = first + 1;
+        while let Some(next) = self.tokens.get(past) {
+            let option = matches!(next.kind, TokenKind::Identifier { .. })
+                && self.create_database_option_end(past).is_some();
+            if option
+                || ends_statement(next)
+                || self.database_clause_at(past)
+                || self.next_statement_at(past)
+            {
+                break;
+            }
+            past += 1;
+        }
+        let Some(span) = self.tokens_span(first, past) else {
+            return false;
+        };
+        extras.push(AstUnknownClause {
+            introducer: self.tokens.get(first).map(|t| t.span),
+            text: crate::ast::UnreadText { span },
+            kind: UnknownKind::Property,
+            node_id: self.id_gen.next(),
+        });
+        self.idx = past;
+        true
+    }
+
+    /// Parse trailing COMMENT and TAG clauses. A `COMMENT`, `TAG` or `WITH`
+    /// that starts neither, nor the next statement, is kept as not read.
     fn parse_database_trailing_clauses(
         &mut self,
         comment_span: &mut Option<Span>,
         tag_span: &mut Option<Span>,
         tags: &mut Vec<AstTagRef>,
+        extras: &mut Vec<AstUnknownClause>,
     ) -> ParseResult<()> {
         while let Some(tok) = self.peek_non_trivia() {
             if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
@@ -781,62 +1064,29 @@ impl<'a> Parser<'a> {
             }
 
             // COMMENT = '...'
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Comment)) {
-                let start = tok.span.start;
-                self.advance();
-                if let Some(eq) = self.peek_non_trivia() {
-                    if matches!(eq.kind, TokenKind::Operator(Operator::Eq)) {
-                        self.advance();
-                        if let Some(val) = self.peek_non_trivia() {
-                            *comment_span = Some(Span {
-                                start,
-                                end: val.span.end,
-                            });
-                            self.advance();
-                        }
-                    }
-                }
+            let comment = self
+                .words_end(self.idx, &["COMMENT", "="])
+                .and_then(|value| self.database_value_end(value));
+            if let Some(past) = comment {
+                *comment_span = self.tokens_span(self.idx, past);
+                self.idx = past;
                 continue;
             }
 
             // [WITH] TAG (...)
-            if tok.lexeme(self.source).eq_ignore_ascii_case("WITH")
-                || matches!(tok.kind, TokenKind::Keyword(Keyword::Tag))
-            {
+            if let Some(list) = self.database_tag_list(self.idx) {
                 let start = tok.span.start;
-                if tok.lexeme(self.source).eq_ignore_ascii_case("WITH") {
-                    self.advance(); // WITH
-                }
-
-                if let Some(tag_tok) = self.peek_non_trivia() {
-                    if matches!(tag_tok.kind, TokenKind::Keyword(Keyword::Tag)) {
-                        self.advance(); // TAG
-                    }
-                }
-
-                // The parenthesised list, or what follows up to the statement end
-                let mut end = self.current_span().end;
-                if self
-                    .peek_non_trivia()
-                    .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)))
-                {
-                    (end, *tags) = self.parse_tag_assignments_in_parens()?;
-                } else {
-                    while let Some(t) = self.peek_non_trivia() {
-                        if matches!(t.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-                            break;
-                        }
-                        end = t.span.end;
-                        self.advance();
-                    }
-                }
-
+                self.idx = list;
+                let end;
+                (end, *tags) = self.parse_tag_assignments_in_parens()?;
                 *tag_span = Some(Span { start, end });
                 continue;
             }
 
-            // Unknown - stop
-            break;
+            let unknown = self.database_clause_at(self.idx) && !self.next_statement_at(self.idx);
+            if !unknown || !self.keep_unread_database_text(extras) {
+                break;
+            }
         }
         Ok(())
     }
@@ -867,37 +1117,6 @@ impl<'a> Parser<'a> {
             n += 1;
         }
         false
-    }
-
-    /// Consume tokens until semicolon or EOF, return end position
-    pub(crate) fn consume_until_semi_or_eof(&mut self) -> ParseResult<u32> {
-        self.consume_until_semi_or_eof_before(usize::MAX)
-    }
-
-    /// [`Self::consume_until_semi_or_eof`], consuming no token at or past
-    /// the index `bound` ([`Parser::clauses_bound`]).
-    pub(crate) fn consume_until_semi_or_eof_before(&mut self, bound: usize) -> ParseResult<u32> {
-        let from = self.idx;
-        let mut end = self.current_span().end;
-        while let Some(tok) = self.peek_non_trivia().filter(|_| self.idx < bound) {
-            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-                break;
-            }
-            end = tok.span.end;
-            self.advance();
-        }
-        // The text is not read: its secrets are recorded as unparsed text's are.
-        self.record_unparsed_secrets(from, self.idx);
-        Ok(end)
-    }
-
-    /// Get previous token's span end
-    fn previous_span_end(&self) -> u32 {
-        if self.idx > 0 {
-            self.tokens[self.idx - 1].span.end
-        } else {
-            0
-        }
     }
 
     //==========================================================================
@@ -994,6 +1213,10 @@ impl<'a> Parser<'a> {
             )
         })?;
         let tok_upper = tok.lexeme(self.source).to_uppercase();
+
+        if let Some(renamed) = self.parse_alter_database_modify_name()? {
+            return Ok(renamed);
+        }
 
         let kind: AstAlterDatabaseActionKind;
         let mut action_end: u32;
@@ -1108,7 +1331,9 @@ impl<'a> Parser<'a> {
                         let comment_start = comment_tok.span.start;
 
                         // = 'value'
-                        action_end = self.consume_until_semi_or_eof()?;
+                        action_end = self
+                            .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                            .end;
 
                         kind = AstAlterDatabaseActionKind::SetComment {
                             set_span,
@@ -1127,7 +1352,9 @@ impl<'a> Parser<'a> {
                         }
                         let props_start = self.current_span().start;
                         let bound = self.clauses_bound(self.database_set_options_end(self.idx));
-                        action_end = self.consume_until_semi_or_eof_before(bound)?;
+                        action_end = self
+                            .record_unparsed_secrets_of(|p| p.consume_statement_text_before(bound))
+                            .end;
 
                         kind = AstAlterDatabaseActionKind::SetProperties {
                             set_span,
@@ -1184,7 +1411,9 @@ impl<'a> Parser<'a> {
                     } else {
                         // UNSET properties
                         let props_start = self.current_span().start;
-                        action_end = self.consume_until_semi_or_eof()?;
+                        action_end = self
+                            .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                            .end;
 
                         kind = AstAlterDatabaseActionKind::UnsetProperties {
                             unset_span,
@@ -1287,7 +1516,9 @@ impl<'a> Parser<'a> {
                         .ok_or_eof(failover_span, vec!["ACCOUNTS".to_string()])?;
 
                     let to_accounts_start = self.current_span().start;
-                    action_end = self.consume_until_semi_or_eof()?;
+                    action_end = self
+                        .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                        .end;
 
                     kind = AstAlterDatabaseActionKind::EnableFailover {
                         enable_span,
@@ -1299,7 +1530,9 @@ impl<'a> Parser<'a> {
                     };
                 } else {
                     // Unknown ENABLE action
-                    action_end = self.consume_until_semi_or_eof()?;
+                    action_end = self
+                        .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                        .end;
                     let unknown_span = Span {
                         start: enable_span.start,
                         end: action_end,
@@ -1307,13 +1540,13 @@ impl<'a> Parser<'a> {
                     extras.push(AstUnknownClause {
                         node_id: self.id_gen.next(),
                         introducer: Some(enable_span),
-                        span: unknown_span,
+                        text: crate::ast::UnreadText { span: unknown_span },
                         kind: UnknownKind::Clause,
                     });
                     kind = AstAlterDatabaseActionKind::Unknown(AstUnknownClause {
                         node_id: self.id_gen.next(),
                         introducer: Some(enable_span),
-                        span: unknown_span,
+                        text: crate::ast::UnreadText { span: unknown_span },
                         kind: UnknownKind::Clause,
                     });
                 }
@@ -1347,7 +1580,9 @@ impl<'a> Parser<'a> {
                             if let Some(accts) = self.peek_non_trivia() {
                                 if accts.lexeme(self.source).eq_ignore_ascii_case("ACCOUNTS") {
                                     self.advance(); // ACCOUNTS
-                                    action_end = self.consume_until_semi_or_eof()?;
+                                    action_end = self
+                                        .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                                        .end;
                                     to_accounts_span = Some(Span {
                                         start: to_start,
                                         end: action_end,
@@ -1390,7 +1625,9 @@ impl<'a> Parser<'a> {
                             if let Some(accts) = self.peek_non_trivia() {
                                 if accts.lexeme(self.source).eq_ignore_ascii_case("ACCOUNTS") {
                                     self.advance(); // ACCOUNTS
-                                    action_end = self.consume_until_semi_or_eof()?;
+                                    action_end = self
+                                        .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                                        .end;
                                     to_accounts_span = Some(Span {
                                         start: to_start,
                                         end: action_end,
@@ -1419,13 +1656,17 @@ impl<'a> Parser<'a> {
                     };
                 } else {
                     // Unknown DISABLE action
-                    action_end = self.consume_until_semi_or_eof()?;
+                    action_end = self
+                        .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                        .end;
                     kind = AstAlterDatabaseActionKind::Unknown(AstUnknownClause {
                         node_id: self.id_gen.next(),
                         introducer: Some(disable_span),
-                        span: Span {
-                            start: disable_span.start,
-                            end: action_end,
+                        text: crate::ast::UnreadText {
+                            span: Span {
+                                start: disable_span.start,
+                                end: action_end,
+                            },
                         },
                         kind: UnknownKind::Clause,
                     });
@@ -1460,14 +1701,18 @@ impl<'a> Parser<'a> {
                 let bound = self
                     .database_action_end(self.idx)
                     .map_or(usize::MAX, |end| self.clauses_bound(end));
-                action_end = self.consume_until_semi_or_eof_before(bound)?;
+                action_end = self
+                    .record_unparsed_secrets_of(|p| p.consume_statement_text_before(bound))
+                    .end;
 
                 kind = AstAlterDatabaseActionKind::Unknown(AstUnknownClause {
                     node_id: self.id_gen.next(),
                     introducer: Some(introducer_span),
-                    span: Span {
-                        start: introducer_span.start,
-                        end: action_end,
+                    text: crate::ast::UnreadText {
+                        span: Span {
+                            start: introducer_span.start,
+                            end: action_end,
+                        },
                     },
                     kind: UnknownKind::Clause,
                 });
@@ -1484,6 +1729,41 @@ impl<'a> Parser<'a> {
         };
 
         Ok((action, action_end))
+    }
+
+    /// SQL Server's `MODIFY NAME = <new_name>` at the current token,
+    /// consumed: the action and where it ends; `None` where the current
+    /// token starts no such clause (`MODIFY FILE`, `MODIFY FILEGROUP`).
+    fn parse_alter_database_modify_name(
+        &mut self,
+    ) -> ParseResult<Option<(AstAlterDatabaseAction, u32)>> {
+        let assigns = self
+            .words_end(self.idx, &["MODIFY", "NAME"])
+            .and_then(|eq| self.tokens.get(eq))
+            .is_some_and(|t| matches!(t.kind, TokenKind::Operator(Operator::Eq)));
+        if !assigns {
+            return Ok(None);
+        }
+        let modify_span = self
+            .advance()
+            .expect_invariant("MODIFY: matched above")
+            .span;
+        let keyword_span = self.advance().expect_invariant("NAME: matched above").span;
+        self.advance().expect_invariant("=: matched above");
+        let new_name_span = self.parse_qualified_name_span()?;
+        let action = AstAlterDatabaseAction {
+            node_id: self.id_gen.next(),
+            span: Span {
+                start: modify_span.start,
+                end: new_name_span.end,
+            },
+            kind: AstAlterDatabaseActionKind::ModifyName {
+                modify_span,
+                name_keyword_span: keyword_span,
+                new_name_span,
+            },
+        };
+        Ok(Some((action, new_name_span.end)))
     }
 
     /// The index past T-SQL `ALTER DATABASE … SET` options at `i`:

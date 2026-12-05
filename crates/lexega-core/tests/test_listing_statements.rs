@@ -67,6 +67,60 @@ fn test_publish_discriminates() {
 }
 
 #[test]
+fn test_alter_listing_publish_fires() {
+    let published = analyze_and_get_rules("ALTER LISTING lst PUBLISH;");
+    assert!(
+        published.contains("SNW-LISTING-PUBLISH"),
+        "got {published:?}"
+    );
+    let unpublished = analyze_and_get_rules("ALTER LISTING lst UNPUBLISH;");
+    assert!(
+        !unpublished.contains("SNW-LISTING-PUBLISH"),
+        "got {unpublished:?}"
+    );
+}
+
+#[test]
+fn test_alter_listing_manifest_publish_fires() {
+    let on = analyze_and_get_rules("ALTER LISTING lst AS 'title: t' PUBLISH = TRUE;");
+    assert!(on.contains("SNW-LISTING-PUBLISH"), "got {on:?}");
+    let off = analyze_and_get_rules("ALTER LISTING lst AS 'title: t' PUBLISH = FALSE;");
+    assert!(!off.contains("SNW-LISTING-PUBLISH"), "got {off:?}");
+}
+
+#[test]
+fn test_alter_listing_actions_parsed() {
+    use lexega_core::ast::AstListingAction;
+    let action = |sql: &str| {
+        let script = parse_sql(sql).expect("parse");
+        let Some(AstStmt::AlterListing(l)) = script.stmts.first() else {
+            panic!("expected AlterListing: {sql}");
+        };
+        (
+            l.action,
+            l.publish_span
+                .map(|s| slice(sql, s.start, s.end).to_string()),
+        )
+    };
+    assert_eq!(
+        action("ALTER LISTING lst PUBLISH;"),
+        (AstListingAction::Publish, None)
+    );
+    assert_eq!(
+        action("ALTER LISTING IF EXISTS lst UNPUBLISH;"),
+        (AstListingAction::Unpublish, None)
+    );
+    assert_eq!(
+        action("ALTER LISTING lst AS $$ title: z; q: 1 $$ PUBLISH = TRUE REVIEW = FALSE;"),
+        (AstListingAction::Other, Some("TRUE".to_string()))
+    );
+    assert_eq!(
+        action("ALTER LISTING lst REVIEW;"),
+        (AstListingAction::Other, None)
+    );
+}
+
+#[test]
 fn test_external_table_volume_still_route_correctly() {
     // The EXTERNAL LISTING arm must not capture EXTERNAL TABLE / EXTERNAL
     // VOLUME.
@@ -137,5 +191,7 @@ fn test_forms_format_safe() {
     );
     assert_formats_safe("ALTER LISTING lst SET PUBLISH = FALSE;");
     assert_formats_safe("ALTER LISTING IF EXISTS lst UNPUBLISH;");
+    assert_formats_safe("ALTER LISTING lst PUBLISH;");
+    assert_formats_safe("ALTER LISTING lst AS 'title: t' PUBLISH = TRUE COMMENT = 'c';");
     assert_formats_safe("DROP LISTING lst;");
 }

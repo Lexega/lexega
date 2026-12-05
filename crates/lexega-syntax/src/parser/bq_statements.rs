@@ -22,8 +22,9 @@ use crate::ast::types::{
     AstBqAlterModel, AstBqCreateModel, AstBqDropModel, AstBqExportData, AstBqExportModel,
     AstBqSimpleUtility, AstObjectRef, AstStmt,
 };
+use crate::ast::AstOrWord;
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
-use crate::lexer::{Keyword, LiteralKind, Operator, Punctuation, Span, Token, TokenKind};
+use crate::lexer::{Keyword, Operator, Punctuation, Span, Token, TokenKind};
 use crate::parser::core::Parser;
 use crate::parser::create_table::PolicyClause;
 
@@ -31,25 +32,6 @@ impl<'a> Parser<'a> {
     // ───────────────────────────────────────────────────────────────
     // Shared helper
     // ───────────────────────────────────────────────────────────────
-
-    /// Consume all tokens until semicolon (or EOF), returning the end offset.
-    /// The text is not read: its secrets are recorded as unparsed text's are.
-    fn bq_consume_until_semi(&mut self, start: u32) -> u32 {
-        let from = self.idx;
-        let mut end = start;
-        while let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-                break;
-            }
-            if let Some(t) = self.advance() {
-                end = t.span.end;
-            } else {
-                break;
-            }
-        }
-        self.record_unparsed_secrets(from, self.idx);
-        end
-    }
 
     /// Build a BQ simple-utility statement from consumed span.
     fn make_bq_simple(
@@ -76,23 +58,13 @@ impl<'a> Parser<'a> {
                 "expected opening parenthesis".to_string(),
             ));
         }
-        let start = lparen.span.start;
-        let mut end = lparen.span.end;
-        let mut depth = 1u32;
-
-        while depth > 0 {
-            let tok = self
-                .advance()
-                .ok_or_eof(self.current_span(), vec![")".to_string()])?;
-            match tok.kind {
-                TokenKind::Punctuation(Punctuation::LParen) => depth += 1,
-                TokenKind::Punctuation(Punctuation::RParen) => depth -= 1,
-                _ => {}
-            }
-            end = tok.span.end;
-        }
-
-        Ok(Span { start, end })
+        // The list closes before its statement or batch ends.
+        let close = self.closing_paren_or_err(self.idx - 1)?;
+        self.idx = close + 1;
+        Ok(Span {
+            start: lparen.span.start,
+            end: self.tokens[close].span.end,
+        })
     }
 
     // ───────────────────────────────────────────────────────────────
@@ -128,7 +100,7 @@ impl<'a> Parser<'a> {
                 },
             ));
         }
-        let data_tok = self.advance().unwrap();
+        let data_tok = self.advance().expect_invariant("DATA checked above");
         let keyword_span = Span {
             start,
             end: data_tok.span.end,
@@ -196,7 +168,7 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
 
-        let with_tok = self.advance().unwrap();
+        let with_tok = self.advance().expect_invariant("WITH checked above");
         let with_start = with_tok.span.start;
 
         // Expect CONNECTION
@@ -261,7 +233,7 @@ impl<'a> Parser<'a> {
                 },
             ));
         }
-        let options_tok = self.advance().unwrap();
+        let options_tok = self.advance().expect_invariant("OPTIONS checked above");
         let start = options_tok.span.start;
         self.record_option_list_secrets(self.idx);
 
@@ -348,7 +320,7 @@ impl<'a> Parser<'a> {
                 },
             ));
         }
-        let data_tok = self.advance().unwrap();
+        let data_tok = self.advance().expect_invariant("DATA checked above");
         let keyword_span = Span {
             start,
             end: data_tok.span.end,
@@ -449,7 +421,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             if matches!(tok.kind, TokenKind::Keyword(Keyword::With)) {
-                let t = self.advance().unwrap();
+                let t = self.advance().expect_invariant("WITH peeked above");
                 if trailing_end.is_none() {
                     // trailing_start is already set from peek above
                 }
@@ -461,7 +433,7 @@ impl<'a> Parser<'a> {
                     {
                         break;
                     }
-                    let consumed = self.advance().unwrap();
+                    let consumed = self.advance().expect_invariant("token peeked above");
                     trailing_end = Some(consumed.span.end);
                     // Handle balanced parens inside WITH PARTITION COLUMNS (...)
                     if matches!(consumed.kind, TokenKind::Punctuation(Punctuation::LParen)) {
@@ -471,7 +443,7 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 // Unknown token before semicolon — consume it
-                let t = self.advance().unwrap();
+                let t = self.advance().expect_invariant("token peeked above");
                 trailing_end = Some(t.span.end);
             }
         }
@@ -521,7 +493,7 @@ impl<'a> Parser<'a> {
                 },
             ));
         }
-        let from_tok = self.advance().unwrap();
+        let from_tok = self.advance().expect_invariant("FROM checked above");
         let start = from_tok.span.start;
 
         // Expect FILES
@@ -679,7 +651,7 @@ impl<'a> Parser<'a> {
                     )
                 })?;
 
-                if !matches!(desc_tok.kind, TokenKind::Literal(LiteralKind::String)) {
+                if !desc_tok.kind.is_string_literal() {
                     return Err(ParseError::new(
                         desc_tok.span,
                         ParseErrorKind::InvalidStatement {
@@ -734,21 +706,6 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let start = create_tok.span.start;
-
-        // Skip optional OR REPLACE
-        if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(crate::lexer::Keyword::Or)) {
-                self.advance(); // consume OR
-                if let Some(replace_tok) = self.peek_non_trivia() {
-                    if replace_tok
-                        .lexeme(self.source)
-                        .eq_ignore_ascii_case("REPLACE")
-                    {
-                        self.advance(); // consume REPLACE
-                    }
-                }
-            }
-        }
 
         // Consume SNAPSHOT (Identifier)
         let _snapshot_tok = self
@@ -862,7 +819,9 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["DROP".to_string()])?;
         let start = drop_tok.span.start;
-        let end = self.bq_consume_until_semi(start);
+        let end = self
+            .record_unparsed_secrets_of(|p| p.consume_to_statement_end(start))
+            .end;
         Ok(self.make_bq_simple(start, end, AstStmt::BqDropSnapshotTable))
     }
 
@@ -1229,7 +1188,9 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["ALTER".to_string()])?;
         let start = alter_tok.span.start;
         let first = self.idx;
-        let end = self.bq_consume_until_semi(start);
+        let end = self
+            .record_unparsed_secrets_of(|p| p.consume_to_statement_end(start))
+            .end;
         // The statement is kept as written, its text unparsed.
         self.record_unparsed_secrets(first, self.idx);
         Ok(self.make_bq_simple(start, end, AstStmt::BqAlterVectorIndex))
@@ -1275,7 +1236,7 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let start = create_tok.span.start;
 
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
 
         // Consume EXTERNAL (Identifier, NOT Keyword)
         let external_tok = self
@@ -1312,7 +1273,7 @@ impl<'a> Parser<'a> {
                         self.advance(); // consume NOT
                         if let Some(exists_tok) = self.peek_non_trivia() {
                             if matches!(exists_tok.kind, TokenKind::Keyword(Keyword::Exists)) {
-                                let et = self.advance().unwrap(); // consume EXISTS
+                                let et = self.advance().expect_invariant("EXISTS peeked above"); // consume EXISTS
                                 keyword_end = et.span.end;
                             }
                         }
@@ -1347,11 +1308,11 @@ impl<'a> Parser<'a> {
         // whole bag (routed through the bq_options credential-literal harvest so
         // a hardcoded LOCATION/REJECTED_ROW_LOCATION leak no longer fragments
         // off unseen) and lift the DATA_SOURCE binding — the federated-access
-        // discriminator. Once consumed, the dialect loops below see `;` and
-        // no-op, so the rest of the parser is untouched.
+        // discriminator. The statement ends after it and its `AS <query>`:
+        // no clause of another dialect follows.
         let mut tsql_with_options_span: Option<Span> = None;
         let mut data_source_span: Option<Span> = None;
-        let mut as_query: Option<Result<Box<AstStmt>, Span>> = None;
+        let mut as_query: Option<Result<Box<AstStmt>, crate::ast::UnreadText>> = None;
         let mut as_query_end: Option<u32> = None;
         if matches!(
             self.peek_non_trivia().map(|t| &t.kind),
@@ -1368,6 +1329,8 @@ impl<'a> Parser<'a> {
                 let lparen = self
                     .advance()
                     .ok_or_eof(self.current_span(), vec!["(".to_string()])?;
+                // The bag closes before its statement or batch ends.
+                self.closing_paren_or_err(self.idx - 1)?;
                 let mut depth: u32 = 1;
                 let mut end = lparen.span.end;
                 while depth > 0 {
@@ -1441,24 +1404,9 @@ impl<'a> Parser<'a> {
                     // recognized (mirror `ctas_query`): rewind and capture the
                     // body as a span up to the depth-0 statement boundary.
                     self.idx = query_start_idx;
-                    let mut end = as_start;
-                    while let Some(t) = self.peek_non_trivia() {
-                        if matches!(
-                            t.kind,
-                            TokenKind::Eof | TokenKind::Punctuation(Punctuation::Semi)
-                        ) {
-                            break;
-                        }
-                        let consumed = self
-                            .advance()
-                            .ok_or_eof(self.current_span(), vec![";".to_string()])?;
-                        end = consumed.span.end;
-                    }
-                    as_query_end = Some(end);
-                    as_query = Some(Err(Span {
-                        start: as_start,
-                        end,
-                    }));
+                    let text = self.consume_to_statement_end(as_start);
+                    as_query_end = Some(text.end);
+                    as_query = Some(Err(crate::ast::UnreadText { span: text }));
                 }
             }
         }
@@ -1556,7 +1504,8 @@ impl<'a> Parser<'a> {
                             self.advance(); // consume CONNECTION
                             if let Some(conn_tok) = self.peek_non_trivia() {
                                 if matches!(conn_tok.kind, TokenKind::Keyword(Keyword::Default)) {
-                                    let ct = self.advance().unwrap();
+                                    let ct =
+                                        self.advance().expect_invariant("DEFAULT peeked above");
                                     connection_span = Some(Span {
                                         start: with_start,
                                         end: ct.span.end,
@@ -1614,7 +1563,7 @@ impl<'a> Parser<'a> {
                 }
                 self.advance(); // unknown — consume and continue
             }
-        } else {
+        } else if tsql_with_options_span.is_none() {
             // ── Snowflake clause loop ──
             while let Some(tok) = self.peek_non_trivia() {
                 if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
@@ -1694,7 +1643,7 @@ impl<'a> Parser<'a> {
                                     end: paren.end,
                                 });
                             } else {
-                                let val = self.advance().unwrap();
+                                let val = self.advance().expect_invariant("token peeked above");
                                 file_format_span = Some(Span {
                                     start: clause_start,
                                     end: val.span.end,
@@ -1717,7 +1666,7 @@ impl<'a> Parser<'a> {
                         let mut clause_end = tok.span.end;
                         if let Some(t) = self.peek_non_trivia() {
                             if matches!(t.kind, TokenKind::Keyword(Keyword::Grants)) {
-                                let grants = self.advance().unwrap();
+                                let grants = self.advance().expect_invariant("GRANTS peeked above");
                                 clause_end = grants.span.end;
                             }
                         }
@@ -1995,7 +1944,7 @@ impl<'a> Parser<'a> {
             AstCreateExternalTable {
                 node_id: self.id_gen.next(),
                 span,
-                or_replace_span,
+                or_clause: or_clause.clause(),
                 keyword_span,
                 table_name_span,
                 schema_span,
@@ -2147,7 +2096,9 @@ impl<'a> Parser<'a> {
             // statement (consume so it is not re-parsed as a new statement).
             if matches!(tok.kind, TokenKind::Keyword(Keyword::Create)) {
                 let clause_start = tok.span.start;
-                let clause_end = self.bq_consume_until_semi(clause_start);
+                let clause_end = self
+                    .record_unparsed_secrets_of(|p| p.consume_to_statement_end(clause_start))
+                    .end;
                 create_external_database_span = Some(Span {
                     start: clause_start,
                     end: clause_end,
@@ -2307,7 +2258,7 @@ impl<'a> Parser<'a> {
 
         // String literal: LOCATION = 's3://bucket/path/'
         if matches!(tok.kind, TokenKind::Literal(_)) {
-            let val = self.advance().unwrap();
+            let val = self.advance().expect_invariant("literal peeked above");
             return Ok(val.span.end);
         }
 
@@ -2322,7 +2273,11 @@ impl<'a> Parser<'a> {
                     if self.is_ext_table_clause_boundary(t) {
                         break;
                     }
-                    end = self.advance().unwrap().span.end;
+                    end = self
+                        .advance()
+                        .expect_invariant("token peeked above")
+                        .span
+                        .end;
                 }
             }
         }
@@ -2442,27 +2397,7 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let start = create_tok.span.start;
 
-        // Parse optional OR REPLACE
-        let mut or_replace = false;
-        if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                self.advance(); // consume OR
-                                // Expect REPLACE
-                let rep = self
-                    .advance()
-                    .ok_or_eof(self.current_span(), vec!["REPLACE".to_string()])?;
-                if !rep.lexeme(self.source).eq_ignore_ascii_case("REPLACE") {
-                    return Err(ParseError::invalid_statement(
-                        rep.span,
-                        format!(
-                            "Expected REPLACE after OR, found '{}'",
-                            rep.lexeme(self.source)
-                        ),
-                    ));
-                }
-                or_replace = true;
-            }
-        }
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
 
         // Consume MODEL (Identifier)
         let model_tok = self
@@ -2480,7 +2415,7 @@ impl<'a> Parser<'a> {
         let mut keyword_end = model_tok.span.end;
         if let Some(tok) = self.peek_non_trivia() {
             if matches!(tok.kind, TokenKind::Keyword(Keyword::If)) {
-                let if_tok = self.advance().unwrap();
+                let if_tok = self.advance().expect_invariant("IF peeked above");
                 // Expect NOT
                 let not_tok = self
                     .advance()
@@ -2617,7 +2552,7 @@ impl<'a> Parser<'a> {
                     )
                 })?;
                 let clause_end = if matches!(next.kind, TokenKind::Keyword(Keyword::Default)) {
-                    let default_tok = self.advance().unwrap();
+                    let default_tok = self.advance().expect_invariant("DEFAULT peeked above");
                     default_tok.span.end
                 } else {
                     let conn_span = self.parse_object_name_span()?;
@@ -2658,7 +2593,7 @@ impl<'a> Parser<'a> {
             node_id: self.id_gen.next(),
             span,
             keyword_span,
-            or_replace,
+            or_clause: or_clause.clause(),
             if_not_exists,
             model_name_span,
             transform_span,

@@ -17,6 +17,7 @@
 //! the assigned `TRUE` / `FALSE` value: presence of the span drives
 //! the typed flag.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{AstCreateStream, AstDropStream, NodeId};
 use crate::lexer::token::Span;
 
@@ -48,9 +49,11 @@ pub struct StreamTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct StreamOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
+    /// Snowflake `COPY GRANTS`: the replaced stream's grants are kept.
+    pub copy_grants: bool,
 }
 
 /// Per-property typed flags collected from [`AstCreateStream`]. Each
@@ -81,9 +84,9 @@ pub fn lower_create_stream_to_stream_plan(s: &AstCreateStream, source: &str) -> 
         action: StreamAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: StreamOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
+            copy_grants: s.copy_grants_span.is_some(),
         },
         create_flags,
         node_id: s.node_id,
@@ -97,9 +100,9 @@ pub fn lower_drop_stream_to_stream_plan(s: &AstDropStream, source: &str) -> Stre
         action: StreamAction::Drop,
         target: Some(target_from_span(source, s.name_span)),
         options: StreamOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
+            copy_grants: false,
         },
         create_flags: StreamCreateFlags::default(),
         node_id: s.node_id,

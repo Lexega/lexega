@@ -52,6 +52,7 @@ fn users_catalog() -> CatalogIndex {
                     constraints: vec![],
                     comment: None,
                     tags: vec![],
+                    columns_in_order: true,
                 }],
             }],
         }],
@@ -118,6 +119,50 @@ fn a_proposed_column_the_target_has_is_not_reported() {
         let ids = rule_ids(sql);
         assert!(!ids.iter().any(|id| id == UNKNOWN), "{sql}: {ids:?}");
     }
+}
+
+/// The column an upsert's update action assigns is named by its column,
+/// without the qualifier, and is written where its value is: the proposed
+/// row's column with its qualifier.
+#[test]
+fn the_column_an_upsert_assigns_is_named_by_its_column() {
+    // The INSERT does not list the column the action writes.
+    let sql = "INSERT INTO test_db.public.users (id) VALUES (1) \
+               ON CONFLICT (id) DO UPDATE SET users.email = EXCLUDED.email";
+    let config = AnalysisConfig {
+        trace_mode: true,
+        dialect: Some(lexega_core::dialect::postgres()),
+        ..Default::default()
+    };
+    let report = analyze_risk_with_policy_config_and_catalog_index(sql, &config, &users_catalog())
+        .expect("analyzes");
+    let facts = report
+        .statement_traces
+        .iter()
+        .find_map(|trace| trace.facts.as_ref())
+        .expect("the statement's facts");
+    let written = &facts.query.as_ref().expect("query facts").written_columns;
+    let [column] = written.as_slice() else {
+        panic!("expected one written column, got {written:#?}");
+    };
+    assert_eq!(column.column.raw, "email", "{written:#?}");
+    let span = column.source_span.expect("where the column is written");
+    assert_eq!(
+        &sql[span.start as usize..span.end as usize],
+        "EXCLUDED.email",
+        "{written:#?}"
+    );
+    let used = &facts.query.as_ref().expect("query facts").references_column;
+    let email = used
+        .iter()
+        .find(|usage| usage.column.name.raw.eq_ignore_ascii_case("email"))
+        .unwrap_or_else(|| panic!("the email column's usage: {used:#?}"));
+    let span = email.source_span.expect("where the column is used");
+    assert_eq!(
+        &sql[span.start as usize..span.end as usize],
+        "EXCLUDED.email",
+        "{used:#?}"
+    );
 }
 
 #[test]

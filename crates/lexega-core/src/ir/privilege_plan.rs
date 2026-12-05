@@ -11,7 +11,7 @@
 //! The shape mirrors the public-facing
 //! [`crate::facts::privilege::PrivilegeFacts`] but reuses the AST-side
 //! closed enums ([`crate::ast::AstObjectKind`],
-//! [`crate::ast::AstPrivilegeKind`], [`crate::ast::AstPluralObjectKind`])
+//! [`crate::ast::AstPrivilegeKind`], [`crate::ast::AstObjectKind`])
 //! as the typed leaf surface — the parser is the only legitimate
 //! text→typed conversion site, so re-projecting them at the IR layer
 //! would be redundant.
@@ -19,9 +19,9 @@
 //! `Privilege` / `ObjectKind` / `PrincipalKind` taxonomy.
 
 use crate::ast::{
-    AstCascadeMode, AstDeny, AstGrant, AstGrantObject, AstGrantShape, AstGrantee, AstObjectKind,
-    AstObjectScope, AstOwnershipDisposition, AstPluralObjectKind, AstPrivilegeKind, AstRevoke,
-    AstRevokeShape, NodeId,
+    AstCascadeMode, AstDeny, AstGrant, AstGrantObject, AstGrantOption, AstGrantShape, AstGrantee,
+    AstGrantor, AstImpliedSecurable, AstObjectKind, AstObjectScope, AstOwnershipDisposition,
+    AstPrivilegeKind, AstRevoke, AstRevokeShape, AstRoleMembership, AstRoleOption, NodeId,
 };
 use crate::lexer::token::Span;
 
@@ -54,8 +54,9 @@ pub enum PrivilegeShape {
     /// `GRANT/REVOKE <privilege list> [ON <object>[, <object>...]] TO/FROM <grantee>[, ...]`.
     ///
     /// `objects` cardinality encodes the source shape:
-    /// - **empty** — server/account-tier MSSQL permission (`GRANT CONTROL
-    ///   SERVER TO ...`) with no `ON` clause.
+    /// - **empty** — a T-SQL server permission (`GRANT CONTROL SERVER TO
+    ///   ...`) with no `ON` clause; a T-SQL database permission with none
+    ///   is on [`PrivilegeObject::CurrentDatabase`].
     /// - **single** — standard form across Snowflake / Databricks / MSSQL /
     ///   MySQL / BigQuery.
     /// - **multi** — PostgreSQL `ON TABLE t1, t2, t3` multi-object form.
@@ -71,6 +72,12 @@ pub enum PrivilegeShape {
     Role {
         role_name_span: Span,
         grantee: PrivilegeGrantee,
+    },
+    /// `GRANT/REVOKE <role> [, …] TO/FROM <grantee> [, …]`: role membership
+    /// written without `ROLE`.
+    Membership {
+        roles: Vec<Span>,
+        grantees: Vec<PrivilegeGrantee>,
     },
     /// `GRANT/REVOKE DATABASE ROLE <name> TO/FROM <grantee>`
     DatabaseRole {
@@ -119,6 +126,8 @@ pub enum PrivilegeObject {
     Account,
     /// `ON METASTORE` — Databricks Unity Catalog metastore-tier singleton.
     Metastore,
+    /// `ON ANY FILE`, `ON ANONYMOUS FUNCTION`: a securable with no name.
+    Nameless(crate::ast::AstNamelessSecurable),
     /// `ON <object_kind> <name>[(<arg-types>)]`.
     Single {
         kind: AstObjectKind,
@@ -128,16 +137,25 @@ pub enum PrivilegeObject {
         /// list (possibly empty `()`).
         function_signature_present: bool,
     },
-    /// `ON ALL <plural> IN { DATABASE <db> | SCHEMA <sch> }`.
+    /// `ON ALL <plural> IN { DATABASE <db> | SCHEMA <sch> }`: `kind` is the
+    /// kind the plural names.
     AllInScope {
-        plural: AstPluralObjectKind,
+        kind: AstObjectKind,
         scope: PrivilegeObjectScope,
     },
     /// `ON FUTURE <plural> IN { DATABASE <db> | SCHEMA <sch> }`.
     FutureInScope {
-        plural: AstPluralObjectKind,
+        kind: AstObjectKind,
         scope: PrivilegeObjectScope,
     },
+    /// `ON ALL` with no scope: every object of the kind.
+    All { kind: AstObjectKind },
+    /// `ON DEFAULT`: the default object of the kind.
+    Default { kind: AstObjectKind },
+    /// No `ON`: the database the statement runs in (a T-SQL database
+    /// permission), by the name the script's `USE` before it gives
+    /// ([`PrivilegePlan::settle_current_database`]).
+    CurrentDatabase { name: Option<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +163,183 @@ pub enum PrivilegeObjectScope {
     Database { name_span: Span },
     Schema { name_span: Span },
     Catalog { name_span: Span },
+}
+
+/// A principal a statement creates, or the dialect holds built in
+/// ([`PrivilegePlan::settle_grantees`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreatedPrincipal {
+    User,
+    Role,
+    ApplicationRole,
+    /// A SQL Server login.
+    Login,
+    /// A SQL Server server role.
+    ServerRole,
+}
+
+impl CreatedPrincipal {
+    /// The namespace the principal's name is in.
+    pub fn namespace(self) -> PrincipalNamespace {
+        match self {
+            Self::User | Self::Role | Self::ApplicationRole => PrincipalNamespace::Database,
+            Self::Login | Self::ServerRole => PrincipalNamespace::Server,
+        }
+    }
+}
+
+/// Where a principal's name is: SQL Server keeps database principals
+/// (users, roles, application roles) apart from server principals (logins,
+/// server roles), so a user and a login may share a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrincipalNamespace {
+    Database,
+    Server,
+}
+
+impl PrivilegePlan {
+    /// Gives each grantee of unstated kind, and the principal `AS` names,
+    /// the kind `created` answers for its name in the namespace the
+    /// statement's securable puts it: database principals for a statement
+    /// on a schema, a database, a user, a role or a schema object, or a
+    /// database permission written with no `ON`, and for the new owner of
+    /// one of those but a database; server principals for a server
+    /// permission and for the new owner of a database, a login. A grantee
+    /// of a statement on another securable may be either and keeps its kind
+    /// unknown.
+    pub fn settle_grantees(
+        &mut self,
+        created: impl Fn(Span, PrincipalNamespace) -> Option<CreatedPrincipal>,
+    ) {
+        let in_database = |object: &PrivilegeObject| match object {
+            PrivilegeObject::Single { kind, .. } => matches!(
+                kind,
+                AstObjectKind::Schema
+                    | AstObjectKind::Database
+                    | AstObjectKind::User
+                    | AstObjectKind::Role
+                    | AstObjectKind::SchemaObject
+            ),
+            PrivilegeObject::CurrentDatabase { .. } => true,
+            PrivilegeObject::Account
+            | PrivilegeObject::Metastore
+            | PrivilegeObject::Nameless(_)
+            | PrivilegeObject::AllInScope { .. }
+            | PrivilegeObject::FutureInScope { .. }
+            | PrivilegeObject::All { .. }
+            | PrivilegeObject::Default { .. } => false,
+        };
+        // A server permission is written with no `ON`.
+        let (namespace, grantees): (Option<PrincipalNamespace>, Vec<&mut PrivilegeGrantee>) =
+            match &mut self.shape {
+                PrivilegeShape::Privilege {
+                    objects, grantees, ..
+                } => match objects.as_slice() {
+                    [object] if in_database(object) => (
+                        Some(PrincipalNamespace::Database),
+                        grantees.iter_mut().collect(),
+                    ),
+                    [] => (
+                        Some(PrincipalNamespace::Server),
+                        grantees.iter_mut().collect(),
+                    ),
+                    [_] | [_, _, ..] => (None, Vec::new()),
+                },
+                PrivilegeShape::Deny {
+                    object, grantees, ..
+                } => match object {
+                    Some(object) if in_database(object) => (
+                        Some(PrincipalNamespace::Database),
+                        grantees.iter_mut().collect(),
+                    ),
+                    None => (
+                        Some(PrincipalNamespace::Server),
+                        grantees.iter_mut().collect(),
+                    ),
+                    Some(_) => (None, Vec::new()),
+                },
+                PrivilegeShape::Ownership {
+                    object, grantee, ..
+                } => {
+                    let of_database = matches!(
+                        object,
+                        PrivilegeObject::Single {
+                            kind: AstObjectKind::Database,
+                            ..
+                        } | PrivilegeObject::CurrentDatabase { .. }
+                    );
+                    if of_database {
+                        (Some(PrincipalNamespace::Server), vec![grantee])
+                    } else if in_database(object) {
+                        (Some(PrincipalNamespace::Database), vec![grantee])
+                    } else {
+                        (None, Vec::new())
+                    }
+                }
+                PrivilegeShape::Role { grantee, .. }
+                | PrivilegeShape::DatabaseRole { grantee, .. } => {
+                    (Some(PrincipalNamespace::Database), vec![grantee])
+                }
+                PrivilegeShape::Membership { grantees, .. } => (
+                    Some(PrincipalNamespace::Database),
+                    grantees.iter_mut().collect(),
+                ),
+                PrivilegeShape::Unparsed { .. } => (None, Vec::new()),
+            };
+        let Some(namespace) = namespace else {
+            return;
+        };
+        let settle = |grantee: &mut PrivilegeGrantee| {
+            if let PrivilegeGrantee::Unstated { name_span } = *grantee {
+                *grantee = match created(name_span, namespace) {
+                    Some(CreatedPrincipal::User) => PrivilegeGrantee::User { name_span },
+                    Some(CreatedPrincipal::Role | CreatedPrincipal::ServerRole) => {
+                        PrivilegeGrantee::Role { name_span }
+                    }
+                    Some(CreatedPrincipal::ApplicationRole) => {
+                        PrivilegeGrantee::ApplicationRole { name_span }
+                    }
+                    Some(CreatedPrincipal::Login) => PrivilegeGrantee::Login { name_span },
+                    None => PrivilegeGrantee::Unstated { name_span },
+                };
+            }
+        };
+        grantees.into_iter().for_each(&settle);
+        if let Some(grantor) = self.options.grantor.as_mut() {
+            settle(grantor);
+        }
+    }
+
+    /// Names the database a permission written with no `ON` is on: `name`,
+    /// the database the script's `USE` before the statement gives, as
+    /// written.
+    pub fn settle_current_database(&mut self, name: Option<&str>) {
+        let objects: Vec<&mut PrivilegeObject> = match &mut self.shape {
+            PrivilegeShape::Privilege { objects, .. } => objects.iter_mut().collect(),
+            PrivilegeShape::Deny { object, .. } => object.iter_mut().collect(),
+            PrivilegeShape::Ownership { object, .. } => vec![object],
+            PrivilegeShape::Role { .. }
+            | PrivilegeShape::Membership { .. }
+            | PrivilegeShape::DatabaseRole { .. }
+            | PrivilegeShape::Unparsed { .. } => Vec::new(),
+        };
+        for object in objects {
+            if let PrivilegeObject::CurrentDatabase { name: held } = object {
+                *held = name.map(str::to_string);
+            }
+        }
+    }
+}
+
+/// The object a permission written with no `ON` is on, as its names say:
+/// none for a server permission, else the database the statement runs in.
+fn implied_object(implied: Option<AstImpliedSecurable>) -> Option<PrivilegeObject> {
+    match implied? {
+        AstImpliedSecurable::Server => None,
+        AstImpliedSecurable::CurrentDatabase => {
+            Some(PrivilegeObject::CurrentDatabase { name: None })
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -167,9 +362,33 @@ pub enum PrivilegeGrantee {
     ApplicationRole {
         name_span: Span,
     },
+    /// Databricks `RECIPIENT <name>`.
+    Recipient {
+        name_span: Span,
+    },
+    /// A principal named with no keyword where the dialect tells a user, a
+    /// group and a service principal apart by the name (Databricks).
+    Principal {
+        name_span: Span,
+    },
     /// `GROUP <name>` — Redshift permission group. Kept distinct from
     /// `Role` so role-targeted policy never misfires on a group.
     Group {
+        name_span: Span,
+    },
+    /// A principal named with no keyword where the dialect writes a user, a
+    /// role and an application role alike (SQL Server): its kind is what
+    /// the script shows ([`PrivilegePlan::settle_grantees`]), else unknown.
+    Unstated {
+        name_span: Span,
+    },
+    /// A SQL Server login: a principal of unstated kind the script or run
+    /// shows to be one ([`PrivilegePlan::settle_grantees`]).
+    Login {
+        name_span: Span,
+    },
+    /// A MySQL account, a user or a role: the statement does not say which.
+    Account {
         name_span: Span,
     },
     /// T-SQL `ALTER AUTHORIZATION ... TO SCHEMA OWNER` — ownership
@@ -185,16 +404,24 @@ pub enum PrivilegeGrantee {
 pub struct PrivilegeOptions {
     /// `WITH GRANT OPTION` — GRANT only.
     pub with_grant_option: bool,
-    /// `GRANT OPTION FOR` — REVOKE only.
-    pub grant_option_for: bool,
+    /// `<option> OPTION FOR`: the REVOKE removes only that option — REVOKE
+    /// only.
+    pub option_for: Option<AstGrantOption>,
     /// `RESTRICT` / `CASCADE` — REVOKE only.
     pub cascade_mode: Option<AstCascadeMode>,
     /// `CASCADE` keyword present — DENY only.
     pub deny_cascade: bool,
-    /// `AS <principal>` delegation clause — DENY only. The span covers
-    /// the principal name; the projection translates it into a
-    /// `PrincipalRef` at the facts boundary.
-    pub deny_as_principal: Option<Span>,
+    /// The principal the statement acts for: T-SQL and MySQL `AS
+    /// <principal>`, PostgreSQL `GRANTED BY <role>`, named as a grantee
+    /// written with no keyword is.
+    pub grantor: Option<PrivilegeGrantee>,
+    /// A role grant's `WITH <option> [, …]` — GRANT only.
+    pub role_options: Vec<AstRoleOption>,
+    /// Snowflake `FOR INTERVAL` / `UNTIL`: when a grant of a role to a
+    /// user ends — GRANT only.
+    pub expiration: Option<crate::ast::AstGrantExpiration>,
+    /// Snowflake `RESET EXPIRATION` — GRANT only.
+    pub reset_expiration: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -207,15 +434,18 @@ pub fn lower_grant_to_privilege_plan(g: &AstGrant) -> PrivilegePlan {
         AstGrantShape::Privilege(body) => {
             let shape = PrivilegeShape::Privilege {
                 privileges: lower_privilege_list(&body.privileges),
-                objects: body.objects.iter().map(lower_grant_object).collect(),
+                objects: body
+                    .objects
+                    .iter()
+                    .map(lower_grant_object)
+                    .chain(implied_object(body.implied_securable))
+                    .collect(),
                 grantees: body.grantees.iter().map(lower_grantee).collect(),
             };
             let options = PrivilegeOptions {
                 with_grant_option: body.with_grant_option.is_some(),
-                grant_option_for: false,
-                cascade_mode: None,
-                deny_cascade: false,
-                deny_as_principal: None,
+                grantor: lower_grantor(&body.grantor),
+                ..PrivilegeOptions::default()
             };
             (shape, options)
         }
@@ -224,14 +454,14 @@ pub fn lower_grant_to_privilege_plan(g: &AstGrant) -> PrivilegePlan {
                 role_name_span: body.role_name_span,
                 grantee: lower_grantee(&body.grantee),
             },
-            PrivilegeOptions::default(),
+            role_grant_options(body),
         ),
         AstGrantShape::DatabaseRole(body) => (
             PrivilegeShape::DatabaseRole {
                 role_name_span: body.role_name_span,
                 grantee: lower_grantee(&body.grantee),
             },
-            PrivilegeOptions::default(),
+            role_grant_options(body),
         ),
         AstGrantShape::Ownership(body) => (
             PrivilegeShape::Ownership {
@@ -241,12 +471,17 @@ pub fn lower_grant_to_privilege_plan(g: &AstGrant) -> PrivilegePlan {
             },
             PrivilegeOptions::default(),
         ),
-        AstGrantShape::Membership { roles, .. } => {
-            (membership_shape(roles, g.span), PrivilegeOptions::default())
-        }
-        AstGrantShape::Unparsed { body_span } => (
+        AstGrantShape::Membership(m) => (
+            membership_shape(m),
+            PrivilegeOptions {
+                role_options: m.options.clone(),
+                grantor: lower_grantor(&m.grantor),
+                ..PrivilegeOptions::default()
+            },
+        ),
+        AstGrantShape::Unparsed { body } => (
             PrivilegeShape::Unparsed {
-                body_span: *body_span,
+                body_span: body.span,
             },
             PrivilegeOptions::default(),
         ),
@@ -261,15 +496,30 @@ pub fn lower_grant_to_privilege_plan(g: &AstGrant) -> PrivilegePlan {
     }
 }
 
-/// A role membership grant carries no privilege, object or target: the plan
-/// holds its body, from the first role to the statement's end, as the
-/// span-only shape.
-fn membership_shape(roles: &[Span], statement: Span) -> PrivilegeShape {
-    PrivilegeShape::Unparsed {
-        body_span: Span {
-            start: roles.first().map_or(statement.start, |role| role.start),
-            end: statement.end,
-        },
+/// A role membership grant or revoke: its roles and grantees.
+fn membership_shape(m: &AstRoleMembership) -> PrivilegeShape {
+    PrivilegeShape::Membership {
+        roles: m.roles.clone(),
+        grantees: m.grantees.iter().map(lower_grantee).collect(),
+    }
+}
+
+/// The principal a grantor clause names.
+fn lower_grantor(grantor: &Option<AstGrantor>) -> Option<PrivilegeGrantee> {
+    grantor
+        .as_ref()
+        .map(|g| unqualified_grantee(g.principal_name_span))
+}
+
+/// The options a `GRANT [DATABASE | APPLICATION] ROLE` writes after its
+/// grantee.
+fn role_grant_options(body: &crate::ast::AstRoleGrantBody) -> PrivilegeOptions {
+    PrivilegeOptions {
+        with_grant_option: body.grant_option.is_some(),
+        role_options: body.options.clone(),
+        expiration: body.expiration,
+        reset_expiration: body.reset_expiration.is_some(),
+        ..PrivilegeOptions::default()
     }
 }
 
@@ -278,7 +528,12 @@ pub fn lower_revoke_to_privilege_plan(r: &AstRevoke) -> PrivilegePlan {
     let shape = match &r.shape {
         AstRevokeShape::Privilege(body) => PrivilegeShape::Privilege {
             privileges: lower_privilege_list(&body.privileges),
-            objects: body.objects.iter().map(lower_grant_object).collect(),
+            objects: body
+                .objects
+                .iter()
+                .map(lower_grant_object)
+                .chain(implied_object(body.implied_securable))
+                .collect(),
             grantees: body.grantees.iter().map(lower_grantee).collect(),
         },
         AstRevokeShape::Role(body) => PrivilegeShape::Role {
@@ -289,18 +544,27 @@ pub fn lower_revoke_to_privilege_plan(r: &AstRevoke) -> PrivilegePlan {
             role_name_span: body.role_name_span,
             grantee: lower_grantee(&body.grantee),
         },
-        AstRevokeShape::Membership { roles, .. } => membership_shape(roles, r.span),
-        AstRevokeShape::Unparsed { body_span } => PrivilegeShape::Unparsed {
-            body_span: *body_span,
+        AstRevokeShape::Membership(m) => membership_shape(m),
+        AstRevokeShape::Unparsed { body } => PrivilegeShape::Unparsed {
+            body_span: body.span,
         },
     };
 
     let options = PrivilegeOptions {
         with_grant_option: false,
-        grant_option_for: r.grant_option_for.is_some(),
+        option_for: r.option_for.map(|o| o.option),
         cascade_mode: r.cascade_mode,
         deny_cascade: false,
-        deny_as_principal: None,
+        role_options: Vec::new(),
+        expiration: None,
+        reset_expiration: false,
+        grantor: match &r.shape {
+            AstRevokeShape::Privilege(body) => lower_grantor(&body.grantor),
+            AstRevokeShape::Membership(m) => lower_grantor(&m.grantor),
+            AstRevokeShape::Role(_)
+            | AstRevokeShape::DatabaseRole(_)
+            | AstRevokeShape::Unparsed { .. } => None,
+        },
     };
 
     PrivilegePlan {
@@ -332,6 +596,7 @@ fn lower_grant_object(obj: &AstGrantObject) -> PrivilegeObject {
     match obj {
         AstGrantObject::Account { .. } => PrivilegeObject::Account,
         AstGrantObject::Metastore { .. } => PrivilegeObject::Metastore,
+        AstGrantObject::Nameless { securable, .. } => PrivilegeObject::Nameless(*securable),
         AstGrantObject::Single {
             object_kind,
             name_span,
@@ -342,18 +607,16 @@ fn lower_grant_object(obj: &AstGrantObject) -> PrivilegeObject {
             name_span: *name_span,
             function_signature_present: function_signature.is_some(),
         },
-        AstGrantObject::AllInScope {
-            plural_kind, scope, ..
-        } => PrivilegeObject::AllInScope {
-            plural: plural_kind.clone(),
+        AstGrantObject::AllInScope { kind, scope, .. } => PrivilegeObject::AllInScope {
+            kind: kind.clone(),
             scope: lower_object_scope(scope),
         },
-        AstGrantObject::FutureInScope {
-            plural_kind, scope, ..
-        } => PrivilegeObject::FutureInScope {
-            plural: plural_kind.clone(),
+        AstGrantObject::FutureInScope { kind, scope, .. } => PrivilegeObject::FutureInScope {
+            kind: kind.clone(),
             scope: lower_object_scope(scope),
         },
+        AstGrantObject::All { kind, .. } => PrivilegeObject::All { kind: kind.clone() },
+        AstGrantObject::Default { kind, .. } => PrivilegeObject::Default { kind: kind.clone() },
     }
 }
 
@@ -377,19 +640,26 @@ fn lower_object_scope(scope: &AstObjectScope) -> PrivilegeObjectScope {
 /// distinct from `PrivilegeShape::Privilege`.
 pub fn lower_deny_to_privilege_plan(d: &AstDeny) -> PrivilegePlan {
     let privileges = lower_privilege_list(&d.privileges);
-    let object = d.object_span.as_ref().map(|on| match &on.object {
-        Some(object) => lower_grant_object(object),
-        // An ON clause whose securable did not parse names some
-        // securable, unnamed.
-        None => PrivilegeObject::Account,
-    });
+    let object = d
+        .object_span
+        .as_ref()
+        .map(|on| match &on.object {
+            Some(object) => lower_grant_object(object),
+            // An ON clause whose securable did not parse names some
+            // securable, unnamed.
+            None => PrivilegeObject::Account,
+        })
+        .or_else(|| implied_object(d.implied_securable));
     let grantees = d.grantees.iter().map(lower_grantee).collect();
     let options = PrivilegeOptions {
         with_grant_option: false,
-        grant_option_for: false,
+        option_for: None,
         cascade_mode: None,
         deny_cascade: d.cascade.is_some(),
-        deny_as_principal: d.as_principal.as_ref().map(|a| a.principal_name_span),
+        grantor: lower_grantor(&d.grantor),
+        role_options: Vec::new(),
+        expiration: None,
+        reset_expiration: false,
     };
     PrivilegePlan {
         action: PrivilegeAction::Deny,
@@ -413,11 +683,10 @@ pub fn lower_alter_authorization_to_privilege_plan(
     a: &crate::ast::types::AstAlterAuthorization,
 ) -> PrivilegePlan {
     let grantee = match &a.new_owner {
+        // T-SQL gives ownership to a user, a role or a login; the statement
+        // does not say which.
         crate::ast::types::AstAuthorizationOwner::Principal { name_span } => {
-            // T-SQL grants ownership to a user or role; the statement
-            // does not spell which. `User` is the securable-owner default
-            // the facts projection maps to a neutral PrincipalRef.
-            PrivilegeGrantee::User {
+            PrivilegeGrantee::Unstated {
                 name_span: *name_span,
             }
         }
@@ -463,5 +732,21 @@ pub(crate) fn lower_grantee(g: &AstGrantee) -> PrivilegeGrantee {
         AstGrantee::Group { name_span, .. } => PrivilegeGrantee::Group {
             name_span: *name_span,
         },
+        AstGrantee::Unqualified { name_span } => unqualified_grantee(*name_span),
+        AstGrantee::Recipient { name_span, .. } => PrivilegeGrantee::Recipient {
+            name_span: *name_span,
+        },
+    }
+}
+
+/// The principal named at `name_span` with no keyword, as the dialect in
+/// force reads such a name.
+pub(crate) fn unqualified_grantee(name_span: Span) -> PrivilegeGrantee {
+    match crate::ir::normalize::dialect_in_force().unqualified_grantee() {
+        crate::dialect::UnqualifiedGrantee::Role => PrivilegeGrantee::Role { name_span },
+        crate::dialect::UnqualifiedGrantee::User => PrivilegeGrantee::User { name_span },
+        crate::dialect::UnqualifiedGrantee::Principal => PrivilegeGrantee::Principal { name_span },
+        crate::dialect::UnqualifiedGrantee::Unstated => PrivilegeGrantee::Unstated { name_span },
+        crate::dialect::UnqualifiedGrantee::Account => PrivilegeGrantee::Account { name_span },
     }
 }

@@ -25,6 +25,7 @@
 //! - `provider.url_password_literals` carries the password of each URL
 //!   a literal argument writes with user information (CRED-CONNSTR-LEAK).
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     AlterStorageCredentialAction, AstAlterStorageCredential, AstCreateStorageCredential,
     AstDropStorageCredential, AstStorageCredentialProvider, AstStorageCredentialProviderVariant,
@@ -38,7 +39,12 @@ pub struct StorageCredentialPlan {
     /// The credential the statement names, as written.
     pub target: Option<super::ddl_plan::DdlTarget>,
     pub credential_kind: StorageCredentialKindIr,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
+    /// `DROP … IF EXISTS`.
+    pub if_exists: bool,
+    /// `DROP … FORCE`: dropped whatever depends on it.
+    pub force: bool,
     pub provider: Option<StorageCredentialProvider>,
     /// Typed list of `ALTER STORAGE CREDENTIAL` action variants, in
     /// source order. Empty on `Create`. Rules compose against
@@ -54,6 +60,9 @@ pub struct StorageCredentialPlan {
     /// The password of each URL the comment holds with user information,
     /// decoded; one a placeholder overlaps is left out.
     pub comment_url_password_literals: Vec<String>,
+    /// The principal `ALTER … CREDENTIAL … [SET] OWNER TO <principal>` makes
+    /// the credential's owner; `None` for any other statement.
+    pub(crate) new_owner: Option<super::privilege_plan::PrivilegeGrantee>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -92,8 +101,9 @@ pub enum StorageCredentialKindIr {
 pub struct StorageCredentialProvider {
     pub variant: StorageCredentialProviderVariant,
     /// Every string-literal argument across all variant slots,
-    /// flattened in source order. Drives content-pattern predicates.
-    pub all_literal_values: Vec<String>,
+    /// flattened in source order, each with where it is written. Drives
+    /// content-pattern predicates.
+    pub all_literal_values: Vec<(String, Span)>,
     /// The password of each URL a string-literal argument holds with user
     /// information, decoded; one a placeholder overlaps is left out.
     pub url_password_literals: Vec<String>,
@@ -105,24 +115,23 @@ pub struct StorageCredentialProvider {
 #[derive(Debug, Clone)]
 pub enum StorageCredentialProviderVariant {
     AwsIamRole {
-        role_arn: Option<String>,
+        role_arn: Option<(String, Span)>,
     },
     AzureManagedIdentity {
-        managed_identity_id: Option<String>,
-        access_connector_id: Option<String>,
+        managed_identity_id: Option<(String, Span)>,
+        access_connector_id: Option<(String, Span)>,
     },
     AzureServicePrincipal {
-        directory_id: Option<String>,
-        application_id: Option<String>,
-        client_secret: Option<String>,
+        directory_id: Option<(String, Span)>,
+        application_id: Option<(String, Span)>,
+        client_secret: Option<(String, Span)>,
     },
     DatabricksGcpServiceAccount,
     CloudflareApiToken {
-        account_id: Option<String>,
-        access_key_id: Option<String>,
-        secret_access_key: Option<String>,
+        account_id: Option<(String, Span)>,
+        access_key_id: Option<(String, Span)>,
+        secret_access_key: Option<(String, Span)>,
     },
-    Unparsed,
 }
 
 pub fn lower_create_storage_credential_to_storage_credential_plan(
@@ -134,7 +143,9 @@ pub fn lower_create_storage_credential_to_storage_credential_plan(
         action: StorageCredentialAction::Create,
         target: super::lower_ddl::target_from(s.credential_name_span, source),
         credential_kind: lower_credential_kind(s.credential_kind),
-        if_not_exists: s.if_not_exists,
+        disposition: CreateDisposition::of(None, s.if_not_exists),
+        if_exists: false,
+        force: false,
         provider: s
             .provider
             .as_ref()
@@ -145,6 +156,7 @@ pub fn lower_create_storage_credential_to_storage_credential_plan(
             .comment_value_span
             .map(|span| super::span_extract::url_password_literals(span, source, placeholders))
             .unwrap_or_default(),
+        new_owner: None,
         node_id: s.node_id,
         span: s.span,
     }
@@ -158,11 +170,14 @@ pub fn lower_drop_storage_credential_to_storage_credential_plan(
         action: StorageCredentialAction::Drop,
         target: super::lower_ddl::target_from(s.credential_name_span, source),
         credential_kind: lower_credential_kind(s.credential_kind),
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
+        if_exists: s.if_exists,
+        force: s.force_span.is_some(),
         provider: None,
         actions: Vec::new(),
         comment_value_span: None,
         comment_url_password_literals: Vec::new(),
+        new_owner: None,
         node_id: s.node_id,
         span: s.span,
     }
@@ -189,11 +204,20 @@ pub fn lower_alter_storage_credential_to_storage_credential_plan(
         action: StorageCredentialAction::Alter,
         target: super::lower_ddl::target_from(s.credential_name_span, source),
         credential_kind: lower_credential_kind(s.credential_kind),
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
+        if_exists: false,
+        force: false,
         provider,
         actions: vec![action],
         comment_value_span: None,
         comment_url_password_literals: Vec::new(),
+        new_owner: match &s.action {
+            AlterStorageCredentialAction::OwnerTo {
+                owner_name_span, ..
+            } => Some(super::privilege_plan::unqualified_grantee(*owner_name_span)),
+            AlterStorageCredentialAction::SetProvider { .. }
+            | AlterStorageCredentialAction::RenameTo { .. } => None,
+        },
         node_id: s.node_id,
         span: s.span,
     }
@@ -257,59 +281,71 @@ fn lower_provider(
             (*access_key_id_span, access_key_id_text),
             (*secret_access_key_span, secret_access_key_text),
         ]),
-        AstStorageCredentialProviderVariant::DatabricksGcpServiceAccount { .. }
-        | AstStorageCredentialProviderVariant::Unparsed { .. } => Vec::new(),
+        AstStorageCredentialProviderVariant::DatabricksGcpServiceAccount { .. } => Vec::new(),
     };
     let url_password_literals = literal_spans
         .into_iter()
         .flat_map(|span| super::span_extract::url_password_literals(span, source, placeholders))
         .collect();
     let variant = match &p.variant {
-        AstStorageCredentialProviderVariant::AwsIamRole { role_arn_text, .. } => {
-            StorageCredentialProviderVariant::AwsIamRole {
-                role_arn: role_arn_text.clone(),
-            }
-        }
+        AstStorageCredentialProviderVariant::AwsIamRole {
+            role_arn_text,
+            role_arn_span,
+            ..
+        } => StorageCredentialProviderVariant::AwsIamRole {
+            role_arn: written(role_arn_text, *role_arn_span),
+        },
         AstStorageCredentialProviderVariant::AzureManagedIdentity {
             managed_identity_id_text,
+            managed_identity_id_span,
             access_connector_id_text,
+            access_connector_id_span,
             ..
         } => StorageCredentialProviderVariant::AzureManagedIdentity {
-            managed_identity_id: managed_identity_id_text.clone(),
-            access_connector_id: access_connector_id_text.clone(),
+            managed_identity_id: written(managed_identity_id_text, *managed_identity_id_span),
+            access_connector_id: access_connector_id_span
+                .and_then(|span| written(access_connector_id_text, span)),
         },
         AstStorageCredentialProviderVariant::AzureServicePrincipal {
             directory_id_text,
+            directory_id_span,
             application_id_text,
+            application_id_span,
             client_secret_text,
+            client_secret_span,
             ..
         } => StorageCredentialProviderVariant::AzureServicePrincipal {
-            directory_id: directory_id_text.clone(),
-            application_id: application_id_text.clone(),
-            client_secret: client_secret_text.clone(),
+            directory_id: written(directory_id_text, *directory_id_span),
+            application_id: written(application_id_text, *application_id_span),
+            client_secret: written(client_secret_text, *client_secret_span),
         },
         AstStorageCredentialProviderVariant::DatabricksGcpServiceAccount { .. } => {
             StorageCredentialProviderVariant::DatabricksGcpServiceAccount
         }
         AstStorageCredentialProviderVariant::CloudflareApiToken {
             account_id_text,
+            account_id_span,
             access_key_id_text,
+            access_key_id_span,
             secret_access_key_text,
+            secret_access_key_span,
             ..
         } => StorageCredentialProviderVariant::CloudflareApiToken {
-            account_id: account_id_text.clone(),
-            access_key_id: access_key_id_text.clone(),
-            secret_access_key: secret_access_key_text.clone(),
+            account_id: written(account_id_text, *account_id_span),
+            access_key_id: written(access_key_id_text, *access_key_id_span),
+            secret_access_key: written(secret_access_key_text, *secret_access_key_span),
         },
-        AstStorageCredentialProviderVariant::Unparsed { .. } => {
-            StorageCredentialProviderVariant::Unparsed
-        }
     };
     StorageCredentialProvider {
         variant,
         all_literal_values: p.all_literal_values.clone(),
         url_password_literals,
     }
+}
+
+/// An argument's text, where it was read, with where it is written.
+fn written(text: &Option<String>, span: Span) -> Option<(String, Span)> {
+    text.clone().map(|text| (text, span))
 }
 
 /// The spans of the arguments written as string literals: each whose text

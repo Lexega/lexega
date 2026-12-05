@@ -30,6 +30,7 @@
 //! statement type forces a deliberate decision about its DDL
 //! lowering.
 
+use super::ddl_plan::CreateDisposition;
 use std::rc::Rc;
 
 use crate::ast;
@@ -40,7 +41,9 @@ use crate::ir::normalize::NameKind;
 use crate::ir::normalize_identifier;
 use crate::lexer::Span;
 
-use super::ddl_plan::{DdlAction, DdlOptions, DdlPlan, DdlSchemaMutation, DdlTarget};
+use super::ddl_plan::{
+    ColumnPlacement, DdlAction, DdlOptions, DdlPlan, DdlSchemaMutation, DdlTarget,
+};
 use super::lower_inputs::{IrLowerInputs, LoweredStatement};
 use super::statement_plan::StatementPlan;
 
@@ -74,7 +77,7 @@ pub(crate) fn changes_a_namespace(plan: &DdlPlan) -> bool {
     }
     match plan.action {
         DdlAction::Drop => true,
-        DdlAction::Create => plan.options.or_replace,
+        DdlAction::Create => plan.options.disposition.or_replace(),
         DdlAction::Alter | DdlAction::Rename => plan.schema_mutations.iter().any(|mutation| {
             matches!(
                 mutation,
@@ -89,6 +92,7 @@ pub(crate) fn changes_a_namespace(plan: &DdlPlan) -> bool {
         | DdlAction::Revoke
         | DdlAction::Execute
         | DdlAction::Configure
+        | DdlAction::Inspect
         | DdlAction::ControlFlow
         | DdlAction::Transaction
         | DdlAction::Backup
@@ -119,6 +123,7 @@ pub(crate) fn target_names_a_relation(stmt: &AstStmt, plan: &DdlPlan) -> bool {
             | DdlAction::Revoke
             | DdlAction::Execute
             | DdlAction::Configure
+            | DdlAction::Inspect
             | DdlAction::ControlFlow
             | DdlAction::Transaction
             | DdlAction::Backup
@@ -129,15 +134,18 @@ pub(crate) fn target_names_a_relation(stmt: &AstStmt, plan: &DdlPlan) -> bool {
         | ObjectKind::Tag
         | ObjectKind::Procedure
         | ObjectKind::Function
+        | ObjectKind::Routine
         | ObjectKind::Trigger
         | ObjectKind::FileFormat
         | ObjectKind::Pipe
+        | ObjectKind::Flow
         | ObjectKind::Stream
         | ObjectKind::ApiIntegration
         | ObjectKind::StorageIntegration
         | ObjectKind::ExternalAccessIntegration
         | ObjectKind::NotificationIntegration
         | ObjectKind::SecurityIntegration
+        | ObjectKind::CatalogIntegration
         | ObjectKind::Warehouse
         | ObjectKind::Task
         | ObjectKind::Alert
@@ -148,6 +156,9 @@ pub(crate) fn target_names_a_relation(stmt: &AstStmt, plan: &DdlPlan) -> bool {
         | ObjectKind::Role
         | ObjectKind::User
         | ObjectKind::Share
+        | ObjectKind::Recipient
+        | ObjectKind::Provider
+        | ObjectKind::AccessPolicy
         | ObjectKind::Account
         | ObjectKind::Session
         | ObjectKind::MaskingPolicy
@@ -171,13 +182,54 @@ pub(crate) fn target_names_a_relation(stmt: &AstStmt, plan: &DdlPlan) -> bool {
         | ObjectKind::Catalog
         | ObjectKind::Volume
         | ObjectKind::ExternalLocation
+        | ObjectKind::ServiceCredential
         | ObjectKind::StorageCredential
         | ObjectKind::Metastore
+        | ObjectKind::AnyFile
+        | ObjectKind::AnonymousFunction
         | ObjectKind::Datashare
         | ObjectKind::Index
         | ObjectKind::Group
         | ObjectKind::ExternalSchema
         | ObjectKind::FailoverGroup
+        | ObjectKind::Listing
+        | ObjectKind::Notebook
+        | ObjectKind::Workspace
+        | ObjectKind::Agent
+        | ObjectKind::CortexExtension
+        | ObjectKind::CortexSearchService
+        | ObjectKind::Dataset
+        | ObjectKind::DbtProject
+        | ObjectKind::DcmProject
+        | ObjectKind::Experiment
+        | ObjectKind::Gateway
+        | ObjectKind::GitRepository
+        | ObjectKind::ImageRepository
+        | ObjectKind::MaintenancePolicy
+        | ObjectKind::McpServer
+        | ObjectKind::ExternalMcpServer
+        | ObjectKind::Model
+        | ObjectKind::ModelMonitor
+        | ObjectKind::PackagesPolicy
+        | ObjectKind::PrivacyPolicy
+        | ObjectKind::RestrictedSessionScope
+        | ObjectKind::Snapshot
+        | ObjectKind::SnapshotPolicy
+        | ObjectKind::SnapshotSet
+        | ObjectKind::StorageLifecyclePolicy
+        | ObjectKind::ApplicationService
+        | ObjectKind::ArtifactRepository
+        | ObjectKind::Contact
+        | ObjectKind::OrganizationProfile
+        | ObjectKind::Application
+        | ObjectKind::ApplicationPackage
+        | ObjectKind::ComputePool
+        | ObjectKind::ExternalVolume
+        | ObjectKind::Connection
+        | ObjectKind::Service
+        | ObjectKind::Streamlit
+        | ObjectKind::SemanticView
+        | ObjectKind::Integration
         | ObjectKind::Synonym => false,
     }
 }
@@ -185,55 +237,32 @@ pub(crate) fn target_names_a_relation(stmt: &AstStmt, plan: &DdlPlan) -> bool {
 /// The kind of object a `DESCRIBE` of `kind` describes; `Generic` where no
 /// public kind names it.
 fn described_object_kind(kind: &crate::ast::AstDescribeKind) -> ObjectKind {
+    described_object(kind).0
+}
+
+/// The kind of table a `DESCRIBE` of `kind` names (`DESCRIBE ICEBERG
+/// TABLE`), where it names one.
+pub(crate) fn described_table_variant(
+    kind: &crate::ast::AstDescribeKind,
+) -> Option<crate::facts::ddl::CreateTableKind> {
+    described_object(kind).1
+}
+
+/// What a `DESCRIBE` of `kind` describes: the object's kind, and the kind
+/// of table it names.
+fn described_object(
+    kind: &crate::ast::AstDescribeKind,
+) -> (ObjectKind, Option<crate::facts::ddl::CreateTableKind>) {
     use crate::ast::AstDescribeKind as D;
     match kind {
-        D::Table | D::EventTable | D::IcebergTable | D::Detail | D::SearchOptimization => {
-            ObjectKind::Table
-        }
-        D::View => ObjectKind::View,
-        D::MaterializedView => ObjectKind::MaterializedView,
-        D::DynamicTable => ObjectKind::DynamicTable,
-        D::ExternalTable => ObjectKind::ExternalTable,
-        D::Function => ObjectKind::Function,
-        D::Procedure => ObjectKind::Procedure,
-        D::MaskingPolicy => ObjectKind::MaskingPolicy,
-        D::RowAccessPolicy => ObjectKind::RowAccessPolicy,
-        D::AggregationPolicy => ObjectKind::AggregationPolicy,
-        D::ProjectionPolicy => ObjectKind::ProjectionPolicy,
-        D::JoinPolicy => ObjectKind::JoinPolicy,
-        D::NetworkPolicy => ObjectKind::NetworkPolicy,
-        D::PasswordPolicy => ObjectKind::PasswordPolicy,
-        D::SessionPolicy => ObjectKind::SessionPolicy,
-        D::AuthenticationPolicy => ObjectKind::AuthenticationPolicy,
-        D::NetworkRule => ObjectKind::NetworkRule,
-        D::Stage => ObjectKind::Stage,
-        D::FileFormat => ObjectKind::FileFormat,
-        D::Stream => ObjectKind::Stream,
-        D::Pipe => ObjectKind::Pipe,
-        D::Task => ObjectKind::Task,
-        D::Alert => ObjectKind::Alert,
-        D::Sequence => ObjectKind::Sequence,
-        D::Schema => ObjectKind::Schema,
-        D::Database => ObjectKind::Database,
-        D::Catalog => ObjectKind::Catalog,
-        D::Warehouse => ObjectKind::Warehouse,
-        D::User => ObjectKind::User,
-        D::Share => ObjectKind::Share,
-        D::Secret => ObjectKind::Secret,
-        D::Credential => ObjectKind::StorageCredential,
-        D::ExternalLocation => ObjectKind::ExternalLocation,
-        D::Volume => ObjectKind::Volume,
-        D::PackagesPolicy
-        | D::Integration
-        | D::Streamlit
-        | D::Service
-        | D::Connection
-        | D::Provider
-        | D::Recipient
-        | D::Result
-        | D::Transaction
-        | D::Query
-        | D::Other => ObjectKind::Generic,
+        D::Object(kind) => (
+            ObjectKind::from(kind),
+            crate::facts::extract::table_variant(kind),
+        ),
+        // With no kind word, `DESCRIBE t` describes a table (Databricks'
+        // `DESCRIBE [TABLE]`, MySQL's `DESCRIBE tbl_name`).
+        D::Detail | D::SearchOptimization | D::Other => (ObjectKind::Table, None),
+        D::Result | D::Transaction | D::Query => (ObjectKind::Generic, None),
     }
 }
 
@@ -245,6 +274,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         | AstStmt::Perform(_)
         | AstStmt::SetSelect(_)
         | AstStmt::ValuesQuery(_)
+        | AstStmt::PipeQuery(_)
         | AstStmt::Insert(_)
         | AstStmt::ReplaceInto(_)
         | AstStmt::MultiInsert(_)
@@ -269,10 +299,11 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             ObjectKind::Table,
             target_from_name(&s.name, source),
             DdlOptions {
-                or_replace: s.or_replace_span.is_some(),
-                if_not_exists: s.if_not_exists_span.is_some(),
+                disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
                 temporary: s.persistence == Some(crate::ast::AstTablePersistence::Temporary),
                 transient: s.persistence == Some(crate::ast::AstTablePersistence::Transient),
+                copy_grants: s.copy_grants_span.is_some(),
+                private: s.private_span.is_some(),
                 ..DdlOptions::default()
             },
             s.node_id,
@@ -283,8 +314,10 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             ObjectKind::View,
             target_from_name(&s.name, source),
             DdlOptions {
-                or_replace: s.or_replace_span.is_some(),
+                disposition: CreateDisposition::of(s.or_clause, false),
                 temporary: s.temp_kind_span.is_some(),
+                copy_grants: s.copy_grants_span.is_some(),
+                private: s.private_span.is_some(),
                 ..DdlOptions::default()
             },
             s.node_id,
@@ -309,7 +342,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             ObjectKind::Stage,
             target_from(s.name_span, source),
             DdlOptions {
-                or_replace: s.or_replace_span.is_some(),
+                disposition: CreateDisposition::of(s.or_clause, false),
                 ..DdlOptions::default()
             },
             s.node_id,
@@ -442,11 +475,9 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             s.span,
         )),
         AstStmt::CreateExternalTable(s) => {
-            // BQ-style EXTERNAL TABLE carries credentials in OPTIONS()
-            // and WITH CONNECTION. Snowflake-style uses LOCATION /
-            // INTEGRATION and is covered by other CRED-* rules — when
-            // both BQ spans are absent, `bq_options` projects to None
-            // so BQ-EXTTBL-*-LEAK rules correctly stay silent.
+            // The options and storage clauses of an external table in any
+            // dialect, harvested into `bq_options`; `None` where it writes
+            // none of them.
             let mut credential_spans: Vec<Span> = Vec::new();
             if let Some(sp) = s.options_span {
                 credential_spans.push(sp);
@@ -454,8 +485,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             if let Some(sp) = s.connection_span {
                 credential_spans.push(sp);
             }
-            // Redshift Spectrum: harvest the S3 LOCATION literal + IAM_ROLE arn
-            // so BQ-EXTTBL-EXTSTORE / leak rules compose over all_literal_values.
+            // The LOCATION literal (Redshift Spectrum, Databricks) and the
+            // IAM_ROLE arn, for the external-storage and leak rules.
             if let Some(sp) = s.location_span {
                 credential_spans.push(sp);
             }
@@ -496,6 +527,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                             .push(crate::ir::ddl_plan::IrBqOptionPair {
                                 key_raw: "DATA_SOURCE".to_string(),
                                 value_literal,
+                                value_span: sp,
                             });
                     }
                 }
@@ -506,7 +538,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 target: target_from(s.table_name_span, source),
                 body: Vec::new(),
                 options: DdlOptions {
-                    or_replace: s.or_replace_span.is_some(),
+                    disposition: CreateDisposition::of(s.or_clause, false),
+                    copy_grants: s.copy_grants_span.is_some(),
                     ..DdlOptions::default()
                 },
                 node_id: s.node_id,
@@ -519,7 +552,6 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 pg_index: None,
                 pg_trigger: None,
                 pg_trigger_state: None,
-                pg_session: None,
                 bq_assert: None,
                 bq_create_model: None,
                 bq_export_data: None,
@@ -569,7 +601,6 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 pg_index: None,
                 pg_trigger: None,
                 pg_trigger_state: None,
-                pg_session: None,
                 bq_assert: None,
                 bq_create_model: None,
                 bq_export_data: None,
@@ -631,12 +662,16 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 }
                 ast::AstAlterAccountActionKind::SetPolicy { .. }
                 | ast::AstAlterAccountActionKind::Set { .. }
-                | ast::AstAlterAccountActionKind::Unset { .. } => ObjectKind::Account,
+                | ast::AstAlterAccountActionKind::Unset { .. }
+                | ast::AstAlterAccountActionKind::RenameTo { .. }
+                | ast::AstAlterAccountActionKind::DropOldUrl { .. } => ObjectKind::Account,
             };
             Some(simple(
                 DdlAction::Alter,
                 surface,
-                target_from(s.account_span, source),
+                s.account_name
+                    .as_ref()
+                    .and_then(|name| target_from_name(name, source)),
                 s.node_id,
                 s.span,
             ))
@@ -695,7 +730,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             ObjectKind::Share,
             target_from(s.name_span, source),
             DdlOptions {
-                or_replace: s.or_replace_span.is_some(),
+                disposition: CreateDisposition::of(s.or_clause, false),
                 ..DdlOptions::default()
             },
             s.node_id,
@@ -717,8 +752,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             ObjectKind::Datashare,
             target_from(s.name_span, source),
             DdlOptions {
-                or_replace: s.or_replace_span.is_some(),
-                if_not_exists: s.if_not_exists_span.is_some(),
+                disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
                 ..DdlOptions::default()
             },
             s.node_id,
@@ -736,7 +770,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             ObjectKind::SecurityIntegration,
             target_from(s.name_span, source),
             DdlOptions {
-                or_replace: s.or_replace_span.is_some(),
+                disposition: CreateDisposition::of(s.or_clause, false),
                 ..DdlOptions::default()
             },
             s.node_id,
@@ -746,6 +780,50 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             DdlAction::Alter,
             ObjectKind::SecurityIntegration,
             target_from(s.name_span, source),
+            s.node_id,
+            s.span,
+        )),
+        AstStmt::CreateMcpServer(s) => Some(plan(
+            DdlAction::Create,
+            ObjectKind::McpServer,
+            target_from(s.name_span, source),
+            DdlOptions {
+                disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
+                ..DdlOptions::default()
+            },
+            s.node_id,
+            s.span,
+        )),
+        AstStmt::CreateExternalMcpServer(s) => Some(plan(
+            DdlAction::Create,
+            ObjectKind::ExternalMcpServer,
+            target_from(s.name_span, source),
+            DdlOptions {
+                disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
+                ..DdlOptions::default()
+            },
+            s.node_id,
+            s.span,
+        )),
+        AstStmt::CreateCatalogIntegration(s) => Some(plan(
+            DdlAction::Create,
+            ObjectKind::CatalogIntegration,
+            target_from(s.name_span, source),
+            DdlOptions {
+                disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
+                ..DdlOptions::default()
+            },
+            s.node_id,
+            s.span,
+        )),
+        AstStmt::AlterCatalogIntegration(s) => Some(plan(
+            DdlAction::Alter,
+            ObjectKind::CatalogIntegration,
+            target_from(s.name_span, source),
+            DdlOptions {
+                if_exists: s.if_exists_span.is_some(),
+                ..DdlOptions::default()
+            },
             s.node_id,
             s.span,
         )),
@@ -772,7 +850,12 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         )),
         AstStmt::AlterTable(s) => Some(DdlPlan {
             action: DdlAction::Alter,
-            object_kind: ObjectKind::Table,
+            object_kind: match s.table_kind {
+                crate::ast::AstAlteredTable::Table | crate::ast::AstAlteredTable::Streaming => {
+                    ObjectKind::Table
+                }
+                crate::ast::AstAlteredTable::External => ObjectKind::ExternalTable,
+            },
             target: target_from_name(&s.name, source),
             body: Vec::new(),
             options: DdlOptions::default(),
@@ -786,7 +869,6 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             pg_index: None,
             pg_trigger: None,
             pg_trigger_state: None,
-            pg_session: None,
             bq_assert: None,
             bq_create_model: None,
             bq_export_data: None,
@@ -826,7 +908,6 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             pg_index: None,
             pg_trigger: None,
             pg_trigger_state: None,
-            pg_session: None,
             bq_assert: None,
             bq_create_model: None,
             bq_export_data: None,
@@ -951,11 +1032,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             );
             Some(plan(
                 DdlAction::Drop,
-                // Discriminate object kind from `object_type_span` so the
-                // IR `ObjectKind` is structurally accurate. Falls back
-                // to `Table` when the span is absent (recovery-path
-                // parse).
-                classify_drop_object(s, source),
+                ObjectKind::from(&s.object_kind),
                 s.target_name
                     .as_ref()
                     .and_then(|name| target_from_name(name, source)),
@@ -1127,8 +1204,15 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         )),
         AstStmt::UndropTable(s) => Some(simple(
             DdlAction::Create,
-            ObjectKind::Table,
-            target_from(s.name_span, source),
+            match s.object {
+                crate::ast::AstUndropObject::Table => ObjectKind::Table,
+                crate::ast::AstUndropObject::MaterializedView => ObjectKind::MaterializedView,
+                crate::ast::AstUndropObject::Volume => ObjectKind::Volume,
+            },
+            match s.target {
+                crate::ast::AstUndropTarget::Name(name) => target_from(name, source),
+                crate::ast::AstUndropTarget::Id(_) => None,
+            },
             s.node_id,
             s.span,
         )),
@@ -1228,14 +1312,14 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         // ---- COMPUTE POOL (Snowpark Container Services capacity) ----
         AstStmt::CreateComputePool(s) => Some(simple(
             DdlAction::Create,
-            ObjectKind::Generic,
+            ObjectKind::ComputePool,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
         )),
         AstStmt::AlterComputePool(s) => Some(simple(
             DdlAction::Alter,
-            ObjectKind::Generic,
+            ObjectKind::ComputePool,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
@@ -1244,14 +1328,14 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         // ---- GIT REPOSITORY (Snowflake external code source) ----
         AstStmt::CreateGitRepository(s) => Some(simple(
             DdlAction::Create,
-            ObjectKind::Generic,
+            ObjectKind::GitRepository,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
         )),
         AstStmt::AlterGitRepository(s) => Some(simple(
             DdlAction::Alter,
-            ObjectKind::Generic,
+            ObjectKind::GitRepository,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
@@ -1271,14 +1355,14 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         // ---- IMAGE REPOSITORY (Snowflake SPCS container-image registry) ----
         AstStmt::CreateImageRepository(s) => Some(simple(
             DdlAction::Create,
-            ObjectKind::Generic,
+            ObjectKind::ImageRepository,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
         )),
         AstStmt::AlterImageRepository(s) => Some(simple(
             DdlAction::Alter,
-            ObjectKind::Generic,
+            ObjectKind::ImageRepository,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
@@ -1287,14 +1371,14 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         // ---- STREAMLIT (Snowflake Python-app object) ----
         AstStmt::CreateStreamlit(s) => Some(simple(
             DdlAction::Create,
-            ObjectKind::Generic,
+            ObjectKind::Streamlit,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
         )),
         AstStmt::AlterStreamlit(s) => Some(simple(
             DdlAction::Alter,
-            ObjectKind::Generic,
+            ObjectKind::Streamlit,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
@@ -1303,14 +1387,14 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         // ---- SERVICE (Snowflake SPCS container service) ----
         AstStmt::CreateService(s) => Some(simple(
             DdlAction::Create,
-            ObjectKind::Generic,
+            ObjectKind::Service,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
         )),
         AstStmt::AlterService(s) => Some(simple(
             DdlAction::Alter,
-            ObjectKind::Generic,
+            ObjectKind::Service,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
@@ -1319,30 +1403,58 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         // ---- NOTEBOOK (Snowflake code-from-stage object) ----
         AstStmt::CreateNotebook(s) => Some(simple(
             DdlAction::Create,
-            ObjectKind::Generic,
+            ObjectKind::Notebook,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
         )),
         AstStmt::AlterNotebook(s) => Some(simple(
             DdlAction::Alter,
-            ObjectKind::Generic,
+            ObjectKind::Notebook,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
         )),
+        AstStmt::CreateSnapshot(s) => {
+            let mut plan = simple(
+                DdlAction::Create,
+                ObjectKind::Snapshot,
+                target_from(s.name_span, source),
+                s.node_id,
+                s.span,
+            );
+            plan.options.disposition =
+                CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some());
+            Some(plan)
+        }
+        AstStmt::CreateContact(s) => {
+            let mut plan = simple(
+                DdlAction::Create,
+                ObjectKind::Contact,
+                target_from(s.name_span, source),
+                s.node_id,
+                s.span,
+            );
+            plan.options.disposition =
+                CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some());
+            Some(plan)
+        }
+        AstStmt::AlterSnapshot(s) => {
+            Some(lower_alter_named_object(s, ObjectKind::Snapshot, source))
+        }
+        AstStmt::AlterContact(s) => Some(lower_alter_named_object(s, ObjectKind::Contact, source)),
 
         // ---- SEMANTIC VIEW (Snowflake model over base tables) ----
         AstStmt::CreateSemanticView(s) => Some(simple(
             DdlAction::Create,
-            ObjectKind::Generic,
+            ObjectKind::SemanticView,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
         )),
         AstStmt::AlterSemanticView(s) => Some(simple(
             DdlAction::Alter,
-            ObjectKind::Generic,
+            ObjectKind::SemanticView,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
@@ -1351,14 +1463,14 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         // ---- CORTEX SEARCH SERVICE (Snowflake AI search index) ----
         AstStmt::CreateCortexSearchService(s) => Some(simple(
             DdlAction::Create,
-            ObjectKind::Generic,
+            ObjectKind::CortexSearchService,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
         )),
         AstStmt::AlterCortexSearchService(s) => Some(simple(
             DdlAction::Alter,
-            ObjectKind::Generic,
+            ObjectKind::CortexSearchService,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
@@ -1367,28 +1479,28 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         // ---- Native Apps: APPLICATION + APPLICATION PACKAGE ----
         AstStmt::CreateApplication(s) => Some(simple(
             DdlAction::Create,
-            ObjectKind::Generic,
+            ObjectKind::Application,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
         )),
         AstStmt::AlterApplication(s) => Some(simple(
             DdlAction::Alter,
-            ObjectKind::Generic,
+            ObjectKind::Application,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
         )),
         AstStmt::CreateApplicationPackage(s) => Some(simple(
             DdlAction::Create,
-            ObjectKind::Generic,
+            ObjectKind::ApplicationPackage,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
         )),
         AstStmt::AlterApplicationPackage(s) => Some(simple(
             DdlAction::Alter,
-            ObjectKind::Generic,
+            ObjectKind::ApplicationPackage,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
@@ -1397,14 +1509,14 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         // ---- LISTING (Snowflake Marketplace exposure) ----
         AstStmt::CreateListing(s) => Some(simple(
             DdlAction::Create,
-            ObjectKind::Generic,
+            ObjectKind::Listing,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
         )),
         AstStmt::AlterListing(s) => Some(simple(
             DdlAction::Alter,
-            ObjectKind::Generic,
+            ObjectKind::Listing,
             target_from(s.name_span, source),
             s.node_id,
             s.span,
@@ -1497,18 +1609,13 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             )
         }),
         AstStmt::Show(s) => {
-            let mut plan = simple(
-                DdlAction::Configure,
-                ObjectKind::Generic,
-                None,
-                s.node_id,
-                s.span,
-            );
-            plan.show = Some(lower_show(s));
+            let (kind, target) = show_target(s, source);
+            let mut plan = simple(DdlAction::Inspect, kind, target, s.node_id, s.span);
+            plan.show = Some(lower_show(s, source));
             Some(plan)
         }
         AstStmt::Describe(s) => Some(simple(
-            DdlAction::Configure,
+            DdlAction::Inspect,
             described_object_kind(&s.kind),
             s.object
                 .as_ref()
@@ -1520,19 +1627,24 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             DdlAction::Configure,
             // Object kind tracks `kind` field; readers can refine.
             ObjectKind::Database,
-            target_from(s.object_span, source),
+            crate::ir::use_plan::use_object_name(source, s.object_span)
+                .and_then(|name| target_of_parts(&relation_parts_written(&name), s.object_span)),
             s.node_id,
             s.span,
         )),
 
         // ---- PostgreSQL ----
-        AstStmt::CreateIndex(s) => Some(simple(
-            DdlAction::Create,
-            ObjectKind::Index,
-            optional_target_from(s.index_name, source),
-            s.node_id,
-            s.span,
-        )),
+        AstStmt::CreateIndex(s) => {
+            let mut plan = simple(
+                DdlAction::Create,
+                ObjectKind::Index,
+                optional_target_from(s.index_name, source),
+                s.node_id,
+                s.span,
+            );
+            plan.options.disposition = CreateDisposition::of(s.or_clause, false);
+            Some(plan)
+        }
         AstStmt::CreateSynonym(s) => {
             let mut plan = simple(
                 DdlAction::Create,
@@ -1544,17 +1656,22 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             plan.synonym = Some(crate::ir::lower_create_synonym_to_plan(s, source));
             Some(plan)
         }
-        AstStmt::CommentOn(s) => Some(simple(
-            DdlAction::Comment,
-            ObjectKind::Generic,
-            target_from(s.object_name, source),
-            s.node_id,
-            s.span,
-        )),
+        AstStmt::CommentOn(s) => {
+            let mut plan = simple(
+                DdlAction::Comment,
+                ObjectKind::Generic,
+                s.object_name.and_then(|name| target_from(name, source)),
+                s.node_id,
+                s.span,
+            );
+            plan.options.if_exists = s.if_exists;
+            Some(plan)
+        }
         AstStmt::DoBlock(s) => {
             // Decompose the anonymous block: lower its sub-parsed `BEGIN … END`
             // body so the inner statements analyze (parity with proc/func
-            // bodies). Opaque/non-block bodies have `body_stmt = None` → leaf.
+            // bodies). A SQL body with no block is one unparsed statement; a
+            // body in another language has `body_stmt = None` → leaf.
             let mut plan = simple(
                 DdlAction::ControlFlow,
                 ObjectKind::Generic,
@@ -1598,7 +1715,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             ObjectKind::PgExtension,
             target_from(s.extension_name, source),
             DdlOptions {
-                if_not_exists: s.if_not_exists,
+                disposition: CreateDisposition::of(None, s.if_not_exists),
                 cascade: s.cascade,
                 ..DdlOptions::default()
             },
@@ -1610,9 +1727,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             ObjectKind::Sequence,
             target_from(s.name, source),
             DdlOptions {
-                if_not_exists: s.if_not_exists,
+                disposition: CreateDisposition::of(s.or_clause, s.if_not_exists),
                 temporary: s.temporary,
-                or_replace: s.or_replace,
                 ..DdlOptions::default()
             },
             s.node_id,
@@ -1634,7 +1750,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             ObjectKind::Trigger,
             target_from(s.trigger_name, source),
             DdlOptions {
-                or_replace: s.or_replace,
+                disposition: CreateDisposition::of(s.or_clause, false),
                 ..DdlOptions::default()
             },
             s.node_id,
@@ -1914,13 +2030,19 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         AstStmt::MssqlAlterServiceMasterKey(_) => None,
         // PG default-privileges policy surfaces via the dedicated dispatch.
         AstStmt::PgAlterDefaultPrivileges(_) => None,
-        AstStmt::PgRefreshMatview(s) => Some(simple(
-            DdlAction::Refresh,
-            ObjectKind::MaterializedView,
-            target_from(s.name_span, source),
-            s.node_id,
-            s.span,
-        )),
+        AstStmt::Refresh(s) => {
+            let kind = s
+                .object
+                .object_kind()
+                .map_or(ObjectKind::Generic, |kind| ObjectKind::from(&kind));
+            let target = s
+                .name
+                .as_ref()
+                .and_then(|name| target_from_name(name, source));
+            let mut plan = simple(DdlAction::Refresh, kind, target, s.node_id, s.span);
+            plan.options.full_refresh = s.full.is_some();
+            Some(plan)
+        }
         AstStmt::PgListen(s) => Some(simple(
             DdlAction::Configure,
             ObjectKind::Generic,
@@ -2075,19 +2197,6 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             });
             Some(p)
         }
-        AstStmt::PgSet(s) => {
-            let mut p = simple(
-                DdlAction::Configure,
-                ObjectKind::Generic,
-                None,
-                s.node_id,
-                s.span,
-            );
-            p.pg_session = Some(crate::ir::ddl_plan::IrPgSessionDetail {
-                action: project_ast_pg_set_kind(s.kind),
-            });
-            Some(p)
-        }
         AstStmt::PgDropSequence(s) => {
             let (cascade, restrict) = match s.cascade_restrict {
                 Some(crate::ast::PgCascadeRestrict::Cascade) => (true, false),
@@ -2173,7 +2282,6 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 pg_index: None,
                 pg_trigger: None,
                 pg_trigger_state: None,
-                pg_session: None,
                 bq_assert: None,
                 bq_create_model: None,
                 bq_export_data: Some(crate::ir::ddl_plan::IrBqExportDataDetail { body }),
@@ -2209,7 +2317,6 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 pg_index: None,
                 pg_trigger: None,
                 pg_trigger_state: None,
-                pg_session: None,
                 bq_assert: None,
                 bq_create_model: None,
                 bq_export_data: None,
@@ -2231,8 +2338,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             s.span,
         )),
         // MySQL scheduled event: lower the DO body so its inner statements
-        // analyze (parity with proc / DO bodies). Unparseable bodies have
-        // `body_stmt = None` → leaf.
+        // analyze (parity with proc / DO bodies). A body that does not parse
+        // is one unparsed statement.
         AstStmt::CreateEvent(s) => {
             let mut plan = simple(
                 DdlAction::Create,
@@ -2272,6 +2379,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             let description = s.description_span.and_then(|sp| {
                 source_slice(source, sp).map(|text| crate::ir::ddl_plan::IrBqAssertDescription {
                     text: text.to_string(),
+                    span: sp,
                 })
             });
             // Walk every `Box<AstStmt>` subquery reachable from the
@@ -2300,7 +2408,6 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 pg_index: None,
                 pg_trigger: None,
                 pg_trigger_state: None,
-                pg_session: None,
                 bq_assert: Some(crate::ir::ddl_plan::IrBqAssertDetail {
                     description,
                     inner_reads_table,
@@ -2368,6 +2475,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             let remote_connection = s.remote_connection_span.and_then(|sp| {
                 source_slice(source, sp).map(|text| crate::ir::ddl_plan::IrBqRemoteConnection {
                     connection_text: text.to_string(),
+                    span: sp,
                 })
             });
             let body = s
@@ -2402,7 +2510,6 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 pg_index: None,
                 pg_trigger: None,
                 pg_trigger_state: None,
-                pg_session: None,
                 bq_assert: None,
                 bq_create_model: Some(crate::ir::ddl_plan::IrBqCreateModelDetail {
                     remote_connection,
@@ -2437,7 +2544,6 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 pg_index: None,
                 pg_trigger: None,
                 pg_trigger_state: None,
-                pg_session: None,
                 bq_assert: None,
                 bq_create_model: None,
                 bq_export_data: None,
@@ -2469,7 +2575,6 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 pg_index: None,
                 pg_trigger: None,
                 pg_trigger_state: None,
-                pg_session: None,
                 bq_assert: None,
                 bq_create_model: None,
                 bq_export_data: None,
@@ -2509,6 +2614,102 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             s.node_id,
             s.span,
         )),
+        AstStmt::DbxCommand(c) => {
+            use crate::ast::{AstDbxCommandKind as K, AstTagSecurable as T};
+            let named = |name: &crate::ast::AstObjectRef| target_from_name(name, source);
+            let (action, kind, target) = match &c.kind {
+                K::Tag {
+                    securable, object, ..
+                } => (
+                    DdlAction::Alter,
+                    // A column's tag names the relation that holds it.
+                    match securable {
+                        T::Column => ObjectKind::Table,
+                        T::Catalog
+                        | T::Schema
+                        | T::Table
+                        | T::View
+                        | T::Function
+                        | T::Volume
+                        | T::Secret
+                        | T::ExternalMetadata => {
+                            ObjectKind::from(&crate::ast::AstObjectKind::from(*securable))
+                        }
+                    },
+                    named(object),
+                ),
+                K::CreateWidget { .. } => (DdlAction::Create, ObjectKind::Generic, None),
+                K::RemoveWidget { .. } => (DdlAction::Drop, ObjectKind::Generic, None),
+                K::CacheSelect { .. } | K::ClearCache => {
+                    (DdlAction::Configure, ObjectKind::Generic, None)
+                }
+                K::InsertDirectory { .. } => (DdlAction::BulkLoad, ObjectKind::Generic, None),
+                K::ConvertToDelta { table, .. }
+                | K::Reorg { table, .. }
+                | K::Generate { table, .. } => {
+                    (DdlAction::Configure, ObjectKind::Table, named(table))
+                }
+                K::AddResource { .. } | K::ListResources { .. } => {
+                    (DdlAction::Configure, ObjectKind::Generic, None)
+                }
+                // The index has no name of its own.
+                K::CreateBloomFilterIndex { .. } => (DdlAction::Create, ObjectKind::Index, None),
+                K::DropBloomFilterIndex { .. } => (DdlAction::Drop, ObjectKind::Index, None),
+                K::Analyze { table, schema, .. } => match (table, schema) {
+                    (Some(table), _) => (DdlAction::Configure, ObjectKind::Table, named(table)),
+                    (None, Some(schema)) => {
+                        (DdlAction::Configure, ObjectKind::Schema, named(schema))
+                    }
+                    (None, None) => (DdlAction::Configure, ObjectKind::Table, None),
+                },
+                K::FsckRepair { table, .. } => {
+                    (DdlAction::Configure, ObjectKind::Table, named(table))
+                }
+                K::RepairPrivileges { object } => (
+                    DdlAction::Configure,
+                    ObjectKind::Generic,
+                    object.as_ref().and_then(named),
+                ),
+                K::LoadData { table, .. } => (DdlAction::BulkLoad, ObjectKind::Table, named(table)),
+                K::CreatePolicy(policy) => (
+                    DdlAction::Create,
+                    ObjectKind::AccessPolicy,
+                    policy.on.name.as_ref().and_then(named),
+                ),
+                K::DropPolicy { on, .. } => (
+                    DdlAction::Drop,
+                    ObjectKind::AccessPolicy,
+                    on.name.as_ref().and_then(named),
+                ),
+                K::CreateRecipient { name, .. } => {
+                    (DdlAction::Create, ObjectKind::Recipient, named(name))
+                }
+                K::AlterRecipient { name, .. } => {
+                    (DdlAction::Alter, ObjectKind::Recipient, named(name))
+                }
+                K::AlterProvider { name, .. } => {
+                    (DdlAction::Alter, ObjectKind::Provider, named(name))
+                }
+                K::Sync { schema, target, .. } => (
+                    DdlAction::Create,
+                    if *schema {
+                        ObjectKind::Schema
+                    } else {
+                        ObjectKind::Table
+                    },
+                    named(target),
+                ),
+            };
+            let mut plan = simple(action, kind, target, c.node_id, c.span);
+            plan.options.overwrite = matches!(
+                c.kind,
+                K::LoadData {
+                    overwrite: true,
+                    ..
+                }
+            );
+            Some(plan)
+        }
         AstStmt::CacheTable(s) => Some(simple(
             DdlAction::Configure,
             ObjectKind::Generic,
@@ -2707,8 +2908,10 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         )),
         AstStmt::CreateFlow(s) => Some(simple(
             DdlAction::Create,
-            ObjectKind::Pipe,
-            None,
+            ObjectKind::Flow,
+            s.name
+                .as_ref()
+                .and_then(|name| target_from_name(name, source)),
             s.node_id,
             s.span,
         )),
@@ -2751,6 +2954,17 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             optional_target_from(Some(a.name_span), source),
             a.node_id,
             a.span,
+        )),
+        AstStmt::MssqlEventDdl(e) => Some(simple(
+            match e.kind {
+                crate::ast::types::AstMssqlEventDdlKind::CreateSession
+                | crate::ast::types::AstMssqlEventDdlKind::CreateNotification => DdlAction::Create,
+                crate::ast::types::AstMssqlEventDdlKind::AlterSession => DdlAction::Alter,
+            },
+            ObjectKind::Generic,
+            optional_target_from(Some(e.name_span), source),
+            e.node_id,
+            e.span,
         )),
         AstStmt::MssqlSecurityObjectDdl(s) => Some(simple(
             match s.action {
@@ -2831,9 +3045,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
         // MySQL SET is not lowered to a DDL/governance plan in this batch;
         // its dynamic-SQL value taint is wired in dynsql_taint, not here.
         AstStmt::MysqlSet(_) | AstStmt::MysqlUnlockTables(_) => None,
-        // ALTER SESSION SET/UNSET is handled by its own SessionPlan block
-        // in lib.rs (rich `ddl.session.*` facts), not the generic DDL path.
-        AstStmt::AlterSession(_) => None,
+        // Session statements have their own plan (`SessionPlan`).
+        AstStmt::AlterSession(_) | AstStmt::PgSet(_) => None,
         AstStmt::MssqlSetOption(s) => Some(DdlPlan {
             action: DdlAction::Configure,
             object_kind: ObjectKind::Generic,
@@ -2854,7 +3067,6 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             pg_index: None,
             pg_trigger: None,
             pg_trigger_state: None,
-            pg_session: None,
             bq_assert: None,
             bq_create_model: None,
             bq_export_data: None,
@@ -2973,7 +3185,7 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             target: target_from(s.name_span, source),
             body: lower_bodies(stmt, inputs),
             options: DdlOptions {
-                or_replace: s.or_replace_span.is_some(),
+                disposition: CreateDisposition::of(s.or_clause, false),
                 ..DdlOptions::default()
             },
             node_id: s.node_id,
@@ -2986,7 +3198,6 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             pg_index: None,
             pg_trigger: None,
             pg_trigger_state: None,
-            pg_session: None,
             bq_assert: None,
             bq_create_model: None,
             bq_export_data: None,
@@ -3001,9 +3212,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             target: target_from(s.name_span, source),
             body: lower_bodies(stmt, inputs),
             options: DdlOptions {
-                or_replace: s.or_replace_span.is_some(),
+                disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
                 temporary: s.temp_keyword_span.is_some(),
-                if_not_exists: s.if_not_exists_span.is_some(),
                 ..DdlOptions::default()
             },
             node_id: s.node_id,
@@ -3016,7 +3226,6 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             pg_index: None,
             pg_trigger: None,
             pg_trigger_state: None,
-            pg_session: None,
             bq_assert: None,
             bq_create_model: None,
             bq_export_data: None,
@@ -3035,9 +3244,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                 .map(|inner| lower_body(std::slice::from_ref(inner), inputs))
                 .unwrap_or_default(),
             options: DdlOptions {
-                or_replace: s.or_replace_span.is_some(),
+                disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
                 temporary: s.temp_keyword_span.is_some(),
-                if_not_exists: s.if_not_exists_span.is_some(),
                 ..DdlOptions::default()
             },
             node_id: s.node_id,
@@ -3050,7 +3258,6 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
             pg_index: None,
             pg_trigger: None,
             pg_trigger_state: None,
-            pg_session: None,
             bq_assert: None,
             bq_create_model: None,
             bq_export_data: None,
@@ -3583,8 +3790,134 @@ fn show_principal_kind_name(kind: &crate::ast::ShowPrincipalKind) -> String {
     }
 }
 
+/// The object a `SHOW` is about, and its kind: the object it names after
+/// its class words, the object of `SHOW GRANTS ON`, or its scope's (the
+/// table of `SHOW COLUMNS IN t`, in the schema `IN t IN s` names; the
+/// schema of `SHOW TABLES IN s`). `Generic` with no target where it names
+/// none.
+fn show_target(s: &crate::ast::AstShow, source: &str) -> (ObjectKind, Option<DdlTarget>) {
+    use crate::ast::{AstShowKind, ShowGrantsObject, ShowGrantsRelation, ShowScope};
+    if let Some(subject) = &s.subject {
+        return (
+            ObjectKind::from(&subject.kind),
+            target_from_name(&subject.name, source),
+        );
+    }
+    let scope = match &s.kind {
+        AstShowKind::Grants(spec) => match &spec.relation {
+            ShowGrantsRelation::On(ShowGrantsObject::Named {
+                kind: Some(kind),
+                name,
+                ..
+            }) => return (ObjectKind::from(kind), target_from_name(name, source)),
+            ShowGrantsRelation::In(scope) => Some(scope),
+            ShowGrantsRelation::On(ShowGrantsObject::Named { kind: None, .. })
+            | ShowGrantsRelation::On(ShowGrantsObject::Account)
+            | ShowGrantsRelation::CurrentUser
+            | ShowGrantsRelation::To(_)
+            | ShowGrantsRelation::Of(_) => None,
+        },
+        AstShowKind::Objects
+        | AstShowKind::Tables
+        | AstShowKind::ExternalTables
+        | AstShowKind::DynamicTables
+        | AstShowKind::IcebergTables
+        | AstShowKind::EventTables
+        | AstShowKind::Views
+        | AstShowKind::MaterializedViews
+        | AstShowKind::Columns
+        | AstShowKind::Databases
+        | AstShowKind::Schemas
+        | AstShowKind::Sequences
+        | AstShowKind::Stages
+        | AstShowKind::Pipes
+        | AstShowKind::Streams
+        | AstShowKind::Tasks
+        | AstShowKind::Functions
+        | AstShowKind::Procedures
+        | AstShowKind::Warehouses
+        | AstShowKind::Users
+        | AstShowKind::Roles
+        | AstShowKind::Parameters
+        | AstShowKind::FileFormats
+        | AstShowKind::Tags
+        | AstShowKind::Integrations
+        | AstShowKind::PrimaryKeys
+        | AstShowKind::Policies(_)
+        | AstShowKind::Other(_) => s.scope.as_ref(),
+    };
+    match scope {
+        Some(ShowScope::Table(name)) => (
+            ObjectKind::Table,
+            table_in_schema(name, s.table_schema.as_ref(), source),
+        ),
+        Some(ShowScope::View(name)) => (
+            ObjectKind::View,
+            table_in_schema(name, s.table_schema.as_ref(), source),
+        ),
+        Some(ShowScope::Schema(Some(name))) => (ObjectKind::Schema, target_from_name(name, source)),
+        Some(ShowScope::Database(Some(name))) => {
+            (ObjectKind::Database, target_from_name(name, source))
+        }
+        Some(ShowScope::Other {
+            object: Some(kind),
+            name: Some(name),
+            ..
+        }) => (ObjectKind::from(kind), target_from_name(name, source)),
+        Some(
+            ShowScope::Account
+            | ShowScope::Schema(None)
+            | ShowScope::Database(None)
+            | ShowScope::Other { object: None, .. }
+            | ShowScope::Other { name: None, .. },
+        )
+        | None => (ObjectKind::Generic, None),
+    }
+}
+
+/// The table `name` names, placed in the schema `schema` names where its
+/// own name writes no schema (`SHOW COLUMNS IN t IN s`).
+fn table_in_schema(
+    name: &crate::ast::AstObjectRef,
+    schema: Option<&crate::ast::AstObjectRef>,
+    source: &str,
+) -> Option<DdlTarget> {
+    let table = target_from_name(name, source)?;
+    match (
+        table.schema.is_none(),
+        schema.and_then(|s| target_from_name(s, source)),
+    ) {
+        (true, Some(schema)) => Some(DdlTarget {
+            schema: Some(schema.name),
+            db: schema.schema,
+            ..table
+        }),
+        (true, None) | (false, _) => Some(table),
+    }
+}
+
+/// The name `name` writes, its parts joined with `.`, a part written
+/// `IDENTIFIER(…)` read as the parts its text writes.
+fn show_name_text(name: &crate::ast::AstObjectRef, source: &str) -> Option<String> {
+    let target = target_from_name(name, source)?;
+    Some(
+        [
+            target.db.as_deref(),
+            target.schema.as_deref(),
+            Some(target.name.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("."),
+    )
+}
+
 /// Lower an AST `IN <scope>` filter to its IR recognition form.
-fn lower_show_scope(scope: &crate::ast::ShowScope) -> crate::ir::ddl_plan::ShowScopeIr {
+fn lower_show_scope(
+    scope: &crate::ast::ShowScope,
+    source: &str,
+) -> crate::ir::ddl_plan::ShowScopeIr {
     use crate::ast::ShowScope as S;
     let (kind, name) = match scope {
         S::Account => ("ACCOUNT".to_string(), None),
@@ -3592,17 +3925,20 @@ fn lower_show_scope(scope: &crate::ast::ShowScope) -> crate::ir::ddl_plan::ShowS
         S::Schema(n) => ("SCHEMA".to_string(), n.as_ref()),
         S::Table(n) => ("TABLE".to_string(), Some(n)),
         S::View(n) => ("VIEW".to_string(), Some(n)),
-        S::Other { kind, name } => (kind.clone(), name.as_ref()),
+        S::Other { kind, name, .. } => (kind.clone(), name.as_ref()),
     };
     crate::ir::ddl_plan::ShowScopeIr {
         kind,
-        name: name.map(|n| n.text.clone()),
+        name: name.and_then(|n| show_name_text(n, source)),
         name_span: name.map(|n| n.span),
     }
 }
 
 /// Lower an AST `SHOW [FUTURE] GRANTS …` clause to its IR form.
-fn lower_show_grants(spec: &crate::ast::ShowGrantsSpec) -> crate::ir::ddl_plan::ShowGrantsIr {
+fn lower_show_grants(
+    spec: &crate::ast::ShowGrantsSpec,
+    source: &str,
+) -> crate::ir::ddl_plan::ShowGrantsIr {
     use crate::ast::{ShowGrantsObject as O, ShowGrantsRelation as R};
     let mut relation = "CURRENT_USER";
     let mut on_account = false;
@@ -3619,9 +3955,10 @@ fn lower_show_grants(spec: &crate::ast::ShowGrantsSpec) -> crate::ir::ddl_plan::
                 O::Named {
                     object_class,
                     name: n,
+                    ..
                 } => {
                     target_kind = Some(object_class.clone());
-                    name = Some(n.text.clone());
+                    name = show_name_text(n, source);
                     name_span = Some(n.span);
                 }
             }
@@ -3640,7 +3977,7 @@ fn lower_show_grants(spec: &crate::ast::ShowGrantsSpec) -> crate::ir::ddl_plan::
         }
         R::In(sc) => {
             relation = "IN";
-            let inner = lower_show_scope(sc);
+            let inner = lower_show_scope(sc, source);
             target_kind = Some(inner.kind);
             name = inner.name;
             name_span = inner.name_span;
@@ -3659,13 +3996,42 @@ fn lower_show_grants(spec: &crate::ast::ShowGrantsSpec) -> crate::ir::ddl_plan::
 
 /// Lower a `SHOW` statement's parser-typed recognition into the IR
 /// sibling carried on [`DdlPlan::show`]. Reads the typed AST only.
-fn lower_show(s: &crate::ast::AstShow) -> crate::ir::ddl_plan::ShowPlanIr {
-    use crate::ast::AstShowKind;
+fn lower_show(s: &crate::ast::AstShow, source: &str) -> crate::ir::ddl_plan::ShowPlanIr {
     let grants = match &s.kind {
-        AstShowKind::Grants(spec) => Some(lower_show_grants(spec)),
-        _ => None,
+        crate::ast::AstShowKind::Grants(spec) => Some(lower_show_grants(spec, source)),
+        crate::ast::AstShowKind::Objects
+        | crate::ast::AstShowKind::Tables
+        | crate::ast::AstShowKind::ExternalTables
+        | crate::ast::AstShowKind::DynamicTables
+        | crate::ast::AstShowKind::IcebergTables
+        | crate::ast::AstShowKind::EventTables
+        | crate::ast::AstShowKind::Views
+        | crate::ast::AstShowKind::MaterializedViews
+        | crate::ast::AstShowKind::Columns
+        | crate::ast::AstShowKind::Databases
+        | crate::ast::AstShowKind::Schemas
+        | crate::ast::AstShowKind::Sequences
+        | crate::ast::AstShowKind::Stages
+        | crate::ast::AstShowKind::Pipes
+        | crate::ast::AstShowKind::Streams
+        | crate::ast::AstShowKind::Tasks
+        | crate::ast::AstShowKind::Functions
+        | crate::ast::AstShowKind::Procedures
+        | crate::ast::AstShowKind::Warehouses
+        | crate::ast::AstShowKind::Users
+        | crate::ast::AstShowKind::Roles
+        | crate::ast::AstShowKind::Parameters
+        | crate::ast::AstShowKind::FileFormats
+        | crate::ast::AstShowKind::Tags
+        | crate::ast::AstShowKind::Integrations
+        | crate::ast::AstShowKind::PrimaryKeys
+        | crate::ast::AstShowKind::Policies(_)
+        | crate::ast::AstShowKind::Other(_) => None,
     };
-    let scope = s.scope.as_ref().map(lower_show_scope);
+    let scope = s
+        .scope
+        .as_ref()
+        .map(|scope| lower_show_scope(scope, source));
     crate::ir::ddl_plan::ShowPlanIr {
         object_class: show_object_class_name(&s.kind),
         terse: s.terse_span.is_some(),
@@ -3703,8 +4069,9 @@ pub(crate) fn lower_mssql_trigger_definition(
 }
 
 /// The column a view's `RENAME [COLUMN] a TO b` renames; names not read for
-/// a rename of the view and for an action kept as written (a new `AS`
-/// query); no mutation for any other action of an `ALTER VIEW`.
+/// a rename of the view, a new definition (its columns may be other names)
+/// and an action kept as written; no mutation for any other action of an
+/// `ALTER VIEW`.
 fn alter_view_schema_mutations(
     action: &crate::ast::AstAlterViewActionKind,
     source: &str,
@@ -3716,7 +4083,9 @@ fn alter_view_schema_mutations(
             new_name_span,
             ..
         } => renamed_column(*old_name_span, *new_name_span, source),
-        K::RenameTo { .. } | K::OpaqueRemainder { .. } => vec![DdlSchemaMutation::NamesUnread],
+        K::RenameTo { .. } | K::Definition(_) | K::OpaqueRemainder { .. } => {
+            vec![DdlSchemaMutation::NamesUnread]
+        }
         K::SetOptions { .. }
         | K::AlterColumnSetOptions { .. }
         | K::SetSecure { .. }
@@ -3735,19 +4104,21 @@ fn alter_view_schema_mutations(
         | K::UnsetJoinPolicy { .. }
         | K::AlterColumn { .. }
         | K::AddColumn { .. }
-        | K::DataMetricFunction { .. } => Vec::new(),
+        | K::DataMetricFunction { .. }
+        | K::OwnerTo { .. } => Vec::new(),
     }
 }
 
 /// What an `ALTER SCHEMA` does to the names of the relations it holds:
-/// names not read where it renames or swaps the schema, or where its action
-/// is kept as written (T-SQL's `TRANSFER`); no mutation for any other.
+/// names not read where it renames or swaps the schema, takes a securable
+/// from another (T-SQL's `TRANSFER`), or where its action is kept as
+/// written; no mutation for any other.
 fn alter_schema_schema_mutations(
     action: &crate::ast::AstAlterSchemaActionKind,
 ) -> Vec<DdlSchemaMutation> {
     use crate::ast::AstAlterSchemaActionKind as K;
     match action {
-        K::RenameTo { .. } | K::SwapWith { .. } | K::Unknown(_) => {
+        K::RenameTo { .. } | K::SwapWith { .. } | K::Transfer { .. } | K::Unknown(_) => {
             vec![DdlSchemaMutation::NamesUnread]
         }
         K::SetProperties { .. }
@@ -3761,6 +4132,7 @@ fn alter_schema_schema_mutations(
         | K::SetManagedAccess { .. }
         | K::UnsetManagedAccess { .. }
         | K::SetDbProperties { .. }
+        | K::SetManagedLocation { .. }
         | K::OwnerTo { .. }
         | K::PredictiveOptimization { .. }
         | K::DefaultCollation { .. }
@@ -3776,9 +4148,11 @@ fn alter_database_schema_mutations(
 ) -> Vec<DdlSchemaMutation> {
     use crate::ast::AstAlterDatabaseActionKind as K;
     match action {
-        K::RenameTo { .. } | K::SwapWith { .. } | K::Refresh { .. } | K::Unknown(_) => {
-            vec![DdlSchemaMutation::NamesUnread]
-        }
+        K::RenameTo { .. }
+        | K::ModifyName { .. }
+        | K::SwapWith { .. }
+        | K::Refresh { .. }
+        | K::Unknown(_) => vec![DdlSchemaMutation::NamesUnread],
         K::SetProperties { .. }
         | K::UnsetProperties { .. }
         | K::SetTag { .. }
@@ -3860,7 +4234,8 @@ fn alter_materialized_view_schema_mutations(
         | K::SetComment { .. }
         | K::UnsetComment { .. }
         | K::SetTag { .. }
-        | K::UnsetTag { .. } => Vec::new(),
+        | K::UnsetTag { .. }
+        | K::OwnerTo { .. } => Vec::new(),
     }
 }
 
@@ -3877,6 +4252,36 @@ fn renamed_column(old: Span, new: Span, source: &str) -> Vec<DdlSchemaMutation> 
         (Some(from), Some(to)) => vec![DdlSchemaMutation::RenameColumn { from, to }],
         (Some(_) | None, None) | (None, Some(_)) => vec![DdlSchemaMutation::ColumnsUnread],
     }
+}
+
+/// The plan of an `ALTER` of `kind`, an object read as a property bag: a
+/// rename where it renames the object, a change to it otherwise.
+fn lower_alter_named_object(
+    s: &crate::ast::AstAlterNamedObject,
+    kind: ObjectKind,
+    source: &str,
+) -> DdlPlan {
+    use crate::ast::AstNamedObjectAlterAction as A;
+    let (action, renamed) = match s.action {
+        A::RenameTo { new_name_span } => (DdlAction::Rename, target_from(new_name_span, source)),
+        A::Set | A::Unset => (DdlAction::Alter, None),
+    };
+    let mut plan = simple(
+        action,
+        kind,
+        target_from(s.name_span, source),
+        s.node_id,
+        s.span,
+    );
+    plan.options.if_exists = s.if_exists_span.is_some();
+    plan.schema_mutations = renamed
+        .map(|new_target| DdlSchemaMutation::RenameTo {
+            new_target,
+            source: None,
+        })
+        .into_iter()
+        .collect();
+    plan
 }
 
 fn simple(
@@ -3902,7 +4307,6 @@ fn simple(
         pg_index: None,
         pg_trigger: None,
         pg_trigger_state: None,
-        pg_session: None,
         bq_assert: None,
         bq_create_model: None,
         bq_export_data: None,
@@ -3938,7 +4342,6 @@ fn plan(
         pg_index: None,
         pg_trigger: None,
         pg_trigger_state: None,
-        pg_session: None,
         bq_assert: None,
         bq_create_model: None,
         bq_export_data: None,
@@ -3978,7 +4381,6 @@ fn with_body(
         pg_index: None,
         pg_trigger: None,
         pg_trigger_state: None,
-        pg_session: None,
         bq_assert: None,
         bq_create_model: None,
         bq_export_data: None,
@@ -4092,22 +4494,6 @@ fn project_ast_trigger_state_action(
 /// AST → IR-internal closed-enum projection for
 /// [`crate::ast::PgSetKind`]. Exhaustive `match`; new AST variants
 /// break the build until classified here.
-fn project_ast_pg_set_kind(kind: crate::ast::PgSetKind) -> crate::ir::ddl_plan::IrPgSessionAction {
-    use crate::ast::PgSetKind as A;
-    use crate::ir::ddl_plan::IrPgSessionAction as I;
-    match kind {
-        A::SetRole => I::SetRole,
-        A::SetSessionAuthorization => I::SetSessionAuthorization,
-        A::SetSearchPath => I::SetSearchPath,
-        A::SetParameter => I::SetParameter,
-        A::ResetRole => I::ResetRole,
-        A::ResetSessionAuthorization => I::ResetSessionAuthorization,
-        A::ResetSearchPath => I::ResetSearchPath,
-        A::ResetParameter => I::ResetParameter,
-        A::ResetAll => I::ResetAll,
-    }
-}
-
 /// AST → IR-internal closed-enum projection for
 /// [`crate::ast::AstMssqlSetOptionKind`]. Exhaustive `match`; new AST
 /// variants break the build until classified here.
@@ -4235,7 +4621,7 @@ fn build_principal_options_ir(
         password_set: options.password_set,
         mysql_host: options
             .mysql_host
-            .map(|sp| literal_content_span(sp, source)),
+            .map(|sp| (literal_content_span(sp, source), sp)),
         server_scope,
         membership: membership.map(|m| PrincipalMembershipIr {
             action: match m.kind {
@@ -4367,8 +4753,7 @@ fn lower_create_principal(s: &crate::ast::types::AstCreatePrincipal, source: &st
         target: target_from(s.name_span, source),
         body: Vec::new(),
         options: DdlOptions {
-            if_not_exists: s.if_not_exists,
-            or_replace: s.or_replace,
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists),
             ..DdlOptions::default()
         },
         node_id: s.node_id,
@@ -4381,7 +4766,6 @@ fn lower_create_principal(s: &crate::ast::types::AstCreatePrincipal, source: &st
         pg_index: None,
         pg_trigger: None,
         pg_trigger_state: None,
-        pg_session: None,
         bq_assert: None,
         bq_create_model: None,
         bq_export_data: None,
@@ -4421,7 +4805,6 @@ fn lower_alter_principal(s: &crate::ast::types::AstAlterPrincipal, source: &str)
         pg_index: None,
         pg_trigger: None,
         pg_trigger_state: None,
-        pg_session: None,
         bq_assert: None,
         bq_create_model: None,
         bq_export_data: None,
@@ -4469,7 +4852,6 @@ fn lower_drop_principal(s: &crate::ast::types::AstDropPrincipal, source: &str) -
         pg_index: None,
         pg_trigger: None,
         pg_trigger_state: None,
-        pg_session: None,
         bq_assert: None,
         bq_create_model: None,
         bq_export_data: None,
@@ -4490,6 +4872,7 @@ fn lower_bodies(stmt: &AstStmt, inputs: &IrLowerInputs) -> Vec<Rc<StatementPlan>
         .filter(|body| match body.role {
             crate::ast::BodyRole::ExceptionHandler
             | crate::ast::BodyRole::HandlerAction
+            | crate::ast::BodyRole::Query
             | crate::ast::BodyRole::InsertExec => false,
             crate::ast::BodyRole::Declarations
             | crate::ast::BodyRole::Block
@@ -4680,6 +5063,10 @@ fn collect_ast_expr_subqueries<'a>(
             collect_ast_expr_subqueries(left, out);
             out.push(subquery);
         }
+        AstExpr::QuantifiedArray { left, array, .. } => {
+            collect_ast_expr_subqueries(left, out);
+            collect_ast_expr_subqueries(array, out);
+        }
         AstExpr::Parenthesized { expr: inner, .. }
         | AstExpr::Spread { expr: inner, .. }
         | AstExpr::IsNull { expr: inner, .. }
@@ -4691,9 +5078,20 @@ fn collect_ast_expr_subqueries<'a>(
         | AstExpr::Extract { expr: inner, .. }
         | AstExpr::Collate { expr: inner, .. }
         | AstExpr::Prior { expr: inner, .. }
-        | AstExpr::ConnectByRoot { expr: inner, .. }
-        | AstExpr::ExplSnowIdent { arg: inner, .. } => {
+        | AstExpr::ConnectByRoot { expr: inner, .. } => {
             collect_ast_expr_subqueries(inner, out);
+        }
+        AstExpr::IdentifierName { name, .. } => {
+            for part in &name.parts {
+                match part {
+                    crate::ast::AstWrittenPart::Identifier {
+                        argument: Some(argument),
+                        ..
+                    } => collect_ast_expr_subqueries(argument, out),
+                    crate::ast::AstWrittenPart::Identifier { argument: None, .. }
+                    | crate::ast::AstWrittenPart::Name(_) => {}
+                }
+            }
         }
         AstExpr::BinaryOp { left, right, .. } | AstExpr::IsDistinctFrom { left, right, .. } => {
             collect_ast_expr_subqueries(left, out);
@@ -4735,8 +5133,11 @@ fn collect_ast_expr_subqueries<'a>(
                 collect_ast_expr_subqueries(item, out);
             }
         }
-        AstExpr::InListOpaque { expr: inner, .. } => {
+        AstExpr::InUnnest {
+            expr: inner, array, ..
+        } => {
             collect_ast_expr_subqueries(inner, out);
+            collect_ast_expr_subqueries(array, out);
         }
         AstExpr::Between {
             expr: inner,
@@ -4939,6 +5340,7 @@ fn collect_ast_expr_subqueries<'a>(
         | AstExpr::JinjaPlaceholder { .. }
         | AstExpr::JinjaConditional { .. }
         | AstExpr::PositionRef { .. }
+        | AstExpr::GraphMatch { .. }
         | AstExpr::ScriptingVarRef { .. }
         | AstExpr::SessionVarRef { .. }
         | AstExpr::QualifiedStar { .. }
@@ -4983,7 +5385,7 @@ fn extract_bq_options_from_spans(
     placeholders: &[Span],
 ) -> crate::ir::ddl_plan::IrBqOptionsDetail {
     use crate::ir::span_extract::string_literal_value;
-    use crate::lexer::{tokenize_with_dialect, LiteralKind, Operator, Token, TokenKind};
+    use crate::lexer::{LiteralKind, Operator, Token, TokenKind};
 
     let mut detail = crate::ir::ddl_plan::IrBqOptionsDetail::default();
     // The clauses are read as the statement's dialect writes them: a
@@ -5015,7 +5417,7 @@ fn extract_bq_options_from_spans(
             continue;
         }
         let span_text = &source[start..end];
-        let tokens = tokenize_with_dialect(span_text, dialect.as_ref()).tokens;
+        let tokens = crate::ir::normalize::tokenize_in_force(span_text, dialect.as_ref()).tokens;
         let token_text = |tok: &Token| -> Option<&str> {
             let s = tok.span.start as usize;
             let e = tok.span.end as usize;
@@ -5051,6 +5453,7 @@ fn extract_bq_options_from_spans(
                             .all_literal_values
                             .push(crate::ir::ddl_plan::IrBqLiteral {
                                 value,
+                                span: written,
                                 url_password_literals:
                                     crate::ir::span_extract::url_password_literals(
                                         written,
@@ -5100,6 +5503,7 @@ fn extract_bq_options_from_spans(
             detail.options.push(crate::ir::ddl_plan::IrBqOptionPair {
                 key_raw: key_raw.to_string(),
                 value_literal,
+                value_span,
             });
         }
     }
@@ -5125,6 +5529,7 @@ fn outermost_select_body(
         c.as_ref().and_then(|cc| {
             source_slice(source, cc.expr.span()).map(|text| crate::ir::ddl_plan::IrBqFilterClause {
                 text: text.to_string(),
+                span: cc.expr.span(),
             })
         })
     };
@@ -5261,9 +5666,9 @@ fn optional_target_from(span: Option<Span>, source: &str) -> Option<DdlTarget> {
 /// Walk an `AstAlterTable.actions` list and collect what each action
 /// does to the table's identity and columns: `RenameTo`, `AddColumn`,
 /// `DropColumn`, `RenameColumn` (also a `CHANGE` whose names differ),
-/// `SwapWith`, and `ColumnsUnread` for an action whose effect on the
-/// columns is not read. The actions read as keeping the columns are
-/// named explicitly and carry no mutation.
+/// `PlaceColumn` (a column moved), `SwapWith`, and `ColumnsUnread` for an
+/// action whose effect on the columns is not read. The actions read as
+/// keeping the columns are named explicitly and carry no mutation.
 fn collect_alter_table_schema_mutations(
     s: &crate::ast::AstAlterTable,
     source: &str,
@@ -5275,6 +5680,51 @@ fn collect_alter_table_schema_mutations(
             .get(span.start as usize..span.end as usize)
             .filter(|text| !text.trim().is_empty())
             .map(str::to_string)
+    };
+    // The placement written, where its column's name is read.
+    let placed = |placement: &crate::ast::AstColumnPlacement| match placement {
+        crate::ast::AstColumnPlacement::First { .. } => Some(ColumnPlacement::First),
+        crate::ast::AstColumnPlacement::After { column_span, .. } => {
+            name(*column_span).map(ColumnPlacement::After)
+        }
+    };
+    // A column moved: `PlaceColumn`, or `ColumnsUnread` where the column
+    // it follows is not read.
+    let moved =
+        |column_name: String, placement: &crate::ast::AstColumnPlacement| match placed(placement) {
+            Some(placement) => DdlSchemaMutation::PlaceColumn {
+                column_name,
+                placement,
+            },
+            None => DdlSchemaMutation::ColumnsUnread,
+        };
+    // A column renamed `old` to `new`, retyped where `retyped`, and moved
+    // where `placement` says.
+    let redefined = |out: &mut Vec<DdlSchemaMutation>,
+                     old: Span,
+                     new: Span,
+                     retyped: bool,
+                     placement: Option<&crate::ast::AstColumnPlacement>| {
+        let (Some(from), Some(to)) = (name(old), name(new)) else {
+            out.push(DdlSchemaMutation::ColumnsUnread);
+            return;
+        };
+        // A `CHANGE` that keeps the name redefines the column only.
+        if IdentKey::new_as(&from, NameKind::Column) != IdentKey::new_as(&to, NameKind::Column) {
+            out.push(DdlSchemaMutation::RenameColumn {
+                from,
+                to: to.clone(),
+            });
+        }
+        if let Some(placement) = placement {
+            out.push(moved(to.clone(), placement));
+        }
+        if retyped {
+            out.push(DdlSchemaMutation::SetColumnType {
+                column_name: to,
+                data_type: None,
+            });
+        }
     };
     let mut out = Vec::new();
     for action in &s.actions {
@@ -5292,9 +5742,20 @@ fn collect_alter_table_schema_mutations(
                     out.push(DdlSchemaMutation::ColumnsUnread);
                 }
                 for col_def in columns {
-                    match col_def.name_span.and_then(name) {
-                        Some(column_name) => out.push(DdlSchemaMutation::AddColumn { column_name }),
-                        None => out.push(DdlSchemaMutation::ColumnsUnread),
+                    let placement = match &col_def.placement {
+                        Some(written) => placed(written),
+                        None => Some(ColumnPlacement::Last),
+                    };
+                    match (col_def.name_span.and_then(name), placement) {
+                        (Some(column_name), Some(placement)) => {
+                            out.push(DdlSchemaMutation::AddColumn {
+                                column_name,
+                                placement,
+                            })
+                        }
+                        (Some(_) | None, None) | (None, Some(_)) => {
+                            out.push(DdlSchemaMutation::ColumnsUnread)
+                        }
                     }
                     // A column computed from others shows their values.
                     if col_def.virtual_expr_span.is_some() {
@@ -5315,40 +5776,25 @@ fn collect_alter_table_schema_mutations(
                     }
                 }
             }
+            // A `RENAME COLUMN` keeps the column's type and place.
             K::RenameColumn {
                 old_name_span,
                 new_name_span,
                 ..
-            }
-            | K::ChangeColumn {
+            } => redefined(&mut out, *old_name_span, *new_name_span, false, None),
+            // A `CHANGE` redefines the column, its type first, and may move it.
+            K::ChangeColumn {
                 old_name_span,
                 new_name_span,
+                placement,
                 ..
-            } => match (name(*old_name_span), name(*new_name_span)) {
-                (Some(from), Some(to)) => {
-                    // A `CHANGE` that keeps the name redefines the column only.
-                    let renamed = IdentKey::new_as(&from, NameKind::Column)
-                        != IdentKey::new_as(&to, NameKind::Column);
-                    // A `CHANGE` redefines the column, its type first; a
-                    // `RENAME COLUMN` keeps its type.
-                    let retyped = matches!(action.kind, K::ChangeColumn { .. });
-                    if renamed {
-                        out.push(DdlSchemaMutation::RenameColumn {
-                            from,
-                            to: to.clone(),
-                        });
-                    }
-                    if retyped {
-                        out.push(DdlSchemaMutation::SetColumnType {
-                            column_name: to,
-                            data_type: None,
-                        });
-                    }
-                }
-                (Some(_) | None, None) | (None, Some(_)) => {
-                    out.push(DdlSchemaMutation::ColumnsUnread)
-                }
-            },
+            } => redefined(
+                &mut out,
+                *old_name_span,
+                *new_name_span,
+                true,
+                placement.as_ref(),
+            ),
             K::SwapWith {
                 other_table_span, ..
             } => match target_from(*other_table_span, source) {
@@ -5387,17 +5833,36 @@ fn collect_alter_table_schema_mutations(
             | K::AttachPartition { .. }
             | K::DetachPartition { .. }
             | K::SwitchTo { .. } => out.push(DdlSchemaMutation::NamesUnread),
+            // A column may be retyped, moved, both, or neither.
             K::AlterColumn {
                 column_name_span,
-                altered_type: crate::ast::AstAlteredType::Changed { type_span },
+                altered_type,
+                placement,
                 ..
-            } => match name(*column_name_span) {
-                Some(column_name) => out.push(DdlSchemaMutation::SetColumnType {
-                    column_name,
-                    data_type: type_span.and_then(name),
-                }),
-                None => out.push(DdlSchemaMutation::ColumnsUnread),
-            },
+            } => {
+                let data_type = match altered_type {
+                    crate::ast::AstAlteredType::Changed { type_span } => {
+                        Some(type_span.and_then(name))
+                    }
+                    crate::ast::AstAlteredType::Kept => None,
+                };
+                if data_type.is_none() && placement.is_none() {
+                    continue;
+                }
+                let Some(column_name) = name(*column_name_span) else {
+                    out.push(DdlSchemaMutation::ColumnsUnread);
+                    continue;
+                };
+                if let Some(placement) = placement {
+                    out.push(moved(column_name.clone(), placement));
+                }
+                if let Some(data_type) = data_type {
+                    out.push(DdlSchemaMutation::SetColumnType {
+                        column_name,
+                        data_type,
+                    });
+                }
+            }
             K::AlterColumnSetDataType {
                 column_name_span,
                 data_type_span,
@@ -5410,24 +5875,24 @@ fn collect_alter_table_schema_mutations(
                 None => out.push(DdlSchemaMutation::ColumnsUnread),
             },
             // Each column of a list of alterations may have its type
-            // changed; the new type is not read.
+            // changed, the new type not read, and may be moved.
             K::AlterColumnList { columns, .. } => {
                 for column in columns {
-                    match name(*column) {
-                        Some(column_name) => out.push(DdlSchemaMutation::SetColumnType {
-                            column_name,
-                            data_type: None,
-                        }),
-                        None => out.push(DdlSchemaMutation::ColumnsUnread),
+                    let Some(column_name) = name(column.name_span) else {
+                        out.push(DdlSchemaMutation::ColumnsUnread);
+                        continue;
+                    };
+                    if let Some(placement) = &column.placement {
+                        out.push(moved(column_name.clone(), placement));
                     }
+                    out.push(DdlSchemaMutation::SetColumnType {
+                        column_name,
+                        data_type: None,
+                    });
                 }
             }
             // Read as keeping every column, its name and its type.
-            K::AlterColumn {
-                altered_type: crate::ast::AstAlteredType::Kept,
-                ..
-            }
-            | K::AddConstraint { .. }
+            K::AddConstraint { .. }
             | K::DropConstraint { .. }
             | K::ClusterBy { .. }
             | K::DropClusteringKey { .. }
@@ -5447,6 +5912,7 @@ fn collect_alter_table_schema_mutations(
             | K::SetColumnMaskingPolicy(_)
             | K::UnsetColumnMaskingPolicy { .. }
             | K::SetColumnMask { .. }
+            | K::AddColumnMasked { .. }
             | K::DropColumnMask { .. }
             | K::SetColumnProjectionPolicy(_)
             | K::UnsetColumnProjectionPolicy { .. }
@@ -5472,9 +5938,12 @@ fn collect_alter_table_schema_mutations(
             | K::RowLevelSecurity { .. }
             | K::OwnerTo { .. } => {}
             K::NamedAction { kind, .. } => match kind {
-                // A parent's rows shown under the table's name, or a
-                // partition's moved: neither link is stated.
-                N::Inherit | N::PartitionMaintenance => out.push(DdlSchemaMutation::NamesUnread),
+                // A parent's rows shown under the table's name, a
+                // partition's moved, or another table's rows appended:
+                // none of these links is stated.
+                N::Inherit | N::PartitionMaintenance | N::AppendFrom => {
+                    out.push(DdlSchemaMutation::NamesUnread)
+                }
                 N::DropConstraint
                 | N::DropIndex
                 | N::DropForeignKey
@@ -5511,7 +5980,18 @@ fn collect_alter_table_schema_mutations(
                 | N::RowLevelSecurity
                 | N::KeysState
                 | N::DropFeature
+                | N::SetLocation
+                | N::RefreshSchedule
+                | N::RefreshFiles
+                | N::AddFiles
+                | N::RemoveFiles
                 | N::PredictiveOptimization => {}
+                // The new column list is kept as written: what each column
+                // is now is not read.
+                N::ReplaceColumns => {
+                    out.push(DdlSchemaMutation::ColumnsUnread);
+                    out.push(DdlSchemaMutation::NamesUnread);
+                }
             },
         }
     }
@@ -5559,6 +6039,8 @@ pub(crate) fn dropped_declarations(
                 N::DropIndex => out.push(D::Index(
                     name_span.and_then(|span| name(span, NameKind::Relation)),
                 )),
+                // Every column is replaced: whatever they declared is gone.
+                N::ReplaceColumns => out.push(D::Every),
                 N::AddCheck
                 | N::AddDefault
                 | N::AddIndex
@@ -5584,6 +6066,11 @@ pub(crate) fn dropped_declarations(
                 | N::KeysState
                 | N::NocheckConstraint
                 | N::PartitionMaintenance
+                | N::SetLocation
+                | N::RefreshSchedule
+                | N::RefreshFiles
+                | N::AddFiles
+                | N::RemoveFiles
                 | N::PredictiveOptimization
                 | N::Rebuild
                 | N::RenameConstraint
@@ -5594,6 +6081,7 @@ pub(crate) fn dropped_declarations(
                 | N::RuleState
                 | N::SearchOptimization
                 | N::TableOption
+                | N::AppendFrom
                 | N::ValidateConstraint => {}
             },
             // A column redefined keeps its `NOT NULL` only where the
@@ -5603,10 +6091,12 @@ pub(crate) fn dropped_declarations(
                 nullability,
                 ..
             } => match nullability {
-                crate::ast::AstAlteredNullability::Redefined { not_null: false } => {
+                crate::ast::AstAlteredNullability::Redefined { not_null: false }
+                | crate::ast::AstAlteredNullability::NotNullDropped => {
                     out.extend(name(*column_name_span, NameKind::Column).map(D::NotNull));
                 }
                 crate::ast::AstAlteredNullability::Redefined { not_null: true }
+                | crate::ast::AstAlteredNullability::NotNullSet
                 | crate::ast::AstAlteredNullability::Kept => {}
             },
             K::ChangeColumn {
@@ -5625,7 +6115,7 @@ pub(crate) fn dropped_declarations(
                 out.extend(
                     columns
                         .iter()
-                        .filter_map(|column| name(*column, NameKind::Column))
+                        .filter_map(|column| name(column.name_span, NameKind::Column))
                         .map(D::NotNull),
                 );
             }
@@ -5647,6 +6137,7 @@ pub(crate) fn dropped_declarations(
             | K::DropClusteringKey { .. }
             | K::DropColumn { .. }
             | K::DropColumnMask { .. }
+            | K::AddColumnMasked { .. }
             | K::DropDataMetricFunction { .. }
             | K::DropRowAccessPolicy { .. }
             | K::DropRowFilter { .. }
@@ -5712,51 +6203,6 @@ pub(crate) fn written_tags(
             })
         })
         .collect()
-}
-
-/// Classify a generic `AstStmt::Drop` by reading the `object_type_span`
-/// keyword. Maps `TABLE`/`VIEW`/`SCHEMA`/etc. to the corresponding
-/// [`ObjectKind`] variant; falls back to `ObjectKind::Table`
-/// when the span is absent or the text doesn't match a known kind.
-fn classify_drop_object(s: &crate::ast::AstDrop, source: &str) -> ObjectKind {
-    let Some(span) = s.object_type_span else {
-        return ObjectKind::Table;
-    };
-    let Some(text) = source.get(span.start as usize..span.end as usize) else {
-        return ObjectKind::Table;
-    };
-    let normalized: String = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_uppercase();
-    match normalized.as_str() {
-        "TABLE" => ObjectKind::Table,
-        "VIEW" => ObjectKind::View,
-        "MATERIALIZED VIEW" => ObjectKind::MaterializedView,
-        "EXTERNAL TABLE" => ObjectKind::ExternalTable,
-        "SCHEMA" => ObjectKind::Schema,
-        "DATABASE" => ObjectKind::Database,
-        "SEQUENCE" => ObjectKind::Sequence,
-        "ROLE" => ObjectKind::Role,
-        "USER" => ObjectKind::User,
-        "TAG" => ObjectKind::Tag,
-        "FILE FORMAT" => ObjectKind::FileFormat,
-        "FUNCTION" => ObjectKind::Function,
-        "PROCEDURE" => ObjectKind::Procedure,
-        "TRIGGER" => ObjectKind::Trigger,
-        "INDEX" => ObjectKind::Index,
-        "TYPE" => ObjectKind::PgType,
-        "DOMAIN" => ObjectKind::PgDomain,
-        "EXTENSION" => ObjectKind::PgExtension,
-        "PUBLICATION" => ObjectKind::PgPublication,
-        "SUBSCRIPTION" => ObjectKind::PgSubscription,
-        "RULE" => ObjectKind::PgRule,
-        "TABLESPACE" => ObjectKind::Generic,
-        // Unknown / Snowflake-specific etc. — fall back to `Table`
-        // for back-compat with the previous default.
-        _ => ObjectKind::Table,
-    }
 }
 
 /// Split a `db.schema.name` string into its components, each as
@@ -5852,6 +6298,7 @@ mod tests {
                 let inputs = IrLowerInputs {
                     source: &src,
                     placeholder_spans: &[],
+                    holes: crate::template::TemplateHoles::default(),
                     strict: StrictMode::Permissive,
                     func_catalog: &catalog,
                     session: &session,

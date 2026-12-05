@@ -26,6 +26,7 @@ fn test_cross_join_explicit_with_row_counts() {
                             {
                                 "name": {"name": "large_table"},
                                 "kind": "Table",
+                                "columns_in_order": true,
                                 "columns": [
                                     {
                                         "name": {"name": "id"},
@@ -43,6 +44,7 @@ fn test_cross_join_explicit_with_row_counts() {
                             {
                                 "name": {"name": "small_table"},
                                 "kind": "Table",
+                                "columns_in_order": true,
                                 "columns": [
                                     {
                                         "name": {"name": "id"},
@@ -155,6 +157,7 @@ fn test_comma_join_with_multiple_tables() {
                             {
                                 "name": {"name": "table_a"},
                                 "kind": "Table",
+                                "columns_in_order": true,
                                 "columns": [
                                     {
                                         "name": {"name": "id"},
@@ -167,6 +170,7 @@ fn test_comma_join_with_multiple_tables() {
                             {
                                 "name": {"name": "table_b"},
                                 "kind": "Table",
+                                "columns_in_order": true,
                                 "columns": [
                                     {
                                         "name": {"name": "id"},
@@ -179,6 +183,7 @@ fn test_comma_join_with_multiple_tables() {
                             {
                                 "name": {"name": "table_c"},
                                 "kind": "Table",
+                                "columns_in_order": true,
                                 "columns": [
                                     {
                                         "name": {"name": "id"},
@@ -298,9 +303,11 @@ fn test_cross_join_through_a_nested_cte_of_an_outer_name() {
         "source": "test",
         "databases": [{"name": {"name": "db1"}, "schemas": [{"name": {"name": "schema1"}, "tables": [
             {"name": {"name": "large_table"}, "kind": "Table",
+             "columns_in_order": true,
              "columns": [{"name": {"name": "id"}, "data_type": "NUMBER", "nullable": false}],
              "row_count_estimate": 1000000},
             {"name": {"name": "small_table"}, "kind": "Table",
+             "columns_in_order": true,
              "columns": [{"name": {"name": "id"}, "data_type": "NUMBER", "nullable": false}],
              "row_count_estimate": 500}
         ]}]}]

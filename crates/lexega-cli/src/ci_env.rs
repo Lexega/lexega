@@ -214,6 +214,7 @@ mod tests {
                 base: Some("main".to_string()),
                 head: Some("abc".to_string()),
                 change_id: Some("41".to_string()),
+                governing_changes: Vec::new(),
             },
             repo: Some("org/repo".to_string()),
             run_id: Some("run-9".to_string()),

@@ -761,7 +761,7 @@ impl<'a> Parser<'a> {
                     .ok_or_eof(self.current_span(), vec!["TO".to_string()])?;
 
                 // new_owner | CURRENT_ROLE | CURRENT_USER | SESSION_USER
-                let new_owner = self.take_name_or_token_span("owner name")?;
+                let new_owner = self.parse_owner_span()?;
                 Ok(AlterDomainAction::OwnerTo {
                     span: Span {
                         start: action_start,

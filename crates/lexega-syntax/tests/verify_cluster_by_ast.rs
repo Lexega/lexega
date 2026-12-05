@@ -188,7 +188,7 @@ fn test_cluster_by_ctas() {
         .expect("ctas_query should be present for CTAS");
     let query_span = match query_result {
         Ok(stmt) => stmt.span(),
-        Err(span) => *span,
+        Err(text) => text.span,
     };
     // Note: The parsed query does NOT include "AS" - that's handled separately
     let query_text = &src[query_span.start as usize..query_span.end as usize];
@@ -261,7 +261,7 @@ fn test_ctas_with_multiple_table_options() {
         .expect("ctas_query should be present for CTAS");
     let query_span = match query_result {
         Ok(stmt) => stmt.span(),
-        Err(span) => *span,
+        Err(text) => text.span,
     };
     let query_text = &src[query_span.start as usize..query_span.end as usize];
     assert!(
@@ -295,7 +295,7 @@ fn test_ctas_no_columns_with_cluster_by() {
         .expect("ctas_query should be present for CTAS");
     let query_span = match query_result {
         Ok(stmt) => stmt.span(),
-        Err(span) => *span,
+        Err(text) => text.span,
     };
     let query_text = &src[query_span.start as usize..query_span.end as usize];
     assert!(
@@ -329,7 +329,7 @@ fn test_ctas_with_copy_grants_only() {
         .expect("ctas_query should be present for CTAS");
     let query_span = match query_result {
         Ok(stmt) => stmt.span(),
-        Err(span) => *span,
+        Err(text) => text.span,
     };
     let query_text = &src[query_span.start as usize..query_span.end as usize];
     assert!(
@@ -363,7 +363,7 @@ fn test_ctas_with_complex_query() {
         .expect("ctas_query should be present for CTAS");
     let query_span = match query_result {
         Ok(stmt) => stmt.span(),
-        Err(span) => *span,
+        Err(text) => text.span,
     };
     let query_text = &src[query_span.start as usize..query_span.end as usize];
     eprintln!("Query text: '{}'", query_text);

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 // Complex stored procedure tests based on Snowflake documentation patterns
-use lexega_syntax::ast::AstStmt;
+use lexega_syntax::ast::{
+    AstFunctionCode, AstFunctionDefinition, AstProcedureCode, AstResourceKind, AstStmt,
+};
 use lexega_syntax::parse_sql;
 
 #[test]
@@ -56,7 +58,11 @@ END;
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
             let name_span = proc_stmt.name_span;
-            let body_span = proc_stmt.body_span;
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let name = &src[name_span.start as usize..name_span.end as usize];
             assert_eq!(name, "process_batches");
 
@@ -133,7 +139,11 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
-            let body_span = proc_stmt.body_span;
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let body_text = &src[body_span.start as usize..body_span.end as usize];
             assert!(body_text.to_uppercase().contains("EXCEPTION"));
             assert!(body_text.to_uppercase().contains("RAISE"));
@@ -190,7 +200,11 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
-            let body_span = proc_stmt.body_span;
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let body_text = &src[body_span.start as usize..body_span.end as usize];
             assert!(body_text.to_uppercase().contains("EXECUTE IMMEDIATE"));
             assert!(body_text.to_uppercase().contains("USING"));
@@ -233,8 +247,12 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
-            let returns_span = proc_stmt.returns_span;
-            let body_span = proc_stmt.body_span;
+            let returns_span = proc_stmt.returns_span.expect("RETURNS is written");
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let returns = &src[returns_span.start as usize..returns_span.end as usize];
             assert!(returns.to_uppercase().contains("TABLE"));
 
@@ -280,7 +298,11 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
-            let body_span = proc_stmt.body_span;
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let body_text = &src[body_span.start as usize..body_span.end as usize];
             assert!(body_text.to_uppercase().contains("CASE"));
             assert!(body_text.to_uppercase().contains("WHEN"));
@@ -313,7 +335,11 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
-            let body_span = proc_stmt.body_span;
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let body_text = &src[body_span.start as usize..body_span.end as usize];
             assert!(body_text.to_uppercase().contains("FOR"));
             assert!(body_text.to_uppercase().contains("IN"));
@@ -351,7 +377,11 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
-            let body_span = proc_stmt.body_span;
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let body_text = &src[body_span.start as usize..body_span.end as usize];
             assert!(body_text.to_uppercase().contains("REPEAT"));
             assert!(body_text.to_uppercase().contains("UNTIL"));
@@ -417,7 +447,10 @@ END;
     match &script.stmts[0] {
         AstStmt::CreateFunction(func_stmt) => {
             let name_span = func_stmt.name_span;
-            let body_span = func_stmt.body_span;
+            let body_span = func_stmt
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let name = &src[name_span.start as usize..name_span.end as usize];
             assert_eq!(name, "calculate_bonus");
 
@@ -473,7 +506,11 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
-            let body_span = proc_stmt.body_span;
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let body_text = &src[body_span.start as usize..body_span.end as usize];
             assert!(body_text.to_uppercase().contains("BEGIN TRANSACTION"));
             assert!(body_text.to_uppercase().contains("COMMIT"));
@@ -516,7 +553,11 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
-            let body_span = proc_stmt.body_span;
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let body_text = &src[body_span.start as usize..body_span.end as usize];
             assert!(body_text.to_uppercase().contains("CONTINUE"));
             assert!(body_text.to_uppercase().contains("FOR"));
@@ -853,4 +894,282 @@ END;
         script.is_ok(),
         "failed to parse procedure with complex migration logic"
     );
+}
+
+// A Snowflake routine whose code a stage holds names its handler and
+// writes no body: it ends at its `;`, with its imports, handler and
+// packages, and the next statement is read on its own.
+#[test]
+fn parse_routines_whose_code_a_stage_holds() {
+    let src = "CREATE OR REPLACE PROCEDURE my_proc(fromTable STRING, count INT) RETURNS STRING \
+               LANGUAGE JAVA RUNTIME_VERSION = '11' PACKAGES = ('com.snowflake:snowpark:latest') \
+               IMPORTS = ('@mystage/myjar.jar') HANDLER = 'MyClass.myMethod';\n\
+               CREATE FUNCTION echo(x VARCHAR) RETURNS VARCHAR LANGUAGE JAVA \
+               IMPORTS = ('@~/a.jar', '@~/b.jar') HANDLER = 'TestFunc.echo';\n\
+               SELECT 1;";
+    let script = parse_sql(src).expect("parses");
+    assert_eq!(script.stmts.len(), 3, "{:#?}", script.stmts);
+    let text = |span: lexega_syntax::lexer::Span| &src[span.start as usize..span.end as usize];
+    let AstStmt::CreateProcedure(procedure) = &script.stmts[0] else {
+        panic!("a procedure: {:?}", script.stmts[0]);
+    };
+    let AstProcedureCode::Staged(staged) = &procedure.code else {
+        panic!("staged code: {:?}", procedure.code);
+    };
+    assert_eq!(text(staged.handler), "'MyClass.myMethod'");
+    assert_eq!(
+        staged
+            .libraries
+            .imports
+            .iter()
+            .map(|s| text(*s))
+            .collect::<Vec<_>>(),
+        ["'@mystage/myjar.jar'"]
+    );
+    assert_eq!(
+        staged
+            .libraries
+            .packages
+            .iter()
+            .map(|s| text(*s))
+            .collect::<Vec<_>>(),
+        ["'com.snowflake:snowpark:latest'"]
+    );
+    assert!(text(procedure.span).ends_with("HANDLER = 'MyClass.myMethod'"));
+    let AstStmt::CreateFunction(function) = &script.stmts[1] else {
+        panic!("a function: {:?}", script.stmts[1]);
+    };
+    let Some(AstFunctionCode::Staged(staged)) = function.routine().map(|r| &r.code) else {
+        panic!("staged code: {:?}", function.definition);
+    };
+    assert_eq!(text(staged.handler), "'TestFunc.echo'");
+    assert_eq!(
+        staged
+            .libraries
+            .imports
+            .iter()
+            .map(|s| text(*s))
+            .collect::<Vec<_>>(),
+        ["'@~/a.jar'", "'@~/b.jar'"]
+    );
+    assert!(matches!(script.stmts[2], AstStmt::Select(_)));
+}
+
+// A routine with an inline body keeps its handler and the packages and
+// files its code loads beside the body.
+#[test]
+fn parse_inline_routines_with_a_handler() {
+    let src = "CREATE OR REPLACE FUNCTION f(x INT) RETURNS INT LANGUAGE PYTHON \
+               RUNTIME_VERSION = '3.10' HANDLER = 'run' PACKAGES = ('numpy') \
+               IMPORTS = ('@s/dep.py') AS $$\ndef run(x):\n    return x\n$$;\n\
+               CREATE OR REPLACE PROCEDURE p() RETURNS STRING LANGUAGE PYTHON \
+               RUNTIME_VERSION = '3.10' PACKAGES = ('snowflake-snowpark-python') \
+               HANDLER = 'main' AS 'def main(session): return 1';";
+    let script = parse_sql(src).expect("parses");
+    assert_eq!(script.stmts.len(), 2, "{:#?}", script.stmts);
+    let text = |span: lexega_syntax::lexer::Span| &src[span.start as usize..span.end as usize];
+    let AstStmt::CreateFunction(function) = &script.stmts[0] else {
+        panic!("a function: {:?}", script.stmts[0]);
+    };
+    let Some(AstFunctionCode::Inline {
+        body,
+        handler,
+        libraries,
+        ..
+    }) = function.routine().map(|r| &r.code)
+    else {
+        panic!("an inline body: {:?}", function.definition);
+    };
+    assert_eq!(handler.map(text), Some("'run'"));
+    assert_eq!(
+        libraries
+            .packages
+            .iter()
+            .map(|s| text(*s))
+            .collect::<Vec<_>>(),
+        ["'numpy'"]
+    );
+    assert_eq!(
+        libraries
+            .imports
+            .iter()
+            .map(|s| text(*s))
+            .collect::<Vec<_>>(),
+        ["'@s/dep.py'"]
+    );
+    assert_eq!(body.span.map(text), Some("\ndef run(x):\n    return x"));
+    // Python is no SQL: the body is not read as statements.
+    assert!(body.stmt.is_none());
+    assert!(body.opening_delimiter_token.is_some() && body.closing_delimiter_token.is_some());
+    let AstStmt::CreateProcedure(procedure) = &script.stmts[1] else {
+        panic!("a procedure: {:?}", script.stmts[1]);
+    };
+    let AstProcedureCode::Inline {
+        body,
+        statements,
+        handler,
+        libraries,
+    } = &procedure.code
+    else {
+        panic!("an inline body: {:?}", procedure.code);
+    };
+    assert_eq!(handler.map(text), Some("'main'"));
+    assert_eq!(
+        libraries
+            .packages
+            .iter()
+            .map(|s| text(*s))
+            .collect::<Vec<_>>(),
+        ["'snowflake-snowpark-python'"]
+    );
+    assert!(libraries.imports.is_empty());
+    assert!(statements.is_empty());
+    assert_eq!(body.span.map(text), Some("'def main(session): return 1'"));
+}
+
+// A Hive-style function is its class and the files it loads: it writes no
+// parameters, return type, language or body.
+#[test]
+fn parse_class_functions() {
+    let dbx = lexega_syntax::dialect::databricks();
+    for (src, class, resources) in [
+        (
+            "CREATE FUNCTION f AS 'com.example.F'",
+            "'com.example.F'",
+            &[][..],
+        ),
+        (
+            "CREATE OR REPLACE TEMPORARY FUNCTION db.f AS 'com.example.F' \
+             USING JAR '/tmp/f.jar', FILE 'conf.txt', ARCHIVE 's3://b/x.zip'",
+            "'com.example.F'",
+            &[
+                (AstResourceKind::Jar, "'/tmp/f.jar'"),
+                (AstResourceKind::File, "'conf.txt'"),
+                (AstResourceKind::Archive, "'s3://b/x.zip'"),
+            ][..],
+        ),
+    ] {
+        let script = lexega_syntax::parse_sql_with_dialect(src, &*dbx).expect("parses");
+        let [AstStmt::CreateFunction(function)] = script.stmts.as_slice() else {
+            panic!("{src}: {:?}", script.stmts);
+        };
+        let text = |span: lexega_syntax::lexer::Span| &src[span.start as usize..span.end as usize];
+        let AstFunctionDefinition::Class(defined) = &function.definition else {
+            panic!("{src}: a class: {:?}", function.definition);
+        };
+        assert_eq!(text(defined.class), class, "{src}");
+        let read: Vec<(AstResourceKind, &str)> = defined
+            .resources
+            .iter()
+            .map(|resource| (resource.kind, text(resource.uri)))
+            .collect();
+        assert_eq!(read, resources, "{src}");
+        assert!(
+            function.routine().is_none() && function.params().is_empty(),
+            "{src}"
+        );
+        assert!(function.body().is_none(), "{src}");
+        assert_eq!(text(function.span), src, "{src}");
+    }
+}
+
+// A clause the grammar lets a routine leave out has no span where it is
+// not written: a procedure's parameter list and `RETURNS`, a table
+// function's `RETURNS`, a body with no text.
+#[test]
+fn an_absent_routine_clause_has_no_span() {
+    use lexega_syntax::dialect::{bigquery, mssql, postgres, snowflake};
+    let parse = |src: &str, dialect: lexega_syntax::DialectRef| {
+        let script = lexega_syntax::parse_sql_with_dialect(src, dialect.as_ref()).expect("parses");
+        script.stmts.into_iter().next().expect("one statement")
+    };
+    let text = |src: &'static str, span: lexega_syntax::lexer::Span| {
+        &src[span.start as usize..span.end as usize]
+    };
+    for (src, dialect, params, returns) in [
+        ("CREATE PROCEDURE dbo.p AS SELECT 1", mssql(), None, None),
+        (
+            "CREATE PROCEDURE dbo.p @a INT, @b INT AS SELECT @a",
+            mssql(),
+            Some("@a INT, @b INT"),
+            None,
+        ),
+        (
+            "CREATE PROCEDURE p(a int) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$",
+            postgres(),
+            Some("(a int)"),
+            None,
+        ),
+        (
+            "CREATE PROCEDURE p() RETURNS INT LANGUAGE SQL AS $$ BEGIN RETURN 1; END $$",
+            snowflake(),
+            Some("()"),
+            Some("RETURNS INT"),
+        ),
+    ] {
+        let AstStmt::CreateProcedure(procedure) = parse(src, dialect) else {
+            panic!("{src}: a procedure");
+        };
+        assert_eq!(procedure.params_span.map(|s| text(src, s)), params, "{src}");
+        assert_eq!(
+            procedure.returns_span.map(|s| text(src, s)),
+            returns,
+            "{src}"
+        );
+    }
+    for (src, returns) in [
+        ("CREATE TABLE FUNCTION ds.f(x INT64) AS SELECT x", None),
+        (
+            "CREATE TABLE FUNCTION ds.f(x INT64) RETURNS TABLE<y INT64> AS SELECT x AS y",
+            Some("RETURNS TABLE<y INT64>"),
+        ),
+    ] {
+        let AstStmt::CreateTableFunction(function) = parse(src, bigquery()) else {
+            panic!("{src}: a table function");
+        };
+        assert_eq!(
+            function.returns_span.map(|s| text(src, s)),
+            returns,
+            "{src}"
+        );
+        assert!(function.body_span.is_some(), "{src}");
+    }
+    // Delimiters around nothing: the body is written and has no text.
+    let src = "CREATE OR REPLACE FUNCTION f() RETURNS INT LANGUAGE JAVASCRIPT AS $$  $$";
+    let AstStmt::CreateFunction(function) = parse(src, snowflake()) else {
+        panic!("{src}: a function");
+    };
+    let body = function.body().expect("an inline body");
+    assert!(body.span.is_none(), "{src}: {body:?}");
+    assert!(body.opening_delimiter_token.is_some() && body.closing_delimiter_token.is_some());
+}
+
+// The words of a Hive function's `USING` that name no file are kept unread.
+#[test]
+fn a_class_functions_using_with_no_file_is_kept_unread() {
+    let dbx = lexega_syntax::dialect::databricks();
+    for (src, unread) in [
+        ("CREATE FUNCTION f AS 'C' USING JAR", "USING JAR"),
+        ("CREATE FUNCTION f AS 'C' USING", "USING"),
+        (
+            "CREATE FUNCTION f AS 'C' USING JAR '/a.jar', FILE",
+            ", FILE",
+        ),
+    ] {
+        let script = lexega_syntax::parse_sql_with_dialect(src, &*dbx).expect("parses");
+        let [stmt @ AstStmt::CreateFunction(function)] = script.stmts.as_slice() else {
+            panic!("{src}: {:?}", script.stmts);
+        };
+        let text = |span: lexega_syntax::lexer::Span| &src[span.start as usize..span.end as usize];
+        let AstFunctionDefinition::Class(class) = &function.definition else {
+            panic!("{src}: a class");
+        };
+        assert_eq!(class.unread.map(|u| text(u.span)), Some(unread), "{src}");
+        let unread_spans: Vec<&str> = stmt.unread().iter().map(|&s| text(s)).collect();
+        assert_eq!(unread_spans, [unread], "{src}");
+        assert_eq!(text(function.span), src, "{src}");
+    }
+    let src = "CREATE FUNCTION f AS 'C' USING JAR '/a.jar'";
+    let script = lexega_syntax::parse_sql_with_dialect(src, &*dbx).expect("parses");
+    assert!(script.stmts[0].unread().is_empty(), "{src}");
 }

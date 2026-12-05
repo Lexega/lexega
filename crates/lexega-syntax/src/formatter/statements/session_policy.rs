@@ -8,6 +8,7 @@
 //! - `ALTER SESSION POLICY [IF EXISTS] name { RENAME TO | SET | UNSET }`
 //! - `DROP SESSION POLICY [IF EXISTS] name`
 
+use crate::ast::AstOrWord;
 use crate::ast::{
     AstAlterSessionPolicy, AstAlterSessionPolicyActionKind, AstCreateSessionPolicy,
     AstDropSessionPolicy, CreatePolicyProperty,
@@ -55,6 +56,14 @@ pub fn format_create_session_policy(
                 printer.push_keyword_token_id(replace_kw);
             }
         }
+        // OR ALTER, as written
+        if let Some(or_alter) = stmt
+            .or_clause
+            .filter(|clause| clause.word == AstOrWord::Alter)
+        {
+            printer.space();
+            printer.push_keywords_span(or_alter.span);
+        }
 
         // SESSION keyword
         printer.space();
@@ -87,7 +96,7 @@ pub fn format_create_session_policy(
 
         // Extras (unknown properties - preserve as-is, from AST)
         for extra in &stmt.extras {
-            printer.push_span(extra.span);
+            printer.push_span(extra.text.span);
         }
 
         return Ok(());
@@ -95,9 +104,12 @@ pub fn format_create_session_policy(
 
     // Fallback: span-based
     printer.push_keyword_span(stmt.create_span);
-    if let Some(or_replace_span) = stmt.or_replace_span {
+    if let Some(or_clause) = stmt.or_clause {
         printer.space();
-        printer.push_span(or_replace_span);
+        match or_clause.word {
+            AstOrWord::Replace => printer.push_span(or_clause.span),
+            AstOrWord::Alter | AstOrWord::Refresh => printer.push_keywords_span(or_clause.span),
+        }
     }
     printer.space();
     printer.push_span(stmt.session_span);
@@ -111,7 +123,7 @@ pub fn format_create_session_policy(
     printer.push_identifier_span_v2(stmt.policy_name_span);
     format_create_properties(printer, &stmt.properties);
     for extra in &stmt.extras {
-        printer.push_span(extra.span);
+        printer.push_span(extra.text.span);
     }
     Ok(())
 }
@@ -160,26 +172,20 @@ pub fn format_alter_session_policy(
         .actions
         .iter()
         .find_map(|a| match &a.kind {
-            AstAlterSessionPolicyActionKind::SetSessionIdleTimeoutMins {
-                set_span: Some(s),
-                ..
+            AstAlterSessionPolicyActionKind::SetMinutes { set_span, .. }
+            | AstAlterSessionPolicyActionKind::SetAgentRestrictedSessionScope {
+                set_span, ..
             }
-            | AstAlterSessionPolicyActionKind::SetSessionUiIdleTimeoutMins {
-                set_span: Some(s),
-                ..
+            | AstAlterSessionPolicyActionKind::SetAllowedSecondaryRoles { set_span, .. }
+            | AstAlterSessionPolicyActionKind::SetBlockedSecondaryRoles { set_span, .. }
+            | AstAlterSessionPolicyActionKind::SetComment { set_span, .. } => {
+                set_span.map(|s| (s.end - s.start) as usize + 1) // "SET" + 1 space
             }
-            | AstAlterSessionPolicyActionKind::SetAllowedSecondaryRoles {
-                set_span: Some(s), ..
-            }
-            | AstAlterSessionPolicyActionKind::SetBlockedSecondaryRoles {
-                set_span: Some(s), ..
-            }
-            | AstAlterSessionPolicyActionKind::SetComment {
-                set_span: Some(s), ..
-            } => {
-                Some((s.end - s.start) as usize + 1) // "SET" + 1 space
-            }
-            _ => None,
+            AstAlterSessionPolicyActionKind::RenameTo { .. }
+            | AstAlterSessionPolicyActionKind::SetTag { .. }
+            | AstAlterSessionPolicyActionKind::UnsetSetting { .. }
+            | AstAlterSessionPolicyActionKind::UnsetComment { .. }
+            | AstAlterSessionPolicyActionKind::UnsetTag { .. } => None,
         })
         .unwrap_or(0);
 
@@ -187,21 +193,23 @@ pub fn format_alter_session_policy(
         .actions
         .iter()
         .filter_map(|a| match &a.kind {
-            AstAlterSessionPolicyActionKind::SetSessionIdleTimeoutMins {
-                property_span, ..
-            }
-            | AstAlterSessionPolicyActionKind::SetSessionUiIdleTimeoutMins {
-                property_span, ..
+            AstAlterSessionPolicyActionKind::SetMinutes { property_span, .. }
+            | AstAlterSessionPolicyActionKind::SetAgentRestrictedSessionScope {
+                property_span,
+                ..
             }
             | AstAlterSessionPolicyActionKind::SetAllowedSecondaryRoles { property_span, .. }
             | AstAlterSessionPolicyActionKind::SetBlockedSecondaryRoles { property_span, .. } => {
                 Some((property_span.end - property_span.start) as usize)
             }
-            AstAlterSessionPolicyActionKind::SetComment {
-                comment_span: Some(s),
-                ..
-            } => Some((s.end - s.start) as usize),
-            _ => None,
+            AstAlterSessionPolicyActionKind::SetComment { comment_span, .. } => {
+                comment_span.map(|s| (s.end - s.start) as usize)
+            }
+            AstAlterSessionPolicyActionKind::RenameTo { .. }
+            | AstAlterSessionPolicyActionKind::SetTag { .. }
+            | AstAlterSessionPolicyActionKind::UnsetSetting { .. }
+            | AstAlterSessionPolicyActionKind::UnsetComment { .. }
+            | AstAlterSessionPolicyActionKind::UnsetTag { .. } => None,
         })
         .max()
         .unwrap_or(0);
@@ -213,6 +221,8 @@ pub fn format_alter_session_policy(
     }
     for (index, action) in stmt.actions.iter().enumerate() {
         if index > 0 {
+            // The comma written between two actions.
+            printer.emit_all_tokens_until(action.span.start);
             printer.newline();
         }
 
@@ -233,14 +243,14 @@ pub fn format_alter_session_policy(
                 printer.push_identifier_span_v2(*new_name_span);
             }
             // SET property = value actions
-            AstAlterSessionPolicyActionKind::SetSessionIdleTimeoutMins {
+            AstAlterSessionPolicyActionKind::SetMinutes {
                 set_span,
                 property_span,
                 eq_span,
                 value_span,
                 ..
             }
-            | AstAlterSessionPolicyActionKind::SetSessionUiIdleTimeoutMins {
+            | AstAlterSessionPolicyActionKind::SetAgentRestrictedSessionScope {
                 set_span,
                 property_span,
                 eq_span,
@@ -353,21 +363,10 @@ pub fn format_alter_session_policy(
                 printer.push_span(*assignments_span);
             }
             // UNSET property actions
-            AstAlterSessionPolicyActionKind::UnsetSessionIdleTimeoutMins {
+            AstAlterSessionPolicyActionKind::UnsetSetting {
                 unset_span,
                 property_span,
-            }
-            | AstAlterSessionPolicyActionKind::UnsetSessionUiIdleTimeoutMins {
-                unset_span,
-                property_span,
-            }
-            | AstAlterSessionPolicyActionKind::UnsetAllowedSecondaryRoles {
-                unset_span,
-                property_span,
-            }
-            | AstAlterSessionPolicyActionKind::UnsetBlockedSecondaryRoles {
-                unset_span,
-                property_span,
+                ..
             } => {
                 if let Some(unset_span) = unset_span {
                     printer.push_span(*unset_span);

@@ -15,7 +15,7 @@
 
 use crate::ast::types::{AstMssqlSetuser, AstStmt};
 use crate::error::{ParseResult, ParseResultExt};
-use crate::lexer::{LiteralKind, Punctuation, Span, TokenKind};
+use crate::lexer::Span;
 use crate::parser::core::Parser;
 
 impl<'a> Parser<'a> {
@@ -33,7 +33,7 @@ impl<'a> Parser<'a> {
         // 2. Optional principal — a string literal `'username'`. Its absence is
         //    the revert form. A `;`/EOF terminator means no principal.
         let principal_span = match self.peek_non_trivia() {
-            Some(tok) if matches!(tok.kind, TokenKind::Literal(LiteralKind::String)) => {
+            Some(tok) if tok.kind.is_string_literal() => {
                 let t = self
                     .advance()
                     .ok_or_eof(self.current_span(), vec!["principal".to_string()])?;
@@ -52,19 +52,8 @@ impl<'a> Parser<'a> {
             })
             .unwrap_or(self.idx);
         let bound = self.clauses_bound(grammar_end);
-        let mut depth: u32 = 0;
-        while let Some(tok) = self.peek_non_trivia().filter(|_| self.idx < bound) {
-            match tok.kind {
-                TokenKind::Punctuation(Punctuation::Semi) if depth == 0 => break,
-                TokenKind::Eof => break,
-                TokenKind::Punctuation(Punctuation::LParen) => depth += 1,
-                TokenKind::Punctuation(Punctuation::RParen) => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            let t = self
-                .advance()
-                .ok_or_eof(self.current_span(), vec![";".to_string()])?;
-            end = t.span.end;
+        if let Some(rest) = self.consume_statement_rest_before(bound) {
+            end = rest.end;
         }
 
         let stmt_span = Span { start, end };

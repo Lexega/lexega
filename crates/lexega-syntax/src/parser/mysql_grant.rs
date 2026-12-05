@@ -15,19 +15,23 @@
 //! `priv_level` cardinalities:
 //! - `*.*` — server-wide. Projected to [`AstGrantObject::Account`].
 //! - `db.*` — all objects in a database. Projected to
-//!   [`AstGrantObject::AllInScope`] with `plural = Tables` (MySQL's
-//!   default object type for the wildcard form).
+//!   [`AstGrantObject::AllInScope`] of the object type, a table where none
+//!   is written (MySQL's default object type).
 //! - `db.tbl` or `tbl` — single named object. Projected to
-//!   [`AstGrantObject::Single`] with an `Other { lexemes: ["TABLE"] }`
-//!   kind (no `ON TABLE` keyword is required in MySQL grammar).
+//!   [`AstGrantObject::Single`] of the object type, a table where none is
+//!   written.
 //!
 //! Grantees:
-//! - `'user'@'host'` — captured as a single [`AstGrantee::Role`]
-//!   `name_span` covering both parts plus the `@` separator. Consumers
-//!   that normalize grantee names can recognize the `'%'@'%'` wildcard
-//!   form as the everyone-principal (`PUBLIC` in other dialects).
+//! - `'user'@'host'` — captured as a single [`AstGrantee::Unqualified`]
+//!   `name_span` covering both parts plus the `@` separator: a user or a
+//!   role, which MySQL writes alike. Consumers that normalize grantee
+//!   names can recognize the `'%'@'%'` wildcard form as the
+//!   everyone-principal (`PUBLIC` in other dialects).
 //! - bare identifier (`role_name`) — same shape, `name_span` covers the
 //!   identifier only.
+//!
+//! A role grant, `GRANT <role> [, …] TO <user_or_role> [, …] [WITH ADMIN
+//! OPTION]`, is [`AstGrantShape::Membership`].
 //!
 //! Per-column privileges (`SELECT (col1, col2)`) and the resource-limit
 //! / role-default trailers (`MAX_QUERIES_PER_HOUR`, `AS user WITH ROLE ...`)
@@ -35,16 +39,17 @@
 //! if it encounters those tokens.
 
 use crate::ast::{
-    AstAllPrivileges, AstGrant, AstGrantObject, AstGrantShape, AstGrantee, AstObjectKind,
-    AstObjectScope, AstPluralObjectKind, AstPrivilege, AstPrivilegeGrantBody, AstPrivilegeKind,
-    AstPrivilegeList, AstStmt,
+    AstAllPrivileges, AstGrant, AstGrantObject, AstGrantShape, AstGrantee, AstGrantor,
+    AstObjectKind, AstObjectScope, AstPrivilege, AstPrivilegeGrantBody, AstPrivilegeKind,
+    AstPrivilegeList, AstPrivilegeRevokeBody, AstRevoke, AstRevokeShape, AstRoleMembership,
+    AstStmt,
 };
 use crate::error::{ExpectInvariant, ParseResult};
-use crate::lexer::token::{LiteralKind, Span, TokenKind};
+use crate::lexer::token::{Span, TokenKind};
 use crate::lexer::{Keyword, Operator, Punctuation};
-use crate::parser::core::Parser;
+use crate::parser::core::{ends_statement, Parser};
 use crate::parser::grant::{
-    body_start_pos_after, consume_column_list, consume_to_terminator, consume_with_grant_option,
+    body_start_pos_after, consume_column_list, consume_role_option_list, consume_with_grant_option,
     current_position, expect_keyword,
 };
 
@@ -63,12 +68,22 @@ pub(crate) fn parse_grant_mysql(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         Ok(body) => AstGrantShape::Privilege(body),
         Err(_) => {
             p.idx = body_start_idx;
-            let body_end = consume_to_terminator(p);
-            AstGrantShape::Unparsed {
-                body_span: Span {
-                    start: body_start_pos,
-                    end: body_end,
-                },
+            match try_parse_membership(p, Keyword::To, "TO") {
+                Ok(membership) => AstGrantShape::Membership(membership),
+                Err(_) => {
+                    p.idx = body_start_idx;
+                    let body_end = p
+                        .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                        .end;
+                    AstGrantShape::Unparsed {
+                        body: crate::ast::UnreadText {
+                            span: Span {
+                                start: body_start_pos,
+                                end: body_end,
+                            },
+                        },
+                    }
+                }
             }
         }
     };
@@ -90,25 +105,236 @@ pub(crate) fn parse_grant_mysql(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
 fn try_parse_privilege_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeGrantBody> {
     let privileges = parse_mysql_privilege_list(p)?;
     expect_keyword(p, Keyword::On, "ON")?;
-    let object = parse_mysql_grant_object(p)?;
+    let object = parse_mysql_grant_object(p, is_proxy(&privileges))?;
     expect_keyword(p, Keyword::To, "TO")?;
-
-    let mut grantees: Vec<AstGrantee> = Vec::new();
-    grantees.push(parse_mysql_grantee(p)?);
-    while peek_token_kind(p, TokenKind::Punctuation(Punctuation::Comma)) {
-        let _ = p.advance();
-        grantees.push(parse_mysql_grantee(p)?);
-    }
+    let grantees = parse_mysql_grantee_list(p)?;
 
     let with_grant_option = consume_with_grant_option(p);
+    let grantor = consume_grant_as(p)?;
 
     Ok(AstPrivilegeGrantBody {
         privileges,
         objects: vec![object],
+        implied_securable: None,
         grantees,
         with_grant_option,
-        as_principal: None,
+        grantor,
+        for_operations: None,
     })
+}
+
+/// `<role> [, …] {TO | FROM} <user_or_role> [, …]`, a GRANT's with `[WITH
+/// ADMIN OPTION]`: a role grant or revoke, read only when the statement
+/// ends after it.
+fn try_parse_membership(
+    p: &mut Parser<'_>,
+    separator: Keyword,
+    label: &str,
+) -> ParseResult<AstRoleMembership> {
+    let mut roles = vec![parse_mysql_account(p)?];
+    while peek_token_kind(p, TokenKind::Punctuation(Punctuation::Comma)) {
+        let _ = p.advance();
+        roles.push(parse_mysql_account(p)?);
+    }
+    expect_keyword(p, separator, label)?;
+    let grantees = parse_mysql_grantee_list(p)?;
+    let options =
+        if separator == Keyword::To && peek_token_kind(p, TokenKind::Keyword(Keyword::With)) {
+            consume_role_option_list(p).ok_or_else(|| eof_err(p))?
+        } else {
+            Vec::new()
+        };
+    expect_statement_end(p)?;
+    Ok(AstRoleMembership {
+        roles,
+        grantees,
+        options,
+        grantor: None,
+        unread: None,
+    })
+}
+
+/// Parse a MySQL `REVOKE ...` statement. Always succeeds: typed-parse
+/// failure degrades the body to `AstRevokeShape::Unparsed`.
+///
+/// ```text
+/// REVOKE <privilege list> ON [<object_type>] <priv_level> FROM <user> [, …]
+/// REVOKE ALL [PRIVILEGES], GRANT OPTION FROM <user> [, …]
+/// REVOKE PROXY ON <user> FROM <user> [, …]
+/// REVOKE <role> [, …] FROM <user_or_role> [, …]
+/// ```
+///
+/// each with an optional `IF EXISTS` after `REVOKE` and `IGNORE UNKNOWN
+/// USER` at its end.
+pub(crate) fn parse_revoke_mysql(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
+    let _depth = p.track_depth("mysql_revoke")?;
+
+    let revoke_kw = expect_keyword(p, Keyword::Revoke, "REVOKE")?;
+    let stmt_start = revoke_kw.span.start;
+    let keyword_span = revoke_kw.span;
+    let body_start_pos = body_start_pos_after(revoke_kw);
+    // `IF EXISTS`: no error for a privilege or role not granted.
+    if let Some(past) = p.words_end(p.idx, &["IF", "EXISTS"]) {
+        p.idx = past;
+    }
+    let body_start_idx = p.idx;
+
+    let attempts: [fn(&mut Parser<'_>) -> ParseResult<AstRevokeShape>; 3] = [
+        |p| try_parse_revoke_privilege_body(p).map(AstRevokeShape::Privilege),
+        |p| try_parse_revoke_all_body(p).map(AstRevokeShape::Privilege),
+        |p| try_parse_membership(p, Keyword::From, "FROM").map(AstRevokeShape::Membership),
+    ];
+    let mut shape = None;
+    for attempt in attempts {
+        p.idx = body_start_idx;
+        if let Ok(read) = attempt(p) {
+            shape = Some(read);
+            break;
+        }
+    }
+    let shape = match shape {
+        Some(shape) => shape,
+        None => {
+            p.idx = body_start_idx;
+            let body_end = p
+                .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                .end;
+            AstRevokeShape::Unparsed {
+                body: crate::ast::UnreadText {
+                    span: Span {
+                        start: body_start_pos,
+                        end: body_end,
+                    },
+                },
+            }
+        }
+    };
+
+    let span_end = current_position(p);
+    Ok(AstStmt::Revoke(Box::new(AstRevoke {
+        node_id: p.id_gen.next(),
+        span: Span {
+            start: stmt_start,
+            end: span_end,
+        },
+        keyword_span,
+        option_for: None,
+        shape,
+        cascade_mode: None,
+        semicolon_token: None,
+    })))
+}
+
+fn try_parse_revoke_privilege_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeRevokeBody> {
+    let privileges = parse_mysql_privilege_list(p)?;
+    expect_keyword(p, Keyword::On, "ON")?;
+    let object = parse_mysql_grant_object(p, is_proxy(&privileges))?;
+    expect_keyword(p, Keyword::From, "FROM")?;
+    let grantees = parse_mysql_grantee_list(p)?;
+    expect_statement_end(p)?;
+    Ok(AstPrivilegeRevokeBody {
+        privileges,
+        objects: vec![object],
+        implied_securable: None,
+        grantees,
+        grantor: None,
+        for_operations: None,
+    })
+}
+
+/// `ALL [PRIVILEGES], GRANT OPTION FROM <user> [, …]`: every privilege at
+/// every level, with no `ON`.
+fn try_parse_revoke_all_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeRevokeBody> {
+    let mut privileges = parse_mysql_privilege_list(p)?;
+    if privileges.all.is_none() {
+        return Err(eof_err(p));
+    }
+    if !peek_token_kind(p, TokenKind::Punctuation(Punctuation::Comma)) {
+        return Err(eof_err(p));
+    }
+    let _ = p.advance();
+    let option = parse_one_mysql_privilege(p)?;
+    if !matches!(&option.kind, AstPrivilegeKind::Other { lexemes } if lexemes == &["GRANT", "OPTION"])
+    {
+        return Err(eof_err(p));
+    }
+    privileges.span.end = option.span.end;
+    expect_keyword(p, Keyword::From, "FROM")?;
+    let grantees = parse_mysql_grantee_list(p)?;
+    expect_statement_end(p)?;
+    Ok(AstPrivilegeRevokeBody {
+        privileges,
+        objects: Vec::new(),
+        implied_securable: None,
+        grantees,
+        grantor: None,
+        for_operations: None,
+    })
+}
+
+/// `AS <user> [WITH ROLE {DEFAULT | NONE | ALL [EXCEPT <role> [, …]] |
+/// <role> [, …]}]`: the user the grant is made as, with the roles it
+/// takes.
+fn consume_grant_as(p: &mut Parser<'_>) -> ParseResult<Option<AstGrantor>> {
+    if !peek_token_kind(p, TokenKind::Keyword(Keyword::As)) {
+        return Ok(None);
+    }
+    let keyword_span = p.advance().expect_invariant("AS").span;
+    let principal_name_span = parse_mysql_account(p)?;
+    if let Some(past) = p.words_end(p.idx, &["WITH", "ROLE"]) {
+        p.idx = past;
+        if ["DEFAULT", "NONE"]
+            .iter()
+            .any(|word| peek_lexeme_eq(p, word))
+        {
+            let _ = p.advance();
+        } else {
+            if peek_token_kind(p, TokenKind::Keyword(Keyword::All)) {
+                let _ = p.advance();
+                if !peek_lexeme_eq(p, "EXCEPT") {
+                    return Ok(Some(AstGrantor {
+                        keyword_span,
+                        principal_name_span,
+                    }));
+                }
+                let _ = p.advance();
+            }
+            parse_mysql_account(p)?;
+            while peek_token_kind(p, TokenKind::Punctuation(Punctuation::Comma)) {
+                let _ = p.advance();
+                parse_mysql_account(p)?;
+            }
+        }
+    }
+    Ok(Some(AstGrantor {
+        keyword_span,
+        principal_name_span,
+    }))
+}
+
+/// The privilege list is `PROXY` alone, whose object is a user.
+fn is_proxy(privileges: &AstPrivilegeList) -> bool {
+    matches!(
+        privileges.privileges.as_slice(),
+        [AstPrivilege { kind: AstPrivilegeKind::Other { lexemes }, .. }] if lexemes == &["PROXY"]
+    )
+}
+
+/// Fails unless the statement ends here; a REVOKE's `IGNORE UNKNOWN USER`
+/// may come first.
+fn expect_statement_end(p: &mut Parser<'_>) -> ParseResult<()> {
+    if let Some(past) = p.words_end(p.idx, &["IGNORE", "UNKNOWN", "USER"]) {
+        p.idx = past;
+    }
+    match p.peek_non_trivia() {
+        Some(tok) if !ends_statement(tok) => Err(crate::error::ParseError::new(
+            tok.span,
+            crate::error::ParseErrorKind::InvalidStatement {
+                message: format!("Unexpected '{}'", tok.lexeme(p.source)),
+            },
+        )),
+        Some(_) | None => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -174,7 +400,7 @@ fn parse_one_mysql_privilege(p: &mut Parser<'_>) -> ParseResult<AstPrivilege> {
 
     while let Some(tok) = p.peek_non_trivia() {
         match tok.kind {
-            TokenKind::Keyword(Keyword::On)
+            TokenKind::Keyword(Keyword::On | Keyword::To | Keyword::From)
             | TokenKind::Punctuation(Punctuation::Comma)
             | TokenKind::Punctuation(Punctuation::Semi)
             | TokenKind::Eof => break,
@@ -222,7 +448,35 @@ fn classify_mysql_privilege(lexemes: &[String]) -> AstPrivilegeKind {
 // Object (priv_level) — *.*  / db.*  / db.tbl / tbl
 // ---------------------------------------------------------------------------
 
-fn parse_mysql_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGrantObject> {
+fn parse_mysql_grant_object(p: &mut Parser<'_>, proxy: bool) -> ParseResult<AstGrantObject> {
+    // `PROXY ON <user>`: the object is an account.
+    if proxy {
+        let name_span = parse_mysql_account(p)?;
+        return Ok(AstGrantObject::Single {
+            object_kind: AstObjectKind::User,
+            kind_span: None,
+            name_span,
+            function_signature: None,
+        });
+    }
+    // `[TABLE | FUNCTION | PROCEDURE] <priv_level>`; a table where no type
+    // is written.
+    let object_types = [
+        ("TABLE", AstObjectKind::Table),
+        ("FUNCTION", AstObjectKind::Function),
+        ("PROCEDURE", AstObjectKind::Procedure),
+    ];
+    let object_type = object_types
+        .into_iter()
+        .find(|(word, _)| peek_lexeme_eq(p, word))
+        .map(|(_, kind)| {
+            let tok = p.advance().expect_invariant("object type");
+            (kind, tok.span)
+        });
+    let (object_kind, kind_span) = match object_type {
+        Some((kind, span)) => (kind, Some(span)),
+        None => (AstObjectKind::Table, None),
+    };
     let first = p.peek_non_trivia().ok_or_else(|| eof_err(p))?;
     let first_span = first.span;
     let first_kind = first.kind.clone();
@@ -250,31 +504,19 @@ fn parse_mysql_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGrantObject> {
     }
 
     // <name> [.*]: the name, then `.*` (all in the database).
-    let name = p.parse_object_name_span()?;
-    let mut name_end = name.end;
-    let mut saw_wildcard = false;
-    if peek_token_kind(p, TokenKind::Punctuation(Punctuation::Dot)) {
-        let _ = p.advance(); // .
-        if peek_token_kind(p, TokenKind::Operator(Operator::Star)) {
-            let star = p.advance().expect_invariant("star after dot");
-            name_end = star.span.end;
-            saw_wildcard = true;
-        }
-    }
-
-    let name_span = Span {
-        start: name.start,
-        end: name_end,
-    };
-
-    if saw_wildcard {
-        // `db.*` — project to AllInScope { Tables, Database }. Tables is
-        // the conventional reading of `*` at this granularity.
+    let name_span = p.parse_object_name_span()?;
+    let wildcard = peek_token_kind(p, TokenKind::Punctuation(Punctuation::Dot))
+        && p.peek_ahead(1)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Operator(Operator::Star)));
+    if wildcard {
+        p.advance(); // .
+        p.advance(); // *
+                     // `db.*` — every object of the type in the database.
         return Ok(AstGrantObject::AllInScope {
-            plural_kind: AstPluralObjectKind::Tables,
-            plural_kind_span: name_span,
+            kind: object_kind,
+            kind_span,
             scope: AstObjectScope::Database {
-                keyword_span: name_span,
+                keyword_span: None,
                 name_span,
             },
         });
@@ -282,13 +524,8 @@ fn parse_mysql_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGrantObject> {
 
     // `db.tbl` or bare `tbl`.
     Ok(AstGrantObject::Single {
-        object_kind: AstObjectKind::Other {
-            lexemes: vec!["TABLE".to_string()],
-        },
-        kind_span: Span {
-            start: name_span.start,
-            end: name_span.start,
-        },
+        object_kind,
+        kind_span,
         name_span,
         function_signature: None,
     })
@@ -298,12 +535,29 @@ fn parse_mysql_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGrantObject> {
 // Grantee — 'user'@'host' or bare identifier.
 // ---------------------------------------------------------------------------
 
+fn parse_mysql_grantee_list(p: &mut Parser<'_>) -> ParseResult<Vec<AstGrantee>> {
+    let mut grantees = vec![parse_mysql_grantee(p)?];
+    while peek_token_kind(p, TokenKind::Punctuation(Punctuation::Comma)) {
+        let _ = p.advance();
+        grantees.push(parse_mysql_grantee(p)?);
+    }
+    Ok(grantees)
+}
+
 fn parse_mysql_grantee(p: &mut Parser<'_>) -> ParseResult<AstGrantee> {
+    // A user or a role: MySQL writes both alike.
+    Ok(AstGrantee::Unqualified {
+        name_span: parse_mysql_account(p)?,
+    })
+}
+
+/// A user or role name, `name` or `'user'@'host'`: its span.
+fn parse_mysql_account(p: &mut Parser<'_>) -> ParseResult<Span> {
     let first = p.peek_non_trivia().ok_or_else(|| eof_err(p))?;
     let start = first.span.start;
     let mut end = first.span.end;
 
-    let first_is_string = matches!(first.kind, TokenKind::Literal(LiteralKind::String));
+    let first_is_string = first.kind.is_string_literal();
     if !first_is_string && !p.can_be_identifier_token(first) {
         return Err(crate::error::ParseError::new(
             first.span,
@@ -320,13 +574,7 @@ fn parse_mysql_grantee(p: &mut Parser<'_>) -> ParseResult<AstGrantee> {
         end = p.tokens[host_end - 1].span.end;
     }
 
-    // Project to Role grantee with role_keyword_span = None. MySQL users
-    // and roles share one grammar here; telling them apart needs the
-    // catalog, which the parser does not have.
-    Ok(AstGrantee::Role {
-        role_keyword_span: None,
-        name_span: Span { start, end },
-    })
+    Ok(Span { start, end })
 }
 
 // ---------------------------------------------------------------------------

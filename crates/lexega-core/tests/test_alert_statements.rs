@@ -5,9 +5,9 @@
 //!
 //! Covers parsing/formatting round-trips for CREATE / ALTER / DROP ALERT
 //! (including the `IF (EXISTS (…)) THEN <action>` body and the ALTER
-//! action forms), the SNW-ALERT-* governance rules, and the key
-//! correctness property: the embedded condition/action SQL is recognized
-//! as part of the alert and NOT analyzed as standalone statements.
+//! action forms), the SNW-ALERT-* governance rules, and the statements an
+//! alert runs: its condition's and its action, each analyzed as a statement
+//! of its own, as a task's body is.
 
 use lexega_core::{
     analyzer::RuleMatch, format_sql_with_config, verify_formatting_safe, FormatterConfig,
@@ -130,25 +130,24 @@ fn test_alert_set_unset_fire_no_action_rules() {
 }
 
 #[test]
-fn test_alert_action_body_not_analyzed_standalone() {
-    // The action body is an unbounded DELETE. Before ALERT was parsed, the
-    // body fragmented into a standalone DELETE that fired DML-WRITE-UNBOUNDED
-    // out of context. Now it is recognized as the alert's action and must
-    // NOT produce a standalone DML finding (mirrors the TASK body model).
+fn test_alert_action_body_is_analyzed_as_its_own_statement() {
+    // The action is an unbounded DELETE the alert runs on its schedule: it
+    // is analyzed as a statement of its own, as a task's body is.
     let rules = analyze_and_get_entries(
         "CREATE ALERT a WAREHOUSE = wh SCHEDULE = '1 MINUTE' IF (EXISTS (SELECT 1)) THEN DELETE FROM staging;",
     );
     assert!(rules.contains("SNW-ALERT-NEW"), "got {rules:?}");
     assert!(
-        !rules.contains("DML-WRITE-UNBOUNDED"),
-        "the alert action body must not be analyzed as a standalone statement, got {rules:?}"
+        rules.contains("DML-WRITE-UNBOUNDED"),
+        "the alert's action is a statement it runs, got {rules:?}"
     );
 }
 
 #[test]
 fn test_alert_condition_query_not_analyzed_standalone() {
-    // The condition query must likewise not surface standalone query
-    // findings — it is consumed as part of the alert.
+    // The condition's query is analyzed as a statement the alert runs; this
+    // one, a filter that holds on every row and compares no column, raises
+    // no finding of its own.
     let report = analyze_risk(
         "CREATE ALERT a WAREHOUSE = wh SCHEDULE = '1 MINUTE' IF (EXISTS (SELECT * FROM t WHERE 1=1)) THEN CALL p();",
     )

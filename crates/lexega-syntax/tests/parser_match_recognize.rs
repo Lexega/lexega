@@ -358,7 +358,7 @@ fn test_match_recognize_with_subquery() {
 
     assert_eq!(sel.from.len(), 1);
     let table_ref = &sel.from[0];
-    assert!(table_ref.subquery.is_some());
+    assert!(table_ref.source.subquery().is_some());
     assert!(table_ref.match_recognize.is_some());
 }
 

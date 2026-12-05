@@ -23,14 +23,14 @@
 
 use crate::ast::NodeId;
 use crate::context::node_metadata::{IdentKey, TableRef};
-use crate::ir::column::{ColumnBinding, ColumnId, ColumnIdAllocator, ColumnOrigin};
+use crate::ir::column::{ColumnBinding, ColumnId, ColumnIdAllocator, ColumnOrigin, WrittenColumn};
 use crate::ir::plan::{
     AfterMatchSkip, AggregateCall, AssignedValue, Assignment, CteBinding, CteBody, FilterKind,
     FrameBound, FrameExclusion, FrameMode, GroupingSpec, JoinKind, MatchRecognizeBody,
     MatchRecognizeDefine, MatchRecognizeMeasure, MergeAction, MergeBranch, MergeBranchKind,
-    NullTreatment, PatternExpr, PatternQuantKind, ProjectExpr, ProjectItem, RelPlan, ResolvedFunc,
-    ResolvedModel, RowsPerMatch, SampleKeyword, SampleSize, ScanModifier, SetOpKind, SortKey,
-    SymbolId, SymbolTable, TableSample, WindowCall, WindowFrame,
+    NullTreatment, Ordinality, PatternExpr, PatternQuantKind, ProjectExpr, ProjectItem, RelPlan,
+    ResolvedFunc, ResolvedModel, RowsPerMatch, SampleKeyword, SampleSize, ScanModifier, SetOpKind,
+    SlotColumn, SortKey, SymbolId, SymbolTable, TableSample, WindowCall, WindowFrame,
 };
 use crate::ir::scalar::{
     ComparisonOp, FieldStep, Lit, QuantifiedRhs, Quantifier, ScalarExpr, ScopeId, SqlType,
@@ -174,6 +174,7 @@ fn relplan_cte_ref_span() {
     let s = span(1, 2);
     let plan = RelPlan::CteRef {
         name: ident("c"),
+        name_span: Default::default(),
         scope: ScopeId(0),
         columns: vec![ColumnId::new(0)],
         demanded: Vec::new(),
@@ -214,9 +215,11 @@ fn relplan_project_span() {
     let mut alloc = ColumnIdAllocator::new();
     let s = span(100, 200);
     let item = ProjectItem::Expr(ProjectExpr {
+        generated: Vec::new(),
         output: alloc.fresh_test(),
         expr: lit_int(1),
         alias: None,
+        alias_span: None,
         span: span(0, 0),
     });
     let plan = RelPlan::Project {
@@ -225,6 +228,7 @@ fn relplan_project_span() {
         distinct: false,
         distinct_on: Vec::new(),
         node_id: nid(),
+        select_span: s,
         span: s,
         hints: Vec::new(),
     };
@@ -294,10 +298,11 @@ fn relplan_join_span() {
         on: Some(lit_int(1)),
         match_condition: None,
         using: vec![],
+        merges: crate::ir::JoinMerges::none(),
         natural: false,
         directed: false,
         lateral: false,
-        implicit: false,
+        origin: crate::ir::JoinOrigin::Keyword,
         node_id: nid(),
         span: s,
         clause_span: s,
@@ -311,18 +316,16 @@ fn relplan_setop_span() {
     let mut alloc = ColumnIdAllocator::new();
     let out = alloc.fresh_test();
     let s = span(15, 16);
-    let plan = RelPlan::SetOp {
-        op: SetOpKind::UnionAll,
-        inputs: vec![
+    let plan = RelPlan::set_op_by_position(
+        SetOpKind::UnionAll,
+        vec![
             Box::new(scan(&mut alloc, 1, span(0, 0))),
             Box::new(scan(&mut alloc, 1, span(0, 0))),
         ],
-        corresponding: None,
-        output_columns: vec![out],
-        node_id: nid(),
-        span: s,
-        hints: Vec::new(),
-    };
+        &[out],
+        nid(),
+        s,
+    );
     assert_eq!(plan.span(), s);
 }
 
@@ -372,6 +375,7 @@ fn relplan_insert_span() {
         on_conflict: None,
         overwrite: None,
         replace_into: false,
+        by_name: false,
         overriding: None,
         returning: None,
         returned_merges: Vec::new(),
@@ -467,10 +471,15 @@ fn relplan_with_scope_span() {
     let s = span(29, 30);
     let cte_cols = vec![alloc.fresh_test()];
     let cte_inner = scan(&mut alloc, 1, span(0, 0));
-    let slot_columns = cte_inner.output_schema().into_iter().map(Some).collect();
+    let slot_columns = cte_inner
+        .output_schema()
+        .into_iter()
+        .map(SlotColumn::Column)
+        .collect();
     let plan = RelPlan::WithScope {
         ctes: vec![CteBinding {
             name: ident("c"),
+            name_span: Default::default(),
             scope: ScopeId(0),
             declared_columns: None,
             body: CteBody::NonRecursive(Box::new(cte_inner)),
@@ -497,7 +506,7 @@ fn relplan_unnest_span() {
         input: Box::new(scan(&mut alloc, 1, span(0, 0))),
         array: lit_int(1),
         value_column: value_col,
-        ordinality_column: None,
+        ordinality: None,
         with_offset: false,
         preserve_nulls: false,
         node_id: nid(),
@@ -505,6 +514,64 @@ fn relplan_unnest_span() {
         hints: Vec::new(),
     };
     assert_eq!(plan.span(), s);
+}
+
+/// A table function at `node` yielding `columns`, with the row number
+/// `ordinality` adds.
+fn table_function(
+    columns: Vec<ColumnId>,
+    ordinality: Option<Ordinality>,
+    node: u32,
+    sp: Span,
+) -> RelPlan {
+    RelPlan::TableFunction {
+        call: lit_int(1),
+        alias: None,
+        output_columns: columns,
+        ordinality: ordinality.map(Box::new),
+        lateral: true,
+        modifier: ScanModifier::default(),
+        hints: Vec::new(),
+        node_id: NodeId::new(node),
+        span: sp,
+    }
+}
+
+#[test]
+fn relplan_lockstep_yields_each_functions_columns_then_its_row_number() {
+    let mut alloc = ColumnIdAllocator::new();
+    let s = span(37, 38);
+    let (a, b, c) = (alloc.fresh_test(), alloc.fresh_test(), alloc.fresh_test());
+    let (numbered, number) = (alloc.fresh_test(), alloc.fresh_test());
+    let first = table_function(
+        vec![a],
+        Some(Ordinality {
+            output: numbered,
+            span: span(0, 0),
+        }),
+        1,
+        span(0, 0),
+    );
+    assert_eq!(first.output_schema(), vec![a, numbered]);
+    let plan = RelPlan::Lockstep {
+        functions: vec![
+            table_function(vec![a], None, 1, span(0, 0)),
+            table_function(vec![b, c], None, 2, span(0, 0)),
+        ],
+        ordinality: Some(Ordinality {
+            output: number,
+            span: span(0, 0),
+        }),
+        hints: Vec::new(),
+        node_id: NodeId::new(3),
+        span: s,
+    };
+    assert_eq!(plan.span(), s);
+    assert_eq!(plan.node_id(), NodeId::new(3));
+    assert_eq!(plan.output_schema(), vec![a, b, c, number]);
+    // A table function places no column, and neither do functions in lockstep.
+    assert!(plan.positional_columns().rest.is_open());
+    assert!(plan.positional_columns().known.is_empty());
 }
 
 #[test]
@@ -755,6 +822,41 @@ fn relplan_tablesample_span() {
     assert_eq!(plan.span(), s);
 }
 
+// A bucket sample's bucket and bucket count are both walked.
+#[test]
+fn relplan_tablesample_bucket_walks_both_expressions() {
+    use crate::ir::visitor::{walk_rel_plan, walk_scalar_expr, RelPlanVisitor};
+    let mut alloc = ColumnIdAllocator::new();
+    let plan = RelPlan::TableSample {
+        input: Box::new(scan(&mut alloc, 1, span(0, 0))),
+        sample: TableSample {
+            method_keyword: None,
+            size: SampleSize::Bucket {
+                bucket: Box::new(lit_int(4)),
+                buckets: Box::new(lit_int(10)),
+            },
+            seed: None,
+            repeatable: None,
+            span: span(0, 0),
+        },
+        node_id: nid(),
+        span: span(45, 46),
+        hints: Vec::new(),
+    };
+    struct Literals(usize);
+    impl<'a> RelPlanVisitor<'a> for Literals {
+        fn visit_scalar_expr(&mut self, expr: &'a ScalarExpr) {
+            if matches!(expr, ScalarExpr::Lit { .. }) {
+                self.0 += 1;
+            }
+            walk_scalar_expr(self, expr);
+        }
+    }
+    let mut literals = Literals(0);
+    walk_rel_plan(&mut literals, &plan);
+    assert_eq!(literals.0, 2);
+}
+
 #[test]
 fn relplan_opaque_span() {
     let s = span(43, 44);
@@ -784,7 +886,11 @@ fn relplan_derived_table_span_and_schema() {
     let s = span(45, 46);
     let c = alloc.fresh_test();
     let input = scan(&mut alloc, 1, span(0, 0));
-    let body_columns = input.output_schema().into_iter().map(Some).collect();
+    let body_columns = input
+        .output_schema()
+        .into_iter()
+        .map(SlotColumn::Column)
+        .collect();
     let plan = RelPlan::DerivedTable {
         input: Box::new(input),
         alias: None,
@@ -1020,7 +1126,7 @@ fn scalar_opaque_span() {
     let s = span(31, 32);
     let e = ScalarExpr::Opaque {
         span: s,
-        reason: "unresolved".into(),
+        reason: crate::ir::scalar::OpaqueScalarReason::ParseError,
     };
     assert_eq!(e.span(), s);
 }
@@ -1048,14 +1154,18 @@ fn column_origin_table_binding() {
         display_name: "name".into(),
         origin: ColumnOrigin::Table {
             table_node: nid(),
-            column_name: "name".into(),
+            column: WrittenColumn::Name("name".into()),
             span: span(1, 5),
         },
         ty: None,
         explicit_alias: None,
+        name_written_at: None,
+        name_text_at: None,
     };
     match &b.origin {
-        ColumnOrigin::Table { column_name, .. } => assert_eq!(column_name, "name"),
+        ColumnOrigin::Table { column, .. } => {
+            assert_eq!(column, &WrittenColumn::Name("name".into()))
+        }
         _ => panic!("expected Table origin"),
     }
 }
@@ -1071,6 +1181,8 @@ fn column_origin_computed_binding() {
         },
         ty: None,
         explicit_alias: None,
+        name_written_at: None,
+        name_text_at: None,
     };
     assert!(matches!(b.origin, ColumnOrigin::Computed { .. }));
 }
@@ -1085,6 +1197,8 @@ fn column_origin_setop_binding() {
         },
         ty: None,
         explicit_alias: None,
+        name_written_at: None,
+        name_text_at: None,
     };
     match &b.origin {
         ColumnOrigin::SetOp { inputs } => assert_eq!(inputs.len(), 2),
@@ -1103,6 +1217,8 @@ fn column_origin_outer_ref_binding() {
         },
         ty: None,
         explicit_alias: None,
+        name_written_at: None,
+        name_text_at: None,
     };
     match &b.origin {
         ColumnOrigin::OuterRef { scope, .. } => assert_eq!(*scope, ScopeId(7)),
@@ -1118,6 +1234,8 @@ fn column_origin_recursive_ref_binding() {
         origin: ColumnOrigin::RecursiveRef { binding_index: 2 },
         ty: None,
         explicit_alias: None,
+        name_written_at: None,
+        name_text_at: None,
     };
     match &b.origin {
         ColumnOrigin::RecursiveRef { binding_index } => assert_eq!(*binding_index, 2),
@@ -1576,10 +1694,11 @@ fn scan_modifier_walk_descends_through_wrappers() {
         on: None,
         match_condition: None,
         using: vec![],
+        merges: crate::ir::JoinMerges::none(),
         natural: false,
         directed: false,
         lateral: false,
-        implicit: false,
+        origin: crate::ir::JoinOrigin::Keyword,
         node_id: nid(),
         span: span(5, 6),
         clause_span: span(5, 6),
@@ -1600,6 +1719,7 @@ fn scan_modifier_walk_descends_through_wrappers() {
         distinct: false,
         distinct_on: Vec::new(),
         node_id: nid(),
+        select_span: span(9, 10),
         span: span(9, 10),
         hints: Vec::new(),
     };
@@ -1607,6 +1727,7 @@ fn scan_modifier_walk_descends_through_wrappers() {
     let with_scope = RelPlan::WithScope {
         ctes: vec![CteBinding {
             name: ident("cte"),
+            name_span: Default::default(),
             scope: ScopeId(1),
             declared_columns: None,
             body: CteBody::NonRecursive(Box::new(cte_inner)),

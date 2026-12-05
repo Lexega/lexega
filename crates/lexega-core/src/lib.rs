@@ -46,6 +46,33 @@ pub use lexega_syntax::{
     verify_formatting_safe_with_dialect,
 };
 
+/// A unit of the open edition and the Business Source License it is made
+/// available under.
+#[derive(Debug, Clone, Copy)]
+pub struct UnitLicense {
+    /// The unit, as its license's Licensed Work names it.
+    pub unit: &'static str,
+    /// The license's text.
+    pub text: &'static str,
+}
+
+/// The license of each open-edition unit this crate is built from or
+/// carries: lexega-syntax, lexega-core and the built-in rule corpus.
+pub const OPEN_EDITION_LICENSES: [UnitLicense; 3] = [
+    UnitLicense {
+        unit: "lexega-syntax",
+        text: lexega_syntax::LICENSE,
+    },
+    UnitLicense {
+        unit: "lexega-core",
+        text: include_str!("../LICENSE"),
+    },
+    UnitLicense {
+        unit: "Lexega built-in rule corpus",
+        text: include_str!("../../../rules/LICENSE"),
+    },
+];
+
 /// Conditional debug macro for template rendering - only prints in debug builds with LEXEGA_DEBUG env var
 #[macro_export]
 macro_rules! debug_template {
@@ -111,7 +138,7 @@ pub fn parse_with_optional_dialect(
     placeholder_spans: &[lexer::token::Span],
 ) -> ParseResult<AstScript> {
     if let Some(ref d) = dialect {
-        let tokens = lexer::tokenize_with_dialect(src, d.as_ref()).tokens;
+        let tokens = crate::ir::normalize::tokenize_in_force(src, d.as_ref()).tokens;
         parser::try_parse_script_with_placeholders(
             src,
             &tokens,
@@ -119,7 +146,8 @@ pub fn parse_with_optional_dialect(
             placeholder_spans,
         )
     } else {
-        let tokens = lexer::tokenize(src).tokens;
+        let tokens =
+            crate::ir::normalize::tokenize_in_force(src, &crate::dialect::SnowflakeDialect).tokens;
         parser::try_parse_script_with_placeholders(src, &tokens, None, placeholder_spans)
     }
 }
@@ -249,6 +277,20 @@ fn build_catalog_info(
             }
         }
 
+        let unordered = catalog.tables_without_column_order();
+        if unordered > 0 {
+            let tables = match unordered {
+                1 => "1 table in the catalog lists its columns".to_string(),
+                n => format!("{n} tables in the catalog list their columns"),
+            };
+            info.column_order_warning = Some(format!(
+                "{tables} without recording their order. Lexega can't tell which column \
+                 a position reads in them, such as `$2` or the second column of `SELECT *`. \
+                 To record the order, run `lexega catalog pull` again, or set \
+                 \"columns_in_order\": true on a table whose columns are listed in order."
+            ));
+        }
+
         // The tables the catalog does not have, each once, by the answer
         // lowering got for it or, for a statement's target lowering asked
         // nothing of, the same question. A table an earlier statement
@@ -343,14 +385,17 @@ impl Placing<'_> {
         }
     }
 
-    /// Place `evidence` at byte `offset` of the analyzed text: its line and
-    /// column there, the template line and the macro that wrote it where a
-    /// template was rendered, and its place in the file the user wrote (the
-    /// template, else the text), which `location` names.
+    /// Place `evidence` at byte `offset` of the analyzed text: its place in
+    /// the file the user wrote (the template, else the text), which its line,
+    /// column and `location` name; its rendered line and column, in the
+    /// analyzed text; and the template line and the macro that wrote it
+    /// where a template was rendered.
     fn place(&self, evidence: &mut analyzer::RiskEvidence, offset: usize) {
         let analyzer::RiskEvidence::RuleMatch {
             line_number,
             column_number,
+            rendered_line_number,
+            rendered_column_number,
             template_line_number,
             is_generated,
             macro_name,
@@ -368,8 +413,10 @@ impl Placing<'_> {
         };
         let resolved = self.lines.resolve_span(at, self.source_map);
         let analyzed = self.lines.position(self.text, offset);
-        *line_number = Some(resolved.rendered_line);
-        *column_number = Some(analyzed.column);
+        *line_number = Some(written.line);
+        *column_number = Some(written.column);
+        *rendered_line_number = Some(resolved.rendered_line);
+        *rendered_column_number = Some(analyzed.column);
         *template_line_number = template_line;
         *is_generated = Some(resolved.is_generated);
         *macro_name = resolved.macro_name;
@@ -392,12 +439,17 @@ impl Placing<'_> {
 /// The witness is placed by [`Placing::place`]: a dbt / Jinja finding at the
 /// place in the template the user wrote, through the render's source map.
 /// Each pre-merge witness keeps its own `location`, so a finding merged by
-/// dedup still gives one SARIF result per witness.
+/// dedup still gives one SARIF result per witness. `raised_on` is the
+/// statement whose facts raised it, which the finding records in `analyzed`
+/// ([`analyzer::AnalysisFinding::statements`]).
 fn rule_finding_to_report_finding(
+    raised_on: lexer::token::Span,
+    analyzed: &AnalyzedText<'_>,
     finding: rules::Finding,
     placing: Placing<'_>,
     fold: &ScriptContextFold,
     quoted: QuotedSource<'_>,
+    statements: &[lexer::token::Span],
 ) -> analyzer::RuleMatch {
     let statement_preview = finding
         .source_span
@@ -415,6 +467,8 @@ fn rule_finding_to_report_finding(
         rule_id: finding.rule_id.clone(),
         line_number: None,
         column_number: None,
+        rendered_line_number: None,
+        rendered_column_number: None,
         template_line_number: None,
         is_generated: None,
         macro_name: None,
@@ -422,7 +476,11 @@ fn rule_finding_to_report_finding(
         source_file: placing.source_file.map(String::from),
         location: None,
         position: None,
+        subject: finding
+            .source_span
+            .and_then(|span| innermost_holding_at(statements, span.start as usize)),
         assumed_role: assumed_role.clone(),
+        message: None,
     };
     if let Some(span) = finding.source_span {
         placing.place(&mut witness, span.start as usize);
@@ -471,8 +529,42 @@ fn rule_finding_to_report_finding(
         statement_cross_database: None,
         unbounded_write: None,
         assumed_role,
+        origin: analyzer::FindingOrigin::Source,
+        folded_message: finding.folded_message,
+        statements: Some(analyzed.statements(&[raised_on])),
+        flagged: finding
+            .source_span
+            .and_then(|span| analyzed.statements(&[span]).pop()),
+        merged: Vec::new(),
     };
     analyzer::RuleMatch::Analysis(analysis)
+}
+
+/// The text an analysis reads, copied once to be shared by the statements
+/// its report records, where it records one.
+struct AnalyzedText<'t> {
+    text: &'t str,
+    shared: std::cell::OnceCell<std::sync::Arc<str>>,
+}
+
+impl<'t> AnalyzedText<'t> {
+    fn new(text: &'t str) -> Self {
+        Self {
+            text,
+            shared: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The statements at `spans` of the text, as a report records them.
+    fn statements(&self, spans: &[lexer::token::Span]) -> Vec<analyzer::StatementAt> {
+        let shared = self.shared.get_or_init(|| std::sync::Arc::from(self.text));
+        spans
+            .iter()
+            .map(|span| {
+                analyzer::StatementAt::new(std::sync::Arc::clone(shared), span.start, span.end)
+            })
+            .collect()
+    }
 }
 
 /// The order a report lists its findings in: by severity, then by blast
@@ -480,7 +572,10 @@ fn rule_finding_to_report_finding(
 /// lines of its statements, then the line and column of each witness), so
 /// that it does not depend on the order deduplication left them in. Two
 /// findings equal in all of these keep the order they were raised in.
-fn finding_order(a: &analyzer::RuleMatch, b: &analyzer::RuleMatch) -> std::cmp::Ordering {
+pub(crate) fn finding_order(
+    a: &analyzer::RuleMatch,
+    b: &analyzer::RuleMatch,
+) -> std::cmp::Ordering {
     fn get_priority(finding: &analyzer::RuleMatch) -> u8 {
         let msg = finding.message().to_uppercase();
         if msg.contains("PUBLIC") {
@@ -511,10 +606,10 @@ fn finding_order(a: &analyzer::RuleMatch, b: &analyzer::RuleMatch) -> std::cmp::
         )
     }
 
-    // The line and column of each witness a finding holds.
-    fn witnesses(
-        finding: &analyzer::RuleMatch,
-    ) -> impl Iterator<Item = (Option<usize>, Option<usize>)> + '_ {
+    // The line and column of each witness a finding holds, in the file the
+    // user wrote and then in the analyzed text.
+    type Witness = (Option<usize>, Option<usize>, Option<usize>, Option<usize>);
+    fn witnesses(finding: &analyzer::RuleMatch) -> impl Iterator<Item = Witness> + '_ {
         let analyzer::RuleMatch::Analysis(finding) = finding;
         finding
             .evidence
@@ -523,8 +618,15 @@ fn finding_order(a: &analyzer::RuleMatch, b: &analyzer::RuleMatch) -> std::cmp::
                 analyzer::RiskEvidence::RuleMatch {
                     line_number,
                     column_number,
+                    rendered_line_number,
+                    rendered_column_number,
                     ..
-                } => Some((*line_number, *column_number)),
+                } => Some((
+                    *line_number,
+                    *column_number,
+                    *rendered_line_number,
+                    *rendered_column_number,
+                )),
                 analyzer::RiskEvidence::TableReference { .. }
                 | analyzer::RiskEvidence::PredicateInfo { .. } => None,
             })
@@ -554,6 +656,7 @@ pub(crate) fn analyze_risk_core(
     model_catalog: Option<&ir::model_catalog::ModelCatalog>,
     reasoning: &dyn facts::reasoning::Reasoning,
 ) -> Result<analyzer::AnalysisReport, analyzer::RiskError> {
+    let _jinja = crate::ir::normalize::read_jinja_as(render.jinja_delimiters);
     analyze_with_run_bodies(
         render,
         script,
@@ -571,6 +674,48 @@ pub(crate) fn analyze_risk_core(
     .map(|(report, ..)| report)
 }
 
+/// A parameter of a routine a script creates that the routine writes, or
+/// passes, where a secret's value goes: an argument bound to it is a
+/// secret ([`Engine::secret_parameters`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretParameter {
+    /// The span of the statement creating the routine.
+    pub routine: lexer::token::Span,
+    /// The parameter's key ([`ir::dynamic_sql::variable_key`]).
+    pub name: IdentKey,
+}
+
+/// [`analyze_risk_core`]'s reading of `script`, giving the parameters of
+/// the routines it creates that take a secret, by the evidence that
+/// analysis finds ([`SecretParameter`]).
+pub(crate) fn secret_parameters_of(
+    render: &template::RenderArtifacts,
+    script: &ast::AstScript,
+    policy_config: &analyzer::AnalysisConfig,
+    reasoning: &dyn facts::reasoning::Reasoning,
+) -> Result<Vec<SecretParameter>, analyzer::RiskError> {
+    let _jinja = crate::ir::normalize::read_jinja_as(render.jinja_delimiters);
+    let (_, _, quoted) = analyze_with_run_bodies(
+        render,
+        script,
+        None,
+        policy_config,
+        None,
+        None,
+        None,
+        None,
+        None,
+        reasoning,
+        false,
+        None,
+    )?;
+    Ok(quoted
+        .secret_parameters
+        .into_iter()
+        .map(|(routine, name)| SecretParameter { routine, name })
+        .collect())
+}
+
 /// [`analyze_risk_core`], `read_last` reading the script's last statement
 /// as the analysis lowers it ([`LastStatement`]).
 #[allow(clippy::too_many_arguments)] // mirrors `analyze_risk_core`
@@ -585,6 +730,7 @@ pub(crate) fn analyze_reading_last(
     reasoning: &dyn facts::reasoning::Reasoning,
     read_last: &mut ReadsLast<'_>,
 ) -> Result<analyzer::AnalysisReport, analyzer::RiskError> {
+    let _jinja = crate::ir::normalize::read_jinja_as(render.jinja_delimiters);
     analyze_with_run_bodies(
         render,
         script,
@@ -617,6 +763,7 @@ pub(crate) fn analyze_carrying(
     carried: &mut CarriedRelations,
     reasoning: &dyn facts::reasoning::Reasoning,
 ) -> Result<analyzer::AnalysisReport, analyzer::RiskError> {
+    let _jinja = crate::ir::normalize::read_jinja_as(render.jinja_delimiters);
     analyze_with_run_bodies(
         render,
         script,
@@ -648,6 +795,7 @@ pub(crate) fn analyze_for_comparison(
     model_catalog: Option<&ir::model_catalog::ModelCatalog>,
     reasoning: &dyn facts::reasoning::Reasoning,
 ) -> Result<ScriptAnalysis, analyzer::RiskError> {
+    let _jinja = crate::ir::normalize::read_jinja_as(render.jinja_delimiters);
     let (report, kept, quoted) = analyze_with_run_bodies(
         render,
         script,
@@ -675,7 +823,6 @@ pub(crate) fn analyze_for_comparison(
         )
         .into_owned(),
         masked_runs: quoted.masked_runs,
-        shown_literals: quoted.shown,
         comment_spans: quoted.comments,
         kept,
     })
@@ -703,6 +850,7 @@ fn analyze_with_run_bodies(
     keep: bool,
     read_last: Option<&mut ReadsLast<'_>>,
 ) -> Result<(analyzer::AnalysisReport, Option<KeptAnalysis>, QuotedText), analyzer::RiskError> {
+    let _jinja = crate::ir::normalize::read_jinja_as(render.jinja_delimiters);
     // Everything below folds names as the script's dialect does.
     let _dialect = adopt_dialect(policy_config.dialect.as_deref(), reasoning);
     let src = render.sql.as_str();
@@ -714,7 +862,7 @@ fn analyze_with_run_bodies(
     // Fold USE ROLE transitions into the script-level session context,
     // overlaid onto each statement's facts before rule evaluation. The
     // session starts in the database and schema the run is given.
-    let script_fold = match read {
+    let mut script_fold = match read {
         Some((fold, _)) => fold.clone(),
         None => script_context_fold_reading(script, src, parse_dialect.as_ref(), reasoning),
     }
@@ -722,7 +870,12 @@ fn analyze_with_run_bodies(
         db: policy_config.session_db.clone(),
         schema: policy_config.session_schema.clone(),
         search_path: Vec::new(),
-    });
+        unknown: policy_config.session_unknown.clone(),
+    })
+    .binding(&policy_config.parameters);
+    if let Some(carried) = carried.as_deref() {
+        script_fold = script_fold.knowing_principals(&carried.principals);
+    }
 
     let functions = script_functions(
         &script_fold,
@@ -732,10 +885,11 @@ fn analyze_with_run_bodies(
     // The relations the script's statements make, which the catalog is
     // asked beside, and the SQL text it runs, read with them where it was
     // not read with the text that runs the script.
-    let (relations, runs_read) = script_relations(
+    let (mut relations, runs_read) = script_relations(
         script,
         src,
         &render.placeholder_spans,
+        render.holes(),
         &script_fold,
         &functions,
         parse_dialect.as_ref(),
@@ -748,17 +902,31 @@ fn analyze_with_run_bodies(
             Some((_, bodies)) => RunTexts::Recorded(bodies),
             None => RunTexts::Read {
                 dialect: &parse_dialect,
+                withheld: &render.withheld,
                 analysed: reasoning.provides_analysis(),
             },
         },
     );
+    // The columns whose values the script, or another script of the run,
+    // reads back and runs as SQL text: a string stored there is SQL text
+    // the run runs, whatever statement stores it.
+    for run in run_columns(script, src, parse_dialect.as_ref(), &script_fold)
+        .into_iter()
+        .chain(reasoning.columns_run_elsewhere())
+    {
+        relations
+            .relations
+            .column_names_mut()
+            .run_column(&catalog::Resolution::One(run.table), &run.column);
+    }
     // The secrets a report masks: the credential values the script and the
     // SQL text it runs write.
     let read_here;
     let dynamic_bodies = match read {
         Some((_, bodies)) => bodies,
         None => {
-            read_here = runs_read.unwrap_or_else(|| DynamicBodies::lending(&parse_dialect));
+            read_here = runs_read
+                .unwrap_or_else(|| DynamicBodies::lending(&parse_dialect, &render.withheld));
             &read_here
         }
     };
@@ -767,15 +935,22 @@ fn analyze_with_run_bodies(
         .iter()
         .flat_map(|stmt| unparsed_spans(stmt))
         .collect();
-    // What every report surface prints of the text's string literals: a
-    // literal is printed only where a walk shows it safe, each statement's
-    // walk showing its own as the statement is read.
-    let reported = std::rc::Rc::new(reported_literals(
+    // The secrets every report surface masks: those the text gives
+    // evidence of, and those each statement's walk finds as the statement
+    // is read.
+    let secrets = std::rc::Rc::new(text_secrets(
         Some(script),
         src,
         parse_dialect.as_ref(),
-        read.is_some(),
         Some(dynamic_bodies),
+        &render.withheld,
+    ));
+    secrets.add(&reference_secrets(
+        script,
+        src,
+        parse_dialect.as_ref(),
+        dynamic_bodies,
+        &script_fold,
     ));
 
     // Build line index ONCE for O(log n) lookups (replaces thousands of O(n) scans)
@@ -783,6 +958,8 @@ fn analyze_with_run_bodies(
 
     let mut report = analyzer::AnalysisReport::new();
     report.assumed_role = script_fold.last_role().map(|r| r.raw.clone());
+    report.namespace_left = script_fold.namespace_left();
+    report.dialect = Some(parse_dialect.name().to_string());
 
     // SourceMap available for template line mapping in custom-rules evaluator
 
@@ -838,7 +1015,7 @@ fn analyze_with_run_bodies(
     }
     let mut explanations_buf: Vec<analyzer::StatementExplanation> = Vec::new();
 
-    let mut rule_findings: Vec<rules::Finding> = Vec::new();
+    let mut rule_findings: Vec<(lexer::token::Span, rules::Finding)> = Vec::new();
     let read_last = read_last
         .zip(script.stmts.last())
         .map(|(read, stmt)| ReadLast {
@@ -859,6 +1036,29 @@ fn analyze_with_run_bodies(
         earlier: relations.relations.earlier(),
         temporary_drops: relations.relations.temporary_drops(),
     });
+    // The SQL the script runs, analysed before any statement is read: the
+    // secrets a body holds join the text's before any quote is made, a
+    // statement's facts included. Its findings are placed below.
+    let mut body_outcome = script_reasoning.dynamic_sql_literal_bodies(script, policy_config);
+    secrets.add(&body_outcome.secrets);
+    for reference in &body_outcome.secret_references {
+        secrets.add(&script_fold.literals_held_at(src, parse_dialect.as_ref(), *reference));
+    }
+    // Each place a variable is written where a secret's value goes: the
+    // parser's, the SQL text the script runs, a value bound to it, and each
+    // statement's walk.
+    let mut secret_places: Vec<lexer::token::Span> = script
+        .secret_places
+        .iter()
+        .chain(&body_outcome.secret_references)
+        .copied()
+        .chain(bound_secret_values(
+            script,
+            src,
+            dynamic_bodies,
+            &script_fold,
+        ))
+        .collect();
     if !corpus.is_empty() {
         rule_findings = evaluate_script_families(
             ScriptRead {
@@ -873,7 +1073,6 @@ fn analyze_with_run_bodies(
                 last: read_last
                     .as_ref()
                     .map(|read| read as &dyn ReadsLastStatement),
-                shown_tags: &policy_config.masking.shown_column_tags,
             },
             corpus,
             reasoning,
@@ -884,24 +1083,24 @@ fn analyze_with_run_bodies(
             } else {
                 None
             },
-            &reported,
+            &secrets,
+            &mut secret_places,
         );
         if policy_config.trace_mode {
             report.statement_explanations.extend(explanations_buf);
         }
     }
+    let secret_parameters = script_fold.secret_parameters(src, &secret_places);
     if let Some(carried) = carried {
-        *carried = CarriedRelations {
-            relations: relations.relations.left(source_file),
-        };
+        carried.relations = relations.relations.left(source_file);
     }
     // Redacted view of the source for OUTPUT surfaces only (finding previews /
     // evidence / SARIF). Analysis runs on the original `src` so value-pattern
     // detectors (e.g. hardcoded-AWS-key rules) still see the real credential;
     // only the quoted-back preview is masked. Offset-preserving, so the finding
     // source spans index it identically.
-    let redacted_src = reported.quote(src);
-    let masked_runs = reported.masked_runs();
+    let redacted_src = secrets.quote(src);
+    let masked_runs = secrets.masked_runs();
     // The comments a preview leaves out: the script's, and those of the SQL
     // text it runs.
     let comments = quoted_comments(&script.comment_spans, &dynamic_bodies.comment_spans);
@@ -916,27 +1115,68 @@ fn analyze_with_run_bodies(
         source_map: render.source_map.as_ref(),
         source_file,
     };
-    let to_report =
-        |finding| rule_finding_to_report_finding(finding, placing, &script_fold, quoted);
     // With `keep`, each statement's facts, and each rule finding raised on
     // its statement.
     let (statement_facts, raised) = facts_sink.take_kept().unzip();
-    let mut kept = raised.map(|raised| KeptFindings {
-        occurrences: raised
-            .into_iter()
-            .map(|(statement, finding)| (vec![statement], to_report(finding)))
-            .collect(),
-        per_statement_rules: std::collections::HashSet::new(),
-    });
-    for finding in rule_findings {
-        report.add_finding(to_report(finding));
-    }
-
     // End the sink's `&mut` ledger borrow. `retained_facts` is
     // `Some(_)` only in trace mode; the hot path retains nothing. The
     // trace's facts copies and rule explanations were masked as each
     // statement was read.
-    let (procedure_bodies_analyzed, retained_facts, lost_analysis) = facts_sink.finish();
+    let SinkTotals {
+        procedure_bodies_analyzed,
+        retained: retained_facts,
+        lost_analysis,
+        read_in_part,
+    } = facts_sink.finish();
+
+    // The statements the report's `subjects` list, in that order: a finding
+    // names its statement by its place in them.
+    let subject_spans: Vec<lexer::token::Span> =
+        metrics.entries.values().map(|entry| entry.span).collect();
+    let analyzed_text = AnalyzedText::new(src);
+    let to_report = |statement, finding| {
+        rule_finding_to_report_finding(
+            statement,
+            &analyzed_text,
+            finding,
+            placing,
+            &script_fold,
+            quoted,
+            &subject_spans,
+        )
+    };
+    let mut kept = raised.map(|raised| KeptFindings {
+        occurrences: raised
+            .into_iter()
+            .map(|(statement, finding)| {
+                (
+                    vec![RaisedOn::Statement(statement)],
+                    to_report(statement, finding),
+                )
+            })
+            .collect(),
+        per_statement_rules: std::collections::HashSet::new(),
+    });
+    for (statement, finding) in rule_findings {
+        report.add_finding(to_report(statement, finding));
+    }
+    // A model's hooks and grants run beside it: each one's statements are
+    // analysed as statements of their own, placed where it is placed.
+    let hooks: Vec<HookAnalysis> = render
+        .config_hooks()
+        .map(|hook| {
+            hook_analysis(
+                hook,
+                render,
+                policy_config,
+                catalog_index,
+                catalog_path,
+                source_file,
+                model_catalog,
+                reasoning,
+            )
+        })
+        .collect::<Result<_, _>>()?;
 
     // Coverage tally — the single source of truth for the statement-count
     // summary fields. Counts every statement node at every depth (top-level
@@ -965,6 +1205,21 @@ fn analyze_with_run_bodies(
             .iter()
             .any(|r| sp.start >= r.start && sp.end <= r.end)
     };
+    // The innermost statement holding the stand-in of a macro call the
+    // render could not resolve, by where it starts: SQL text the run cannot
+    // see stands in it.
+    let holding_unresolved_macro: std::collections::BTreeSet<u32> = {
+        let statements: Vec<lexer::token::Span> = body_flat.iter().map(|s| s.span()).collect();
+        render
+            .unresolved_macro_spans
+            .iter()
+            .filter_map(|stand_in| innermost_holding(&statements, stand_in.start as usize))
+            .map(|statement| statement.start)
+            .collect()
+    };
+    // What the analysis did not read whole: statements, headers that did not
+    // parse, and statements of a string the script runs that did not parse.
+    let mut unread_spans: Vec<lexer::token::Span> = dynamic_bodies.unparsed.clone();
     for s in &body_flat {
         // Single source of truth: the exhaustive `coverage_class` classifier.
         // `Excluded` nodes (BEGIN/END grouping, GO separators) are structural
@@ -976,11 +1231,50 @@ fn analyze_with_run_bodies(
             true => CoverageClass::Skipped,
             false => coverage_class(s),
         };
+        // A block header that did not parse is counted as skipped below.
+        let headers = unparsed_spans(s);
+        // An expression of the statement the parser could not read.
+        let unread_expression = class == CoverageClass::Analyzed && {
+            let mut spans = Vec::new();
+            // A name written with `IDENTIFIER(…)` is read under the values
+            // in force at the statement.
+            let values = || script_fold.enter_statement(s.span().start);
+            ir::dynamic_sql::statement_unread_expressions(s, src, &values, &mut spans);
+            spans.iter().any(|span| !headers.contains(span))
+        };
+        // An analyzed statement whose plan did not read text it was given,
+        // that holds text the render could not produce, or an expression
+        // the parser could not read.
+        let class = match class == CoverageClass::Analyzed
+            && (read_in_part.contains(&s.span().start)
+                || holding_unresolved_macro.contains(&s.span().start)
+                || unread_expression)
+        {
+            true => CoverageClass::Partial,
+            false => class,
+        };
+        // A statement cut short has its unread tail reported as skipped;
+        // one whose own text was not read whole is reported here.
+        if class == CoverageClass::Partial {
+            report.incomplete.push(analyzer::IncompleteStatement {
+                line_number: line_index.get_line_number(s.span()),
+                statement_prefix: quoted.prefix(s.span(), 60),
+                extent: analyzer::IncompleteExtent::ReadInPart,
+            });
+        }
         let class = if class == CoverageClass::Analyzed && script_fold.is_cut(s.span()) {
             CoverageClass::Partial
         } else {
             class
         };
+        match class {
+            CoverageClass::Skipped | CoverageClass::Partial => unread_spans.push(s.span()),
+            CoverageClass::Analyzed | CoverageClass::Jinja | CoverageClass::Excluded => {}
+        }
+        unread_spans.extend(headers);
+        if lost_analysis.contains(&s.span().start) {
+            unread_spans.push(s.span());
+        }
         if class == CoverageClass::Excluded {
             continue;
         }
@@ -1012,8 +1306,41 @@ fn analyze_with_run_bodies(
             CoverageClass::Excluded => {}
         }
     }
-    // A statement of a string the script runs as SQL that does not parse.
+    // A statement of a string the script runs as SQL that does not parse,
+    // and one of a hook.
     cov_skipped += dynamic_bodies.unparsed.len();
+    cov_skipped += hooks.iter().map(|hook| hook.skipped.len()).sum::<usize>();
+    // Each statement holding one of them, itself among them: a finding of
+    // another analysis raised on one is not compared with this report's.
+    // A statement holds one that starts and ends inside it.
+    unread_spans.sort_by_key(|span| (span.start, span.end));
+    unread_spans.dedup();
+    let holding: std::collections::BTreeSet<(u32, u32)> = body_flat
+        .iter()
+        .map(|s| s.span())
+        .filter(|span| {
+            let from = unread_spans.partition_point(|unread| unread.start < span.start);
+            unread_spans
+                .get(from..)
+                .unwrap_or_default()
+                .iter()
+                .take_while(|unread| unread.start < span.end)
+                .any(|unread| unread.end <= span.end)
+        })
+        .map(|span| (span.start, span.end))
+        .collect();
+    let holding: Vec<lexer::token::Span> = holding
+        .into_iter()
+        .map(|(start, end)| lexer::token::Span { start, end })
+        .collect();
+    if !holding.is_empty() {
+        report
+            .unread_statements
+            .extend(analyzed_text.statements(&holding));
+    }
+    for hook in &hooks {
+        report.unread_statements.extend(hook.unread.iter().cloned());
+    }
 
     // In trace mode, populate `report.statement_traces` with the
     // per-statement fact carriers so an explain-facts surface can
@@ -1078,6 +1405,19 @@ fn analyze_with_run_bodies(
     report.summary.statements_partial = cov_partial;
     report.summary.statements_skipped = cov_skipped;
     report.summary.statements_parsed = cov_analyzed + cov_skipped + report.summary.jinja_blocks;
+    // A template branch not taken on a choice the run does not know may
+    // hold statements that run: each counts as one skipped.
+    let undecided = render.undecided_branches.len();
+    report.summary.statements_skipped += undecided;
+    report.summary.statements_parsed += undecided;
+    // So may a hook or grant whose text the render does not know.
+    let unread_hooks = render.unread_hooks().count();
+    report.summary.statements_skipped += unread_hooks;
+    report.summary.statements_parsed += unread_hooks;
+    // And a statement a Jinja comment holds outside a dbt project.
+    let commented = commented_statements(render, &policy_config.dialect);
+    report.summary.statements_skipped += commented.len();
+    report.summary.statements_parsed += commented.len();
 
     // Placeholder/taint tracking - set render completeness and baseline confidence
     let mut analysis_confidence = analyzer::ConfidenceLevel::High;
@@ -1087,9 +1427,10 @@ fn analyze_with_run_bodies(
         // unknown. Never report this as a full, confident render.
         report.summary.render_completeness = analyzer::RenderCompleteness::NotRendered;
         analysis_confidence = analyzer::ConfidenceLevel::Low;
-    } else if render.placeholders.total > 0 {
-        // Use high_impact to determine render completeness level
-        if render.placeholders.high_impact == 0 {
+    } else if render.placeholders.total > 0 || undecided > 0 {
+        // Use high_impact to determine render completeness level; a branch
+        // not taken on an unknown choice leaves SQL out
+        if render.placeholders.high_impact == 0 && undecided == 0 {
             report.summary.render_completeness = analyzer::RenderCompleteness::PartialLowImpactOnly;
         } else {
             report.summary.render_completeness = analyzer::RenderCompleteness::Partial;
@@ -1212,6 +1553,11 @@ fn analyze_with_run_bodies(
             }
             let line_number = line_index.get_line_number(stmt_span);
             let statement_prefix = quoted.prefix(stmt_span, 60);
+            report.incomplete.push(analyzer::IncompleteStatement {
+                line_number,
+                statement_prefix: statement_prefix.clone(),
+                extent: analyzer::IncompleteExtent::NotAnalyzed,
+            });
             push_analysis_limitation(
                 line_number,
                 statement_prefix,
@@ -1257,8 +1603,8 @@ fn analyze_with_run_bodies(
                 let line_number = line_index.get_line_number(stmt_span);
 
                 // A sqlcmd command parsed: what it runs is what was not read.
-                if let Some((runs, quoted_span)) = sqlcmd_lines.get(&stmt_span.start) {
-                    let statement_prefix = quoted.prefix(*quoted_span, 60);
+                if let Some(runs) = sqlcmd_lines.get(&stmt_span.start) {
+                    let statement_prefix = quoted.prefix(stmt_span, 60);
                     push_analysis_limitation(
                         line_number,
                         statement_prefix.clone(),
@@ -1276,28 +1622,80 @@ fn analyze_with_run_bodies(
                     continue;
                 }
 
-                let statement_prefix = quoted.prefix(stmt_span, 60);
-
-                let impact_category =
-                    analyzer::SkippedStatement::guess_impact_category(&statement_prefix);
-
                 // `CoverageClass::Skipped` is exactly the unparsed-construct
-                // bucket (OpaqueContent / Error / ClauseFragment). Findings are
-                // not counted per statement: the limitation string says
-                // `false` and the record below carries `None`.
-                let mut limitation = format!(
-                    "analysis_gave_up:statement:skipped:reason=unparsed_construct:impact={}:findings_extracted=false",
-                    impact_category
-                );
-                limitation.retain(|c| c != '\n' && c != '\r');
-                push_analysis_limitation(line_number, statement_prefix.clone(), limitation);
-
-                report.skipped_details.push(analyzer::SkippedStatement {
-                    reason: analyzer::SkipReason::UnparsedConstruct,
-                    statement_prefix,
-                    line_number,
-                    impact_category: Some(impact_category),
-                });
+                // bucket (OpaqueContent / Error / ClauseFragment).
+                let statement_prefix = quoted.prefix(stmt_span, 60);
+                let (skipped, limitation) =
+                    unparsed_construct(line_number, statement_prefix.clone());
+                push_analysis_limitation(line_number, statement_prefix, limitation);
+                report.skipped_details.push(skipped);
+            }
+        }
+        // Each template branch the render did not take on a choice resting
+        // on a value the run does not know, at its line.
+        for branch in &render.undecided_branches {
+            let statement_prefix = format!("{{% if {} %}}", branch.condition);
+            push_analysis_limitation(
+                branch.line,
+                statement_prefix.clone(),
+                "analysis_gave_up:statement:skipped:reason=template_branch:findings_extracted=false"
+                    .to_string(),
+            );
+            report.skipped_details.push(analyzer::SkippedStatement {
+                reason: analyzer::SkipReason::TemplateBranch {
+                    condition: branch.condition.clone(),
+                },
+                statement_prefix,
+                line_number: branch.line,
+                impact_category: None,
+            });
+        }
+        // Each statement a Jinja comment holds outside a dbt project, at its
+        // line, by its first word.
+        for (line, word) in commented_statements(render, &policy_config.dialect) {
+            let statement_prefix = format!("{word} … in a Jinja comment");
+            push_analysis_limitation(
+                line,
+                statement_prefix.clone(),
+                "analysis_gave_up:statement:skipped:reason=jinja_comment:findings_extracted=false"
+                    .to_string(),
+            );
+            report.skipped_details.push(analyzer::SkippedStatement {
+                reason: analyzer::SkipReason::JinjaComment,
+                statement_prefix,
+                line_number: line,
+                impact_category: None,
+            });
+        }
+        // Each hook or grant whose text the render does not know, where it
+        // is placed.
+        for at in render.unread_hooks() {
+            let statement_prefix = "dbt hook or grant".to_string();
+            push_analysis_limitation(
+                at.line,
+                statement_prefix.clone(),
+                "analysis_gave_up:statement:skipped:reason=hook_not_read:findings_extracted=false"
+                    .to_string(),
+            );
+            report.skipped_details.push(analyzer::SkippedStatement {
+                reason: analyzer::SkipReason::HookNotRead,
+                statement_prefix,
+                line_number: at.line,
+                impact_category: None,
+            });
+        }
+        // A hook's statements not read whole, at its `config(` call.
+        for hook in &hooks {
+            report.skipped_details.extend(hook.skipped.iter().cloned());
+            report.incomplete.extend(hook.incomplete.iter().cloned());
+            for limited in &hook.limited {
+                for limitation in &limited.limitations {
+                    push_analysis_limitation(
+                        limited.line_number,
+                        limited.statement_preview.clone(),
+                        limitation.clone(),
+                    );
+                }
             }
         }
     }
@@ -1310,9 +1708,8 @@ fn analyze_with_run_bodies(
     // Set trace_mode flag
     report.trace_mode = Some(trace_mode);
 
-    // Derive all metrics from ledger (never stored, always computed); a
-    // table the report masks the text of is named masked.
-    let derived = metrics.derive_metrics_masking(&|span| reported.masks_name(span));
+    // Derive all metrics from ledger (never stored, always computed).
+    let derived = metrics.derive_metrics();
 
     // Apply derived metrics to summary. Keep the name SETS (not just the
     // counts) so the dynamic-SQL literal-body pass can union the tables read /
@@ -1335,24 +1732,31 @@ fn analyze_with_run_bodies(
     // full rule corpus on the inner statements, mapping findings back to the
     // literal's position in source. Appended before dedup/sort so inner
     // findings are ordered and de-duplicated alongside the rest.
-    // A body's previews are quoted from the body's analysis, which masks
-    // every literal of SQL text a script runs ([`reported_literals`]).
-    let mut body_outcome = script_reasoning.dynamic_sql_literal_bodies(script, policy_config);
+    // A body's previews are quoted from the body's analysis.
     // What a statement runs goes under it.
     for (runner, ran) in std::mem::take(&mut body_outcome.subjects) {
         if let Some(subject) = report.subjects.iter_mut().find(|s| s.span == runner) {
             subject.runs.push(ran);
         }
     }
-    // A body's finding comes placed at its line and column in the analyzed
-    // text; it is placed in the file the user wrote as any other is. With no
-    // file it names no location.
-    for (_, finding) in &mut body_outcome.findings {
+    // A body's finding comes with its rendered line and column, and its
+    // statement's line, in the analyzed text; it is placed in the file the
+    // user wrote as any other is. With no file it names no location.
+    for (runner, finding) in &mut body_outcome.findings {
         let analyzer::RuleMatch::Analysis(finding) = finding;
+        if let Some(line) = finding.statement_line_number {
+            finding.statement_line_number = line_index
+                .offset_at(src, line, 1)
+                .map(|offset| placing.written(offset).1.line);
+        }
+        // The body's own statements are no subjects of this report: its
+        // finding is on the statement that runs it.
+        let runs_at = report.subjects.iter().position(|s| s.span == *runner);
         for evidence in &mut finding.evidence {
+            evidence.set_subject(runs_at);
             let analyzer::RiskEvidence::RuleMatch {
-                line_number: Some(line),
-                column_number: Some(column),
+                rendered_line_number: Some(line),
+                rendered_column_number: Some(column),
                 ..
             } = evidence
             else {
@@ -1369,20 +1773,27 @@ fn analyze_with_run_bodies(
             }
         }
     }
-    if let Some(kept) = kept.as_mut() {
-        // A body's finding is raised on the statement that runs the body and
-        // on the innermost statement holding the position it is reported at
-        // (the string's, where a statement before assigns it).
-        let statements: Vec<lexer::token::Span> = body_flat.iter().map(|s| s.span()).collect();
-        for (runs, finding) in &body_outcome.findings {
-            let mut raised_on = vec![*runs];
-            raised_on.extend(
-                reported_position(finding)
-                    .and_then(|(line, column)| line_index.offset_at(src, line, column))
-                    .and_then(|offset| innermost_holding(&statements, offset))
-                    .filter(|holding| holding != runs),
-            );
-            kept.occurrences.push((raised_on, finding.clone()));
+    // A body's finding is raised on the statement that runs the body and on
+    // the innermost statement holding the position it is reported at (the
+    // string's, where a statement before assigns it). Merged by the body's
+    // own analysis, it is one place of this report.
+    let statements: Vec<lexer::token::Span> = body_flat.iter().map(|s| s.span()).collect();
+    for (runs, finding) in &mut body_outcome.findings {
+        let mut raised_on = vec![*runs];
+        raised_on.extend(
+            reported_position(finding)
+                .and_then(|(line, column)| line_index.offset_at(src, line, column))
+                .and_then(|offset| innermost_holding(&statements, offset))
+                .filter(|holding| holding != runs),
+        );
+        let analyzer::RuleMatch::Analysis(found) = finding;
+        found.statements = Some(analyzed_text.statements(&raised_on));
+        found.merged.clear();
+        if let Some(kept) = kept.as_mut() {
+            kept.occurrences.push((
+                raised_on.into_iter().map(RaisedOn::Statement).collect(),
+                finding.clone(),
+            ));
         }
     }
     report.findings.extend(
@@ -1405,6 +1816,29 @@ fn analyze_with_run_bodies(
             .extend(body_outcome.tables_written);
         report.summary.tables_read = report.summary.tables_read_names.len();
         report.summary.tables_written = report.summary.tables_written_names.len();
+    }
+    // A hook's finding is raised on the hook, which no statement of the
+    // model's text is. The hook's statements are the report's too, after
+    // the model's: each finding names the one it is on, which a policy's
+    // exception scoped to objects reads.
+    for (index, mut hook) in hooks.into_iter().enumerate() {
+        let first = report.subjects.len();
+        for finding in &mut hook.findings {
+            let analyzer::RuleMatch::Analysis(finding) = finding;
+            for evidence in &mut finding.evidence {
+                let at = evidence.subject_index().map(|at| first + at);
+                evidence.set_subject(at);
+            }
+        }
+        report.subjects.append(&mut hook.subjects);
+        if let Some(kept) = kept.as_mut() {
+            kept.occurrences.extend(
+                hook.findings
+                    .iter()
+                    .map(|finding| (vec![RaisedOn::Hook(index)], finding.clone())),
+            );
+        }
+        report.findings.extend(hook.findings);
     }
 
     let per_statement_rules: std::collections::HashSet<String> = corpus
@@ -1462,9 +1896,308 @@ fn analyze_with_run_bodies(
         QuotedText {
             masked_runs,
             comments,
-            shown: reported.shown_literals(),
+            secret_parameters,
         },
     ))
+}
+
+/// What the analysis of a hook of a model gives the model's report, each
+/// placed at the `config(` call that gives the hook: its findings,
+/// occurrence by occurrence, and its statements not read whole.
+struct HookAnalysis {
+    /// Each evidence names its statement by its place in `subjects`.
+    findings: Vec<analyzer::RuleMatch>,
+    /// What its statements act on, in order.
+    subjects: Vec<analyzer::StatementSubject>,
+    /// Its statements that did not parse.
+    skipped: Vec<analyzer::SkippedStatement>,
+    /// Its statements that parsed and were read in part or not analyzed.
+    incomplete: Vec<analyzer::IncompleteStatement>,
+    /// Its statements read with a limitation of the analysis.
+    limited: Vec<analyzer::AnalysisLimitation>,
+    /// Its statements not read whole, and each holding one
+    /// ([`analyzer::AnalysisReport::unread_statements`]).
+    unread: Vec<analyzer::StatementAt>,
+}
+
+/// Each statement the Jinja comments `render` keeps hold, read in `dialect`:
+/// the template line it starts on and its first word, in line order. Such a
+/// statement is one a client that reads the template as SQL, `{#` and `#}`
+/// as text, runs from inside a comment: it starts inside one, where a
+/// client starts a statement, at the text's start or after a `;`.
+fn commented_statements(
+    render: &template::RenderArtifacts,
+    dialect: &Option<dialect::DialectRef>,
+) -> Vec<(usize, String)> {
+    let reading = dialect.clone().unwrap_or_else(dialect::snowflake);
+    let Some(kept) = unread_jinja_comments(render, reading.as_ref()) else {
+        return Vec::new();
+    };
+    let template = kept.template.as_str();
+    let _jinja = crate::ir::normalize::read_jinja_as(lexer::JinjaDelimiters::Text);
+    let Ok(script) = parse_with_optional_dialect(template, dialect, &[]) else {
+        return Vec::new();
+    };
+    let tokens = crate::ir::normalize::tokenize_in_force(template, reading.as_ref()).tokens;
+    let semicolon = lexer::TokenKind::Punctuation(lexer::Punctuation::Semi);
+    let mut out = Vec::new();
+    for stmt in &script.stmts {
+        let statement = match coverage_class(stmt) {
+            CoverageClass::Analyzed | CoverageClass::Partial => true,
+            CoverageClass::Skipped | CoverageClass::Jinja | CoverageClass::Excluded => false,
+        };
+        let at = stmt.span().start;
+        let inside = kept
+            .comments
+            .iter()
+            .any(|span| span.start < at && at < span.end);
+        if !statement || !inside {
+            continue;
+        }
+        let starts_one = tokens
+            .iter()
+            .take_while(|token| token.span.end <= at)
+            .last()
+            .is_none_or(|before| before.kind == semicolon);
+        if !starts_one {
+            continue;
+        }
+        let at = at as usize;
+        let line = template.get(..at).unwrap_or_default().matches('\n').count() + 1;
+        let word = template
+            .get(at..)
+            .and_then(|text| text.split_whitespace().next())
+            .unwrap_or_default()
+            .to_uppercase();
+        out.push((line, word));
+    }
+    out
+}
+
+/// The Jinja comments whose statements the analysis does not read: those
+/// the render removed from a template outside a dbt project, or, where the
+/// analysis reads a template as written, each `{# … #}` the lexer reads in
+/// its text.
+fn unread_jinja_comments<'r>(
+    render: &'r template::RenderArtifacts,
+    reading: &dyn dialect::Dialect,
+) -> Option<Cow<'r, template::JinjaComments>> {
+    if let Some(kept) = &render.jinja_comments {
+        return Some(Cow::Borrowed(kept));
+    }
+    let as_written = match render.jinja_delimiters {
+        lexer::JinjaDelimiters::Blocks => render.render_failed(),
+        lexer::JinjaDelimiters::Text => false,
+    };
+    if !as_written {
+        return None;
+    }
+    let comments = lexer::tokenize_with_jinja(&render.sql, reading, lexer::JinjaDelimiters::Blocks)
+        .jinja_comments;
+    (!comments.is_empty()).then(|| {
+        Cow::Owned(template::JinjaComments {
+            template: render.sql.clone(),
+            comments,
+        })
+    })
+}
+
+/// `hook`, of the model `render` renders, analysed as a script of its own,
+/// with the values the run withholds ([`HookAnalysis`]). A hook that does
+/// not parse is one statement skipped.
+#[allow(clippy::too_many_arguments)] // the model's analysis inputs, passed on
+fn hook_analysis(
+    hook: template::artifacts::ConfigHook<'_>,
+    render: &template::RenderArtifacts,
+    policy_config: &analyzer::AnalysisConfig,
+    catalog_index: Option<&crate::catalog::CatalogIndex>,
+    catalog_path: Option<&str>,
+    source_file: Option<&str>,
+    model_catalog: Option<&ir::model_catalog::ModelCatalog>,
+    reasoning: &dyn facts::reasoning::Reasoning,
+) -> Result<HookAnalysis, analyzer::RiskError> {
+    let at = hook.at;
+    let mut text = template::RenderArtifacts {
+        sql: hook.sql.to_string(),
+        withheld: render.withheld.clone(),
+        ..template::RenderArtifacts::default()
+    };
+    text.attach_placeholder_spans(hook.placeholders);
+    let _jinja = crate::ir::normalize::read_jinja_as(text.jinja_delimiters);
+    let Ok(script) = parse_with_optional_dialect(&text.sql, &policy_config.dialect, &[]) else {
+        let dialect = policy_config
+            .dialect
+            .clone()
+            .unwrap_or_else(dialect::snowflake);
+        return Ok(HookAnalysis::unparsed(&text, at, dialect.as_ref()));
+    };
+    let (report, kept, _) = analyze_with_run_bodies(
+        &text,
+        &script,
+        None,
+        policy_config,
+        catalog_index,
+        catalog_path,
+        source_file,
+        model_catalog,
+        None,
+        reasoning,
+        true,
+        None,
+    )?;
+    let findings = kept
+        .map(|(_, kept)| {
+            kept.occurrences
+                .into_iter()
+                .map(|(_, finding)| placed_at_hook(finding, at, source_file))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(HookAnalysis {
+        findings,
+        subjects: report.subjects,
+        unread: report.unread_statements,
+        skipped: report
+            .skipped_details
+            .into_iter()
+            .map(|skipped| analyzer::SkippedStatement {
+                line_number: at.line,
+                ..skipped
+            })
+            .collect(),
+        incomplete: report
+            .incomplete
+            .into_iter()
+            .map(|incomplete| analyzer::IncompleteStatement {
+                line_number: at.line,
+                ..incomplete
+            })
+            .collect(),
+        limited: report
+            .analysis_limitations
+            .into_iter()
+            .map(|limited| analyzer::AnalysisLimitation {
+                line_number: at.line,
+                ..limited
+            })
+            .collect(),
+    })
+}
+
+impl HookAnalysis {
+    /// A hook whose text, `text`'s, does not parse in `dialect`: one
+    /// statement skipped at `at`, quoted as a report quotes the text.
+    fn unparsed(
+        text: &template::RenderArtifacts,
+        at: analyzer::TextPosition,
+        dialect: &dyn dialect::Dialect,
+    ) -> Self {
+        let secrets = text_secrets(None, &text.sql, dialect, None, &text.withheld);
+        let quoted = secrets.quote(&text.sql);
+        let masked = secrets.masked_runs();
+        let comments = lexer::comment_spans(
+            &crate::ir::normalize::tokenize_in_force(&text.sql, dialect).tokens,
+        );
+        let statement_prefix = QuotedSource {
+            text: &quoted,
+            comments: &comments,
+            masked: &masked,
+        }
+        .prefix(
+            lexer::token::Span {
+                start: 0,
+                end: text.sql.len() as u32,
+            },
+            60,
+        );
+        let (skipped, limitation) = unparsed_construct(at.line, statement_prefix.clone());
+        HookAnalysis {
+            findings: Vec::new(),
+            subjects: Vec::new(),
+            unread: vec![analyzer::StatementAt::new(
+                std::sync::Arc::from(text.sql.as_str()),
+                0,
+                text.sql.len() as u32,
+            )],
+            skipped: vec![skipped],
+            incomplete: Vec::new(),
+            limited: vec![analyzer::AnalysisLimitation {
+                line_number: at.line,
+                statement_preview: statement_prefix,
+                limitations: vec![limitation],
+            }],
+        }
+    }
+}
+
+/// A statement that does not parse, at `line_number`, quoted as
+/// `statement_prefix`: its skip record, and the limitation that reports it.
+/// Findings are not counted per statement: the limitation says `false`.
+fn unparsed_construct(
+    line_number: usize,
+    statement_prefix: String,
+) -> (analyzer::SkippedStatement, String) {
+    let impact_category = analyzer::SkippedStatement::guess_impact_category(&statement_prefix);
+    let mut limitation = format!(
+        "analysis_gave_up:statement:skipped:reason=unparsed_construct:impact={}:findings_extracted=false",
+        impact_category
+    );
+    limitation.retain(|c| c != '\n' && c != '\r');
+    (
+        analyzer::SkippedStatement {
+            reason: analyzer::SkipReason::UnparsedConstruct,
+            line_number,
+            statement_prefix,
+            impact_category: Some(impact_category),
+        },
+        limitation,
+    )
+}
+
+/// `finding`, of a hook's statement, placed at `at`, where the hook is
+/// placed in the file `source_file`: no line of the rendered text holds
+/// it. Its evidence still names its statement among the hook's.
+fn placed_at_hook(
+    mut finding: analyzer::RuleMatch,
+    at: analyzer::TextPosition,
+    source_file: Option<&str>,
+) -> analyzer::RuleMatch {
+    let analyzer::RuleMatch::Analysis(analysis) = &mut finding;
+    analysis.statement_line_number = Some(at.line);
+    for evidence in &mut analysis.evidence {
+        match evidence {
+            analyzer::RiskEvidence::RuleMatch {
+                line_number,
+                column_number,
+                rendered_line_number,
+                rendered_column_number,
+                template_line_number,
+                is_generated,
+                macro_name,
+                location,
+                position,
+                ..
+            } => {
+                *line_number = Some(at.line);
+                *column_number = Some(at.column);
+                *rendered_line_number = None;
+                *rendered_column_number = None;
+                *template_line_number = Some(at.line);
+                *is_generated = Some(false);
+                *macro_name = None;
+                *location = Some(format!(
+                    "{}:{}:{}",
+                    source_file.unwrap_or_default(),
+                    at.line,
+                    at.column
+                ));
+                *position = Some(at);
+            }
+            analyzer::RiskEvidence::TableReference { .. }
+            | analyzer::RiskEvidence::PredicateInfo { .. } => {}
+        }
+    }
+    finding
 }
 
 /// What a report masks of the analysed text and the comments no preview
@@ -1473,8 +2206,9 @@ struct QuotedText {
     /// What the report masks, each run printed as one mask.
     masked_runs: Vec<lexer::token::Span>,
     comments: Vec<lexer::token::Span>,
-    /// The span of each string literal printed.
-    shown: Vec<lexer::token::Span>,
+    /// The parameters of the routines the text creates that take a secret
+    /// ([`ScriptContextFold::secret_parameters`]).
+    secret_parameters: Vec<(lexer::token::Span, IdentKey)>,
 }
 
 /// The comments a report's previews leave out, in source order, none
@@ -1502,8 +2236,8 @@ fn reported_position(finding: &analyzer::RuleMatch) -> Option<(usize, usize)> {
     let analyzer::RuleMatch::Analysis(finding) = finding;
     finding.evidence.iter().find_map(|evidence| match evidence {
         analyzer::RiskEvidence::RuleMatch {
-            line_number: Some(line),
-            column_number: Some(column),
+            rendered_line_number: Some(line),
+            rendered_column_number: Some(column),
             ..
         } => Some((*line, *column)),
         analyzer::RiskEvidence::RuleMatch { .. }
@@ -1517,11 +2251,17 @@ fn innermost_holding(
     statements: &[lexer::token::Span],
     offset: usize,
 ) -> Option<lexer::token::Span> {
+    innermost_holding_at(statements, offset).map(|at| statements[at])
+}
+
+/// The place in `statements` of the narrowest span holding `offset`.
+fn innermost_holding_at(statements: &[lexer::token::Span], offset: usize) -> Option<usize> {
     statements
         .iter()
-        .filter(|span| (span.start as usize) <= offset && offset < span.end as usize)
-        .min_by_key(|span| span.end - span.start)
-        .copied()
+        .enumerate()
+        .filter(|(_, span)| (span.start as usize) <= offset && offset < span.end as usize)
+        .min_by_key(|(_, span)| span.end - span.start)
+        .map(|(at, _)| at)
 }
 
 /// One statement's facts as analysis derives them.
@@ -1557,9 +2297,6 @@ pub struct ScriptAnalysis {
     /// kept. Its offsets are not `render`'s: quote a span of `render`'s
     /// text through [`Self::finding_preview`].
     pub masked_sql: String,
-    /// The span in `render`'s text of each string literal a report prints:
-    /// every other one is masked.
-    pub shown_literals: Vec<lexer::token::Span>,
     /// The comments the lexer read in `render`'s text and in the SQL text
     /// it runs, which no preview quotes.
     comment_spans: Vec<lexer::token::Span>,
@@ -1615,14 +2352,37 @@ impl ScriptAnalysis {
         }
         .finding_preview(span)
     }
+
+    /// The text at `span` of `render`'s text with each run of what the
+    /// report masks of it printed as one mask, as its previews print it;
+    /// every other character as written.
+    pub fn masked_text(&self, span: lexer::token::Span) -> String {
+        facts::secrets::masked_fixed(
+            &self.render.sql,
+            span.start as usize,
+            span.end as usize,
+            &self.masked_runs,
+        )
+        .into_owned()
+    }
+}
+
+/// What a finding of a [`ScriptAnalysis`] was raised on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RaisedOn {
+    /// The statement at this span of the analysed text.
+    Statement(lexer::token::Span),
+    /// The hook at this place of the model's
+    /// [`template::RenderArtifacts::config_hooks`], which no span of the
+    /// analysed text holds.
+    Hook(usize),
 }
 
 /// The findings of an analysis before they are folded into its report, each
-/// with the spans of the statements it was raised on, and the rules reported
-/// once per occurrence.
+/// with what it was raised on, and the rules reported once per occurrence.
 #[derive(Debug, Clone, Default)]
 struct KeptFindings {
-    occurrences: Vec<(Vec<lexer::token::Span>, analyzer::RuleMatch)>,
+    occurrences: Vec<(Vec<RaisedOn>, analyzer::RuleMatch)>,
     per_statement_rules: std::collections::HashSet<String>,
 }
 
@@ -1638,21 +2398,21 @@ type KeptStatements = (
 );
 
 impl ScriptAnalysis {
-    /// The report's findings and context raised on the statements at
-    /// `statements`, folded as the report folds them. A rule finding is
-    /// raised on the statement whose facts raised it; a finding of SQL a
-    /// statement runs from a string, on that statement and on the innermost
-    /// statement holding the string.
+    /// The report's findings and context raised on `raised_on`, folded as
+    /// the report folds them. A rule finding is raised on the statement
+    /// whose facts raised it; a finding of SQL a statement runs from a
+    /// string, on that statement and on the innermost statement holding the
+    /// string; a finding of a model's hook, on the hook.
     pub fn findings_of(
         &self,
-        statements: &std::collections::HashSet<lexer::token::Span>,
+        raised_on: &std::collections::HashSet<RaisedOn>,
     ) -> Vec<analyzer::RuleMatch> {
         let mut report = analyzer::AnalysisReport::new();
         report.findings = self
             .kept
             .occurrences
             .iter()
-            .filter(|(raised_on, _)| raised_on.iter().any(|span| statements.contains(span)))
+            .filter(|(on, _)| on.iter().any(|on| raised_on.contains(on)))
             .map(|(_, finding)| finding.clone())
             .collect();
         fold_findings(&mut report, &self.kept.per_statement_rules);
@@ -1702,16 +2462,15 @@ struct ScriptRead<'a> {
     /// Its last statement and what reads it as the query evaluator lowers
     /// it.
     last: Option<&'a dyn ReadsLastStatement>,
-    /// The catalog tags the organization lists as marking a column that
-    /// holds no secret.
-    shown_tags: &'a [rules::ShownColumnTag],
 }
 
 /// Derive the facts of every statement of `read.script` with every family,
 /// hand each statement's record to `sink` and evaluate `corpus` on it: the
-/// findings ([`evaluate_statements`]). `trace` collects the rule
-/// explanations; `reported` is shown each literal a statement's walk
-/// shows safe.
+/// findings, each with the statement it was raised on
+/// ([`evaluate_statements`]). `trace` collects the rule
+/// explanations; `secrets` takes each secret a statement's walk finds, and
+/// `references` each variable it finds written where a secret's value goes.
+#[allow(clippy::too_many_arguments)] // the reading, and what it hands each statement's walk
 fn evaluate_script_families(
     read: ScriptRead<'_>,
     corpus: &[rules::Rule],
@@ -1719,8 +2478,9 @@ fn evaluate_script_families(
     script_reasoning: &mut dyn facts::reasoning::ScriptReasoning,
     sink: &mut StatementFactsSink<'_>,
     trace: Option<&mut Vec<analyzer::StatementExplanation>>,
-    reported: &std::rc::Rc<facts::secrets::ReportedLiterals>,
-) -> Vec<rules::Finding> {
+    secrets: &std::rc::Rc<facts::secrets::Secrets>,
+    references: &mut Vec<lexer::token::Span>,
+) -> Vec<(lexer::token::Span, rules::Finding)> {
     let ScriptRead {
         script,
         render,
@@ -1731,12 +2491,12 @@ fn evaluate_script_families(
         catalog,
         model_catalog,
         last,
-        shown_tags,
     } = read;
     let src = render.sql.as_str();
     let query = QueryReading {
         sql: src,
         placeholders: &render.placeholder_spans,
+        holes: render.holes(),
         fold,
         functions,
         meaning: dialect.syntax_meaning(),
@@ -1746,7 +2506,6 @@ fn evaluate_script_families(
         reasoning,
         output_columns: sink.compares(),
         last,
-        shown_tags,
     };
     let ddl = DdlReading::new(
         script,
@@ -1764,10 +2523,10 @@ fn evaluate_script_families(
     }
     let around = ctes_around(&tree);
     let flat: Vec<&ast::AstStmt> = tree.iter().map(|&(stmt, _)| stmt).collect();
-    evaluate_statements(
+    evaluate_raised(
         &flat,
         fold,
-        reported,
+        secrets,
         corpus,
         Some(sink),
         trace,
@@ -1781,6 +2540,7 @@ fn evaluate_script_families(
                 None,
             );
             name_listed_objects(stmt, src, &mut readings.families);
+            place_ddl_targets(src, fold, stmt.span().start, &mut readings.families);
             // A write a CTE holds reads the CTEs around it.
             let in_scope = around
                 .get(position)
@@ -1790,14 +2550,31 @@ fn evaluate_script_families(
                 // What reading the relations lowered is the write alone.
                 drop(query.relations.take_lowered(stmt.span()));
             }
+            let mut found = facts::secrets::Found::default();
             readings.query = query_facts(
                 position,
                 in_scope.as_ref().unwrap_or(stmt),
                 &query,
                 &mut *script_reasoning,
                 sink,
-                Some((dialect, &mut readings.shown)),
+                Some((dialect, &mut found)),
             );
+            // A variable written where a secret's value goes holds it.
+            readings.secrets = found.secrets;
+            for reference in found.references {
+                readings
+                    .secrets
+                    .extend(fold.literals_held_at(src, dialect, reference));
+                references.push(reference);
+            }
+            // A string stored where the run runs it is SQL text: its
+            // statements' secrets.
+            for stored in found.run_texts {
+                readings.secrets.extend(
+                    statements_literal_masked(stored, src, dialect, &render.withheld)
+                        .unwrap_or_default(),
+                );
+            }
         },
     )
 }
@@ -1920,6 +2697,36 @@ fn name_listed_objects(stmt: &ast::AstStmt, sql: &str, records: &mut [facts::Sta
     }
 }
 
+/// Name each relation, function and procedure the DDL facts of `records`,
+/// those of the statement starting at `position`, act on (`target`,
+/// `targets`; [`ir::lower_dispatch::placed_in_session`]) as the relational
+/// lowering names the relations a statement reads and writes
+/// ([`facts::TableRef::placed_in`]): in the namespace `fold` has in force
+/// there, or as computed when it runs where the values known there name
+/// nothing. Objects of other kinds keep the name as written. A flow's
+/// target and source are relations, named so.
+fn place_ddl_targets(
+    sql: &str,
+    fold: &ScriptContextFold,
+    position: u32,
+    records: &mut [facts::StatementFacts],
+) {
+    let session = fold.session_context_at(position);
+    let _values = fold.enter_statement(position);
+    for ddl in records.iter_mut().filter_map(|record| record.ddl.as_mut()) {
+        for object in ddl.target.iter_mut().chain(ddl.targets.iter_mut()) {
+            if ir::lower_dispatch::placed_in_session(object.kind) {
+                object.name = object.name.placed_in(sql, &session);
+            }
+        }
+        if let Some(flow) = ddl.flow.as_mut() {
+            for table in flow.target.iter_mut().chain(flow.source.iter_mut()) {
+                *table = table.placed_in(sql, &session);
+            }
+        }
+    }
+}
+
 /// Per-statement sink at the `evaluate_facts_into` seam.
 ///
 /// Folds the summary ledger and body tallies incrementally instead of
@@ -1944,6 +2751,9 @@ pub(crate) struct StatementFactsSink<'a> {
     /// counts are parse-defined and deliberately untouched. Always on —
     /// confidence must not depend on trace mode.
     lost_analysis: std::collections::BTreeSet<u32>,
+    /// Span starts of statements whose plan did not read text it was
+    /// given: each is read in part.
+    read_in_part: std::collections::BTreeSet<u32>,
 }
 
 impl<'a> StatementFactsSink<'a> {
@@ -1961,6 +2771,7 @@ impl<'a> StatementFactsSink<'a> {
             retained: if retain { Some(Vec::new()) } else { None },
             kept: None,
             lost_analysis: std::collections::BTreeSet::new(),
+            read_in_part: std::collections::BTreeSet::new(),
         }
     }
 
@@ -1990,10 +2801,17 @@ impl<'a> StatementFactsSink<'a> {
         self.kept.take()
     }
 
-    /// Record that the query lowering for `span` produced an opaque
-    /// terminal whose reason means findings for it were lost.
+    /// Record that the lowering of the statement at `span` read nothing of
+    /// it ([`reads_nothing`]).
     fn record_lost_analysis(&mut self, span: lexer::token::Span) {
         self.lost_analysis.insert(span.start);
+    }
+
+    /// Record that the plan of the statement at `span` did not read text
+    /// it was given ([`DdlFamily::unread`]), or a query in the statement
+    /// ([`holds_unread_query`]).
+    fn record_read_in_part(&mut self, span: lexer::token::Span) {
+        self.read_in_part.insert(span.start);
     }
 
     /// Record that the DDL target of the statement at `span` is a
@@ -2005,9 +2823,8 @@ impl<'a> StatementFactsSink<'a> {
     /// Record the facts of the statement at `statement`: fold the ledger
     /// entry and the procedure/function body tally, and keep them when
     /// the sink keeps facts. In retain (trace) mode also push the facts
-    /// as a report prints them, each string a literal fills masked where
-    /// `reported` does not show it
-    /// ([`facts::secrets::ReportedLiterals::printed`]); facts that cannot be
+    /// as a report prints them, each secret masked
+    /// ([`facts::secrets::Secrets::printed`]); facts that cannot be
     /// masked are left out with a warning. The ledger reads only
     /// structural fields (kind / spans / table refs), never credential
     /// values, so it folds from the unmasked carrier.
@@ -2016,7 +2833,7 @@ impl<'a> StatementFactsSink<'a> {
         statement: lexer::token::Span,
         facts: &facts::StatementFacts,
         fold: &ScriptContextFold,
-        reported: &std::rc::Rc<facts::secrets::ReportedLiterals>,
+        secrets: &std::rc::Rc<facts::secrets::Secrets>,
     ) {
         self.metrics
             .populate_from_fact(facts, self.body_regions, self.defined_regions);
@@ -2042,7 +2859,7 @@ impl<'a> StatementFactsSink<'a> {
             }
         }
         if let Some(out) = &mut self.retained {
-            match reported.printed(statement, facts) {
+            match secrets.printed(facts) {
                 Ok(printed) => out.push(printed),
                 Err(e) => eprintln!(
                     "WARNING: a statement's facts are left out of the trace: a secret they quote could not be masked ({e})"
@@ -2053,20 +2870,24 @@ impl<'a> StatementFactsSink<'a> {
 
     /// Consume the sink, ending its `&mut` ledger borrow: the
     /// procedure/function body tally, the retained (trace-mode only)
-    /// masked carriers, and the span starts whose findings were lost.
-    fn finish(
-        self,
-    ) -> (
-        usize,
-        Option<Vec<facts::StatementFacts>>,
-        std::collections::BTreeSet<u32>,
-    ) {
-        (
-            self.procedure_bodies_analyzed,
-            self.retained,
-            self.lost_analysis,
-        )
+    /// masked carriers, the span starts whose findings were lost, and
+    /// those of statements whose plan read them in part.
+    pub(crate) fn finish(self) -> SinkTotals {
+        SinkTotals {
+            procedure_bodies_analyzed: self.procedure_bodies_analyzed,
+            retained: self.retained,
+            lost_analysis: self.lost_analysis,
+            read_in_part: self.read_in_part,
+        }
     }
+}
+
+/// What a [`StatementFactsSink`] gathered over a run.
+pub(crate) struct SinkTotals {
+    pub(crate) procedure_bodies_analyzed: usize,
+    pub(crate) retained: Option<Vec<facts::StatementFacts>>,
+    pub(crate) lost_analysis: std::collections::BTreeSet<u32>,
+    pub(crate) read_in_part: std::collections::BTreeSet<u32>,
 }
 
 /// The facts the families of a run derive for one statement.
@@ -2077,9 +2898,9 @@ struct StatementReadings {
     families: Vec<facts::StatementFacts>,
     /// What the query family derives.
     query: Option<facts::StatementFacts>,
-    /// The string literals the statement's walk shows safe, and the
-    /// literals it finds to be a secret's value.
-    shown: facts::secrets::ShownLiterals,
+    /// The span of each literal the statement's walk finds to be a
+    /// secret's value ([`facts::secrets::plan_secrets`]).
+    secrets: Vec<lexer::token::Span>,
 }
 
 impl StatementReadings {
@@ -2092,7 +2913,7 @@ impl StatementReadings {
         let StatementReadings {
             families,
             query,
-            shown: _,
+            secrets: _,
         } = self;
         let mut families = families.into_iter();
         let Some(mut record) = families.next() else {
@@ -2106,19 +2927,41 @@ impl StatementReadings {
     }
 }
 
+/// The findings [`evaluate_raised`] gives, without their statements.
+fn evaluate_statements<'s, 'k>(
+    flat: &[&'s ast::AstStmt],
+    fold: &ScriptContextFold,
+    secrets: &std::rc::Rc<facts::secrets::Secrets>,
+    corpus: &[rules::Rule],
+    sink: Option<&mut StatementFactsSink<'k>>,
+    trace: Option<&mut Vec<analyzer::StatementExplanation>>,
+    read: impl FnMut(
+        usize,
+        &'s ast::AstStmt,
+        Option<&mut StatementFactsSink<'k>>,
+        &mut StatementReadings,
+    ),
+) -> Vec<rules::Finding> {
+    evaluate_raised(flat, fold, secrets, corpus, sink, trace, read)
+        .into_iter()
+        .map(|(_, finding)| finding)
+        .collect()
+}
+
 /// Evaluate `corpus` on the facts of each of `flat`, a script's flattened
-/// statements: the findings, statement by statement.
+/// statements: the findings, statement by statement, each with the span of
+/// the statement it was raised on.
 ///
 /// Each statement is one fact record. `read` hands what every family it
 /// reads derives for the statement at `position` to a
 /// [`StatementReadings`], which makes them one record; the sink, the
 /// trace and the rules see that record once. No family evaluates or
-/// records facts of its own. `reported` is shown the literals each
-/// statement's walk shows safe before its record is printed.
-fn evaluate_statements<'s, 'k>(
+/// records facts of its own. `secrets` takes the secrets each statement's
+/// walk finds before its record is printed.
+fn evaluate_raised<'s, 'k>(
     flat: &[&'s ast::AstStmt],
     fold: &ScriptContextFold,
-    reported: &std::rc::Rc<facts::secrets::ReportedLiterals>,
+    secrets: &std::rc::Rc<facts::secrets::Secrets>,
     corpus: &[rules::Rule],
     mut sink: Option<&mut StatementFactsSink<'k>>,
     mut trace: Option<&mut Vec<analyzer::StatementExplanation>>,
@@ -2128,10 +2971,12 @@ fn evaluate_statements<'s, 'k>(
         Option<&mut StatementFactsSink<'k>>,
         &mut StatementReadings,
     ),
-) -> Vec<rules::Finding> {
+) -> Vec<(lexer::token::Span, rules::Finding)> {
     let mut findings = Vec::new();
+    // The statement each of `findings` was raised on.
+    let mut raised_on: Vec<lexer::token::Span> = Vec::new();
     if corpus.is_empty() {
-        return findings;
+        return Vec::new();
     }
     // The statements holding the current one, each with the range of
     // `findings` it raised. `flat` lists a holder before what it holds, and
@@ -2147,13 +2992,12 @@ fn evaluate_statements<'s, 'k>(
         }
         let mut readings = StatementReadings::default();
         read(position, stmt, sink.as_deref_mut(), &mut readings);
-        reported.show(&readings.shown.spans);
-        reported.veto(&readings.shown.vetoed);
+        secrets.add(&readings.secrets);
         let raised_from = findings.len();
         if let Some(facts) = readings.into_record() {
             evaluate_facts_into(
                 fold,
-                reported,
+                secrets,
                 &facts,
                 corpus,
                 stmt.span(),
@@ -2176,10 +3020,11 @@ fn evaluate_statements<'s, 'k>(
                     })
                 })
         });
+        raised_on.extend(std::iter::repeat_n(span, raised.len()));
         findings.extend(raised);
         holders.push((span, raised_from..findings.len()));
     }
-    findings
+    raised_on.into_iter().zip(findings).collect()
 }
 
 /// Single seam for v1 rule evaluation against a `StatementFacts`
@@ -2197,10 +3042,10 @@ fn evaluate_statements<'s, 'k>(
 /// nested `DECLARE HANDLER`) the facts derive from. Used purely for
 /// the explain surface — passed through to `build_statement_explanation`.
 /// A message's placeholder values and an explanation's fact values are
-/// printed as `reported` prints the statement's facts.
+/// printed as `secrets` prints the statement's facts.
 fn evaluate_facts_into(
     fold: &ScriptContextFold,
-    reported: &std::rc::Rc<facts::secrets::ReportedLiterals>,
+    secrets: &std::rc::Rc<facts::secrets::Secrets>,
     facts: &facts::StatementFacts,
     rules_corpus: &[rules::Rule],
     stmt_span: lexer::token::Span,
@@ -2235,7 +3080,7 @@ fn evaluate_facts_into(
     // predicate paths quote compared values, print each value as that
     // carrier does.
     if let Some(sink) = facts_out.as_deref_mut() {
-        sink.record(stmt_span, facts, fold, reported);
+        sink.record(stmt_span, facts, fold, secrets);
     }
     let raised_before = findings_out.len();
     match trace_out {
@@ -2243,10 +3088,7 @@ fn evaluate_facts_into(
             let evaluated = rules::engine::evaluate_rules_with_explain_masking(
                 facts,
                 rules_corpus,
-                Some(facts::secrets::PrintedAt {
-                    literals: reported,
-                    statement: stmt_span,
-                }),
+                Some(facts::secrets::PrintedAt { secrets }),
             );
             for e in &evaluated {
                 findings_out.extend(e.findings.iter().cloned());
@@ -2257,10 +3099,7 @@ fn evaluate_facts_into(
             findings_out.extend(rules::engine::evaluate_rules_masking(
                 facts,
                 rules_corpus,
-                Some(facts::secrets::PrintedAt {
-                    literals: reported,
-                    statement: stmt_span,
-                }),
+                Some(facts::secrets::PrintedAt { secrets }),
             ));
         }
     }
@@ -2345,12 +3184,16 @@ pub fn calls_routine_defined_elsewhere(scripts: &[&str], dialect: &dialect::Dial
 
 /// `sql`, read under `dialect`, as every source-display surface quotes it:
 /// what a recognition analysis of `sql` in `dialect` masks in its report,
-/// overwritten offset-preservingly. Where the text does not parse or its
-/// analysis fails, every string literal of it is masked, and every secret
-/// the parse records.
-pub fn redact_secrets_for_display(sql: &str, dialect: &dialect::DialectRef) -> String {
+/// each text of `withheld` among it, overwritten. Where the text does not
+/// parse or its analysis fails, every string literal of it is masked, and
+/// every secret the parse records.
+pub fn redact_secrets_for_display(
+    sql: &str,
+    dialect: &dialect::DialectRef,
+    withheld: &template::WithheldTexts,
+) -> String {
     let every_literal = |script: Option<&ast::AstScript>| {
-        reported_literals(script, sql, dialect.as_ref(), true, None).quote_fixed(sql)
+        text_secrets(script, sql, dialect.as_ref(), None, withheld).quote_fixed(sql)
     };
     let Ok(script) = parse_sql_with_dialect(sql, dialect.as_ref()) else {
         return every_literal(None);
@@ -2360,7 +3203,10 @@ pub fn redact_secrets_for_display(sql: &str, dialect: &dialect::DialectRef) -> S
         ..analyzer::AnalysisConfig::default()
     };
     analyze_for_comparison(
-        &template::RenderArtifacts::raw(sql.to_string()),
+        &template::RenderArtifacts {
+            withheld: withheld.clone(),
+            ..template::RenderArtifacts::raw(sql.to_string())
+        },
         &script,
         &config,
         None,
@@ -2375,118 +3221,45 @@ pub fn redact_secrets_for_display(sql: &str, dialect: &dialect::DialectRef) -> S
     )
 }
 
-/// What a report prints of the string literals of `src`, read under
-/// `dialect` ([`facts::secrets::ReportedLiterals`]): each string literal its
-/// lexer reads, and each dollar-quoted string whole but a routine body
-/// `script`, the parse of `src`, read as SQL statements
-/// ([`ast::AstScript::read_bodies`]); those in a grammar slot the dialect
-/// lists as shown ([`dialect::Dialect::shown_slots`]) shown, and every span
-/// the parser records as a secret and every value a template block holds
-/// masked whole. Where `src` is SQL text a script runs (`run_text`), or no
-/// parse of it is given, no literal is shown. Each literal whose SQL text
-/// `runs` read is quoted as that text's own statements are, its string
-/// literals and secrets masked ([`DynamicBodies::run_texts`]).
-fn reported_literals(
+/// The secrets `src`, read under `dialect`, gives evidence of before any
+/// statement's plan is read ([`facts::secrets::Secrets`]): each value the
+/// parser records as a secret (`script`, the parse of `src`); each secret
+/// of the SQL text a statement runs that `runs` read, and of the query an
+/// `UNLOAD` writes as a string; each value of `withheld` where `src` uses
+/// it as a value, inside a string or as a number, never as a name.
+fn text_secrets(
     script: Option<&ast::AstScript>,
     src: &str,
     dialect: &dyn dialect::Dialect,
-    run_text: bool,
     runs: Option<&DynamicBodies>,
-) -> facts::secrets::ReportedLiterals {
+    withheld: &template::WithheldTexts,
+) -> facts::secrets::Secrets {
     use lexer::{LiteralKind, TokenKind};
-    let lexed = lexer::tokenize_with_dialect(src, dialect);
-    let tokens = lexed.tokens;
-    let statements: Vec<&ast::AstStmt> = script.map(flat_stmts_for_rules).unwrap_or_default();
-    let blocks: &[ast::TemplateBlock] = script.map_or(&[], |script| &script.template_blocks);
+    let lexed = crate::ir::normalize::tokenize_in_force(src, dialect);
     let read_bodies: &[lexer::token::Span] = script.map_or(&[], |script| &script.read_bodies);
-    let in_block = |span: lexer::token::Span| {
-        blocks
-            .iter()
-            .any(|block| block.body.start <= span.start && span.end <= block.body.end)
-    };
-    // The routine bodies read as SQL, by their text, and every other
-    // dollar-quoted string outside one of those strings, in source order.
-    let mut code: Vec<lexer::token::Span> = Vec::new();
-    let mut strings: Vec<lexer::DollarQuote> = Vec::new();
-    for quote in &lexed.dollar_quotes {
-        if strings
-            .last()
-            .is_some_and(|outer| quote.span.start < outer.span.end)
-        {
-            continue;
-        }
-        if read_bodies
-            .binary_search_by_key(&quote.span.start, |body| body.start)
-            .is_ok()
-        {
-            code.push(quote.content);
-        } else {
-            strings.push(*quote);
-        }
-    }
-    // Whether the text at `span` is one character that opens no string.
-    let holds_no_text = |span: lexer::token::Span| {
-        let mut chars = src
-            .get(span.start as usize..span.end as usize)
-            .unwrap_or("")
-            .chars();
-        matches!(
-            (chars.next(), chars.next()),
-            (Some(c), None) if !matches!(c, '\'' | '"' | '`' | '$')
-        )
-    };
-    let mut literals = Vec::new();
-    let mut template_depth = 0usize;
-    let mut next_string = 0usize;
-    for tok in &tokens {
-        while strings
-            .get(next_string)
-            .is_some_and(|string| string.span.end <= tok.span.start)
-        {
-            next_string += 1;
-        }
-        // A dollar-quoted string is one literal, whatever its text lexes as.
-        if let Some(string) = strings
-            .get(next_string)
-            .filter(|string| string.span.start <= tok.span.start)
-        {
-            if literals
-                .last()
-                .is_none_or(|last: &facts::secrets::TextLiteral| last.span != string.span)
-            {
-                literals.push(facts::secrets::TextLiteral {
-                    span: string.span,
-                    content: string.content,
-                    template: template_depth > 0 || in_block(string.span),
-                    number: false,
-                });
-            }
-            continue;
-        }
+    // Where the text holds a value: a string's text, a dollar-quoted
+    // string's that is no routine body read as statements, a number.
+    let mut values: Vec<lexer::token::Span> = lexed
+        .dollar_quotes
+        .iter()
+        .filter(|quote| {
+            read_bodies
+                .binary_search_by_key(&quote.span.start, |body| body.start)
+                .is_err()
+        })
+        .map(|quote| quote.content)
+        .collect();
+    let mut strings: Vec<lexer::token::Span> = Vec::new();
+    for tok in &lexed.tokens {
         match &tok.kind {
-            TokenKind::JinjaExprOpen | TokenKind::JinjaStmtOpen => template_depth += 1,
-            TokenKind::JinjaExprClose | TokenKind::JinjaStmtClose => {
-                template_depth = template_depth.saturating_sub(1)
+            TokenKind::Literal(LiteralKind::String | LiteralKind::StringFragment) => {
+                strings.push(tok.span);
+                values.push(lexega_syntax::secrets::string_literal_content(
+                    tok.span, src, dialect,
+                ));
             }
-            // Text the lexer could not read is masked as a literal: a
-            // string, a dollar-quoted text or a comment left open. A lone
-            // character it reads no token for (`\`, `#`) holds no text.
-            TokenKind::Unknown if holds_no_text(tok.span) => {}
-            TokenKind::Literal(LiteralKind::String | LiteralKind::StringFragment)
-            | TokenKind::Unknown => literals.push(facts::secrets::TextLiteral {
-                span: tok.span,
-                content: lexega_syntax::secrets::string_literal_content(tok.span, src, dialect),
-                template: template_depth > 0 || in_block(tok.span),
-                number: false,
-            }),
-            // A number prints where a walk knows where it goes
-            // ([`facts::secrets::number_destinations`]), as a string does.
-            TokenKind::Literal(LiteralKind::Number) => literals.push(facts::secrets::TextLiteral {
-                span: tok.span,
-                content: tok.span,
-                template: template_depth > 0 || in_block(tok.span),
-                number: true,
-            }),
+            // A string or a dollar-quoted text left open.
+            TokenKind::Literal(LiteralKind::Number) | TokenKind::Unknown => values.push(tok.span),
             TokenKind::Keyword(_)
             | TokenKind::Identifier { .. }
             | TokenKind::Literal(_)
@@ -2495,6 +3268,10 @@ fn reported_literals(
             | TokenKind::LineComment
             | TokenKind::BlockComment
             | TokenKind::JinjaComment
+            | TokenKind::JinjaExprOpen
+            | TokenKind::JinjaExprClose
+            | TokenKind::JinjaStmtOpen
+            | TokenKind::JinjaStmtClose
             | TokenKind::JinjaPipe
             | TokenKind::JinjaTilde
             | TokenKind::JinjaDoubleStar
@@ -2526,1038 +3303,138 @@ fn reported_literals(
             | TokenKind::Eof => {}
         }
     }
-    let mut whole: Vec<lexer::token::Span> = Vec::new();
+    let mut spans: Vec<lexer::token::Span> = Vec::new();
     if let Some(script) = script {
-        whole.extend_from_slice(&script.redaction_spans);
-        // No quote reproduces a comment: a fact string made of text holding
-        // one is masked.
-        whole.extend_from_slice(&script.comment_spans);
-        whole.extend(
-            script
-                .template_blocks
-                .iter()
-                .filter(|block| block.holds == ast::TemplateBlockHolds::Value)
-                .map(|block| block.body),
-        );
-    }
-    let mut slots = if run_text {
-        SlotLiterals::default()
-    } else {
-        slot_literals(&statements, &code, &tokens, src, dialect, &literals)
-    };
-    // A bulk load's option the dialect lists, by the parser's record of its
-    // option list: the literal written whole as its value.
-    if !run_text {
-        for option in script.into_iter().flat_map(|script| &script.bulk_options) {
-            let name = src.get(option.name.start as usize..option.name.end as usize);
-            let listed = dialect.shown_slots().iter().any(|slot| {
-                slot.follows == dialect::SlotFollows::BulkOption
-                    && matches!(slot.keyword, [keyword] if name.is_some_and(|name| name.eq_ignore_ascii_case(keyword)))
-            });
-            let whole = literals
-                .iter()
-                .any(|literal| literal.span == option.value && !literal.template);
-            if listed && whole {
-                slots.shown.push(option.value);
-            }
-        }
-    }
-    // A location's user information and query are masked where it is shown.
-    whole.extend_from_slice(&slots.masked_parts);
-    let mut shown = slots.shown.clone();
-    // The types a statement declares: their lengths, precisions and
-    // scales.
-    for stmt in &statements {
-        shown.extend(declared_type_spans(stmt));
-    }
-    // A number a definition gives a named option or setting goes to that
-    // setting: shown where the name names no secret. A credential the
-    // parser records at its place is masked whole whatever is shown.
-    for stmt in &statements {
-        let definition = match ir::lower_dispatch::route(stmt) {
-            ir::lower_dispatch::StatementRoute::Ddl => true,
-            ir::lower_dispatch::StatementRoute::Relational
-            | ir::lower_dispatch::StatementRoute::Opaque
-            | ir::lower_dispatch::StatementRoute::Separator => false,
-        };
-        // A statement holding bodies (a loop, a branch) is read by its own
-        // statements; its header is no definition.
-        if !definition || !stmt.bodies().is_empty() {
-            continue;
-        }
-        let span = stmt.span();
-        let first = tokens.partition_point(|tok| tok.span.end <= span.start);
-        let mut named: Option<&str> = None;
-        for tok in tokens[first..]
-            .iter()
-            .take_while(|tok| tok.span.start < span.end)
-        {
-            let text = src
-                .get(tok.span.start as usize..tok.span.end as usize)
-                .unwrap_or_default();
-            match &tok.kind {
-                TokenKind::Literal(LiteralKind::Number) => {
-                    let setting = named.is_some_and(|name| {
-                        !lexega_syntax::secrets::is_secret_name(name)
-                            || shown_setting(dialect, name)
-                    });
-                    if setting {
-                        shown.push(tok.span);
-                    }
-                    named = None;
-                }
-                // A column's default is a value it stores, no setting.
-                TokenKind::Keyword(lexer::Keyword::Default) => named = None,
-                TokenKind::Keyword(_) | TokenKind::Identifier { .. } => named = Some(text),
-                TokenKind::Operator(lexer::Operator::Eq | lexer::Operator::EqGt) => {}
-                TokenKind::Literal(_)
-                | TokenKind::Operator(_)
-                | TokenKind::Punctuation(_)
-                | TokenKind::LineComment
-                | TokenKind::BlockComment
-                | TokenKind::JinjaComment
-                | TokenKind::JinjaExprOpen
-                | TokenKind::JinjaExprClose
-                | TokenKind::JinjaStmtOpen
-                | TokenKind::JinjaStmtClose
-                | TokenKind::JinjaPipe
-                | TokenKind::JinjaTilde
-                | TokenKind::JinjaDoubleStar
-                | TokenKind::JinjaDoubleSlash
-                | TokenKind::JinjaDoubleEq
-                | TokenKind::JinjaAnd
-                | TokenKind::JinjaOr
-                | TokenKind::JinjaNot
-                | TokenKind::JinjaIn
-                | TokenKind::JinjaIs
-                | TokenKind::JinjaTrue
-                | TokenKind::JinjaFalse
-                | TokenKind::JinjaNull
-                | TokenKind::JinjaIf
-                | TokenKind::JinjaElif
-                | TokenKind::JinjaElse
-                | TokenKind::JinjaEndIf
-                | TokenKind::JinjaFor
-                | TokenKind::JinjaEndFor
-                | TokenKind::JinjaSet
-                | TokenKind::JinjaEndSet
-                | TokenKind::JinjaDocs
-                | TokenKind::JinjaEndDocs
-                | TokenKind::JinjaFilter
-                | TokenKind::JinjaEndFilter
-                | TokenKind::JinjaCall
-                | TokenKind::JinjaEndCall
-                | TokenKind::Placeholder
-                | TokenKind::Eof
-                | TokenKind::Unknown => named = None,
-            }
-        }
-    }
-    if !run_text {
-        for (literal, masked) in runs.into_iter().flat_map(DynamicBodies::run_texts) {
-            shown.push(literal);
-            whole.extend_from_slice(masked);
-        }
-        for query in statements
-            .iter()
-            .filter_map(|stmt| unload_query_literal(stmt, &literals))
-        {
-            if let Some(masked) = statements_literal_masked(query, src, dialect) {
-                shown.push(query);
-                whole.extend(masked);
-            }
-        }
-    }
-    // A sqlcmd command line is no SQL: of it a report shows what sqlcmd's
-    // grammar gives as no secret, and of one inside a statement's body,
-    // nothing.
-    // Text inside a statement's body that the parser did not read as SQL
-    // is masked after the keywords it starts with, which say what it is.
-    for stmt in &statements {
-        let top_level = script
-            .is_some_and(|script| script.stmts.iter().any(|outer| std::ptr::eq(outer, *stmt)));
-        if let ast::AstStmt::SqlcmdCommand {
-            span,
-            name_span,
-            action,
-            ..
-        } = stmt
-        {
-            whole.extend(sqlcmd_masked_parts(
-                *span, *name_span, action, src, top_level,
-            ));
-            if let Some(kept) = sqlcmd_kept_part(action).filter(|_| top_level) {
-                shown.push(kept);
-            }
-        } else if is_unparsed_statement(stmt) {
-            // Text no parser read prints its keywords and punctuation only.
-            let span = stmt.span();
-            let first = tokens.partition_point(|tok| tok.span.end <= span.start);
-            whole.extend(
-                tokens[first..]
-                    .iter()
-                    .take_while(|tok| tok.span.start < span.end)
-                    .filter(|tok| !shown_unread(&tok.kind))
-                    .map(|tok| tok.span),
-            );
-        } else if !top_level && kept_as_written(stmt) {
-            let span = stmt.span();
-            let first = tokens.partition_point(|tok| tok.span.end <= span.start);
-            let start = tokens[first..]
-                .iter()
-                .take_while(|tok| tok.span.end <= span.end)
-                .find(|tok| !matches!(tok.kind, TokenKind::Keyword(_)))
-                .map_or(span.end, |tok| tok.span.start);
-            if start < span.end {
-                whole.push(lexer::token::Span {
-                    start,
-                    end: span.end,
-                });
-            }
-        }
-    }
-    // The rows a `COPY … FROM STDIN` reads: data its table is loaded with,
-    // masked whole.
-    for stmt in &statements {
-        if let Some(rows) = copy_rows(stmt) {
-            whole.push(rows);
-        }
-    }
-    // A number a statement gives a variable, a routine's argument or a
-    // column's default reaches a column no walk follows: masked whole.
-    for stmt in &statements {
-        for value in values_given_names(stmt, src, dialect) {
-            let first = tokens.partition_point(|tok| tok.span.end <= value.start);
-            whole.extend(
-                tokens[first..]
-                    .iter()
-                    .take_while(|tok| tok.span.start < value.end)
-                    .filter(|tok| matches!(tok.kind, TokenKind::Literal(LiteralKind::Number)))
-                    .map(|tok| tok.span),
-            );
-        }
-    }
-    // A setting's value is shown where the dialect documents the setting as
-    // holding no secret, or the value is in a slot it documents (a user's
-    // `DEFAULT_ROLE`), and masked whole, quoted or not, everywhere else.
-    let mut slotted = slots.shown.clone();
-    slotted.sort_by_key(|span| (span.start, span.end));
-    let in_slot = |part: &lexer::token::Span| {
-        let at = slotted.partition_point(|literal| literal.end <= part.start);
-        slotted
-            .get(at)
-            .is_some_and(|literal| literal.start <= part.start && part.end <= literal.end)
-    };
-    for value in script.into_iter().flat_map(|script| &script.setting_values) {
-        let documented = value
-            .setting
-            .and_then(|name| src.get(name.start as usize..name.end as usize))
-            .is_some_and(|name| shown_setting(dialect, name));
-        if documented {
-            shown.extend(value.parts.iter().filter_map(|part| {
-                let at = literals.partition_point(|literal| literal.span.end <= part.start);
-                literals
-                    .get(at)
-                    .filter(|literal| {
-                        literal.span.start <= part.start && part.end <= literal.span.end
-                    })
-                    .map(|literal| literal.span)
-            }));
-        } else {
-            whole.extend(value.parts.iter().filter(|part| !in_slot(part)).copied());
-        }
-    }
-    // A name a statement takes from a variable is masked where a fact
-    // prints it: the variable's value is masked whole.
-    let held = script.map_or_else(Vec::new, |script| script.held_names.clone());
-    let reported = facts::secrets::ReportedLiterals::new(literals, whole, run_text).holding(held);
-    reported.show(&shown);
-    reported
-}
-
-/// The types `stmt` declares, where it reads them: of a table's columns
-/// (`CREATE TABLE`, `ALTER TABLE … ADD COLUMN`, a column's changed type),
-/// of a routine's or a policy's parameters and of what it returns, of the
-/// variables a `DECLARE` names, of a domain. A number in one is the type's
-/// length, precision or scale.
-fn declared_type_spans(stmt: &ast::AstStmt) -> Vec<lexer::token::Span> {
-    let params = |params: &[ast::AstProcedureParam]| -> Vec<lexer::token::Span> {
-        params.iter().filter_map(|param| param.type_span).collect()
-    };
-    if let ast::AstStmt::CreateTable(table) = stmt {
-        return table
-            .columns
-            .iter()
-            .filter_map(|column| column.type_span)
-            .collect();
-    }
-    if let ast::AstStmt::AlterTable(alter) = stmt {
-        let mut types = Vec::new();
-        for action in &alter.actions {
-            if let ast::AstAlterTableActionKind::AddColumn { columns, .. } = &action.kind {
-                types.extend(columns.iter().filter_map(|column| column.type_span));
-            }
-            if let ast::AstAlterTableActionKind::AlterColumn {
-                altered_type:
-                    ast::AstAlteredType::Changed {
-                        type_span: Some(type_span),
-                    },
-                ..
-            } = &action.kind
+        spans.extend_from_slice(&script.redaction_spans);
+        for stmt in flat_stmts_for_rules(script) {
+            if let Some(masked) = unload_query_literal(stmt, &strings)
+                .and_then(|query| statements_literal_masked(query, src, dialect, withheld))
             {
-                types.push(*type_span);
-            }
-            if let ast::AstAlterTableActionKind::AlterColumnSetDataType { data_type_span, .. } =
-                &action.kind
-            {
-                types.push(*data_type_span);
+                spans.extend(masked);
             }
         }
-        return types;
     }
-    if let ast::AstStmt::CreateProcedure(procedure) = stmt {
-        let mut types = params(&procedure.params);
-        types.push(procedure.returns_span);
-        return types;
+    for (_, masked) in runs.into_iter().flat_map(DynamicBodies::run_texts) {
+        spans.extend_from_slice(masked);
     }
-    if let ast::AstStmt::CreateFunction(function) = stmt {
-        let mut types = params(&function.params);
-        types.extend(function.returns.as_ref().map(|returns| returns.span));
-        return types;
-    }
-    if let ast::AstStmt::CreateTableFunction(function) = stmt {
-        let mut types = params(&function.params);
-        types.push(function.returns_span);
-        return types;
-    }
-    if let ast::AstStmt::Declare { variables, .. } = stmt {
-        return variables
+    spans.extend(withheld.spans_in(src).into_iter().filter(|found| {
+        values
             .iter()
-            .filter_map(|variable| variable.type_span)
-            .collect();
-    }
-    if let ast::AstStmt::CreateMaskingPolicy(policy) = stmt {
-        return policy
-            .parameters
-            .iter()
-            .map(|parameter| parameter.type_span)
-            .chain([policy.return_type_span])
-            .collect();
-    }
-    if let ast::AstStmt::CreateRowAccessPolicy(policy) = stmt {
-        return policy
-            .parameters
-            .iter()
-            .map(|parameter| parameter.type_span)
-            .collect();
-    }
-    if let ast::AstStmt::CreateDomain(domain) = stmt {
-        return vec![domain.data_type_span];
-    }
-    Vec::new()
+            .any(|value| value.start <= found.start && found.end <= value.end)
+    }));
+    facts::secrets::Secrets::new(
+        src,
+        lexed.tokens.iter().map(|tok| tok.span).collect(),
+        &spans,
+    )
 }
 
-/// Whether a token of text no parser read prints as written: a keyword, an
-/// operator or punctuation, which say what the text is and hold no value.
-fn shown_unread(kind: &lexer::TokenKind) -> bool {
-    use lexer::TokenKind;
-    match kind {
-        TokenKind::Keyword(_) | TokenKind::Operator(_) | TokenKind::Punctuation(_) => true,
-        TokenKind::Identifier { .. }
-        | TokenKind::Literal(_)
-        | TokenKind::LineComment
-        | TokenKind::BlockComment
-        | TokenKind::JinjaComment
-        | TokenKind::JinjaExprOpen
-        | TokenKind::JinjaExprClose
-        | TokenKind::JinjaStmtOpen
-        | TokenKind::JinjaStmtClose
-        | TokenKind::JinjaPipe
-        | TokenKind::JinjaTilde
-        | TokenKind::JinjaDoubleStar
-        | TokenKind::JinjaDoubleSlash
-        | TokenKind::JinjaDoubleEq
-        | TokenKind::JinjaAnd
-        | TokenKind::JinjaOr
-        | TokenKind::JinjaNot
-        | TokenKind::JinjaIn
-        | TokenKind::JinjaIs
-        | TokenKind::JinjaTrue
-        | TokenKind::JinjaFalse
-        | TokenKind::JinjaNull
-        | TokenKind::JinjaIf
-        | TokenKind::JinjaElif
-        | TokenKind::JinjaElse
-        | TokenKind::JinjaEndIf
-        | TokenKind::JinjaFor
-        | TokenKind::JinjaEndFor
-        | TokenKind::JinjaSet
-        | TokenKind::JinjaEndSet
-        | TokenKind::JinjaDocs
-        | TokenKind::JinjaEndDocs
-        | TokenKind::JinjaFilter
-        | TokenKind::JinjaEndFilter
-        | TokenKind::JinjaCall
-        | TokenKind::JinjaEndCall
-        | TokenKind::Placeholder
-        | TokenKind::Eof
-        | TokenKind::Unknown => false,
-    }
-}
-
-/// The rows `stmt` reads where it is a `COPY … FROM STDIN`: the data
-/// written after it, through the line `\.` that ends them.
-fn copy_rows(stmt: &ast::AstStmt) -> Option<lexer::token::Span> {
-    let ast::AstStmt::PgCopy(copy) = stmt else {
-        return None;
-    };
-    copy.data_span
-}
-
-/// Whether `dialect` documents the setting written `name` as holding no
-/// secret ([`dialect::Dialect::shown_settings`]): read in any case, its
-/// quotes left out.
-fn shown_setting(dialect: &dyn dialect::Dialect, name: &str) -> bool {
-    let name = name.trim_matches(|c| matches!(c, '"' | '`' | '\''));
-    dialect
-        .shown_settings()
-        .iter()
-        .any(|setting| setting.name.eq_ignore_ascii_case(name))
-}
-
-/// The parts a report masks of the sqlcmd command line `src` writes at
-/// `span`, its command named at `name_span` doing `action`: all of it from
-/// the command's name where it is not a statement of its own (a line inside
-/// a routine's body); else what follows the name but what the parser reads
-/// as no secret ("sqlcmd utility", "Commands"): the server `:connect` names,
-/// the file `:r` reads, and what a command setting the client's state names
-/// (`:setvar`'s name, `:out`'s file, `:on error`'s choice). Each part is a
-/// run of text with no white space in it.
-/// What sqlcmd's grammar gives as no secret of a command line: the name
-/// `:setvar` sets and the file or choice a client command names, the file
-/// `:r` reads, the server `:connect` connects to.
-fn sqlcmd_kept_part(action: &ast::SqlcmdAction) -> Option<lexer::token::Span> {
-    use ast::SqlcmdAction as A;
-    match action {
-        A::Client { named } => *named,
-        A::Include { file_span } => *file_span,
-        A::Connect { server_span } => *server_span,
-        A::OsCommand | A::Edit | A::ExitQuery { .. } => None,
-    }
-}
-
-fn sqlcmd_masked_parts(
-    span: lexer::token::Span,
-    name_span: lexer::token::Span,
-    action: &ast::SqlcmdAction,
-    src: &str,
-    top_level: bool,
-) -> Vec<lexer::token::Span> {
-    if !top_level {
-        return vec![lexer::token::Span {
-            start: name_span.start,
-            end: span.end,
-        }];
-    }
-    let masked = match sqlcmd_kept_part(action) {
-        Some(kept) => vec![
-            lexer::token::Span {
-                start: name_span.end,
-                end: kept.start,
-            },
-            lexer::token::Span {
-                start: kept.end,
-                end: span.end,
-            },
-        ],
-        None => vec![lexer::token::Span {
-            start: name_span.end,
-            end: span.end,
-        }],
-    };
-    masked
-        .into_iter()
-        .flat_map(|part| unbroken_runs(part, src))
-        .collect()
-}
-
-/// The values `stmt` gives a name rather than a column it writes at that
-/// column's own place: a variable's value (`DECLARE`, `SET`, `LET`, `:=`,
-/// a MySQL user variable, T-SQL `SELECT @v = …`, `SELECT … INTO` variables),
-/// a routine's argument (`CALL`, `EXEC`, `EXECUTE p(…)`, a value
-/// `EXECUTE IMMEDIATE … USING` binds), but one a documented routine of the
-/// dialect reads as a name or a flag ([`dialect::ArgumentUse`]), a
-/// routine parameter's default, a column's default or generated value (a
-/// table variable's too, and T-SQL's `DEFAULT … FOR` constraint), and what
-/// `LOAD DATA` sets. No walk follows such a value to the column it may reach, so a
-/// number among them is never shown.
-fn values_given_names(
-    stmt: &ast::AstStmt,
+/// The text of each string literal, and each number, written in `src`,
+/// read under `dialect`, at `at`.
+fn literals_written(
     src: &str,
     dialect: &dyn dialect::Dialect,
+    at: lexer::token::Span,
 ) -> Vec<lexer::token::Span> {
-    use ast::AstStmt as S;
-    let documented = |routine: Option<lexer::token::Span>, args: &[ast::AstCallArg]| {
-        let uses = routine
-            .and_then(|routine| src.get(routine.start as usize..routine.end as usize))
-            .and_then(|routine| {
-                let parts = ir::lower::routine_name(routine);
-                let parts: Vec<&str> = parts.iter().map(IdentKey::as_str).collect();
-                let written: Vec<dialect::WrittenArgument<'_>> = args
-                    .iter()
-                    .map(|arg| dialect::WrittenArgument {
-                        name: arg.name.as_ref().and_then(|name| {
-                            src.get(name.span.start as usize..name.span.end as usize)
-                        }),
-                        value: dialect::WrittenValue::of(&arg.value),
-                    })
-                    .collect();
-                Some(dialect.system_routine(&parts)?.argument_uses(&written))
-            })
-            .unwrap_or_default();
-        args.iter()
-            .enumerate()
-            .filter(|(at, _)| {
-                !matches!(
-                    uses.get(*at).copied().flatten(),
-                    Some(dialect::ArgumentUse::Name | dialect::ArgumentUse::Flag)
-                )
-            })
-            .map(|(_, arg)| arg.value.span())
-            .collect::<Vec<_>>()
+    let Some(text) = src.get(at.start as usize..at.end as usize) else {
+        return Vec::new();
     };
-    let selected = |select: &ast::AstSelect| {
-        let into_variables = matches!(
-            select.into_target.as_deref(),
-            Some(ast::AstSelectIntoTarget::ScriptingVars { .. })
-        );
-        let mut spans = Vec::new();
-        if let ast::AstProjectionKind::Columns(items) = &select.projection.kind {
-            for item in items {
-                if let ast::ProjectionItemKind::SelectItem(item) = &item.kind {
-                    if into_variables || item.assign_target.is_some() {
-                        spans.push(item.expr.span());
-                    }
-                }
-            }
-        }
-        spans
-    };
-    match stmt {
-        S::Declare { variables, .. } => variables
-            .iter()
-            .filter_map(|variable| variable.default_expr.as_deref())
-            .map(ast::AstExpr::span)
-            .collect(),
-        S::SetVariable { values, .. } => values.iter().map(ast::AstExpr::span).collect(),
-        S::Assign { expr, .. } | S::Let { expr, .. } => vec![expr.span()],
-        S::MysqlSet(set) => match &set.kind {
-            ast::AstMysqlSetKind::Assignments(assignments) => assignments
-                .iter()
-                .filter(|assignment| {
-                    matches!(assignment.target, ast::AstMysqlSetTarget::UserVar { .. })
-                })
-                .map(|assignment| assignment.value.span())
-                .collect(),
-            ast::AstMysqlSetKind::Names(_)
-            | ast::AstMysqlSetKind::CharacterSet(_)
-            | ast::AstMysqlSetKind::Password(_)
-            | ast::AstMysqlSetKind::Role(_)
-            | ast::AstMysqlSetKind::DefaultRole(_)
-            | ast::AstMysqlSetKind::Transaction(_) => Vec::new(),
-        },
-        S::Select(select) => selected(select),
-        S::Call {
-            procedure_name_span,
-            args,
-            ..
-        } => documented(Some(*procedure_name_span), args),
-        S::MssqlExec(exec) => documented(exec.procedure_name_span, &exec.args),
-        S::PgExecute(execute) => execute.args_span.into_iter().collect(),
-        S::MysqlLoadData(load) => load.set_span.into_iter().collect(),
-        S::CreateTable(table) => table
-            .columns
-            .iter()
-            .flat_map(|column| [column.default_expr_span, column.virtual_expr_span])
-            .flatten()
-            .collect(),
-        S::CreateProcedure(_) | S::CreateFunction(_) => {
-            ir::dynamic_sql::created_routine_parts(stmt)
-                .map(|routine| {
-                    routine
-                        .params
-                        .iter()
-                        .filter_map(|param| param.default_span)
-                        .collect()
-                })
-                .unwrap_or_default()
-        }
-        S::ExecuteImmediate { using_args, .. } => {
-            using_args.iter().map(|arg| arg.expr.span()).collect()
-        }
-        S::DeclareTable {
-            column_defaults, ..
-        } => column_defaults.clone(),
-        S::AlterTable(alter) => alter
-            .actions
-            .iter()
-            .flat_map(|action| match &action.kind {
-                ast::AstAlterTableActionKind::AddColumn { columns, .. } => columns
-                    .iter()
-                    .filter_map(|column| column.definition.as_deref())
-                    .flat_map(|definition| {
-                        [definition.default_expr_span, definition.virtual_expr_span]
-                    })
-                    .flatten()
-                    .collect(),
-                ast::AstAlterTableActionKind::AddConstraint { default_span, .. } => {
-                    default_span.iter().copied().collect()
-                }
-                ast::AstAlterTableActionKind::AlterColumnSetDefault { expr_span, .. } => {
-                    vec![*expr_span]
-                }
-                ast::AstAlterTableActionKind::AlterColumn { default_span, .. } => {
-                    default_span.iter().copied().collect()
-                }
-                ast::AstAlterTableActionKind::RenameTo { .. }
-                | ast::AstAlterTableActionKind::RenameColumn { .. }
-                | ast::AstAlterTableActionKind::ChangeColumn { .. }
-                | ast::AstAlterTableActionKind::SwapWith { .. }
-                | ast::AstAlterTableActionKind::DropColumn { .. }
-                | ast::AstAlterTableActionKind::AlterColumnList { .. }
-                | ast::AstAlterTableActionKind::DropConstraint { .. }
-                | ast::AstAlterTableActionKind::ClusterBy { .. }
-                | ast::AstAlterTableActionKind::DropClusteringKey { .. }
-                | ast::AstAlterTableActionKind::SuspendRecluster { .. }
-                | ast::AstAlterTableActionKind::ResumeRecluster { .. }
-                | ast::AstAlterTableActionKind::Set { .. }
-                | ast::AstAlterTableActionKind::Unset { .. }
-                | ast::AstAlterTableActionKind::AddRowAccessPolicy { .. }
-                | ast::AstAlterTableActionKind::DropRowAccessPolicy { .. }
-                | ast::AstAlterTableActionKind::DropAllRowAccessPolicies { .. }
-                | ast::AstAlterTableActionKind::SetRowFilter { .. }
-                | ast::AstAlterTableActionKind::DropRowFilter { .. }
-                | ast::AstAlterTableActionKind::SetAggregationPolicy { .. }
-                | ast::AstAlterTableActionKind::UnsetAggregationPolicy { .. }
-                | ast::AstAlterTableActionKind::SetJoinPolicy { .. }
-                | ast::AstAlterTableActionKind::UnsetJoinPolicy { .. }
-                | ast::AstAlterTableActionKind::SetColumnMaskingPolicy { .. }
-                | ast::AstAlterTableActionKind::UnsetColumnMaskingPolicy { .. }
-                | ast::AstAlterTableActionKind::SetColumnMask { .. }
-                | ast::AstAlterTableActionKind::DropColumnMask { .. }
-                | ast::AstAlterTableActionKind::SetColumnProjectionPolicy { .. }
-                | ast::AstAlterTableActionKind::UnsetColumnProjectionPolicy { .. }
-                | ast::AstAlterTableActionKind::SetTag { .. }
-                | ast::AstAlterTableActionKind::UnsetTag { .. }
-                | ast::AstAlterTableActionKind::SetColumnTag { .. }
-                | ast::AstAlterTableActionKind::UnsetColumnTag { .. }
-                | ast::AstAlterTableActionKind::AddSearchOptimization { .. }
-                | ast::AstAlterTableActionKind::DropSearchOptimization { .. }
-                | ast::AstAlterTableActionKind::SetDataMetricSchedule { .. }
-                | ast::AstAlterTableActionKind::UnsetDataMetricSchedule { .. }
-                | ast::AstAlterTableActionKind::AddDataMetricFunction { .. }
-                | ast::AstAlterTableActionKind::DropDataMetricFunction { .. }
-                | ast::AstAlterTableActionKind::AddStorageLifecyclePolicy { .. }
-                | ast::AstAlterTableActionKind::DropStorageLifecyclePolicy { .. }
-                | ast::AstAlterTableActionKind::SetOptions { .. }
-                | ast::AstAlterTableActionKind::SetDefaultCollate { .. }
-                | ast::AstAlterTableActionKind::DropPrimaryKey { .. }
-                | ast::AstAlterTableActionKind::AlterColumnSetOptions { .. }
-                | ast::AstAlterTableActionKind::AlterColumnDropNotNull { .. }
-                | ast::AstAlterTableActionKind::AlterColumnSetDataType { .. }
-                | ast::AstAlterTableActionKind::AlterColumnDropDefault { .. }
-                | ast::AstAlterTableActionKind::SetTblProperties { .. }
-                | ast::AstAlterTableActionKind::UnsetTblProperties { .. }
-                | ast::AstAlterTableActionKind::RowLevelSecurity { .. }
-                | ast::AstAlterTableActionKind::OwnerTo { .. }
-                | ast::AstAlterTableActionKind::SetSchema { .. }
-                | ast::AstAlterTableActionKind::AttachPartition { .. }
-                | ast::AstAlterTableActionKind::DetachPartition { .. }
-                | ast::AstAlterTableActionKind::SwitchTo { .. }
-                | ast::AstAlterTableActionKind::GovernanceSpan { .. }
-                | ast::AstAlterTableActionKind::Unknown { .. }
-                | ast::AstAlterTableActionKind::NamedAction { .. } => Vec::new(),
-            })
-            .collect(),
-        S::SetSelect { .. }
-        | S::ValuesQuery { .. }
-        | S::OpaqueContent { .. }
-        | S::GoBatchSeparator { .. }
-        | S::SqlcmdCommand { .. }
-        | S::Reconfigure { .. }
-        | S::MssqlServerCommand { .. }
-        | S::MssqlExecuteAs { .. }
-        | S::MssqlRevert { .. }
-        | S::MssqlAuditDdl { .. }
-        | S::MssqlSecurityObjectDdl { .. }
-        | S::MssqlTryCatch { .. }
-        | S::MssqlIf { .. }
-        | S::MssqlWhile { .. }
-        | S::MssqlPrint { .. }
-        | S::MssqlThrow { .. }
-        | S::MssqlRaiserror { .. }
-        | S::MssqlSetOption { .. }
-        | S::MysqlUnlockTables { .. }
-        | S::MssqlWaitfor { .. }
-        | S::MssqlGoto { .. }
-        | S::MssqlLabel { .. }
-        | S::CreateMssqlTrigger { .. }
-        | S::DropMssqlTrigger { .. }
-        | S::MssqlTriggerState { .. }
-        | S::Savepoint { .. }
-        | S::MssqlBulkInsert { .. }
-        | S::MssqlCreateExternalModel { .. }
-        | S::MssqlCreateExternalDataSource { .. }
-        | S::MssqlAlterExternalDataSource { .. }
-        | S::CreateForeignServer { .. }
-        | S::AlterForeignServer { .. }
-        | S::MssqlAlterServerConfiguration { .. }
-        | S::CreateUserMapping { .. }
-        | S::AlterUserMapping { .. }
-        | S::DropUserMapping { .. }
-        | S::CreateForeignTable { .. }
-        | S::ImportForeignSchema { .. }
-        | S::MssqlAlterExternalModel { .. }
-        | S::MssqlDropExternalModel { .. }
-        | S::MssqlCreateVectorIndex { .. }
-        | S::ClauseFragment { .. }
-        | S::CreateView { .. }
-        | S::CreateDynamicTable { .. }
-        | S::CreateTask { .. }
-        | S::CreateStage { .. }
-        | S::CreateRowAccessPolicy { .. }
-        | S::CreateMaskingPolicy { .. }
-        | S::CreateNetworkPolicy { .. }
-        | S::CreateSessionPolicy { .. }
-        | S::CreateAuthenticationPolicy { .. }
-        | S::CreateApiIntegration { .. }
-        | S::CreateNotificationIntegration { .. }
-        | S::CreatePasswordPolicy { .. }
-        | S::CreateAggregationPolicy { .. }
-        | S::CreateProjectionPolicy { .. }
-        | S::CreateStorageIntegration { .. }
-        | S::AlterRowAccessPolicy { .. }
-        | S::AlterMaskingPolicy { .. }
-        | S::AlterNetworkPolicy { .. }
-        | S::AlterSessionPolicy { .. }
-        | S::AlterSession { .. }
-        | S::AlterAuthenticationPolicy { .. }
-        | S::AlterUser { .. }
-        | S::AlterAccount { .. }
-        | S::AlterApiIntegration { .. }
-        | S::AlterNotificationIntegration { .. }
-        | S::CreateShare { .. }
-        | S::AlterShare { .. }
-        | S::CreateDatashare { .. }
-        | S::AlterDatashare { .. }
-        | S::CreateSecurityIntegration { .. }
-        | S::AlterSecurityIntegration { .. }
-        | S::AlterReplicationGroup { .. }
-        | S::AlterFailoverGroup { .. }
-        | S::AlterPasswordPolicy { .. }
-        | S::AlterAggregationPolicy { .. }
-        | S::AlterProjectionPolicy { .. }
-        | S::AlterStorageIntegration { .. }
-        | S::AlterView { .. }
-        | S::AlterMaterializedView { .. }
-        | S::AlterDynamicTable { .. }
-        | S::AlterFunction { .. }
-        | S::AlterProcedure { .. }
-        | S::AlterStage { .. }
-        | S::AlterTask { .. }
-        | S::Show { .. }
-        | S::Describe { .. }
-        | S::Use { .. }
-        | S::Truncate { .. }
-        | S::Drop { .. }
-        | S::DropRowAccessPolicy { .. }
-        | S::DropAllRowAccessPolicies { .. }
-        | S::DropMaskingPolicy { .. }
-        | S::DropNetworkPolicy { .. }
-        | S::DropSessionPolicy { .. }
-        | S::DropAuthenticationPolicy { .. }
-        | S::DropApiIntegration { .. }
-        | S::DropNotificationIntegration { .. }
-        | S::DropPasswordPolicy { .. }
-        | S::DropAggregationPolicy { .. }
-        | S::DropProjectionPolicy { .. }
-        | S::DropStorageIntegration { .. }
-        | S::DropTask { .. }
-        | S::CreateWarehouse { .. }
-        | S::AlterWarehouse { .. }
-        | S::DropWarehouse { .. }
-        | S::CreatePipe { .. }
-        | S::AlterPipe { .. }
-        | S::DropPipe { .. }
-        | S::CreateTag { .. }
-        | S::AlterTag { .. }
-        | S::UndropTag { .. }
-        | S::CreateFileFormat { .. }
-        | S::AlterFileFormat { .. }
-        | S::CreateSecret { .. }
-        | S::AlterSecret { .. }
-        | S::CreateNetworkRule { .. }
-        | S::AlterNetworkRule { .. }
-        | S::CreateResourceMonitor { .. }
-        | S::AlterResourceMonitor { .. }
-        | S::CreateComputePool { .. }
-        | S::AlterComputePool { .. }
-        | S::CreateGitRepository { .. }
-        | S::AlterGitRepository { .. }
-        | S::CreateImageRepository { .. }
-        | S::AlterImageRepository { .. }
-        | S::CreateStreamlit { .. }
-        | S::AlterStreamlit { .. }
-        | S::CreateService { .. }
-        | S::AlterService { .. }
-        | S::CreateNotebook { .. }
-        | S::AlterNotebook { .. }
-        | S::CreateSemanticView { .. }
-        | S::AlterSemanticView { .. }
-        | S::CreateCortexSearchService { .. }
-        | S::AlterCortexSearchService { .. }
-        | S::CreateApplication { .. }
-        | S::AlterApplication { .. }
-        | S::CreateApplicationPackage { .. }
-        | S::AlterApplicationPackage { .. }
-        | S::CreateListing { .. }
-        | S::AlterListing { .. }
-        | S::CreateManagedAccount { .. }
-        | S::CreateAccount { .. }
-        | S::StageFileCommand { .. }
-        | S::CreateAlert { .. }
-        | S::AlterAlert { .. }
-        | S::CreateJoinPolicy { .. }
-        | S::AlterJoinPolicy { .. }
-        | S::DropJoinPolicy { .. }
-        | S::CreateDataMetricFunction { .. }
-        | S::CreateReplicationFailoverGroup { .. }
-        | S::CreateExternalAccessIntegration { .. }
-        | S::AlterExternalAccessIntegration { .. }
-        | S::DropExternalAccessIntegration { .. }
-        | S::CreateStream { .. }
-        | S::AlterStream { .. }
-        | S::DropStream { .. }
-        | S::CreateDatabase { .. }
-        | S::AlterDatabase { .. }
-        | S::DropDatabase { .. }
-        | S::UndropDatabase { .. }
-        | S::CreateSchema { .. }
-        | S::AlterSchema { .. }
-        | S::DropSchema { .. }
-        | S::UndropSchema { .. }
-        | S::UndropTable { .. }
-        | S::UndropType { .. }
-        | S::Insert { .. }
-        | S::ReplaceInto { .. }
-        | S::MultiInsert { .. }
-        | S::Update { .. }
-        | S::Delete { .. }
-        | S::Merge { .. }
-        | S::Explain { .. }
-        | S::PsqlGexec { .. }
-        | S::MysqlDo { .. }
-        | S::ExecuteTask { .. }
-        | S::MysqlCreateLoadableFunction { .. }
-        | S::MysqlAdmin { .. }
-        | S::CreateIndex { .. }
-        | S::CreateSynonym { .. }
-        | S::CommentOn { .. }
-        | S::DoBlock { .. }
-        | S::Perform { .. }
-        | S::Vacuum { .. }
-        | S::AnalyzeStmt { .. }
-        | S::CreateType { .. }
-        | S::AlterType { .. }
-        | S::CreateExtension { .. }
-        | S::CreateSequence { .. }
-        | S::AlterSequence { .. }
-        | S::CreatePgTrigger { .. }
-        | S::AlterPgTrigger { .. }
-        | S::DropPgTrigger { .. }
-        | S::CreateDomain { .. }
-        | S::AlterDomain { .. }
-        | S::DropDomain { .. }
-        | S::CreatePgPolicy { .. }
-        | S::AlterPgPolicy { .. }
-        | S::DropPgPolicy { .. }
-        | S::AlterIndex { .. }
-        | S::Reindex { .. }
-        | S::PgPrepare { .. }
-        | S::PgDeallocate { .. }
-        | S::PgCopy { .. }
-        | S::PgRefreshMatview { .. }
-        | S::PgListen { .. }
-        | S::PgNotify { .. }
-        | S::PgUnlisten { .. }
-        | S::PgLockTable { .. }
-        | S::PgCreateRule { .. }
-        | S::MssqlCreateRule { .. }
-        | S::PgCreateAggregate { .. }
-        | S::PgCreateOperator { .. }
-        | S::PgAlterSystem { .. }
-        | S::PgAlterTablespace { .. }
-        | S::PgDropOwned { .. }
-        | S::PgReassignOwned { .. }
-        | S::PgDiscard { .. }
-        | S::PgCluster { .. }
-        | S::PgPublication { .. }
-        | S::PgSubscription { .. }
-        | S::CreatePrincipal { .. }
-        | S::AlterPrincipal { .. }
-        | S::DropPrincipal { .. }
-        | S::PgDropExtension { .. }
-        | S::PgAlterRule { .. }
-        | S::PgDropRule { .. }
-        | S::PgAlterTableTriggerState { .. }
-        | S::PgSet { .. }
-        | S::PgDropSequence { .. }
-        | S::PgDropType { .. }
-        | S::PgDropIndex { .. }
-        | S::PgCreateTablespace { .. }
-        | S::PgDropTablespace { .. }
-        | S::BqExportData { .. }
-        | S::BqLoadData { .. }
-        | S::MysqlRenameTable { .. }
-        | S::CreateEvent { .. }
-        | S::AlterEvent { .. }
-        | S::CreateMysqlTrigger { .. }
-        | S::BqAssert { .. }
-        | S::BqCreateSnapshotTable { .. }
-        | S::BqDropSnapshotTable { .. }
-        | S::BqCreateSearchIndex { .. }
-        | S::BqDropSearchIndex { .. }
-        | S::BqCreateVectorIndex { .. }
-        | S::BqDropVectorIndex { .. }
-        | S::BqAlterVectorIndex { .. }
-        | S::BqCreateModel { .. }
-        | S::BqAlterModel { .. }
-        | S::BqExportModel { .. }
-        | S::BqDropModel { .. }
-        | S::Optimize { .. }
-        | S::DescribeHistory { .. }
-        | S::Restore { .. }
-        | S::MssqlBackup { .. }
-        | S::MssqlRestore { .. }
-        | S::MssqlDbcc { .. }
-        | S::MssqlKeyManagement { .. }
-        | S::MssqlSecurityPolicy { .. }
-        | S::MssqlKeyBackup { .. }
-        | S::MssqlAssembly { .. }
-        | S::MssqlAddSignature { .. }
-        | S::MssqlSetuser { .. }
-        | S::MssqlAlterServiceMasterKey { .. }
-        | S::PgAlterDefaultPrivileges { .. }
-        | S::CacheTable { .. }
-        | S::UncacheTable { .. }
-        | S::RepairTable { .. }
-        | S::CreateCatalog { .. }
-        | S::AlterCatalog { .. }
-        | S::DropCatalog { .. }
-        | S::CreateVolume { .. }
-        | S::AlterVolume { .. }
-        | S::DropVolume { .. }
-        | S::CreateExternalLocation { .. }
-        | S::AlterExternalLocation { .. }
-        | S::DropExternalLocation { .. }
-        | S::CreateStorageCredential { .. }
-        | S::AlterStorageCredential { .. }
-        | S::DropStorageCredential { .. }
-        | S::CreateConnection { .. }
-        | S::AlterConnection { .. }
-        | S::DropConnection { .. }
-        | S::CreateFlow { .. }
-        | S::CreateExternalTable { .. }
-        | S::CreateExternalSchema { .. }
-        | S::PipeChain { .. }
-        | S::Block { .. }
-        | S::If { .. }
-        | S::CaseStmt { .. }
-        | S::DeclareCursor { .. }
-        | S::LetCursor { .. }
-        | S::Return { .. }
-        | S::Raise { .. }
-        | S::Signal { .. }
-        | S::Resignal { .. }
-        | S::GetDiagnostics { .. }
-        | S::DeclareCondition { .. }
-        | S::DeclareHandler { .. }
-        | S::For { .. }
-        | S::ForEach { .. }
-        | S::While { .. }
-        | S::Repeat { .. }
-        | S::Loop { .. }
-        | S::Await { .. }
-        | S::Cancel { .. }
-        | S::Break { .. }
-        | S::Continue { .. }
-        | S::Null { .. }
-        | S::OpenCursor { .. }
-        | S::FetchCursor { .. }
-        | S::CloseCursor { .. }
-        | S::CreateTableFunction { .. }
-        | S::ExecuteImmediateFrom { .. }
-        | S::CreateExternalFunction { .. }
-        | S::BeginTransaction { .. }
-        | S::Commit { .. }
-        | S::Rollback { .. }
-        | S::CopyIntoTable { .. }
-        | S::CopyIntoLocation { .. }
-        | S::Unload { .. }
-        | S::RedshiftCopy { .. }
-        | S::JinjaPlaceholder { .. }
-        | S::JinjaConditionalStmt { .. }
-        | S::Grant { .. }
-        | S::Revoke { .. }
-        | S::Deny { .. }
-        | S::AlterAuthorization { .. }
-        | S::Error { .. } => Vec::new(),
-    }
-}
-
-/// The runs of `src` at `span` holding no white space.
-fn unbroken_runs(span: lexer::token::Span, src: &str) -> Vec<lexer::token::Span> {
-    let Some(text) = src.get(span.start as usize..span.end as usize) else {
-        return if span.start < span.end {
-            vec![span]
-        } else {
-            Vec::new()
+    let mut out = Vec::new();
+    for token in crate::ir::normalize::tokenize_in_force(text, dialect).tokens {
+        let span = lexer::token::Span {
+            start: at.start + token.span.start,
+            end: at.start + token.span.end,
         };
-    };
-    let mut runs = Vec::new();
-    let mut start = None;
-    for (offset, c) in text.char_indices() {
-        let at = span.start + offset as u32;
-        match (c.is_whitespace(), start) {
-            (false, None) => start = Some(at),
-            (true, Some(from)) => {
-                runs.push(lexer::token::Span {
-                    start: from,
-                    end: at,
-                });
-                start = None;
-            }
-            (false, Some(_)) | (true, None) => {}
+        if matches!(
+            token.kind,
+            lexer::TokenKind::Literal(
+                lexer::LiteralKind::String | lexer::LiteralKind::StringFragment
+            )
+        ) {
+            out.push(lexega_syntax::secrets::string_literal_content(
+                span, src, dialect,
+            ));
+        } else if matches!(
+            token.kind,
+            lexer::TokenKind::Literal(lexer::LiteralKind::Number)
+        ) {
+            out.push(span);
         }
     }
-    if let Some(from) = start {
-        runs.push(lexer::token::Span {
-            start: from,
-            end: span.end,
-        });
-    }
-    runs
+    out
 }
 
-/// The string literal of `literals` an `UNLOAD` writes its query as, where
+/// The secrets held where `script`, the parse of `src` read under
+/// `dialect`, writes a variable or a placeholder in a secret's place: what
+/// a variable the parser reads there holds ([`ScriptContextFold::literals_held_at`]),
+/// and the value a statement binds where the SQL text it runs takes one
+/// ([`DynamicBodies::run_binds`]): each literal of it, or what the variable
+/// it names holds.
+fn reference_secrets(
+    script: &ast::AstScript,
+    src: &str,
+    dialect: &dyn dialect::Dialect,
+    runs: &DynamicBodies,
+    fold: &ScriptContextFold,
+) -> Vec<lexer::token::Span> {
+    let mut out: Vec<lexer::token::Span> = script
+        .secret_places
+        .iter()
+        .flat_map(|place| fold.literals_held_at(src, dialect, *place))
+        .collect();
+    // An argument bound to a parameter that takes a secret.
+    out.extend(fold.secret_parameter_arguments(src, dialect));
+    for value in bound_secret_values(script, src, runs, fold) {
+        out.extend(literals_written(src, dialect, value));
+        out.extend(fold.literals_held_at(src, dialect, value));
+    }
+    out
+}
+
+/// Where each value a statement of `script`, the parse of `src`, binds is
+/// written, where the SQL text it runs takes a secret's value at the
+/// placeholder it binds ([`DynamicBodies::run_binds`]).
+fn bound_secret_values(
+    script: &ast::AstScript,
+    src: &str,
+    runs: &DynamicBodies,
+    fold: &ScriptContextFold,
+) -> Vec<lexer::token::Span> {
+    let mut out = Vec::new();
+    if runs.run_binds.is_empty() {
+        return out;
+    }
+    for stmt in flat_stmts_for_rules(script) {
+        let Some(text) = ir::dynamic_sql::sql_run(stmt, src).and_then(|run| run.sql) else {
+            continue;
+        };
+        let span = text.span();
+        let Some(binds) = runs.run_binds.get(&(span.start, span.end)) else {
+            continue;
+        };
+        // A statement the script prepares is bound by each execution of it.
+        let bindings = if let ast::AstStmt::PgPrepare(_) = stmt {
+            fold.executions_of(span)
+        } else {
+            vec![bound_values(stmt, src)]
+        };
+        for values in &bindings {
+            out.extend(binds.iter().filter_map(|bind| bind.bound(values)));
+        }
+    }
+    out
+}
+
+/// The string literal of `literals`, the spans of a text's string literals,
+/// an `UNLOAD` writes its query as, where
 /// `stmt` is one whose query was read.
 fn unload_query_literal(
     stmt: &ast::AstStmt,
-    literals: &[facts::secrets::TextLiteral],
+    literals: &[lexer::token::Span],
 ) -> Option<lexer::token::Span> {
     let ast::AstStmt::Unload {
         query_span,
-        source: Some(ast::AstUnloadSource::Subquery(_)),
+        source: Ok(ast::AstUnloadSource::Subquery(_)),
         ..
     } = stmt
     else {
@@ -3565,48 +3442,63 @@ fn unload_query_literal(
     };
     literals
         .iter()
-        .find(|literal| {
-            query_span.start <= literal.span.start && literal.span.end <= query_span.end
-        })
-        .map(|literal| literal.span)
+        .find(|literal| query_span.start <= literal.start && literal.end <= query_span.end)
+        .copied()
 }
 
-/// What a report masks of the string literal at `literal` of `src`, read
-/// under `dialect`, where it quotes the literal as the SQL statements its
-/// text holds: their string literals, secrets and comments, each mapped
-/// back to `src`. `None` where the text is not statements that each parse.
+/// The secrets of the string literal at `literal` of `src`, read under
+/// `dialect`, whose text is SQL statements ([`masked_in_literal`]), each
+/// mapped back to `src`. `None` where the text does not decode or parse.
 fn statements_literal_masked(
     literal: lexer::token::Span,
     src: &str,
     dialect: &dyn dialect::Dialect,
+    withheld: &template::WithheldTexts,
 ) -> Option<Vec<lexer::token::Span>> {
     let (text, map) = src
         .get(literal.start as usize..literal.end as usize)
         .and_then(|raw| ir::span_extract::decode_string_literal_text_with_map_in(raw, dialect))?;
     let script = parse_sql_with_dialect(&text, dialect).ok()?;
-    let statements = flat_stmts_for_rules(&script);
-    if statements.is_empty()
-        || statements
-            .iter()
-            .any(|stmt| kept_as_written(stmt) || is_unparsed_statement(stmt))
-    {
-        return None;
-    }
-    masked_in_literal(&script, &text, &map, literal, dialect)
+    masked_in_literal(&script, &text, &map, literal, dialect, None, withheld).0
 }
 
-/// What a report masks of `text`, the SQL text the literal at `literal`
-/// holds, parsed to `script` and read under `dialect`, each span mapped
-/// back through `map` (an offset of `text` to one of the literal's); `None`
-/// where a span does not map.
+/// The secrets of `text`, the SQL text the literal at `literal` holds,
+/// parsed to `script` and read under `dialect` ([`text_secrets`],
+/// [`standalone_plan_secrets`]), with those of the SQL text it runs that
+/// `runs` read, each value of `withheld` among it, each span mapped back
+/// through `map` (an offset of `text` to one of the literal's); `None`
+/// where a span does not map. With them, the placeholders `text` writes
+/// where its statements take a secret's value.
 fn masked_in_literal(
     script: &ast::AstScript,
     text: &str,
     map: &[u32],
     literal: lexer::token::Span,
     dialect: &dyn dialect::Dialect,
-) -> Option<Vec<lexer::token::Span>> {
-    reported_literals(Some(script), text, dialect, true, None)
+    runs: Option<&DynamicBodies>,
+    withheld: &template::WithheldTexts,
+) -> (Option<Vec<lexer::token::Span>>, Vec<BindKey>) {
+    let secrets = text_secrets(Some(script), text, dialect, runs, withheld);
+    let found = standalone_plan_secrets(script, text, dialect);
+    secrets.add(&found.secrets);
+    let references: Vec<lexer::token::Span> = script
+        .secret_places
+        .iter()
+        .copied()
+        .chain(found.references)
+        .collect();
+    let binds = if references.is_empty() {
+        Vec::new()
+    } else {
+        let tokens = crate::ir::normalize::tokenize_in_force(text, dialect).tokens;
+        let mut binds: Vec<BindKey> = references
+            .into_iter()
+            .filter_map(|at| BindKey::at(text, &tokens, at))
+            .collect();
+        binds.dedup();
+        binds
+    };
+    let masked = secrets
         .masked_spans()
         .into_iter()
         .map(
@@ -3618,332 +3510,272 @@ fn masked_in_literal(
                 (Some(_), None) | (None, Some(_)) | (None, None) => None,
             },
         )
-        .collect()
+        .collect();
+    (masked, binds)
 }
 
-/// The literals a text writes in grammar slots its dialect lists as shown
-/// ([`slot_literals`]).
-#[derive(Debug, Default)]
-struct SlotLiterals {
-    /// The span of each.
-    shown: Vec<lexer::token::Span>,
-    /// The parts of a location shown that may carry a secret: a URL's user
-    /// information and its query.
-    masked_parts: Vec<lexer::token::Span>,
-}
-
-/// The parts of the location `content` writes that may carry a secret: a
-/// URL's user information (`user:password@`), and its query and fragment
-/// (a signature, a token). A file path has none.
-fn location_secret_parts(content: lexer::token::Span, src: &str) -> Vec<lexer::token::Span> {
-    let Some(text) = src.get(content.start as usize..content.end as usize) else {
-        return vec![content];
-    };
-    let at = |offset: usize| content.start + offset as u32;
-    let mut parts = Vec::new();
-    let authority = text.find("://").map(|scheme| scheme + 3);
-    if let Some(start) = authority {
-        let end = text[start..]
-            .find('/')
-            .map_or(text.len(), |slash| start + slash);
-        if let Some(user) = text[start..end].rfind('@') {
-            parts.push(lexer::token::Span {
-                start: at(start),
-                end: at(start + user),
-            });
-        }
-    }
-    if let Some(query) = text.find(['?', '#']) {
-        parts.push(lexer::token::Span {
-            start: at(query + 1),
-            end: content.end,
-        });
-    }
-    parts
-}
-
-/// What a report prints of the string literals of `sql`, parsed to
-/// `script` and read under `dialect` (Snowflake where none is given), where
-/// no statement's walk shows a literal safe: those in a grammar slot the
-/// dialect lists as shown, and no other ([`reported_literals`]).
-pub(crate) fn reported_unwalked(
+/// The secrets of `sql`, parsed to `script` and read under `dialect`
+/// (Snowflake where none is given), that its text gives evidence of, where
+/// no statement's plan is read ([`text_secrets`]). `sql` is text as the
+/// caller wrote it, which no render read from an environment.
+pub(crate) fn parsed_secrets(
     script: &ast::AstScript,
     sql: &str,
     dialect: Option<&dyn dialect::Dialect>,
-) -> std::rc::Rc<facts::secrets::ReportedLiterals> {
+) -> std::rc::Rc<facts::secrets::Secrets> {
     let snowflake = dialect::snowflake();
     let dialect = dialect.unwrap_or_else(|| snowflake.as_ref());
-    std::rc::Rc::new(reported_literals(Some(script), sql, dialect, false, None))
+    std::rc::Rc::new(text_secrets(
+        Some(script),
+        sql,
+        dialect,
+        None,
+        &template::WithheldTexts::default(),
+    ))
 }
 
-/// Of `literals`, those written in a grammar slot `dialect` lists as
-/// shown ([`dialect::Dialect::shown_slots`]), as the slot's whole value, in
-/// a statement of `statements` that parses, `tokens` being `src`'s; with
-/// the parts of each location among them that are masked. A literal in a
-/// dollar-quoted region the parser read statements in (`code`) is read in
-/// the statement of that region holding it, not in the one the region is
-/// part of.
-fn slot_literals(
-    statements: &[&ast::AstStmt],
-    code: &[lexer::token::Span],
-    tokens: &[lexer::Token],
-    src: &str,
+/// The secrets the plans of `script`'s statements find, `script` the parse
+/// of SQL text `text` read under `dialect` on its own
+/// ([`statement_secrets`]): each statement lowered with no relation an
+/// earlier statement made, no name declared around it and no catalog,
+/// under the dialect's own session.
+fn standalone_plan_secrets(
+    script: &ast::AstScript,
+    text: &str,
     dialect: &dyn dialect::Dialect,
-    literals: &[facts::secrets::TextLiteral],
-) -> SlotLiterals {
-    use lexer::{Operator, Punctuation, TokenKind};
-    let mut out = SlotLiterals::default();
-    let slots = dialect.shown_slots();
-    if slots.is_empty() {
-        return out;
+) -> facts::secrets::Found {
+    let functions =
+        ir::FunctionCatalog::dialect_defined(ir::CatalogDialect::from_dialect_name(dialect.name()));
+    let session = ir::SessionContext::default();
+    let around = ir::lower::AroundStatement::under(dialect.syntax_meaning());
+    let names = facts::secrets::ColumnNames::default();
+    let mut secrets = facts::secrets::Found::default();
+    for stmt in flat_stmts_for_rules(script) {
+        let Ok((plan, _, bindings, _, policy)) = ir::lower::lower_query_with_declared_names(
+            stmt,
+            text,
+            ir::StrictMode::Permissive,
+            functions,
+            &session,
+            None,
+            None,
+            around,
+        ) else {
+            continue;
+        };
+        let held = policy
+            .as_ref()
+            .map(|policy| policy.held_plans())
+            .unwrap_or_default();
+        let plans: Vec<&ir::RelPlan> = std::iter::once(&plan).chain(held).collect();
+        let bodies = policy
+            .as_ref()
+            .map(|policy| policy.bodies())
+            .unwrap_or_default();
+        secrets.extend(statement_secrets(
+            stmt,
+            &plans,
+            &bodies,
+            &bindings,
+            &session,
+            around,
+            facts::secrets::Reading {
+                source: text,
+                dialect,
+                functions,
+                names: &names,
+                places: facts::secrets::Places {
+                    relations: around.relations,
+                    catalog: None,
+                    session: &session,
+                    stated: &session,
+                    declared: &[],
+                },
+            },
+        ));
     }
-    let word = |tok: &lexer::Token| src.get(tok.span.start as usize..tok.span.end as usize);
-    // A slot's value: a string, or a number.
-    let string = |tok: &lexer::Token| {
-        matches!(
-            tok.kind,
-            TokenKind::Literal(lexer::LiteralKind::String | lexer::LiteralKind::Number)
+    secrets
+}
+
+/// Each column whose values `script`, the parse of `sql` read under
+/// `dialect`, reads back and runs as SQL text: each table column made of a
+/// value a `SELECT` reads into a variable whose text a statement runs
+/// ([`ScriptContextFold::run_reads`]), of the one value a query a statement
+/// runs selects (`EXECUTE IMMEDIATE (SELECT q FROM jobs)`), of the field a
+/// statement runs of the row a `FOR` loop over a query reads, and the
+/// column a trigger's function runs of the row it fires on (`NEW.q`).
+/// Each query is lowered on its own ([`facts::secrets::column_sources`]).
+fn run_columns(
+    script: &ast::AstScript,
+    sql: &str,
+    dialect: &dyn dialect::Dialect,
+    fold: &ScriptContextFold,
+) -> Vec<facts::reasoning::RunColumn> {
+    let mut out: Vec<facts::reasoning::RunColumn> = Vec::new();
+    let functions =
+        ir::FunctionCatalog::dialect_defined(ir::CatalogDialect::from_dialect_name(dialect.name()));
+    let session = ir::SessionContext::default();
+    let around = ir::lower::AroundStatement::under(dialect.syntax_meaning());
+    let sources = |query: &ast::AstStmt| {
+        let (plan, _, bindings, _, _) = ir::lower::lower_query_with_declared_names(
+            query,
+            sql,
+            ir::StrictMode::Permissive,
+            functions,
+            &session,
+            None,
+            None,
+            around,
         )
+        .ok()?;
+        facts::secrets::column_sources(&plan, &bindings)
     };
-    let punctuation =
-        |tok: &lexer::Token, mark: Punctuation| tok.kind == TokenKind::Punctuation(mark);
-    let equals = |tok: &lexer::Token| tok.kind == TokenKind::Operator(Operator::Eq);
-    // Each statement's span, and the statement where it parses, outer
-    // before inner.
-    let mut spans: Vec<(lexer::token::Span, Option<&ast::AstStmt>)> = statements
-        .iter()
-        .map(|stmt| (stmt.span(), (!kept_as_written(stmt)).then_some(*stmt)))
-        .collect();
-    spans.sort_by_key(|(span, _)| (span.start, std::cmp::Reverse(span.end)));
-    let mut next = 0;
-    // The statements open at the literal read, innermost last.
-    let mut open: Vec<(lexer::token::Span, Option<&ast::AstStmt>)> = Vec::new();
-    let code_tokens: Vec<&lexer::Token> = tokens
-        .iter()
-        .filter(|t| !matches!(t.kind, TokenKind::LineComment | TokenKind::BlockComment))
-        .collect();
-    // By a statement's first code token and a list item's (a literal) or a
-    // pair's key's, where the items or pairs written apart by commas before
-    // it start: each walk back stops at the last one read.
-    let mut item_starts: std::collections::HashMap<(usize, usize), usize> =
-        std::collections::HashMap::new();
-    let pair_starts: std::cell::RefCell<std::collections::HashMap<(usize, usize), usize>> =
-        std::cell::RefCell::default();
-    for literal in literals.iter().filter(|literal| !literal.template) {
-        let span = literal.span;
-        while let Some(&(stmt, parsed)) =
-            spans.get(next).filter(|(stmt, _)| stmt.start <= span.start)
-        {
-            while open.last().is_some_and(|(top, _)| top.end <= stmt.start) {
-                open.pop();
-            }
-            open.push((stmt, parsed));
-            next += 1;
-        }
-        while open.last().is_some_and(|(top, _)| top.end < span.end) {
-            open.pop();
-        }
-        let Some(&(at, Some(stmt))) = open.last().filter(|(top, _)| top.start <= span.start) else {
-            continue;
-        };
-        // A region of code the statement holds but did not read itself.
-        if code.iter().any(|region| {
-            region.start <= span.start && span.end <= region.end && at.start < region.start
-        }) {
-            continue;
-        }
-        // The statement's code tokens; the literal's first among them (a
-        // dollar-quoted string's opener) at `index`, the first after it at
-        // `after`.
-        let first = code_tokens.partition_point(|t| t.span.end <= at.start);
-        let last = code_tokens.partition_point(|t| t.span.start < at.end);
-        let statement = &code_tokens[first..last];
-        let index = statement.partition_point(|t| t.span.start < span.start);
-        if index == statement.len() {
-            continue;
-        }
-        let after = statement.partition_point(|t| t.span.start < span.end);
-        // Where the comma-separated literal items before the literal start.
-        let items_start = {
-            let mut end = index;
-            while end >= 2
-                && punctuation(statement[end - 1], Punctuation::Comma)
-                && string(statement[end - 2])
-            {
-                if let Some(&start) = item_starts.get(&(first, end - 2)) {
-                    end = start;
-                    break;
-                }
-                end -= 2;
-            }
-            item_starts.insert((first, index), end);
-            end
-        };
-        // Whether the words `keyword` end just before token `end`.
-        let keyword_before =
-            |end: usize, keyword: &[&str]| {
-                end >= keyword.len()
-                    && statement[end - keyword.len()..end].iter().zip(keyword).all(
-                        |(tok, keyword)| word(tok).is_some_and(|w| w.eq_ignore_ascii_case(keyword)),
-                    )
+    let mut add = |found: &[(crate::context::node_metadata::TableRef, String)]| {
+        for (table, column) in found {
+            let run = facts::reasoning::RunColumn {
+                table: table.clone(),
+                column: column.clone(),
             };
-        // The literal is the whole value: no operator joins another to it.
-        let whole_value = statement.get(after).is_none_or(|after| {
-            !matches!(
-                after.kind,
-                TokenKind::Operator(
-                    Operator::PipePipe
-                        | Operator::Plus
-                        | Operator::Minus
-                        | Operator::Star
-                        | Operator::Slash
-                        | Operator::Percent
-                )
-            )
-        });
-        let shown_by = slots.iter().find(|slot| {
-            if !slot.statement.holds(stmt) {
-                return false;
+            if !out.contains(&run) {
+                out.push(run);
             }
-            match slot.follows {
-                dialect::SlotFollows::Option => {
-                    let end = match index.checked_sub(1).map(|at| statement[at]) {
-                        Some(tok) if equals(tok) => index - 1,
-                        Some(_) | None => index,
-                    };
-                    whole_value && keyword_before(end, slot.keyword)
-                }
-                dialect::SlotFollows::Call => {
-                    whole_value
-                        && index
-                            .checked_sub(1)
-                            .is_some_and(|at| punctuation(statement[at], Punctuation::LParen))
-                        && keyword_before(index - 1, slot.keyword)
-                }
-                dialect::SlotFollows::List => {
-                    // Back over the items before the literal.
-                    let mut end = items_start;
-                    if end >= 1
-                        && (punctuation(statement[end - 1], Punctuation::LParen)
-                            || punctuation(statement[end - 1], Punctuation::LBracket))
-                    {
-                        end -= 1;
-                    }
-                    if end >= 1 && equals(statement[end - 1]) {
-                        end -= 1;
-                    }
-                    whole_value && keyword_before(end, slot.keyword)
-                }
-                dialect::SlotFollows::Assignments => {
-                    // The literal is a pair's value: the pair's name, a
-                    // name of parts written apart by dots, before its `=`.
-                    let name_part = |tok: &lexer::Token| {
-                        matches!(
-                            tok.kind,
-                            TokenKind::Identifier { .. } | TokenKind::Keyword(_)
-                        )
-                    };
-                    let dot = |tok: &lexer::Token| punctuation(tok, Punctuation::Dot);
-                    // Where the pair ending before token `end` starts: back
-                    // over its value, its `=` and its name.
-                    let pair_start = |end: usize| {
-                        let mut at = end.checked_sub(1)?;
-                        if !string(statement[at]) {
-                            return None;
-                        }
-                        at = at.checked_sub(1)?;
-                        if !equals(statement[at]) {
-                            return None;
-                        }
-                        at = at.checked_sub(1)?;
-                        if !name_part(statement[at]) {
-                            return None;
-                        }
-                        while at >= 2 && dot(statement[at - 1]) && name_part(statement[at - 2]) {
-                            at -= 2;
-                        }
-                        Some(at)
-                    };
-                    // Back over the pairs written apart by commas before it.
-                    let Some(mut start) = pair_start(index + 1) else {
-                        return false;
-                    };
-                    // A pair named for a credential holds one.
-                    let named = src.get(
-                        statement[start].span.start as usize
-                            ..statement[index - 1].span.start as usize,
-                    );
-                    if named.is_some_and(lexega_syntax::secrets::is_secret_name) {
-                        return false;
-                    }
-                    while start >= 1 && punctuation(statement[start - 1], Punctuation::Comma) {
-                        match pair_start(start - 1) {
-                            Some(earlier) => start = earlier,
-                            None => break,
-                        }
-                    }
-                    if start >= 1 && punctuation(statement[start - 1], Punctuation::LParen) {
-                        start -= 1;
-                    }
-                    whole_value && keyword_before(start, slot.keyword)
-                }
-                // Read from the parser's record of bulk options below.
-                dialect::SlotFollows::BulkOption => false,
-                dialect::SlotFollows::Properties => {
-                    // The key the literal is, or the key of the value it is.
-                    let key = match (index.checked_sub(1), statement.get(after)) {
-                        (_, Some(after)) if equals(after) => Some(index),
-                        (Some(before), _)
-                            if equals(statement[before])
-                                && before >= 1
-                                && string(statement[before - 1]) =>
-                        {
-                            let key = lexega_syntax::secrets::string_literal_content(
-                                statement[before - 1].span,
-                                src,
-                                dialect,
-                            );
-                            src.get(key.start as usize..key.end as usize)
-                                .filter(|text| !lexega_syntax::secrets::is_secret_name(text))
-                                .map(|_| before - 1)
-                        }
-                        (Some(_) | None, Some(_) | None) => None,
-                    };
-                    // Back over the `key = value` pairs before it.
-                    let Some(key) = key else {
-                        return false;
-                    };
-                    let mut end = key;
-                    while end >= 4
-                        && punctuation(statement[end - 1], Punctuation::Comma)
-                        && equals(statement[end - 3])
-                        && string(statement[end - 4])
-                    {
-                        if let Some(&start) = pair_starts.borrow().get(&(first, end - 4)) {
-                            end = start;
-                            break;
-                        }
-                        end -= 4;
-                    }
-                    pair_starts.borrow_mut().insert((first, key), end);
-                    whole_value
-                        && end >= 1
-                        && punctuation(statement[end - 1], Punctuation::LParen)
-                        && keyword_before(end - 1, slot.keyword)
+        }
+    };
+    let stmts = flat_stmts_for_rules(script);
+    // The table each trigger of the script fires on, by the function it
+    // runs.
+    let triggers: Vec<(Vec<IdentKey>, crate::context::node_metadata::TableRef)> = stmts
+        .iter()
+        .filter_map(|stmt| {
+            let ast::AstStmt::CreatePgTrigger(trigger) = stmt else {
+                return None;
+            };
+            Some((
+                routine_name(trigger.function_name, sql),
+                ir::utils::slice_span(sql, trigger.table_name).and_then(written_table_name)?,
+            ))
+        })
+        .collect();
+    let key_at = |span: lexer::token::Span| {
+        ir::utils::slice_span(sql, span).map(ir::dynamic_sql::variable_key)
+    };
+    for stmt in &stmts {
+        let span = stmt.span();
+        let places: Vec<usize> = fold
+            .run_reads
+            .iter()
+            .filter(|(select, _)| *select == span)
+            .map(|(_, place)| *place)
+            .collect();
+        if !places.is_empty() {
+            if let Some(found) = sources(stmt) {
+                for place in places {
+                    add(found.get(place).map_or(&[], Vec::as_slice));
                 }
             }
-        });
-        if let Some(slot) = shown_by {
-            out.shown.push(span);
-            match slot.holds {
-                dialect::SlotHolds::Text => {}
-                dialect::SlotHolds::Location => out
-                    .masked_parts
-                    .extend(location_secret_parts(literal.content, src)),
+        }
+        let Some(run) = ir::dynamic_sql::sql_run(stmt, sql).and_then(|run| run.sql) else {
+            continue;
+        };
+        let run = ir::dynamic_sql::unparenthesized(run);
+        if let ast::AstExpr::ScalarSubquery { subquery, .. } = run {
+            if let Some(found) = sources(subquery) {
+                add(found.first().map_or(&[], Vec::as_slice));
+            }
+        } else if let ast::AstExpr::Ident { column_ref, .. } = run {
+            let (Some(row), Some(field)) = (
+                column_ref
+                    .qualifier
+                    .as_ref()
+                    .and_then(|row| key_at(row.span)),
+                key_at(column_ref.name.span),
+            ) else {
+                continue;
+            };
+            // The innermost `FOR` loop over a query holding the
+            // statement whose variable is the row.
+            let looped = stmts.iter().rev().find_map(|holder| {
+                let ast::AstStmt::For(looped) = holder else {
+                    return None;
+                };
+                (looped.span.start <= span.start
+                    && span.end <= looped.span.end
+                    && looped.loop_var_span.and_then(key_at).as_ref() == Some(&row))
+                .then_some(looped)
+            });
+            if let Some(looped) = looped {
+                if let ast::AstForIterable::Query(query) = &looped.iterates {
+                    let at = selected_place(query, sql, &field);
+                    if let Some((at, found)) = at.zip(sources(query)) {
+                        add(found.get(at).map_or(&[], Vec::as_slice));
+                    }
+                }
+                continue;
+            }
+            // The row a trigger fires on, in the function it runs.
+            if !["new", "old"]
+                .iter()
+                .any(|name| row.as_str().eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            let function = stmts.iter().rev().find_map(|holder| {
+                let (name, _) = ir::dynamic_sql::created_routine(holder)?;
+                let held = holder.span();
+                (held.start <= span.start && span.end <= held.end).then(|| routine_name(name, sql))
+            });
+            let Some(function) = function else {
+                continue;
+            };
+            let field = ir::utils::slice_span(sql, column_ref.name.span).unwrap_or_default();
+            for (_, table) in triggers
+                .iter()
+                .filter(|(runs, _)| ir::lower::routine_names_agree(runs, &function))
+            {
+                add(&[(table.clone(), field.to_string())]);
             }
         }
     }
     out
+}
+
+/// The place in `query`'s select list of the value it names `name`: by
+/// its alias, else as the column it reads.
+fn selected_place(query: &ast::AstStmt, sql: &str, name: &IdentKey) -> Option<usize> {
+    let ast::AstStmt::Select(select) = query else {
+        return None;
+    };
+    let ast::AstProjectionKind::Columns(items) = &select.projection.kind else {
+        return None;
+    };
+    items.iter().position(|item| match &item.kind {
+        ast::ProjectionItemKind::SelectItem(selected) => {
+            let named = match (&selected.alias, &selected.expr) {
+                (Some(alias), _) => Some(alias.span()),
+                (None, ast::AstExpr::Ident { column_ref, .. }) => Some(column_ref.name.span),
+                (None, _) => None,
+            };
+            named
+                .and_then(|span| ir::utils::slice_span(sql, span))
+                .map(ir::dynamic_sql::variable_key)
+                .as_ref()
+                == Some(name)
+        }
+        ast::ProjectionItemKind::JinjaBlock(_) => false,
+    })
+}
+
+/// Each column whose values `script`, the parse of `sql` read under
+/// `dialect`, reads back and runs as SQL text, for the other scripts of a
+/// run: a string one of them stores there is SQL text the run runs.
+pub fn columns_run(
+    script: &ast::AstScript,
+    sql: &str,
+    dialect: &dialect::DialectRef,
+) -> Vec<facts::reasoning::RunColumn> {
+    let _scope = ir::set_normalization_dialect(dialect.name());
+    let fold = script_context_fold(script, sql, dialect.as_ref());
+    run_columns(script, sql, dialect.as_ref(), &fold)
 }
 
 /// What one run may spend reading the SQL text a script runs, the text that
@@ -3951,9 +3783,10 @@ fn slot_literals(
 /// statements reporting the findings of a body they run. The depth bound
 /// caps nesting but not total work: a body fanning out to K bodies, each
 /// fanning out to K more, would read K^N bodies; the body and byte counts
-/// bound that fan-out independent of depth, each body charged once, when it
-/// is parsed or, a text the script builds, when it is analysed. Far above
-/// any legitimate script.
+/// bound that fan-out independent of depth, each body inside SQL text the
+/// script runs charged once, when it is parsed or, a text the script
+/// builds, when it is analysed. A literal the script writes is read once,
+/// and is not charged. Far above any legitimate script.
 #[derive(Debug, Clone, Copy)]
 struct BodyBudget {
     bodies: u32,
@@ -3964,6 +3797,20 @@ struct BodyBudget {
 impl BodyBudget {
     /// Levels of dynamic SQL inside dynamic SQL parsed.
     const MAX_DEPTH: usize = 3;
+
+    /// Charge one body of `text`'s length to `budget`: `false` past it,
+    /// where nothing is charged.
+    fn charge(budget: &std::cell::Cell<Self>, text: &str) -> bool {
+        let mut left = budget.get();
+        let bytes = text.len() as u64;
+        if left.bodies == 0 || left.bytes < bytes {
+            return false;
+        }
+        left.bodies -= 1;
+        left.bytes -= bytes;
+        budget.set(left);
+        true
+    }
     const FULL: BodyBudget = BodyBudget {
         bodies: 256,
         bytes: 2_000_000,
@@ -3992,10 +3839,10 @@ pub struct DynamicBodies {
     /// masking and coverage alone keeps none.
     analysed: bool,
     unparsed: Vec<lexer::token::Span>,
-    /// Each literal the script runs, by its span: the parts of it a report
-    /// masks where it quotes the literal's SQL text, as that text's own
-    /// statements are quoted; `None` where a run of it is not read.
-    run_texts: std::collections::BTreeMap<(u32, u32), Option<Vec<lexer::token::Span>>>,
+    /// Each literal the script runs a run of which was read, by its span:
+    /// the parts of it a report masks where it quotes the literal's SQL
+    /// text, as that text's own statements are quoted.
+    run_texts: std::collections::BTreeMap<(u32, u32), Vec<lexer::token::Span>>,
     /// The comments the lexer reads in the SQL text each literal the script
     /// runs makes (its own decoded, or that of a run of literal operands
     /// joined), mapped back onto the source.
@@ -4004,13 +3851,123 @@ pub struct DynamicBodies {
     /// statement that parses, cut from the rest where the literal cuts it
     /// ([`holds_a_statement`]), by its span, where the texts are kept.
     read: std::collections::BTreeMap<(u32, u32), RunBody>,
-    /// What the text of each literal a statement of the script runs whole
-    /// writes, the texts it runs in turn included, as decided where the
+    /// The names the text of each literal a statement of the script runs
+    /// whole gives, the texts it runs in turn included, as decided where the
     /// statement runs, by the literal's span, where a relation reading met
     /// the statement.
-    run_writes: std::collections::BTreeMap<(u32, u32), facts::secrets::WrittenColumns>,
+    run_names: std::collections::BTreeMap<(u32, u32), facts::secrets::ColumnNames>,
     /// Each argument a routine of the dialect runs as SQL.
     routine_runs: Vec<RoutineRun>,
+    /// Each literal the script runs whole, by its span, with the
+    /// placeholders its text writes where a statement of it takes a
+    /// secret's value: the value bound there is a secret.
+    run_binds: std::collections::BTreeMap<(u32, u32), Vec<BindKey>>,
+}
+
+/// A placeholder of SQL text a statement runs, as the statement binds a
+/// value to it: the `n`th `?` (from 0), `$n` or `:n` (from 1), or a name
+/// (`@p`, `:p`), its sigil left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BindKey {
+    Position(usize),
+    Number(usize),
+    Name(IdentKey),
+}
+
+impl BindKey {
+    /// The placeholder written at `at` of `text`, whose tokens are
+    /// `tokens`; `None` where none is written there.
+    fn at(text: &str, tokens: &[lexer::Token], at: lexer::token::Span) -> Option<Self> {
+        let written = text.get(at.start as usize..at.end as usize)?;
+        if written == "?" {
+            let before = tokens
+                .iter()
+                .take_while(|token| token.span.start < at.start)
+                .filter(|token| {
+                    matches!(token.kind, lexer::TokenKind::Placeholder)
+                        && text.get(token.span.start as usize..token.span.end as usize) == Some("?")
+                })
+                .count();
+            return Some(Self::Position(before));
+        }
+        let rest = written
+            .strip_prefix('$')
+            .or_else(|| written.strip_prefix(':'))
+            .or_else(|| written.strip_prefix('@'))?;
+        match rest.parse::<usize>() {
+            Ok(number) => Some(Self::Number(number)),
+            Err(_) if !rest.is_empty() => Some(Self::Name(IdentKey::new(rest))),
+            Err(_) => None,
+        }
+    }
+
+    /// Where the value of `values`, the values a statement binds in order
+    /// with the name each is bound under, bound to this placeholder is
+    /// written.
+    fn bound(
+        &self,
+        values: &[(Option<IdentKey>, lexer::token::Span)],
+    ) -> Option<lexer::token::Span> {
+        match self {
+            Self::Position(at) => values.get(*at).map(|(_, value)| *value),
+            Self::Number(number) => number
+                .checked_sub(1)
+                .and_then(|at| values.get(at))
+                .map(|(_, value)| *value),
+            Self::Name(name) => values
+                .iter()
+                .find(|(bound, _)| bound.as_ref() == Some(name))
+                .map(|(_, value)| *value),
+        }
+    }
+}
+
+/// The values `stmt`, a statement of `src` that runs SQL text or a
+/// statement the script prepares, binds to the text's placeholders, in
+/// order, each where it is written with the name it is bound under:
+/// `EXECUTE … USING`'s, the arguments `sp_executesql` passes by name, the
+/// values after the text of T-SQL's dynamic `EXEC (…)`, and those an
+/// `EXECUTE` of a prepared statement passes.
+fn bound_values(stmt: &ast::AstStmt, src: &str) -> Vec<(Option<IdentKey>, lexer::token::Span)> {
+    let name = |span: lexer::token::Span| {
+        src.get(span.start as usize..span.end as usize)
+            .map(|written| IdentKey::new(written.trim_start_matches(['@', ':'])))
+    };
+    if let ast::AstStmt::ExecuteImmediate { using_args, .. } = stmt {
+        using_args
+            .iter()
+            .map(|arg| {
+                (
+                    arg.alias.as_ref().and_then(|alias| name(alias.ident.span)),
+                    arg.expr.span(),
+                )
+            })
+            .collect()
+    } else if let ast::AstStmt::MssqlExec(exec) = stmt {
+        let args = exec.args.as_deref().unwrap_or_default().iter();
+        match exec.procedure_name_span {
+            Some(_) => args
+                .skip(2)
+                .filter_map(|arg| {
+                    arg.name
+                        .as_ref()
+                        .map(|bound| (name(bound.span), arg.value.span()))
+                })
+                .collect(),
+            None => args.skip(1).map(|arg| (None, arg.value.span())).collect(),
+        }
+    } else if let ast::AstStmt::PgExecute(execute) = stmt {
+        // Text not read binds no value it reads.
+        execute
+            .args
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|arg| (None, arg.span()))
+            .collect()
+    } else {
+        Vec::new()
+    }
 }
 
 /// The text of a string literal a script runs, decoded once, with what the
@@ -4026,11 +3983,13 @@ struct RunBody {
 }
 
 /// What every level of one run's reading shares: the dialect it reads as,
-/// its budget, and the texts it builds, parsed.
+/// its budget, the texts it builds, parsed, and the texts every report of
+/// the run withholds.
 struct RunReading {
     dialect: dialect::DialectRef,
     budget: std::cell::Cell<BodyBudget>,
     built: BuiltTexts,
+    withheld: template::WithheldTexts,
 }
 
 /// A text the script or the SQL it runs builds, parsed
@@ -4077,6 +4036,8 @@ struct BuiltSlots([std::cell::OnceCell<Box<BuiltNode>>; 16]);
 
 struct BuiltNode {
     text: String,
+    /// What of the text is known only when the script runs.
+    unknown: Vec<lexer::token::Span>,
     /// The text's parse, while a reader holds it.
     parse: std::cell::RefCell<std::rc::Weak<BuiltText>>,
     /// The texts whose hash this node's path also leads to.
@@ -4084,11 +4045,13 @@ struct BuiltNode {
 }
 
 impl BuiltTexts {
-    /// The parse of `text`: the one a reader holds, else made by `parse`;
-    /// `None` where `text` is met first past [`BUILT_TEXT_BYTES`].
+    /// The parse of `text` around `unknown`: the one a reader holds, else
+    /// made by `parse`; `None` where they are met first past
+    /// [`BUILT_TEXT_BYTES`].
     fn get_or_parse(
         &self,
         text: &str,
+        unknown: &[lexer::token::Span],
         parse: &dyn Fn(&str) -> Option<ast::AstScript>,
     ) -> Option<std::rc::Rc<BuiltText>> {
         use std::hash::{Hash, Hasher};
@@ -4109,13 +4072,14 @@ impl BuiltTexts {
                     slot.get_or_init(|| {
                         Box::new(BuiltNode {
                             text: text.to_string(),
+                            unknown: unknown.to_vec(),
                             parse: std::cell::RefCell::default(),
                             below: BuiltSlots::default(),
                         })
                     })
                 }
             };
-            if node.text == text {
+            if node.text == text && node.unknown == unknown {
                 if let Some(held) = node.parse.borrow().upgrade() {
                     return Some(held);
                 }
@@ -4135,13 +4099,15 @@ impl BuiltTexts {
 impl DynamicBodies {
     /// The SQL text the string literals `fold` holds as the dynamic SQL
     /// the script `src` runs, read under `dialect` with the whole budget,
-    /// its texts kept for analysis where it is `analysed`; `deciding`, where
-    /// given, the relation reading of the script, which decides what the
-    /// text of each run it met writes ([`MetRun`]).
+    /// its texts kept for analysis where it is `analysed`, each report of
+    /// them withholding `withheld`; `deciding`, where given, the relation
+    /// reading of the script, which decides what the text of each run it
+    /// met writes ([`MetRun`]).
     fn read(
         src: &str,
         fold: &ScriptContextFold,
         dialect: &dialect::DialectRef,
+        withheld: &template::WithheldTexts,
         analysed: bool,
         deciding: Option<(&mut RelationReading<'_>, &[MetRun])>,
     ) -> Self {
@@ -4149,18 +4115,21 @@ impl DynamicBodies {
             dialect: dialect.clone(),
             budget: std::cell::Cell::new(BodyBudget::FULL),
             built: BuiltTexts::default(),
+            withheld: withheld.clone(),
         });
         Self::read_at(src, fold, 0, run, analysed, deciding)
     }
 
     /// A reading of no SQL text, under `dialect`: what it lends is the parse
     /// of each text built ([`Self::built`]), for an analysis of text no
-    /// script runs (a routine another script of a run defines).
-    pub fn lending(dialect: &dialect::DialectRef) -> Self {
+    /// script runs (a routine another script of a run defines), each report
+    /// of it withholding `withheld`.
+    pub fn lending(dialect: &dialect::DialectRef, withheld: &template::WithheldTexts) -> Self {
         let run = std::rc::Rc::new(RunReading {
             dialect: dialect.clone(),
             budget: std::cell::Cell::new(BodyBudget::FULL),
             built: BuiltTexts::default(),
+            withheld: withheld.clone(),
         });
         Self::read_literals(
             "",
@@ -4195,11 +4164,11 @@ impl DynamicBodies {
         }
     }
 
-    /// What the text of the literal at `literal`, which a statement of the
-    /// script runs whole, writes, as decided where the statement runs;
+    /// The names the text of the literal at `literal`, which a statement of
+    /// the script runs whole, gives, as decided where the statement runs;
     /// `None` where no relation reading met that statement.
-    fn run_writes(&self, literal: lexer::token::Span) -> Option<&facts::secrets::WrittenColumns> {
-        self.run_writes.get(&(literal.start, literal.end))
+    fn run_names(&self, literal: lexer::token::Span) -> Option<&facts::secrets::ColumnNames> {
+        self.run_names.get(&(literal.start, literal.end))
     }
 
     /// Each argument of a call in the script that a routine of the dialect
@@ -4209,44 +4178,50 @@ impl DynamicBodies {
         &self.routine_runs
     }
 
-    /// Each literal the script runs whose every run is read, with the parts
+    /// Each literal the script runs a run of which was read, with the parts
     /// of it a report masks where it quotes the literal's SQL text.
     fn run_texts(&self) -> impl Iterator<Item = (lexer::token::Span, &[lexer::token::Span])> {
-        self.run_texts.iter().filter_map(|((start, end), masked)| {
-            masked.as_deref().map(|masked| {
-                (
-                    lexer::token::Span {
-                        start: *start,
-                        end: *end,
-                    },
-                    masked,
-                )
-            })
+        self.run_texts.iter().map(|((start, end), masked)| {
+            (
+                lexer::token::Span {
+                    start: *start,
+                    end: *end,
+                },
+                masked.as_slice(),
+            )
         })
     }
 
     /// Notes what a report masks of the literal at `literal` where one run
-    /// of it is quoted: `None` where that run is not read.
-    fn note_run_text(
-        &mut self,
-        literal: lexer::token::Span,
-        masked: Option<Vec<lexer::token::Span>>,
-    ) {
-        let held = self
-            .run_texts
+    /// of it, read, is quoted: what every run read finds is masked.
+    fn note_run_text(&mut self, literal: lexer::token::Span, masked: Vec<lexer::token::Span>) {
+        self.run_texts
             .entry((literal.start, literal.end))
-            .or_insert_with(|| Some(Vec::new()));
-        match (held.as_mut(), masked) {
-            (Some(held), Some(masked)) => held.extend(masked),
-            (Some(_), None) | (None, Some(_) | None) => *held = None,
-        }
+            .or_default()
+            .extend(masked);
     }
 
     /// `text`, a value written into SQL text the script runs, as a report
-    /// quotes it: each of its string literals masked, as every literal of
-    /// SQL text a script runs is (`reported_literals`).
+    /// quotes it: as written, each value the run withholds that it uses as
+    /// a value masked (`text_secrets`).
     pub fn quoted_operand(&self, text: &str) -> String {
-        reported_literals(None, text, self.run.dialect.as_ref(), true, None).quote_fixed(text)
+        text_secrets(
+            None,
+            text,
+            self.run.dialect.as_ref(),
+            None,
+            &self.run.withheld,
+        )
+        .quote_fixed(text)
+    }
+
+    /// The render of `text`, SQL text this reading reads, for its analysis:
+    /// as written, withholding what the run withholds.
+    fn body_render(&self, text: String) -> template::RenderArtifacts {
+        template::RenderArtifacts {
+            withheld: self.run.withheld.clone(),
+            ..template::RenderArtifacts::raw(text)
+        }
     }
 
     /// The SQL text `literals`, literals of `src` a script runs, are, read
@@ -4273,8 +4248,9 @@ impl DynamicBodies {
             run_texts: std::collections::BTreeMap::new(),
             comment_spans: Vec::new(),
             read: std::collections::BTreeMap::new(),
-            run_writes: std::collections::BTreeMap::new(),
+            run_names: std::collections::BTreeMap::new(),
             routine_runs: Vec::new(),
+            run_binds: std::collections::BTreeMap::new(),
         };
         // The runs met, by the literal each runs.
         let (mut decider, met_runs) = match deciding {
@@ -4331,35 +4307,19 @@ impl DynamicBodies {
                             if as_written {
                                 out.unparsed.push(*literal);
                             }
-                            out.note_run_text(*literal, None);
                             if let Some((decider, runs)) = decider.as_deref_mut().zip(runs) {
-                                let (writes, _) = decider.decide_read(runs, &text, None);
-                                out.run_writes.insert((literal.start, literal.end), writes);
+                                let (names, _) = decider.decide_read(runs, &text, None);
+                                out.run_names.insert((literal.start, literal.end), names);
                             }
                             continue;
                         }
-                        BodyParse::NotRead => {
-                            out.note_run_text(*literal, None);
-                            continue;
-                        }
+                        BodyParse::NotRead => continue,
                     };
-                    // Text run as written that is statements, each of which
-                    // parses, is quoted as its own statements are: their
-                    // literals and secrets masked, each part mapped back.
-                    let statements = as_written
-                        && holds_a_statement(&script, &tokens)
-                        && flat_stmts_for_rules(&script)
-                            .into_iter()
-                            .all(|stmt| !kept_as_written(stmt) && !is_unparsed_statement(stmt));
-                    let masked = statements
-                        .then(|| masked_in_literal(&script, &text, &map, *literal, dialect))
-                        .flatten();
-                    out.note_run_text(*literal, masked);
                     let kept = analysed && holds_a_statement(&script, &tokens);
                     drop(tokens);
-                    // What the text writes, decided from this parse where a
-                    // statement met runs it; the runs it holds, decided as
-                    // its own literals are read.
+                    // The names the text gives, decided from this parse
+                    // where a statement met runs it; the runs it holds,
+                    // decided as its own literals are read.
                     let decided = decider
                         .as_deref_mut()
                         .zip(runs)
@@ -4377,14 +4337,34 @@ impl DynamicBodies {
                         analysed,
                         inner,
                     );
-                    if let Some((mut writes, inner)) = decided {
+                    // The secrets of the text and of the SQL text it runs,
+                    // each mapped back; the literal's whole content where
+                    // one does not map.
+                    let (masked, binds) = masked_in_literal(
+                        &script,
+                        &text,
+                        &map,
+                        *literal,
+                        dialect,
+                        Some(&bodies),
+                        &out.run.withheld,
+                    );
+                    let masked = masked.unwrap_or_else(|| {
+                        vec![lexega_syntax::secrets::string_literal_content(
+                            *literal, src, dialect,
+                        )]
+                    });
+                    out.note_run_text(*literal, masked);
+                    if !binds.is_empty() {
+                        out.run_binds.insert((literal.start, literal.end), binds);
+                    }
+                    if let Some((mut names, inner)) = decided {
                         for run in &inner {
-                            match bodies.run_writes(run.literal) {
-                                Some(theirs) => writes.merge(theirs),
-                                None => writes.record_anything(),
+                            if let Some(theirs) = bodies.run_names(run.literal) {
+                                names.merge(theirs);
                             }
                         }
-                        out.run_writes.insert((literal.start, literal.end), writes);
+                        out.run_names.insert((literal.start, literal.end), names);
                     }
                     out.comment_spans
                         .extend(bodies.comment_spans.iter().copied().filter_map(outer));
@@ -4414,19 +4394,22 @@ impl DynamicBodies {
                         );
                     }
                 }
-                // Pieces of a statement, cut anywhere: their text joined.
-                // A part of a run is masked whole: what it writes into the
-                // text is not read on its own.
+                // Pieces of a statement, cut anywhere: their text joined,
+                // read for its comments and its secrets. Literals the script
+                // writes are read once and not charged; inside SQL text it
+                // runs, they are charged to the budget.
                 ir::dynamic_sql::ExecutedLiteral::Run(parts) => {
-                    push_run_comment_spans(
-                        src,
-                        parts,
-                        dialect,
-                        &mut decoded,
-                        &mut out.comment_spans,
-                    );
-                    for part in parts {
-                        out.note_run_text(part.literal, None);
+                    let joined = JoinedRun::of(src, parts, dialect, &mut decoded);
+                    out.comment_spans.extend(joined.comment_spans(dialect));
+                    // Quoted literals alone are values written into text
+                    // the run does not hold: no statement is there to read.
+                    let read = depth < BodyBudget::MAX_DEPTH
+                        && parts.iter().any(|part| !part.quoted)
+                        && !joined.text.trim().is_empty()
+                        && (depth == 0 || out.charge(&joined.text));
+                    if let Some(first) = parts.first().filter(|_| read) {
+                        let masked = joined.secrets(dialect, &out.run.withheld);
+                        out.note_run_text(first.literal, masked);
                     }
                 }
             }
@@ -4436,9 +4419,9 @@ impl DynamicBodies {
         // the relation reading's own parse.
         if let Some(decider) = decider {
             for (literal, runs) in &met {
-                if !out.run_writes.contains_key(literal) {
-                    let writes = decider.decide_unread(runs, src);
-                    out.run_writes.insert(*literal, writes);
+                if !out.run_names.contains_key(literal) {
+                    let names = decider.decide_unread(runs, src);
+                    out.run_names.insert(*literal, names);
                 }
             }
         }
@@ -4446,15 +4429,20 @@ impl DynamicBodies {
     }
 
     /// `text`, one level deeper than this reading, parsed under `dialect`
-    /// from `tokens`, the tokens it lexes to, and charged to the budget; not
-    /// read where it is blank or past the depth or the budget.
+    /// from `tokens`, the tokens it lexes to; not read where it is blank or
+    /// past the depth. Text inside SQL text the script runs is charged to
+    /// the budget, and not read past it; a literal the script writes is
+    /// read once, in time linear in the script, and is not charged.
     fn parse(
         &self,
         text: &str,
         tokens: Vec<lexer::Token>,
         dialect: &dyn dialect::Dialect,
     ) -> BodyParse {
-        if self.depth >= BodyBudget::MAX_DEPTH || text.trim().is_empty() || !self.charge(text) {
+        if self.depth >= BodyBudget::MAX_DEPTH
+            || text.trim().is_empty()
+            || (self.depth > 0 && !self.charge(text))
+        {
             return BodyParse::NotRead;
         }
         match parse_body(text, &tokens, dialect) {
@@ -4466,15 +4454,7 @@ impl DynamicBodies {
     /// Charge one body of `text`'s length to the budget: `false` past it,
     /// where nothing is charged.
     fn charge(&self, text: &str) -> bool {
-        let mut left = self.run.budget.get();
-        let bytes = text.len() as u64;
-        if left.bodies == 0 || left.bytes < bytes {
-            return false;
-        }
-        left.bodies -= 1;
-        left.bytes -= bytes;
-        self.run.budget.set(left);
-        true
+        BodyBudget::charge(&self.run.budget, text)
     }
 
     /// The parse of SQL text `text` the script or the SQL it runs builds,
@@ -4484,20 +4464,32 @@ impl DynamicBodies {
     /// blank, or met first once the run holds `BUILT_TEXT_BYTES` of built
     /// text.
     pub fn built(&self, text: &str) -> Option<std::rc::Rc<BuiltText>> {
+        self.built_around(text, &[])
+    }
+
+    /// [`Self::built`] of `text`, where each of `unknown` stands for what is
+    /// written there when the script runs
+    /// ([`parser::try_parse_script_with_unknown_text`]).
+    pub fn built_around(
+        &self,
+        text: &str,
+        unknown: &[lexer::token::Span],
+    ) -> Option<std::rc::Rc<BuiltText>> {
         if text.trim().is_empty() {
             return None;
         }
         let dialect = self.run.dialect.as_ref();
-        self.run.built.get_or_parse(text, &|text| {
-            let tokens = lexer::tokenize_with_dialect(text, dialect).tokens;
-            parser::try_parse_script_with_dialect(text, &tokens, dialect).ok()
+        self.run.built.get_or_parse(text, unknown, &|text| {
+            let tokens = crate::ir::normalize::tokenize_in_force(text, dialect).tokens;
+            parser::try_parse_script_with_unknown_text(text, &tokens, dialect, unknown).ok()
         })
     }
 
     /// The analysis by `reasoning`, under `config`, of the text the string
     /// literal at `literal` runs, its text parsed again as the reading parsed
-    /// it, the SQL text it runs in turn read with it; with the text and the
-    /// offset in the literal of each of its bytes and of its end. `None`
+    /// it, the SQL text it runs in turn read with it; with the text, the
+    /// offset in the literal of each of its bytes and of its end, and the
+    /// span in the text of each secret the analysis found. `None`
     /// where the text was not parsed, holds no statement that parses cut
     /// from the rest where the literal cuts it, or could not be analysed.
     pub fn analyze_literal(
@@ -4505,14 +4497,19 @@ impl DynamicBodies {
         literal: lexer::token::Span,
         reasoning: &dyn facts::reasoning::Reasoning,
         config: &analyzer::AnalysisConfig,
-    ) -> Option<(analyzer::AnalysisReport, &str, &[u32])> {
+    ) -> Option<(
+        analyzer::AnalysisReport,
+        &str,
+        &[u32],
+        Vec<lexer::token::Span>,
+    )> {
         let body = self.read.get(&(literal.start, literal.end))?;
         let dialect = self.run.dialect.as_ref();
-        let tokens = lexer::tokenize_with_dialect(&body.text, dialect).tokens;
+        let tokens = crate::ir::normalize::tokenize_in_force(&body.text, dialect).tokens;
         let script = parse_body(&body.text, &tokens, dialect)?;
         drop(tokens);
         let report = analyze_with_run_bodies(
-            &template::RenderArtifacts::raw(body.text.clone()),
+            &self.body_render(body.text.clone()),
             &script,
             Some((&body.fold, &body.bodies)),
             config,
@@ -4526,20 +4523,26 @@ impl DynamicBodies {
             None,
         )
         .ok()?;
-        Some((report.0, body.text.as_str(), body.map.as_slice()))
+        Some((
+            report.0,
+            body.text.as_str(),
+            body.map.as_slice(),
+            report.2.masked_runs,
+        ))
     }
 
     /// The analysis by `reasoning`, under `config`, of the SQL text
     /// `built` the script builds and runs ([`Self::built`]), one level
     /// deeper than the text this reading is of: charged to the budget, and
     /// analysed where every statement of it parses, the SQL text it runs in
-    /// turn read with it. `None` past the depth or the budget.
+    /// turn read with it; with the span in `built`'s text of each secret the
+    /// analysis found. `None` past the depth or the budget.
     pub fn analyze_built(
         &self,
         built: &BuiltText,
         reasoning: &dyn facts::reasoning::Reasoning,
         config: &analyzer::AnalysisConfig,
-    ) -> Option<analyzer::AnalysisReport> {
+    ) -> Option<(analyzer::AnalysisReport, Vec<lexer::token::Span>)> {
         if self.depth >= BodyBudget::MAX_DEPTH || !self.charge(&built.text) {
             return None;
         }
@@ -4559,7 +4562,7 @@ impl DynamicBodies {
             None,
         );
         analyze_with_run_bodies(
-            &template::RenderArtifacts::raw(text.to_string()),
+            &self.body_render(text.to_string()),
             script,
             Some((&fold, &bodies)),
             config,
@@ -4573,11 +4576,11 @@ impl DynamicBodies {
             None,
         )
         .ok()
-        .map(|(report, ..)| report)
+        .map(|(report, _, quoted)| (report, quoted.masked_runs))
     }
 
     /// Charge one statement reporting the findings of a body it runs:
-    /// `false` past the budget, where its body's findings are not reported.
+    /// `false` past the budget, where its body's findings are not secrets.
     pub fn charge_sink(&self) -> bool {
         let mut left = self.run.budget.get();
         if left.sinks == 0 {
@@ -4621,7 +4624,7 @@ fn body_lexings() -> usize {
 fn lex_body(text: &str, dialect: &dyn dialect::Dialect) -> Vec<lexer::Token> {
     #[cfg(test)]
     BODY_LEXINGS.with(|lexings| lexings.set(lexings.get() + 1));
-    lexer::tokenize_with_dialect(text, dialect).tokens
+    crate::ir::normalize::tokenize_in_force(text, dialect).tokens
 }
 
 /// The text of a string literal a script runs, parsed under `dialect` from
@@ -4648,13 +4651,17 @@ enum BodyParse {
 
 /// Whether the routine `stmt` defines runs what is not established: its
 /// body is in a language the dialect does not read as SQL, no statement of
-/// it was read, or one, at any depth, does not parse.
+/// it was read, it holds text in no statement, or one of its statements, at
+/// any depth, does not parse.
 pub fn definition_unread(stmt: &ast::AstStmt) -> bool {
     if let ast::AstStmt::CreateProcedure(procedure) = stmt {
         match procedure.language {
             ast::AstRoutineLanguage::Sql => {}
             ast::AstRoutineLanguage::Other(_) => return true,
         }
+    }
+    if !stmt.unread().is_empty() {
+        return true;
     }
     let mut read = false;
     for body in stmt.bodies() {
@@ -4740,57 +4747,66 @@ fn holds_a_statement(script: &ast::AstScript, tokens: &[lexer::Token]) -> bool {
 /// byte, by its span; `None` for one that does not decode.
 type DecodedLiterals = std::collections::BTreeMap<(u32, u32), Option<(String, Vec<u32>)>>;
 
-/// The comments, onto `comments`, of the SQL text a run of literal operands
-/// makes: the text of each part ([`ir::dynamic_sql::RunPart`]), decoded
-/// (once per literal, in `decoded_literals`), joined in order and read by
-/// [`lexer::comment_spans`], each span found mapped back onto the part or
-/// parts it falls in.
-fn push_run_comment_spans(
-    src: &str,
-    parts: &[ir::dynamic_sql::RunPart],
-    dialect: &dyn dialect::Dialect,
-    decoded_literals: &mut DecodedLiterals,
-    comments: &mut Vec<lexer::token::Span>,
-) {
-    // The joined text; for each part, the range of it the part wrote, the
-    // source offset of each of its bytes and of the end.
-    let mut text = String::new();
-    let mut pieces: Vec<(usize, Vec<u32>)> = Vec::new();
-    for part in parts {
-        let literal = part.literal;
-        let Some(raw) = src.get(literal.start as usize..literal.end as usize) else {
-            continue;
-        };
-        if part.quoted {
-            // The literal as written, quotes and all.
-            pieces.push((text.len(), (literal.start..=literal.end).collect()));
-            text.push_str(raw);
-            continue;
+/// The SQL text a run of literal operands makes ([`ir::dynamic_sql::RunPart`]):
+/// the text of each part, decoded (once per literal, in a
+/// [`DecodedLiterals`]), joined in order.
+struct JoinedRun {
+    text: String,
+    /// For each part, where its text starts in `text`, and the source
+    /// offset of each of its bytes and of its end.
+    pieces: Vec<(usize, Vec<u32>)>,
+}
+
+impl JoinedRun {
+    /// The text `parts`, of `src` read under `dialect`, join into.
+    fn of(
+        src: &str,
+        parts: &[ir::dynamic_sql::RunPart],
+        dialect: &dyn dialect::Dialect,
+        decoded_literals: &mut DecodedLiterals,
+    ) -> Self {
+        let mut text = String::new();
+        let mut pieces: Vec<(usize, Vec<u32>)> = Vec::new();
+        for part in parts {
+            let literal = part.literal;
+            let Some(raw) = src.get(literal.start as usize..literal.end as usize) else {
+                continue;
+            };
+            if part.quoted {
+                // The literal as written, quotes and all.
+                pieces.push((text.len(), (literal.start..=literal.end).collect()));
+                text.push_str(raw);
+                continue;
+            }
+            let Some((decoded, map)) = decoded_literals
+                .entry((literal.start, literal.end))
+                .or_insert_with(|| {
+                    ir::span_extract::decode_string_literal_text_with_map_in(raw, dialect)
+                })
+                .as_ref()
+            else {
+                continue;
+            };
+            let at = |k: usize| literal.start + map[k];
+            let (from, to) = match part.within {
+                None => (0, decoded.len()),
+                Some(within) => ir::dynamic_sql::decoded_range(decoded, map, literal.start, within),
+            };
+            pieces.push((text.len(), (from..=to).map(at).collect()));
+            text.push_str(&decoded[from..to]);
         }
-        let Some((decoded, map)) = decoded_literals
-            .entry((literal.start, literal.end))
-            .or_insert_with(|| {
-                ir::span_extract::decode_string_literal_text_with_map_in(raw, dialect)
-            })
-            .as_ref()
-        else {
-            continue;
-        };
-        let at = |k: usize| literal.start + map[k];
-        let (from, to) = match part.within {
-            None => (0, decoded.len()),
-            Some(within) => ir::dynamic_sql::decoded_range(decoded, map, literal.start, within),
-        };
-        pieces.push((text.len(), (from..=to).map(at).collect()));
-        text.push_str(&decoded[from..to]);
+        Self { text, pieces }
     }
-    // Each span of the joined text, onto `into` as the source spans of the
-    // parts it falls in.
-    let map_back = |span: lexer::token::Span, into: &mut Vec<lexer::token::Span>| {
+
+    /// `span`, a span of the joined text, onto `into` as the source spans
+    /// of the parts it falls in.
+    fn map_back(&self, span: lexer::token::Span, into: &mut Vec<lexer::token::Span>) {
         let (start, end) = (span.start as usize, span.end as usize);
         // The parts the span falls in, from the first that ends after its start.
-        let first = pieces.partition_point(|(offset, sources)| offset + sources.len() - 1 <= start);
-        for (offset, sources) in pieces[first..]
+        let first = self
+            .pieces
+            .partition_point(|(offset, sources)| offset + sources.len() - 1 <= start);
+        for (offset, sources) in self.pieces[first..]
             .iter()
             .take_while(|(offset, _)| *offset < end)
         {
@@ -4804,10 +4820,38 @@ fn push_run_comment_spans(
                 });
             }
         }
-    };
-    let tokens = lexer::tokenize_with_dialect(&text, dialect).tokens;
-    for span in lexer::comment_spans(&tokens) {
-        map_back(span, comments);
+    }
+
+    /// The comments the lexer reads in the text ([`lexer::comment_spans`]),
+    /// mapped back.
+    fn comment_spans(&self, dialect: &dyn dialect::Dialect) -> Vec<lexer::token::Span> {
+        let tokens = crate::ir::normalize::tokenize_in_force(&self.text, dialect).tokens;
+        let mut out = Vec::new();
+        for span in lexer::comment_spans(&tokens) {
+            self.map_back(span, &mut out);
+        }
+        out
+    }
+
+    /// The secrets of the text where it parses as SQL statements
+    /// ([`text_secrets`], [`standalone_plan_secrets`]), each value of
+    /// `withheld` among it, mapped back.
+    fn secrets(
+        &self,
+        dialect: &dyn dialect::Dialect,
+        withheld: &template::WithheldTexts,
+    ) -> Vec<lexer::token::Span> {
+        let tokens = crate::ir::normalize::tokenize_in_force(&self.text, dialect).tokens;
+        let Some(script) = parse_body(&self.text, &tokens, dialect) else {
+            return Vec::new();
+        };
+        let secrets = text_secrets(Some(&script), &self.text, dialect, None, withheld);
+        secrets.add(&standalone_plan_secrets(&script, &self.text, dialect).secrets);
+        let mut out = Vec::new();
+        for span in secrets.masked_spans() {
+            self.map_back(span, &mut out);
+        }
+        out
     }
 }
 
@@ -4928,7 +4972,7 @@ fn ddl_statement_facts(
     stmt: &ast::AstStmt,
     ddl: &DdlReading<'_>,
     script_reasoning: &dyn facts::reasoning::ScriptReasoning,
-    facts_out: Option<&mut StatementFactsSink<'_>>,
+    mut facts_out: Option<&mut StatementFactsSink<'_>>,
     out: &mut Vec<facts::StatementFacts>,
     only: Option<FamilyReader>,
 ) {
@@ -4953,6 +4997,11 @@ fn ddl_statement_facts(
     if only.is_some_and(|reader| family.reader() != reader) {
         return;
     }
+    if !family.unread().is_empty() {
+        if let Some(sink) = facts_out.as_deref_mut() {
+            sink.record_read_in_part(stmt.span());
+        }
+    }
     match family {
         DdlFamily::Stage(plan) => {
             let mut facts = facts::extract::derive_facts_from_stage_plan(&plan, sql);
@@ -4963,7 +5012,7 @@ fn ddl_statement_facts(
                 source: Some(src), ..
             }
             | ast::AstStmt::Unload {
-                source: Some(src), ..
+                source: Ok(src), ..
             } = stmt
             {
                 let exported = unload_query_facts(src, query)
@@ -5005,6 +5054,7 @@ fn ddl_statement_facts(
                         schema: target.schema.clone(),
                         name: target.name.clone(),
                         span: None,
+                        unknown: None,
                     };
                     target.temporary
                         || query
@@ -5037,6 +5087,7 @@ fn ddl_statement_facts(
             let inputs = ir::IrLowerInputs {
                 source: sql,
                 placeholder_spans: placeholders,
+                holes: query.holes,
                 strict: ir::StrictMode::Permissive,
                 func_catalog: function_catalog,
                 session: &session,
@@ -5059,12 +5110,17 @@ fn ddl_statement_facts(
                 }
                 if let ast::AstStmt::AlterView(av) = stmt {
                     if let Some(ddl) = facts.ddl.as_mut() {
-                        ddl.view = Some(facts::extract::project_alter_view_facts(av));
+                        let (view, new_owner) = facts::extract::project_alter_view_facts(av, sql);
+                        ddl.view = Some(view);
+                        ddl.new_owner = new_owner;
                     }
                 }
                 if let ast::AstStmt::AlterMaterializedView(mv) = stmt {
                     if let Some(ddl) = facts.ddl.as_mut() {
-                        ddl.view = Some(facts::extract::project_alter_materialized_view_facts(mv));
+                        let (view, new_owner) =
+                            facts::extract::project_alter_materialized_view_facts(mv, sql);
+                        ddl.view = Some(view);
+                        ddl.new_owner = new_owner;
                     }
                 }
                 out.push(facts);
@@ -5089,8 +5145,7 @@ fn ddl_statement_facts(
             let facts = facts::extract::derive_facts_from_file_format_plan(&plan, sql);
             out.push(facts);
         }
-        // Snowflake ALTER SESSION SET/UNSET — session-parameter mutation.
-        // Surfaces `ddl.session.*` facts (parameters configured / reset).
+        // ALTER SESSION SET / UNSET, SET, RESET: `ddl.session_parameter`.
         DdlFamily::Session(plan) => {
             let facts = facts::extract::derive_facts_from_session_plan(&plan, sql);
             out.push(facts);
@@ -5104,7 +5159,8 @@ fn ddl_statement_facts(
         // (`ddl.network_rule.*`). DROP arrives as a generic Drop gated
         // on the two-word object type.
         DdlFamily::NetworkRule(plan) => {
-            let facts = facts::extract::derive_facts_from_network_rule_plan(&plan, sql);
+            let mode = fold.network_rule_mode(&plan, stmt.span());
+            let facts = facts::extract::derive_facts_from_network_rule_plan(&plan, sql, &mode);
             out.push(facts);
         }
         // Snowflake RESOURCE MONITOR — compute cost-governance object
@@ -5184,6 +5240,13 @@ fn ddl_statement_facts(
         DdlFamily::CortexSearchService(plan) => {
             let facts = facts::extract::derive_facts_from_cortex_search_service_plan(&plan, sql);
             out.push(facts);
+        }
+        // Snowflake MCP servers, hosted (`ddl.mcp_server.*`, the tools its
+        // specification lists) and external (`ddl.external_mcp_server.*`).
+        DdlFamily::McpServer(plan) => {
+            out.push(facts::extract::derive_facts_from_mcp_server_plan(
+                &plan, sql,
+            ));
         }
         // Snowflake Native Apps: APPLICATION PACKAGE (provider container,
         // `ddl.application_package.*`). DROP arrives as a generic Drop gated
@@ -5332,6 +5395,11 @@ fn ddl_statement_facts(
             let facts = facts::extract::derive_facts_from_external_location_plan(&plan, sql);
             out.push(facts);
         }
+        DdlFamily::AbacPolicy(plan) => {
+            out.push(facts::extract::derive_facts_from_abac_policy_plan(
+                &plan, sql,
+            ));
+        }
         DdlFamily::Connection(plan) => {
             let facts = facts::extract::derive_facts_from_connection_plan(&plan, sql);
             out.push(facts);
@@ -5377,7 +5445,9 @@ fn ddl_statement_facts(
                     .extend(script_reasoning.inter_procedural_calls(body_stmt, &[]));
             }
             if let Some(ddl) = facts.ddl.as_mut() {
-                ddl.trigger_body = body.as_ref().map(facts::extract::project_procedure_body);
+                ddl.trigger_body = body
+                    .as_ref()
+                    .map(|body| facts::extract::project_procedure_body(body, sql));
             }
             out.push(facts);
             // The trigger body was flattened in as later entries, each read on
@@ -5397,9 +5467,12 @@ fn ddl_statement_facts(
                         .extend(script_reasoning.inter_procedural_calls(body_stmt, &[]));
                 }
             }
-            if let Some(facts) =
-                facts::extract::derive_facts_from_mssql_trigger_plan(&plan, or_alter, body.as_ref())
-            {
+            if let Some(facts) = facts::extract::derive_facts_from_mssql_trigger_plan(
+                &plan,
+                or_alter,
+                body.as_ref(),
+                sql,
+            ) {
                 out.push(facts);
             }
         }
@@ -5445,6 +5518,7 @@ fn ddl_statement_facts(
             let inputs = ir::IrLowerInputs {
                 source: sql,
                 placeholder_spans: placeholders,
+                holes: query.holes,
                 strict: ir::StrictMode::Permissive,
                 func_catalog: function_catalog,
                 session: &session,
@@ -5588,6 +5662,7 @@ fn ddl_statement_facts(
             let inputs = ir::IrLowerInputs {
                 source: sql,
                 placeholder_spans: placeholders,
+                holes: query.holes,
                 strict: ir::StrictMode::Permissive,
                 func_catalog: function_catalog,
                 session: &session,
@@ -5613,6 +5688,7 @@ fn ddl_statement_facts(
             let inputs = ir::IrLowerInputs {
                 source: sql,
                 placeholder_spans: placeholders,
+                holes: query.holes,
                 strict: ir::StrictMode::Permissive,
                 func_catalog: function_catalog,
                 session: &session,
@@ -5639,6 +5715,7 @@ fn ddl_statement_facts(
             let inputs = ir::IrLowerInputs {
                 source: sql,
                 placeholder_spans: placeholders,
+                holes: query.holes,
                 strict: ir::StrictMode::Permissive,
                 func_catalog: function_catalog,
                 session: &session,
@@ -5670,6 +5747,7 @@ fn ddl_statement_facts(
             let inputs = ir::IrLowerInputs {
                 source: sql,
                 placeholder_spans: placeholders,
+                holes: query.holes,
                 strict: ir::StrictMode::Permissive,
                 func_catalog: function_catalog,
                 session: &session,
@@ -5747,15 +5825,8 @@ fn ddl_statement_facts(
             // A string literal's value; a bare @variable as written.
             let inner = ir::span_extract::literal_value_or_text(raw);
             let impersonation = facts::ddl::ImpersonationFacts {
-                principal_kind: match e.principal_kind {
-                    ast::types::AstImpersonationPrincipalKind::Login => {
-                        facts::ddl::ImpersonationPrincipalKind::Login
-                    }
-                    ast::types::AstImpersonationPrincipalKind::User => {
-                        facts::ddl::ImpersonationPrincipalKind::User
-                    }
-                },
-                principal: facts::identity::IdentName::new(inner).written_at(e.principal_span),
+                principal_kind: impersonation_principal_kind(e.principal_kind),
+                principal: facts::identity::IdentName::written(inner, e.principal_span),
                 no_revert: e.no_revert,
             };
             let facts = facts::extract::derive_facts_mssql_impersonation(
@@ -5783,7 +5854,7 @@ fn ddl_statement_facts(
                 let inner = ir::span_extract::literal_value_or_text(raw);
                 facts::ddl::ImpersonationFacts {
                     principal_kind: facts::ddl::ImpersonationPrincipalKind::User,
-                    principal: facts::identity::IdentName::new(inner).written_at(p),
+                    principal: facts::identity::IdentName::written(inner, p),
                     no_revert: false,
                 }
             });
@@ -5815,13 +5886,30 @@ fn ddl_statement_facts(
                         facts::ddl::AuditScope::DatabaseAuditSpecification
                     }
                 },
-                name: facts::identity::IdentName::new(name),
+                name: facts::identity::IdentName::plain(name),
                 state: a.state.map(|s| match s {
                     ast::types::AstMssqlAuditState::On => facts::ddl::DatabaseSwitchValue::On,
                     ast::types::AstMssqlAuditState::Off => facts::ddl::DatabaseSwitchValue::Off,
                 }),
             };
             let mut facts = facts::extract::derive_facts_mssql_audit(kind, a.span, audit);
+            facts.ddl = command_plan(stmt, sql, placeholders, function_catalog, query, reasoning)
+                .map(|plan| facts::extract::ddl_of_plan(&plan, facts::ObjectKind::Generic));
+            out.push(facts);
+        }
+        DdlFamily::MssqlEventDdl(e) => {
+            let kind = match e.kind {
+                ast::types::AstMssqlEventDdlKind::CreateSession => {
+                    facts::StatementKind::MssqlCreateEventSession
+                }
+                ast::types::AstMssqlEventDdlKind::AlterSession => {
+                    facts::StatementKind::MssqlAlterEventSession
+                }
+                ast::types::AstMssqlEventDdlKind::CreateNotification => {
+                    facts::StatementKind::MssqlCreateEventNotification
+                }
+            };
+            let mut facts = facts::extract::derive_facts_stmt_kind_only(kind, e.span);
             facts.ddl = command_plan(stmt, sql, placeholders, function_catalog, query, reasoning)
                 .map(|plan| facts::extract::ddl_of_plan(&plan, facts::ObjectKind::Generic));
             out.push(facts);
@@ -5866,7 +5954,7 @@ fn ddl_statement_facts(
                 },
                 name: s
                     .name_span
-                    .map(|sp| facts::identity::IdentName::new(slice(sp))),
+                    .map(|sp| facts::identity::IdentName::written(slice(sp), sp)),
                 database_scoped: s.database_scoped,
                 password_literal: s.password_literal.map(slice),
                 secret_literal: s.secret_literal.map(slice),
@@ -5904,10 +5992,26 @@ fn ddl_statement_facts(
                     s,
                 )
             });
+            // Text not read has no typed argument.
+            let args = e.args.as_deref().unwrap_or_default();
+            // `EXEC (…) AS { LOGIN | USER } = '…'`: the text runs as that
+            // principal, an impersonation as `EXECUTE AS` is.
+            let impersonation = e.run_as.map(|run_as| {
+                let raw = ir::utils::slice_span(sql, run_as.principal_span).unwrap_or("");
+                facts::ddl::ImpersonationFacts {
+                    principal_kind: impersonation_principal_kind(run_as.principal_kind),
+                    principal: facts::identity::IdentName::written(
+                        ir::span_extract::literal_value_or_text(raw),
+                        run_as.principal_span,
+                    ),
+                    no_revert: false,
+                }
+            });
+            let routine = documented_routine(sql, e.procedure_name_span);
             let mssql_exec_facts = Some(facts::ddl::MssqlExecFacts {
                 procedure_name: procedure_name_lower.clone(),
                 args_text: args_text_lower,
-                args: facts::extract::project_call_arguments(&e.args, sql),
+                args: facts::extract::project_call_arguments(args, sql, routine),
             });
             // An `EXEC` of a procedure names it as a `CALL` does, with its
             // arguments; `EXEC (@sql)` calls none.
@@ -5921,7 +6025,7 @@ fn ddl_statement_facts(
                 )
                 .ddl;
                 let call = facts::ddl::CallFacts {
-                    arguments: facts::extract::project_call_arguments(&e.args, sql),
+                    arguments: facts::extract::project_call_arguments(args, sql, routine),
                 };
                 (ddl, call)
             });
@@ -5930,6 +6034,7 @@ fn ddl_statement_facts(
                     facts.ddl = ddl.clone();
                     facts.call = Some(call.clone());
                 }
+                facts.impersonation = impersonation.clone();
                 facts
             };
 
@@ -5969,7 +6074,7 @@ fn ddl_statement_facts(
                 out.push(named(facts));
             }
         }
-        DdlFamily::Call(span, args) => {
+        DdlFamily::Call(span, name, args) => {
             // A call is one record whether or not the reasoning provider
             // reports a sink its callee reaches.
             let calls = statement_calls_at(stmt, ddl, dynamic_sql);
@@ -5989,7 +6094,11 @@ fn ddl_statement_facts(
                 plan.as_ref(),
             );
             facts.call = Some(facts::ddl::CallFacts {
-                arguments: facts::extract::project_call_arguments(args, sql),
+                arguments: facts::extract::project_call_arguments(
+                    args,
+                    sql,
+                    documented_routine(sql, Some(*name)),
+                ),
             });
             out.push(facts);
         }
@@ -6017,15 +6126,24 @@ fn ddl_statement_facts(
         }
         DdlFamily::Stub(Stub::Command(kind)) => {
             let plan = command_plan(stmt, sql, placeholders, function_catalog, query, reasoning);
-            out.push(facts::extract::derive_facts_from_command(
-                kind,
-                stmt.span(),
-                plan.as_ref(),
-            ));
+            let mut facts =
+                facts::extract::derive_facts_from_command(kind, stmt.span(), plan.as_ref());
+            if let Some(ddl) = facts.ddl.as_mut() {
+                ddl.resources = facts::extract::command_resources(stmt, sql);
+            }
+            out.push(facts);
         }
-        // With a catalog, the reasoning provider answers what the grant
-        // reaches.
-        DdlFamily::Privilege(plan) => {
+        // A grantee of unstated kind is the principal the script creates
+        // of its name before the statement, where it shows one; a
+        // permission written with no `ON` is on the database the script's
+        // `USE` names. With a catalog, the reasoning provider answers what
+        // the grant reaches.
+        DdlFamily::Privilege(mut plan) => {
+            let at = stmt.span().start;
+            plan.settle_grantees(|name, namespace| {
+                fold.created_principal_at(sql, name, at, namespace)
+            });
+            plan.settle_current_database(fold.session_context_at(at).db.as_deref());
             out.push(privilege_plan_facts(&plan, sql, query.catalog, reasoning))
         }
         // Each handler but those in an exception handler, a loop's query or
@@ -6066,6 +6184,7 @@ enum DdlFamily<'s> {
     Notebook(ir::NotebookPlan),
     SemanticView(ir::SemanticViewPlan),
     CortexSearchService(ir::CortexSearchServicePlan),
+    McpServer(ir::McpServerPlan),
     ApplicationPackage(ir::ApplicationPackagePlan),
     Application(ir::ApplicationPlan),
     Listing(ir::ListingPlan),
@@ -6089,6 +6208,7 @@ enum DdlFamily<'s> {
     StorageCredential(ir::StorageCredentialPlan),
     Volume(ir::VolumePlan),
     ExternalLocation(ir::ExternalLocationPlan),
+    AbacPolicy(ir::AbacPolicyPlan),
     Connection(ir::ConnectionPlan),
     MssqlCreateExternalDataSource(&'s ast::types::AstMssqlCreateExternalDataSource),
     MssqlAlterExternalDataSource(&'s ast::types::AstMssqlAlterExternalDataSource),
@@ -6128,9 +6248,10 @@ enum DdlFamily<'s> {
     MssqlRevert(&'s lexer::Span),
     MssqlSetuser(&'s ast::types::AstMssqlSetuser),
     MssqlAuditDdl(&'s ast::types::AstMssqlAuditDdl),
+    MssqlEventDdl(&'s ast::types::AstMssqlEventDdl),
     MssqlSecurityObjectDdl(&'s ast::types::AstMssqlSecurityObjectDdl),
     MssqlExec(&'s ast::types::AstMssqlExec),
-    Call(&'s lexer::Span, &'s [ast::AstCallArg]),
+    Call(&'s lexer::Span, &'s lexer::Span, &'s [ast::AstCallArg]),
     Stub(Stub),
     /// Read by the query reading.
     Query,
@@ -6166,9 +6287,19 @@ enum FamilyReader {
 }
 
 impl DdlFamily<'_> {
-    /// The reader whose facts this family's are.
-    fn reader(&self) -> FamilyReader {
+    /// The span of each text its plan was given and did not read: an MCP
+    /// server's specification that is no YAML mapping. Text the parser kept
+    /// as written is the statement's own ([`ast::AstStmt::unread`]).
+    fn unread(&self) -> Vec<lexer::token::Span> {
         match self {
+            DdlFamily::McpServer(plan) => match (&plan.specification, plan.specification_span) {
+                (Some(ir::McpSpecificationIr::Unread), Some(span)) => vec![span],
+                (
+                    Some(ir::McpSpecificationIr::Unread | ir::McpSpecificationIr::Read { .. })
+                    | None,
+                    _,
+                ) => Vec::new(),
+            },
             DdlFamily::Stage(..)
             | DdlFamily::DynamicTable(..)
             | DdlFamily::Table(..)
@@ -6213,6 +6344,115 @@ impl DdlFamily<'_> {
             | DdlFamily::StorageCredential(..)
             | DdlFamily::Volume(..)
             | DdlFamily::ExternalLocation(..)
+            | DdlFamily::AbacPolicy(..)
+            | DdlFamily::Connection(..)
+            | DdlFamily::MssqlCreateExternalDataSource(..)
+            | DdlFamily::MssqlAlterExternalDataSource(..)
+            | DdlFamily::ForeignServer(..)
+            | DdlFamily::MssqlAlterServerConfiguration(..)
+            | DdlFamily::MysqlLoadData(..)
+            | DdlFamily::Event(..)
+            | DdlFamily::CreateMysqlTrigger(..)
+            | DdlFamily::CreateMssqlTrigger(..)
+            | DdlFamily::CreateForeignTable(..)
+            | DdlFamily::ImportForeignSchema(..)
+            | DdlFamily::UserMapping(..)
+            | DdlFamily::Flow(..)
+            | DdlFamily::Policy(..)
+            | DdlFamily::Integration(..)
+            | DdlFamily::Pg(..)
+            | DdlFamily::MssqlBackup(..)
+            | DdlFamily::MssqlDbcc(..)
+            | DdlFamily::MssqlKeyManagement(..)
+            | DdlFamily::MssqlSecurityPolicy(..)
+            | DdlFamily::MssqlKeyBackup(..)
+            | DdlFamily::MssqlAssembly(..)
+            | DdlFamily::MssqlAddSignature(..)
+            | DdlFamily::MssqlAlterServiceMasterKey(..)
+            | DdlFamily::PgAlterDefaultPrivileges(..)
+            | DdlFamily::MssqlRestore(..)
+            | DdlFamily::PgCopy(..)
+            | DdlFamily::Bq(..)
+            | DdlFamily::Mssql(..)
+            | DdlFamily::CommentOn(..)
+            | DdlFamily::ExecuteImmediate(..)
+            | DdlFamily::ExecuteImmediateFrom(..)
+            | DdlFamily::PgPrepare(..)
+            | DdlFamily::MssqlExecuteAs(..)
+            | DdlFamily::MssqlRevert(..)
+            | DdlFamily::MssqlSetuser(..)
+            | DdlFamily::MssqlAuditDdl(..)
+            | DdlFamily::MssqlEventDdl(..)
+            | DdlFamily::MssqlSecurityObjectDdl(..)
+            | DdlFamily::MssqlExec(..)
+            | DdlFamily::Call(..)
+            | DdlFamily::Stub(..)
+            | DdlFamily::Declare(..)
+            | DdlFamily::DeclareTable(..)
+            | DdlFamily::CreateFunction(..)
+            | DdlFamily::CreateTableFunction(..)
+            | DdlFamily::CreateProcedure(..)
+            | DdlFamily::Privilege(..)
+            | DdlFamily::Handler(..)
+            | DdlFamily::AlterUser(..)
+            | DdlFamily::AlterAccount(..)
+            | DdlFamily::Principal
+            | DdlFamily::Show
+            | DdlFamily::Query
+            | DdlFamily::Unparsed
+            | DdlFamily::Unread => Vec::new(),
+        }
+    }
+
+    /// The reader whose facts this family's are.
+    fn reader(&self) -> FamilyReader {
+        match self {
+            DdlFamily::Stage(..)
+            | DdlFamily::DynamicTable(..)
+            | DdlFamily::Table(..)
+            | DdlFamily::TableMaintenance(..)
+            | DdlFamily::View(..)
+            | DdlFamily::Pipe(..)
+            | DdlFamily::Tag(..)
+            | DdlFamily::FileFormat(..)
+            | DdlFamily::Session(..)
+            | DdlFamily::Stream(..)
+            | DdlFamily::NetworkRule(..)
+            | DdlFamily::ResourceMonitor(..)
+            | DdlFamily::ComputePool(..)
+            | DdlFamily::GitRepository(..)
+            | DdlFamily::CreateExternalFunction(..)
+            | DdlFamily::ImageRepository(..)
+            | DdlFamily::Streamlit(..)
+            | DdlFamily::Service(..)
+            | DdlFamily::Notebook(..)
+            | DdlFamily::SemanticView(..)
+            | DdlFamily::CortexSearchService(..)
+            | DdlFamily::McpServer(..)
+            | DdlFamily::ApplicationPackage(..)
+            | DdlFamily::Application(..)
+            | DdlFamily::Listing(..)
+            | DdlFamily::ManagedAccount(..)
+            | DdlFamily::OrgAccount(..)
+            | DdlFamily::StageFileCommand(..)
+            | DdlFamily::Secret(..)
+            | DdlFamily::Share(..)
+            | DdlFamily::Datashare(..)
+            | DdlFamily::Schema(..)
+            | DdlFamily::Catalog(..)
+            | DdlFamily::Use(..)
+            | DdlFamily::Task(..)
+            | DdlFamily::Alert(..)
+            | DdlFamily::Dmf(..)
+            | DdlFamily::ReplGroup(..)
+            | DdlFamily::Function(..)
+            | DdlFamily::Procedure(..)
+            | DdlFamily::Database(..)
+            | DdlFamily::Warehouse(..)
+            | DdlFamily::StorageCredential(..)
+            | DdlFamily::Volume(..)
+            | DdlFamily::ExternalLocation(..)
+            | DdlFamily::AbacPolicy(..)
             | DdlFamily::Connection(..)
             | DdlFamily::MssqlCreateExternalDataSource(..)
             | DdlFamily::MssqlAlterExternalDataSource(..)
@@ -6252,6 +6492,7 @@ impl DdlFamily<'_> {
             | DdlFamily::MssqlRevert(..)
             | DdlFamily::MssqlSetuser(..)
             | DdlFamily::MssqlAuditDdl(..)
+            | DdlFamily::MssqlEventDdl(..)
             | DdlFamily::MssqlSecurityObjectDdl(..)
             | DdlFamily::MssqlExec(..)
             | DdlFamily::Call(..)
@@ -6348,7 +6589,7 @@ fn ddl_family<'s>(
             *node_id,
             sql,
             *query_span,
-            source.as_ref(),
+            source.as_ref().ok(),
             ir::StageLocation {
                 url: location_url.as_deref(),
                 span: *location_url_span,
@@ -6376,150 +6617,187 @@ fn ddl_family<'s>(
             credentials,
             *name_span,
         )),
-        // A DROP is read by the family of the object it drops: each
-        // lowering below returns a plan only for its own object kind, and
-        // where kinds share a word the longer is tried first (DYNAMIC TABLE
-        // before TABLE, APPLICATION PACKAGE before APPLICATION, MANAGED
-        // ACCOUNT before ACCOUNT).
+        // A DROP is read by the family of the kind its object words name.
         ast::AstStmt::Drop(s) => {
-            if let Some(x) = ir::lower_drop_stage_to_stage_plan(s, sql) {
-                return DdlFamily::Stage(x);
+            use ast::AstObjectKind as K;
+            match &s.object_kind {
+                K::Stage => DdlFamily::Stage(ir::lower_drop_stage_to_stage_plan(s, sql)),
+                K::DynamicTable => DdlFamily::DynamicTable(
+                    ir::lower_drop_dynamic_table_to_dynamic_table_plan(s, sql),
+                ),
+                K::Table
+                | K::IcebergTable
+                | K::HybridTable
+                | K::EventTable
+                | K::InteractiveTable
+                | K::OnlineFeatureTable
+                | K::StreamingTable
+                | K::ForeignTable => DdlFamily::Table(
+                    ir::lower_drop_table_to_table_plan(s, s.temporary, sql),
+                    s.target_name.as_ref(),
+                ),
+                K::View => DdlFamily::View(facts::extract::ViewDdlKind::DropView),
+                K::MaterializedView => {
+                    DdlFamily::View(facts::extract::ViewDdlKind::DropMaterializedView)
+                }
+                K::Tag => DdlFamily::Tag(ir::lower_drop_tag_to_tag_plan(s, sql)),
+                K::FileFormat => DdlFamily::FileFormat(ir::lower_drop_file_format_to_plan(s, sql)),
+                K::NetworkRule => {
+                    DdlFamily::NetworkRule(ir::lower_drop_network_rule_to_network_rule_plan(s, sql))
+                }
+                K::ResourceMonitor => DdlFamily::ResourceMonitor(
+                    ir::lower_drop_resource_monitor_to_resource_monitor_plan(s, sql),
+                ),
+                K::ComputePool => {
+                    DdlFamily::ComputePool(ir::lower_drop_compute_pool_to_compute_pool_plan(s, sql))
+                }
+                K::GitRepository => DdlFamily::GitRepository(
+                    ir::lower_drop_git_repository_to_git_repository_plan(s, sql),
+                ),
+                K::ImageRepository => DdlFamily::ImageRepository(
+                    ir::lower_drop_image_repository_to_image_repository_plan(s, sql),
+                ),
+                K::Streamlit => {
+                    DdlFamily::Streamlit(ir::lower_drop_streamlit_to_streamlit_plan(s, sql))
+                }
+                K::Service => DdlFamily::Service(ir::lower_drop_service_to_service_plan(s, sql)),
+                K::Notebook => {
+                    DdlFamily::Notebook(ir::lower_drop_notebook_to_notebook_plan(s, sql))
+                }
+                K::SemanticView => DdlFamily::SemanticView(
+                    ir::lower_drop_semantic_view_to_semantic_view_plan(s, sql),
+                ),
+                K::CortexSearchService => DdlFamily::CortexSearchService(
+                    ir::lower_drop_cortex_search_service_to_plan(s, sql),
+                ),
+                K::ApplicationPackage => DdlFamily::ApplicationPackage(
+                    ir::lower_drop_application_package_to_plan(s, sql),
+                ),
+                K::Application => {
+                    DdlFamily::Application(ir::lower_drop_application_to_plan(s, sql))
+                }
+                K::Listing => DdlFamily::Listing(ir::lower_drop_listing_to_plan(s, sql)),
+                K::ManagedAccount => {
+                    DdlFamily::ManagedAccount(ir::lower_drop_managed_account_to_plan(s, sql))
+                }
+                K::Account => DdlFamily::OrgAccount(ir::lower_drop_account_to_plan(s, sql)),
+                K::Secret => DdlFamily::Secret(ir::lower_drop_secret_to_secret_plan(s, sql)),
+                K::Share => DdlFamily::Share(ir::lower_drop_share_to_share_plan(s, sql)),
+                K::Alert => DdlFamily::Alert(ir::lower_drop_alert_to_alert_plan(s, sql)),
+                K::DataMetricFunction => {
+                    DdlFamily::Dmf(ir::lower_drop_data_metric_function_to_plan(s, sql))
+                }
+                K::ReplicationGroup => {
+                    DdlFamily::ReplGroup(ir::lower_drop_replication_failover_group_to_plan(
+                        s,
+                        ir::ReplicationGroupType::Replication,
+                        sql,
+                    ))
+                }
+                K::FailoverGroup => {
+                    DdlFamily::ReplGroup(ir::lower_drop_replication_failover_group_to_plan(
+                        s,
+                        ir::ReplicationGroupType::Failover,
+                        sql,
+                    ))
+                }
+                K::Function | K::TableFunction => {
+                    DdlFamily::Function(ir::lower_drop_function_to_function_plan(s, sql))
+                }
+                K::Procedure => {
+                    DdlFamily::Procedure(ir::lower_drop_procedure_to_procedure_plan(s, sql))
+                }
+                K::SecurityIntegration => DdlFamily::Integration(
+                    ir::lower_drop_security_integration_to_integration_plan(s),
+                ),
+                K::CatalogIntegration => DdlFamily::Integration(
+                    ir::lower_drop_catalog_integration_to_integration_plan(s),
+                ),
+                K::McpServer => DdlFamily::McpServer(ir::lower_drop_mcp_server_to_plan(
+                    s,
+                    ir::McpServerKindIr::Hosted,
+                )),
+                K::ExternalMcpServer => DdlFamily::McpServer(ir::lower_drop_mcp_server_to_plan(
+                    s,
+                    ir::McpServerKindIr::External,
+                )),
+                K::Variable => kind_only(facts::StatementKind::DropVariable),
+                K::Snapshot => DdlFamily::Stub(Stub::Command(C::DropSnapshot)),
+                K::Contact => DdlFamily::Stub(Stub::Command(C::DropContact)),
+                // A kind no family reads: its plan names what it drops.
+                K::ExternalTable
+                | K::Schema
+                | K::Database
+                | K::Sequence
+                | K::Role
+                | K::User
+                | K::Trigger
+                | K::Index
+                | K::Type
+                | K::Domain
+                | K::Extension
+                | K::Publication
+                | K::Subscription
+                | K::Rule
+                | K::Tablespace
+                | K::Catalog
+                | K::Warehouse
+                | K::Integration
+                | K::ExternalVolume
+                | K::Connection
+                | K::Stream
+                | K::Task
+                | K::Pipe
+                | K::MaskingPolicy
+                | K::RowAccessPolicy
+                | K::AggregationPolicy
+                | K::AuthenticationPolicy
+                | K::PasswordPolicy
+                | K::NetworkPolicy
+                | K::SessionPolicy
+                | K::ProjectionPolicy
+                | K::Volume
+                | K::ExternalLocation
+                | K::StorageCredential
+                | K::ServiceCredential
+                | K::Metastore
+                | K::Workspace
+                | K::Agent
+                | K::CortexExtension
+                | K::Dataset
+                | K::DbtProject
+                | K::DcmProject
+                | K::Experiment
+                | K::Gateway
+                | K::JoinPolicy
+                | K::MaintenancePolicy
+                | K::Model
+                | K::ModelMonitor
+                | K::PackagesPolicy
+                | K::PrivacyPolicy
+                | K::RestrictedSessionScope
+                | K::SnapshotPolicy
+                | K::SnapshotSet
+                | K::StorageLifecyclePolicy
+                | K::ApplicationService
+                | K::ArtifactRepository
+                | K::OrganizationProfile
+                | K::Column
+                | K::ExternalMetadata
+                | K::ForeignCatalog
+                | K::ForeignSchema
+                | K::ModelService
+                | K::ModelProviderService
+                | K::McpService
+                | K::AgentService
+                | K::Skill
+                | K::Provider
+                | K::Recipient
+                | K::Credential
+                | K::IamRole
+                | K::SchemaObject
+                | K::Other { .. } => DdlFamily::Stub(Stub::Command(C::DropObject)),
             }
-            if let Some(x) = ir::lower_drop_dynamic_table_to_dynamic_table_plan(s, sql) {
-                return DdlFamily::DynamicTable(x);
-            }
-            if let Some(plan) = ir::lower_drop_table_to_table_plan(s, sql) {
-                return DdlFamily::Table(plan, s.target_name.as_ref());
-            }
-            if let Some(x) =
-                drop_target_is_view(s, sql).then_some(facts::extract::ViewDdlKind::DropView)
-            {
-                return DdlFamily::View(x);
-            }
-            if let Some(x) =
-                drop_target_is_tag(s, sql).then(|| ir::lower_drop_tag_to_tag_plan(s, sql))
-            {
-                return DdlFamily::Tag(x);
-            }
-            if let Some(x) = drop_target_is_file_format(s, sql)
-                .then(|| ir::lower_drop_file_format_to_plan(s, sql))
-            {
-                return DdlFamily::FileFormat(x);
-            }
-            if let Some(x) = drop_target_is_network_rule(s, sql)
-                .then(|| ir::lower_drop_network_rule_to_network_rule_plan(s, sql))
-            {
-                return DdlFamily::NetworkRule(x);
-            }
-            if let Some(x) = drop_target_is_resource_monitor(s, sql)
-                .then(|| ir::lower_drop_resource_monitor_to_resource_monitor_plan(s, sql))
-            {
-                return DdlFamily::ResourceMonitor(x);
-            }
-            if let Some(x) = drop_target_is_compute_pool(s, sql)
-                .then(|| ir::lower_drop_compute_pool_to_compute_pool_plan(s, sql))
-            {
-                return DdlFamily::ComputePool(x);
-            }
-            if let Some(x) = drop_target_is_git_repository(s, sql)
-                .then(|| ir::lower_drop_git_repository_to_git_repository_plan(s, sql))
-            {
-                return DdlFamily::GitRepository(x);
-            }
-            if let Some(x) = drop_target_is_image_repository(s, sql)
-                .then(|| ir::lower_drop_image_repository_to_image_repository_plan(s, sql))
-            {
-                return DdlFamily::ImageRepository(x);
-            }
-            if let Some(x) = drop_target_is_streamlit(s, sql)
-                .then(|| ir::lower_drop_streamlit_to_streamlit_plan(s, sql))
-            {
-                return DdlFamily::Streamlit(x);
-            }
-            if let Some(x) = drop_target_is_service(s, sql)
-                .then(|| ir::lower_drop_service_to_service_plan(s, sql))
-            {
-                return DdlFamily::Service(x);
-            }
-            if let Some(x) = drop_target_is_notebook(s, sql)
-                .then(|| ir::lower_drop_notebook_to_notebook_plan(s, sql))
-            {
-                return DdlFamily::Notebook(x);
-            }
-            if let Some(x) = drop_target_is_semantic_view(s, sql)
-                .then(|| ir::lower_drop_semantic_view_to_semantic_view_plan(s, sql))
-            {
-                return DdlFamily::SemanticView(x);
-            }
-            if let Some(x) = drop_target_is_cortex_search_service(s, sql)
-                .then(|| ir::lower_drop_cortex_search_service_to_plan(s, sql))
-            {
-                return DdlFamily::CortexSearchService(x);
-            }
-            if let Some(x) = drop_target_is_application_package(s, sql)
-                .then(|| ir::lower_drop_application_package_to_plan(s, sql))
-            {
-                return DdlFamily::ApplicationPackage(x);
-            }
-            if let Some(x) = drop_target_is_application(s, sql)
-                .then(|| ir::lower_drop_application_to_plan(s, sql))
-            {
-                return DdlFamily::Application(x);
-            }
-            if let Some(x) =
-                drop_target_is_listing(s, sql).then(|| ir::lower_drop_listing_to_plan(s, sql))
-            {
-                return DdlFamily::Listing(x);
-            }
-            if let Some(x) = drop_target_is_managed_account(s, sql)
-                .then(|| ir::lower_drop_managed_account_to_plan(s, sql))
-            {
-                return DdlFamily::ManagedAccount(x);
-            }
-            if let Some(x) =
-                drop_target_is_account(s, sql).then(|| ir::lower_drop_account_to_plan(s, sql))
-            {
-                return DdlFamily::OrgAccount(x);
-            }
-            if let Some(x) =
-                drop_target_is_secret(s, sql).then(|| ir::lower_drop_secret_to_secret_plan(s, sql))
-            {
-                return DdlFamily::Secret(x);
-            }
-            if let Some(x) =
-                drop_target_is_share(s, sql).then(|| ir::lower_drop_share_to_share_plan(s, sql))
-            {
-                return DdlFamily::Share(x);
-            }
-            if let Some(x) =
-                drop_target_is_alert(s, sql).then(|| ir::lower_drop_alert_to_alert_plan(s, sql))
-            {
-                return DdlFamily::Alert(x);
-            }
-            if let Some(x) = drop_target_is_data_metric_function(s, sql)
-                .then(|| ir::lower_drop_data_metric_function_to_plan(s, sql))
-            {
-                return DdlFamily::Dmf(x);
-            }
-            if let Some(x) = drop_replication_failover_group_type(s, sql)
-                .map(|kind| ir::lower_drop_replication_failover_group_to_plan(s, kind, sql))
-            {
-                return DdlFamily::ReplGroup(x);
-            }
-            if let Some(x) = ir::lower_drop_function_to_function_plan(s, sql) {
-                return DdlFamily::Function(x);
-            }
-            if let Some(x) = ir::lower_drop_procedure_to_procedure_plan(s, sql) {
-                return DdlFamily::Procedure(x);
-            }
-            // DROP SECURITY INTEGRATION arrives as a generic Drop (no
-            // typed drop AST for this kind) — gate on the object type.
-            if let Some(x) = drop_target_is_security_integration(s, sql)
-                .then(|| ir::lower_drop_security_integration_to_integration_plan(s))
-            {
-                return DdlFamily::Integration(x);
-            }
-            DdlFamily::Unread
         }
         ast::AstStmt::CreateDynamicTable(s) => {
             DdlFamily::DynamicTable(ir::lower_create_dynamic_table_to_dynamic_table_plan(s, sql))
@@ -6565,7 +6843,10 @@ fn ddl_family<'s>(
         ast::AstStmt::UncacheTable(s) => {
             DdlFamily::TableMaintenance(ir::lower_uncache_table_to_table_maintenance_plan(s, sql))
         }
-        ast::AstStmt::CreateView(_) => DdlFamily::View(facts::extract::ViewDdlKind::CreateView),
+        ast::AstStmt::CreateView(view) => DdlFamily::View(match view.materialized_span {
+            Some(_) => facts::extract::ViewDdlKind::CreateMaterializedView,
+            None => facts::extract::ViewDdlKind::CreateView,
+        }),
         ast::AstStmt::AlterView(_) => DdlFamily::View(facts::extract::ViewDdlKind::AlterView),
         ast::AstStmt::AlterMaterializedView(_) => {
             DdlFamily::View(facts::extract::ViewDdlKind::AlterMaterializedView)
@@ -6648,6 +6929,12 @@ fn ddl_family<'s>(
         }
         ast::AstStmt::CreateCortexSearchService(s) => {
             DdlFamily::CortexSearchService(ir::lower_create_cortex_search_service_to_plan(s, sql))
+        }
+        ast::AstStmt::CreateMcpServer(s) => {
+            DdlFamily::McpServer(ir::lower_create_mcp_server_to_plan(s))
+        }
+        ast::AstStmt::CreateExternalMcpServer(s) => {
+            DdlFamily::McpServer(ir::lower_create_external_mcp_server_to_plan(s, sql))
         }
         ast::AstStmt::AlterCortexSearchService(s) => {
             DdlFamily::CortexSearchService(ir::lower_alter_cortex_search_service_to_plan(s, sql))
@@ -6829,7 +7116,7 @@ fn ddl_family<'s>(
         ast::AstStmt::DropUserMapping(s) => {
             DdlFamily::UserMapping(ir::lower_drop_user_mapping_to_plan(s, sql))
         }
-        ast::AstStmt::CreateFlow(s) => DdlFamily::Flow(ir::lower_create_flow_to_flow_plan(s)),
+        ast::AstStmt::CreateFlow(s) => DdlFamily::Flow(ir::lower_create_flow_to_flow_plan(s, sql)),
         ast::AstStmt::CreatePasswordPolicy(p) => DdlFamily::Policy(
             ir::lower_create_password_policy_to_policy_plan(p, sql),
             facts::extract::PolicyDialectOrigin::Standard,
@@ -6992,15 +7279,19 @@ fn ddl_family<'s>(
         ast::AstStmt::AlterSecurityIntegration(p) => DdlFamily::Integration(
             ir::lower_alter_security_integration_to_integration_plan(p, sql),
         ),
+        ast::AstStmt::CreateCatalogIntegration(p) => DdlFamily::Integration(
+            ir::lower_create_catalog_integration_to_integration_plan(p, sql),
+        ),
+        ast::AstStmt::AlterCatalogIntegration(p) => DdlFamily::Integration(
+            ir::lower_alter_catalog_integration_to_integration_plan(p, sql),
+        ),
         ast::AstStmt::CreateDomain(_) => DdlFamily::Pg(facts::extract::PgDdlKind::CreateDomain),
         ast::AstStmt::AlterDomain(_) => DdlFamily::Pg(facts::extract::PgDdlKind::AlterDomain),
         ast::AstStmt::DropDomain(_) => DdlFamily::Pg(facts::extract::PgDdlKind::DropDomain),
         ast::AstStmt::CreateExtension(_) => {
             DdlFamily::Pg(facts::extract::PgDdlKind::CreateExtension)
         }
-        ast::AstStmt::PgRefreshMatview(_) => {
-            DdlFamily::Pg(facts::extract::PgDdlKind::RefreshMatview)
-        }
+        ast::AstStmt::Refresh(_) => DdlFamily::Stub(Stub::Command(C::Refresh)),
         ast::AstStmt::Reindex(_) => DdlFamily::Pg(facts::extract::PgDdlKind::Reindex),
         ast::AstStmt::CreateIndex(_) => DdlFamily::Pg(facts::extract::PgDdlKind::CreateIndex),
         ast::AstStmt::AlterIndex(_) => DdlFamily::Pg(facts::extract::PgDdlKind::AlterIndex),
@@ -7022,7 +7313,7 @@ fn ddl_family<'s>(
         // `AlterPrincipal` / `DropPrincipal` substrate; their
         // StatementKind mapping happens via `DdlPlan::statement_kind`
         // rather than the PG-prefixed `PgDdlKind` enum.
-        ast::AstStmt::PgSet(_) => DdlFamily::Pg(facts::extract::PgDdlKind::PgSet),
+        ast::AstStmt::PgSet(s) => DdlFamily::Session(ir::lower_pg_set_to_session_plan(s, sql)),
         ast::AstStmt::PgDiscard(_) => DdlFamily::Pg(facts::extract::PgDdlKind::PgDiscard),
         ast::AstStmt::PgCreateRule(_) => DdlFamily::Pg(facts::extract::PgDdlKind::CreatePgRule),
         ast::AstStmt::PgAlterRule(_) => DdlFamily::Pg(facts::extract::PgDdlKind::AlterPgRule),
@@ -7180,14 +7471,88 @@ fn ddl_family<'s>(
         ast::AstStmt::MssqlRevert { span, .. } => DdlFamily::MssqlRevert(span),
         ast::AstStmt::MssqlSetuser(s) => DdlFamily::MssqlSetuser(s),
         ast::AstStmt::MssqlAuditDdl(a) => DdlFamily::MssqlAuditDdl(a),
+        ast::AstStmt::MssqlEventDdl(e) => DdlFamily::MssqlEventDdl(e),
         ast::AstStmt::MssqlSecurityObjectDdl(s) => DdlFamily::MssqlSecurityObjectDdl(s),
         ast::AstStmt::MssqlExec(e) => DdlFamily::MssqlExec(e),
-        ast::AstStmt::Call { span, args, .. } => DdlFamily::Call(span, args),
-        ast::AstStmt::UndropTable(_) => DdlFamily::Stub(Stub::Command(C::UndropTable)),
+        // An argument list not read has no typed argument.
+        ast::AstStmt::Call {
+            span,
+            procedure_name_span,
+            args,
+            ..
+        } => DdlFamily::Call(
+            span,
+            procedure_name_span,
+            args.as_deref().unwrap_or_default(),
+        ),
+        ast::AstStmt::UndropTable(s) => DdlFamily::Stub(Stub::Command(match s.object {
+            ast::AstUndropObject::Table | ast::AstUndropObject::MaterializedView => C::UndropTable,
+            ast::AstUndropObject::Volume => C::UndropVolume,
+        })),
         ast::AstStmt::UndropType(_) => DdlFamily::Stub(Stub::Command(C::UndropType)),
+        ast::AstStmt::CreateSnapshot(_) => DdlFamily::Stub(Stub::Command(C::CreateSnapshot)),
+        ast::AstStmt::AlterSnapshot(_) => DdlFamily::Stub(Stub::Command(C::AlterSnapshot)),
+        ast::AstStmt::CreateContact(_) => DdlFamily::Stub(Stub::Command(C::CreateContact)),
+        ast::AstStmt::AlterContact(_) => DdlFamily::Stub(Stub::Command(C::AlterContact)),
         ast::AstStmt::UndropDatabase(_) => DdlFamily::Stub(Stub::Command(C::UndropDatabase)),
         ast::AstStmt::UndropSchema(_) => DdlFamily::Stub(Stub::Command(C::UndropSchema)),
         ast::AstStmt::AnalyzeStmt(_) => DdlFamily::Stub(Stub::Command(C::Analyze)),
+        ast::AstStmt::DbxCommand(c) => {
+            use ast::AstDbxCommandKind as K;
+            let command = |kind: C| DdlFamily::Stub(Stub::Command(kind));
+            match &c.kind {
+                K::Tag { unset: false, .. } => command(C::DbxSetTag),
+                K::Tag { unset: true, .. } => command(C::DbxUnsetTag),
+                K::CreateWidget { .. } => command(C::DbxCreateWidget),
+                K::RemoveWidget { .. } => command(C::DbxRemoveWidget),
+                K::CacheSelect { .. } => command(C::DbxCacheSelect),
+                K::ClearCache => command(C::DbxClearCache),
+                K::InsertDirectory { .. } => command(C::DbxInsertDirectory),
+                K::ConvertToDelta { .. } => command(C::DbxConvertToDelta),
+                K::Reorg { .. } => command(C::DbxReorg),
+                K::Sync { .. } => command(C::DbxSync),
+                K::Generate { .. } => command(C::DbxGenerate),
+                K::CreateBloomFilterIndex { .. } => command(C::DbxCreateBloomFilterIndex),
+                K::DropBloomFilterIndex { .. } => command(C::DbxDropBloomFilterIndex),
+                K::CreateRecipient { using_id, .. } => command(C::DbxCreateRecipient {
+                    using_id: using_id.is_some(),
+                }),
+                K::AlterRecipient { action, .. } => {
+                    use ast::AstAlterRecipientAction as A;
+                    use facts::ddl::RecipientAlterAction as F;
+                    command(C::DbxAlterRecipient {
+                        action: action.as_ref().map(|action| match action {
+                            A::RenameTo(_) => F::RenameTo,
+                            A::OwnerTo { .. } => F::OwnerTo,
+                            A::SetProperties(_) => F::SetProperties,
+                            A::UnsetProperties(_) => F::UnsetProperties,
+                        }),
+                    })
+                }
+                K::AlterProvider { action, .. } => {
+                    use ast::AstAlterProviderAction as A;
+                    use facts::ddl::ProviderAlterAction as F;
+                    command(C::DbxAlterProvider {
+                        action: action.as_ref().map(|action| match action {
+                            A::RenameTo(_) => F::RenameTo,
+                            A::OwnerTo { .. } => F::OwnerTo,
+                        }),
+                    })
+                }
+                K::AddResource { kind, .. } => command(C::DbxAdd(*kind)),
+                K::ListResources { kind, .. } => command(C::DbxList(*kind)),
+                K::Analyze { .. } => command(C::Analyze),
+                K::FsckRepair { .. } => command(C::DbxFsckRepair),
+                K::RepairPrivileges { .. } => command(C::DbxRepairPrivileges),
+                K::LoadData { .. } => command(C::DbxLoadData),
+                K::CreatePolicy(policy) => {
+                    DdlFamily::AbacPolicy(ir::lower_create_abac_policy_to_plan(c, policy, sql))
+                }
+                K::DropPolicy { name, on } => {
+                    DdlFamily::AbacPolicy(ir::lower_drop_abac_policy_to_plan(c, *name, on, sql))
+                }
+            }
+        }
         ast::AstStmt::PgCluster(_) => DdlFamily::Stub(Stub::Command(C::Cluster)),
         ast::AstStmt::PgListen(_) => DdlFamily::Stub(Stub::Command(C::Listen)),
         ast::AstStmt::PgNotify(_) => DdlFamily::Stub(Stub::Command(C::Notify)),
@@ -7250,6 +7615,7 @@ fn ddl_family<'s>(
         ast::AstStmt::Select(_)
         | ast::AstStmt::SetSelect(_)
         | ast::AstStmt::ValuesQuery(_)
+        | ast::AstStmt::PipeQuery(_)
         | ast::AstStmt::Insert(_)
         | ast::AstStmt::ReplaceInto(_)
         | ast::AstStmt::MultiInsert(_)
@@ -7283,7 +7649,11 @@ fn ddl_family<'s>(
         ast::AstStmt::MssqlWhile(_) => kind_only(facts::StatementKind::While),
         ast::AstStmt::MysqlSet(_) => kind_only(facts::StatementKind::Set),
         ast::AstStmt::Savepoint(_) => DdlFamily::Stub(Stub::Command(C::Savepoint)),
-        ast::AstStmt::SetVariable { .. } => kind_only(facts::StatementKind::Set),
+        // Its values lower as a query's row ([`ir::lower_dispatch::route`]).
+        ast::AstStmt::SetVariable { values, .. } => match values.is_empty() {
+            false => DdlFamily::Query,
+            true => kind_only(facts::StatementKind::Set),
+        },
         ast::AstStmt::Block(_) => kind_only(facts::StatementKind::Block),
         ast::AstStmt::If(_) => kind_only(facts::StatementKind::If),
         ast::AstStmt::CaseStmt(_) => kind_only(facts::StatementKind::Case),
@@ -7312,28 +7682,35 @@ fn ddl_family<'s>(
         ast::AstStmt::MysqlDo(_) => kind_only(facts::StatementKind::MysqlDo),
         // A pipe chain's statements are read as statements of their own.
         ast::AstStmt::PipeChain { .. } => kind_only(facts::StatementKind::PipeChain),
-        ast::AstStmt::Describe(_) => DdlFamily::Stub(Stub::Command(C::Describe)),
-        // No family reads these and no kind names them: their record is the
-        // query reading's, of kind `opaque`.
-        ast::AstStmt::SqlcmdCommand { .. }
-        | ast::AstStmt::MysqlUnlockTables(_)
-        | ast::AstStmt::MssqlGoto(_)
-        | ast::AstStmt::MssqlLabel(_)
-        | ast::AstStmt::MssqlCreateRule(_)
-        | ast::AstStmt::Assign { .. }
-        | ast::AstStmt::Let { .. }
-        | ast::AstStmt::LetCursor { .. }
-        | ast::AstStmt::Return { .. }
-        | ast::AstStmt::Raise { .. }
-        | ast::AstStmt::Signal { .. }
-        | ast::AstStmt::Resignal { .. }
-        | ast::AstStmt::GetDiagnostics { .. }
-        | ast::AstStmt::DeclareCondition { .. }
-        | ast::AstStmt::Await { .. }
-        | ast::AstStmt::Cancel { .. }
-        | ast::AstStmt::Break { .. }
-        | ast::AstStmt::Continue { .. }
-        | ast::AstStmt::Null { .. } => DdlFamily::Unread,
+        ast::AstStmt::Describe(s) => DdlFamily::Stub(Stub::Command(C::Describe {
+            table_variant: ir::lower_ddl::described_table_variant(&s.kind),
+        })),
+        ast::AstStmt::MysqlUnlockTables(_) => kind_only(facts::StatementKind::UnlockTables),
+        ast::AstStmt::MssqlGoto(_) => kind_only(facts::StatementKind::Goto),
+        ast::AstStmt::MssqlLabel(_) => kind_only(facts::StatementKind::Label),
+        ast::AstStmt::MssqlCreateRule(_) => kind_only(facts::StatementKind::MssqlCreateRule),
+        ast::AstStmt::Assign { .. } | ast::AstStmt::Let { .. } => {
+            kind_only(facts::StatementKind::Assign)
+        }
+        ast::AstStmt::LetCursor { .. } => kind_only(facts::StatementKind::DeclareCursor),
+        // The value it returns lowers as a query's row.
+        ast::AstStmt::Return { expr, .. } => match expr {
+            Some(_) => DdlFamily::Query,
+            None => kind_only(facts::StatementKind::Return),
+        },
+        ast::AstStmt::Raise { .. } => kind_only(facts::StatementKind::Raise),
+        ast::AstStmt::Signal { .. } => kind_only(facts::StatementKind::Signal),
+        ast::AstStmt::Resignal { .. } => kind_only(facts::StatementKind::Resignal),
+        ast::AstStmt::GetDiagnostics { .. } => kind_only(facts::StatementKind::GetDiagnostics),
+        ast::AstStmt::DeclareCondition { .. } => kind_only(facts::StatementKind::DeclareCondition),
+        ast::AstStmt::Await { .. } => kind_only(facts::StatementKind::Await),
+        ast::AstStmt::Cancel { .. } => kind_only(facts::StatementKind::Cancel),
+        ast::AstStmt::Break { .. } => kind_only(facts::StatementKind::Break),
+        ast::AstStmt::Continue { .. } => kind_only(facts::StatementKind::Continue),
+        ast::AstStmt::Null { .. } => kind_only(facts::StatementKind::Null),
+        // A sqlcmd command line runs what the analysis does not read: it is
+        // counted as skipped, its record the query reading's.
+        ast::AstStmt::SqlcmdCommand { .. } => DdlFamily::Unread,
     }
 }
 
@@ -7365,11 +7742,13 @@ fn function_facts(
     script_reasoning: &dyn facts::reasoning::ScriptReasoning,
 ) -> facts::StatementFacts {
     if let ast::AstStmt::CreateFunction(s) = stmt {
-        let body = ir::procedure_plan::parsed_body(s.body_stmt.as_deref());
-        if let (Some(shape), Some(body)) = (plan.create_body.as_mut(), body) {
-            shape
-                .dynamic_sql_calls
-                .extend(script_reasoning.inter_procedural_calls(body, &s.params));
+        let body = ir::procedure_plan::parsed_body(s.body().and_then(|body| body.stmt.as_deref()));
+        if let Some(shape) = plan.create_body.as_mut() {
+            for body in body.into_iter().chain(s.statements()) {
+                shape
+                    .dynamic_sql_calls
+                    .extend(script_reasoning.inter_procedural_calls(body, s.params()));
+            }
         }
     }
     facts::extract::derive_facts_from_function_plan(&plan, sql)
@@ -7386,7 +7765,8 @@ fn procedure_facts(
     script_reasoning: &dyn facts::reasoning::ScriptReasoning,
 ) -> facts::StatementFacts {
     if let ast::AstStmt::CreateProcedure(s) = stmt {
-        for body in s.body_stmt.as_deref().into_iter().chain(&s.body_statements) {
+        let block = s.code.body().and_then(|body| body.stmt.as_deref());
+        for body in block.into_iter().chain(s.code.statements()) {
             let inter_proc = script_reasoning.inter_procedural_calls(body, &s.params);
             if let Some(body_shape) = plan.create_body.as_mut() {
                 body_shape.dynamic_sql_calls.extend(inter_proc);
@@ -7394,6 +7774,33 @@ fn procedure_facts(
         }
     }
     facts::extract::derive_facts_from_procedure_plan(&plan, sql)
+}
+
+/// The impersonation facts' kind of a principal T-SQL's `EXECUTE AS` or
+/// `EXEC (…) AS` names.
+fn impersonation_principal_kind(
+    kind: ast::types::AstImpersonationPrincipalKind,
+) -> facts::ddl::ImpersonationPrincipalKind {
+    match kind {
+        ast::types::AstImpersonationPrincipalKind::Login => {
+            facts::ddl::ImpersonationPrincipalKind::Login
+        }
+        ast::types::AstImpersonationPrincipalKind::User => {
+            facts::ddl::ImpersonationPrincipalKind::User
+        }
+    }
+}
+
+/// The routine the dialect documents that the name written at `name` of
+/// `sql` calls ([`dialect::Dialect::system_routine`]), where it is one.
+fn documented_routine(
+    sql: &str,
+    name: Option<lexer::token::Span>,
+) -> Option<&'static dialect::SystemRoutine> {
+    let written = ir::utils::slice_span(sql, name?)?;
+    let parts = ir::lower::routine_name(written);
+    let parts: Vec<&str> = parts.iter().map(IdentKey::as_str).collect();
+    ir::normalize::dialect_in_force().system_routine(&parts)
 }
 
 /// The facts of a privilege `plan`, read from the script `sql`. With a
@@ -7472,6 +7879,7 @@ fn command_plan(
     let inputs = ir::IrLowerInputs {
         source: sql,
         placeholder_spans: placeholders,
+        holes: query.holes,
         strict: ir::StrictMode::Permissive,
         func_catalog: function_catalog,
         session: &session,
@@ -7641,7 +8049,7 @@ fn procedure_call_site<'s>(
             span: e.span,
             callee_name_span: e.procedure_name_span,
             args_span: e.args_span,
-            args: &e.args,
+            args: e.args.as_deref().unwrap_or_default(),
             node_id: e.node_id,
             kind: facts::reasoning::CallSiteKind::MssqlExec,
             parameters,
@@ -7656,11 +8064,12 @@ fn procedure_call_site<'s>(
         ..
     } = stmt
     {
+        // An argument list not read has no typed argument.
         return Some(facts::reasoning::CallSite {
             span: *span,
             callee_name_span: Some(*procedure_name_span),
             args_span: *args_span,
-            args,
+            args: args.as_deref().unwrap_or_default(),
             node_id: *node_id,
             kind: facts::reasoning::CallSiteKind::Call,
             parameters,
@@ -7724,38 +8133,18 @@ fn sqlcmd_unread(action: &ast::SqlcmdAction) -> Option<analyzer::SqlcmdUnread> {
 }
 
 /// The sqlcmd command lines of `stmts` that run what the analysis does not
-/// read, by where each starts: what it runs, and the part of the line a
-/// report may quote — the command and the file or server it names, never
-/// the rest (`:connect srv -U u -P password`, an operating-system command).
+/// read, by where each starts: what it runs. A report quotes the line as
+/// written, a password its `-P` gives masked.
 fn unread_sqlcmd_lines(
     stmts: &[&ast::AstStmt],
-) -> std::collections::BTreeMap<u32, (analyzer::SqlcmdUnread, lexer::token::Span)> {
-    use ast::SqlcmdAction as A;
+) -> std::collections::BTreeMap<u32, analyzer::SqlcmdUnread> {
     stmts
         .iter()
         .filter_map(|stmt| {
-            let ast::AstStmt::SqlcmdCommand {
-                span,
-                name_span,
-                action,
-                ..
-            } = stmt
-            else {
+            let ast::AstStmt::SqlcmdCommand { span, action, .. } = stmt else {
                 return None;
             };
-            let unread = sqlcmd_unread(action)?;
-            let quoted_end = match action {
-                A::Include { file_span: named } | A::Connect { server_span: named } => {
-                    named.map_or(name_span.end, |named| named.end)
-                }
-                A::ExitQuery { .. } => span.end,
-                A::Client { .. } | A::OsCommand | A::Edit => name_span.end,
-            };
-            let quoted = lexer::token::Span {
-                start: span.start,
-                end: quoted_end,
-            };
-            Some((span.start, (unread, quoted)))
+            Some((span.start, sqlcmd_unread(action)?))
         })
         .collect()
 }
@@ -7789,42 +8178,6 @@ pub fn coverage_class(stmt: &ast::AstStmt) -> CoverageClass {
         // ── Template directives — counted toward jinja_blocks ──
         S::JinjaPlaceholder { .. } | S::JinjaConditionalStmt(_) => CoverageClass::Jinja,
 
-        // ── Recognized kind, but payload degraded — counted as Partial ──
-        // The statement parsed into its typed node, but a sub-part fell
-        // through to a recognition sink. Pulled out of the analyzed group
-        // below so the dropped payload is not reported as fully analyzed.
-        // Zero actions means the action clause was swallowed (a valid ALTER
-        // TABLE always carries at least one action); Unknown/GovernanceSpan
-        // means an action fell through to a recognition sink.
-        S::AlterTable(a)
-            if a.actions.is_empty()
-                || a.actions.iter().any(|act| {
-                    matches!(
-                        act.kind,
-                        ast::AstAlterTableActionKind::Unknown { .. }
-                            | ast::AstAlterTableActionKind::GovernanceSpan { .. }
-                    )
-                }) =>
-        {
-            CoverageClass::Partial
-        }
-        S::Grant(g)
-            if matches!(
-                g.shape,
-                ast::AstGrantShape::Unparsed { .. } | ast::AstGrantShape::Membership { .. }
-            ) =>
-        {
-            CoverageClass::Partial
-        }
-        S::Revoke(r)
-            if matches!(
-                r.shape,
-                ast::AstRevokeShape::Unparsed { .. } | ast::AstRevokeShape::Membership { .. }
-            ) =>
-        {
-            CoverageClass::Partial
-        }
-
         // ── Everything else is an analyzed statement. Enumerated in full
         //    (no catch-all) so a new `AstStmt` variant must be classified
         //    here explicitly rather than silently defaulting to analyzed. ──
@@ -7832,6 +8185,7 @@ pub fn coverage_class(stmt: &ast::AstStmt) -> CoverageClass {
         | S::Perform(_)
         | S::SetSelect(_)
         | S::ValuesQuery(_)
+        | S::PipeQuery(_)
         | S::Insert(_)
         | S::ReplaceInto(_)
         | S::MultiInsert(_)
@@ -7895,6 +8249,10 @@ pub fn coverage_class(stmt: &ast::AstStmt) -> CoverageClass {
         | S::AlterDatashare(_)
         | S::CreateSecurityIntegration(_)
         | S::AlterSecurityIntegration(_)
+        | S::CreateCatalogIntegration(_)
+        | S::AlterCatalogIntegration(_)
+        | S::CreateMcpServer(_)
+        | S::CreateExternalMcpServer(_)
         | S::AlterReplicationGroup(_)
         | S::AlterFailoverGroup(_)
         | S::AlterUser(_)
@@ -7966,6 +8324,10 @@ pub fn coverage_class(stmt: &ast::AstStmt) -> CoverageClass {
         | S::CreateService(_)
         | S::AlterService(_)
         | S::CreateNotebook(_)
+        | S::CreateSnapshot(_)
+        | S::AlterSnapshot(_)
+        | S::CreateContact(_)
+        | S::AlterContact(_)
         | S::AlterNotebook(_)
         | S::CreateSemanticView(_)
         | S::AlterSemanticView(_)
@@ -8018,7 +8380,7 @@ pub fn coverage_class(stmt: &ast::AstStmt) -> CoverageClass {
         | S::PgExecute(_)
         | S::PgDeallocate(_)
         | S::PgCopy(_)
-        | S::PgRefreshMatview(_)
+        | S::Refresh(_)
         | S::PgListen(_)
         | S::PgNotify(_)
         | S::PgUnlisten(_)
@@ -8052,6 +8414,7 @@ pub fn coverage_class(stmt: &ast::AstStmt) -> CoverageClass {
         | S::PgDropIndex(_)
         | S::PgCreateTablespace(_)
         | S::PgDropTablespace(_)
+        | S::DbxCommand(_)
         | S::BqExportData(_)
         | S::BqLoadData(_)
         | S::MysqlLoadData(_)
@@ -8135,6 +8498,7 @@ pub fn coverage_class(stmt: &ast::AstStmt) -> CoverageClass {
         | S::MssqlExecuteAs(_)
         | S::MssqlRevert { .. }
         | S::MssqlAuditDdl(_)
+        | S::MssqlEventDdl(_)
         | S::MssqlSecurityObjectDdl(_)
         | S::SetVariable { .. }
         | S::PipeChain { .. }
@@ -8168,7 +8532,11 @@ pub fn coverage_class(stmt: &ast::AstStmt) -> CoverageClass {
         | S::CopyIntoTable { .. }
         | S::CopyIntoLocation { .. }
         | S::Unload { .. }
-        | S::RedshiftCopy { .. } => CoverageClass::Analyzed,
+        | S::RedshiftCopy { .. } => match stmt.unread().is_empty() {
+            true => CoverageClass::Analyzed,
+            // Its kind was read; text it holds the parser kept as written.
+            false => CoverageClass::Partial,
+        },
     }
 }
 
@@ -8363,8 +8731,8 @@ fn flatten_statement_tree<'a>(
         // Redshift `UNLOAD ('<query>')`: the query its literal holds, where it
         // was read, is a statement of its own, as CETAS's is.
         ast::AstStmt::Unload { source, .. } => match source {
-            Some(ast::AstUnloadSource::Subquery(q)) => flatten_statement_tree(q, me, out),
-            Some(ast::AstUnloadSource::Table { .. }) | None => {}
+            Ok(ast::AstUnloadSource::Subquery(q)) => flatten_statement_tree(q, me, out),
+            Ok(ast::AstUnloadSource::Table { .. }) | Err(_) => {}
         },
         // PostgreSQL `PREPARE name AS <stmt>`: the statement it holds is
         // a statement of its own. MySQL's `PREPARE name FROM <expr>` holds
@@ -8441,6 +8809,7 @@ fn flatten_statement_tree<'a>(
         | ast::AstStmt::Perform(_)
         | ast::AstStmt::SetSelect(_)
         | ast::AstStmt::ValuesQuery(_)
+        | ast::AstStmt::PipeQuery(_)
         | ast::AstStmt::ReplaceInto(_)
         | ast::AstStmt::MultiInsert(_)
         | ast::AstStmt::Explain(_)
@@ -8464,6 +8833,10 @@ fn flatten_statement_tree<'a>(
         | ast::AstStmt::AlterDatashare(_)
         | ast::AstStmt::CreateSecurityIntegration(_)
         | ast::AstStmt::AlterSecurityIntegration(_)
+        | ast::AstStmt::CreateCatalogIntegration(_)
+        | ast::AstStmt::AlterCatalogIntegration(_)
+        | ast::AstStmt::CreateMcpServer(_)
+        | ast::AstStmt::CreateExternalMcpServer(_)
         | ast::AstStmt::AlterReplicationGroup(_)
         | ast::AstStmt::AlterFailoverGroup(_)
         | ast::AstStmt::AlterAuthenticationPolicy(_)
@@ -8516,6 +8889,7 @@ fn flatten_statement_tree<'a>(
         | ast::AstStmt::BqDropSearchIndex(_)
         | ast::AstStmt::BqDropSnapshotTable(_)
         | ast::AstStmt::BqDropVectorIndex(_)
+        | ast::AstStmt::DbxCommand(_)
         | ast::AstStmt::BqExportData(_)
         | ast::AstStmt::BqExportModel(_)
         | ast::AstStmt::BqLoadData(_)
@@ -8588,6 +8962,7 @@ fn flatten_statement_tree<'a>(
         | ast::AstStmt::MssqlExecuteAs(_)
         | ast::AstStmt::MssqlRevert { .. }
         | ast::AstStmt::MssqlAuditDdl(_)
+        | ast::AstStmt::MssqlEventDdl(_)
         | ast::AstStmt::MssqlSecurityObjectDdl(_)
         | ast::AstStmt::Describe(_)
         | ast::AstStmt::DescribeHistory(_)
@@ -8678,7 +9053,7 @@ fn flatten_statement_tree<'a>(
         | ast::AstStmt::PgNotify(_)
         | ast::AstStmt::PgPublication(_)
         | ast::AstStmt::PgReassignOwned(_)
-        | ast::AstStmt::PgRefreshMatview(_)
+        | ast::AstStmt::Refresh(_)
         | ast::AstStmt::PgSet(_)
         | ast::AstStmt::PgSubscription(_)
         | ast::AstStmt::PgUnlisten(_)
@@ -8733,6 +9108,10 @@ fn flatten_statement_tree<'a>(
         | ast::AstStmt::CreateService(_)
         | ast::AstStmt::AlterService(_)
         | ast::AstStmt::CreateNotebook(_)
+        | ast::AstStmt::CreateSnapshot(_)
+        | ast::AstStmt::AlterSnapshot(_)
+        | ast::AstStmt::CreateContact(_)
+        | ast::AstStmt::AlterContact(_)
         | ast::AstStmt::AlterNotebook(_)
         | ast::AstStmt::CreateSemanticView(_)
         | ast::AstStmt::AlterSemanticView(_)
@@ -8788,6 +9167,7 @@ fn collect_declare_handlers<'a>(
         match body.role {
             ast::BodyRole::ExceptionHandler
             | ast::BodyRole::LoopQuery
+            | ast::BodyRole::Query
             | ast::BodyRole::InsertExec => continue,
             ast::BodyRole::Declarations
             | ast::BodyRole::Block
@@ -8805,310 +9185,14 @@ fn collect_declare_handlers<'a>(
     }
 }
 
-/// Read the source slice covered by `AstDrop::object_type_span` and
-/// classify whether the DROP target is a view (`VIEW` or
-/// `MATERIALIZED VIEW`). Used by the view-DDL dispatch in
-/// `Engine::analyze_ddl_facts` to claim generic `AstStmt::Drop`s that
-/// target views — the table / stage / dynamic-table dispatchers return
-/// `None` for non-matching object types so this check is the last gate.
-fn drop_target_is_view(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_uppercase();
-    matches!(normalized.as_str(), "VIEW" | "MATERIALIZED VIEW")
-}
-
-/// True when a generic `AstStmt::Drop` targets a TAG object.
-fn drop_target_is_tag(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    text.trim().eq_ignore_ascii_case("TAG")
-}
-
-/// True when a generic `AstStmt::Drop` targets a FILE FORMAT object.
-fn drop_target_is_file_format(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.eq_ignore_ascii_case("FILE FORMAT")
-}
-
-/// True when a generic `AstStmt::Drop` targets a NETWORK RULE object.
-fn drop_target_is_network_rule(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.eq_ignore_ascii_case("NETWORK RULE")
-}
-
-/// True when a generic `AstStmt::Drop` targets a RESOURCE MONITOR object.
-fn drop_target_is_resource_monitor(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.eq_ignore_ascii_case("RESOURCE MONITOR")
-}
-
-/// True when a generic `AstStmt::Drop` targets a COMPUTE POOL object.
-fn drop_target_is_compute_pool(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.eq_ignore_ascii_case("COMPUTE POOL")
-}
-
-/// True when a generic `AstStmt::Drop` targets a GIT REPOSITORY object.
-fn drop_target_is_git_repository(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.eq_ignore_ascii_case("GIT REPOSITORY")
-}
-
-/// True when a generic `AstStmt::Drop` targets an IMAGE REPOSITORY object.
-fn drop_target_is_image_repository(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.eq_ignore_ascii_case("IMAGE REPOSITORY")
-}
-
-/// True when a generic `AstStmt::Drop` targets a STREAMLIT object.
-fn drop_target_is_streamlit(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.eq_ignore_ascii_case("STREAMLIT")
-}
-
-/// True when a generic `AstStmt::Drop` targets a SERVICE object.
-fn drop_target_is_service(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.eq_ignore_ascii_case("SERVICE")
-}
-
-/// True when a generic `AstStmt::Drop` targets a NOTEBOOK object.
-fn drop_target_is_notebook(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.eq_ignore_ascii_case("NOTEBOOK")
-}
-
-/// True when a generic `AstStmt::Drop` targets a SEMANTIC VIEW object.
-fn drop_target_is_semantic_view(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.eq_ignore_ascii_case("SEMANTIC VIEW")
-}
-
-/// True when a generic `AstStmt::Drop` targets a CORTEX SEARCH SERVICE object.
-fn drop_target_is_cortex_search_service(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.eq_ignore_ascii_case("CORTEX SEARCH SERVICE")
-}
-
-/// True when a generic `AstStmt::Drop` targets an APPLICATION object (the bare
-/// single-word object, not APPLICATION PACKAGE).
-fn drop_target_is_application(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.eq_ignore_ascii_case("APPLICATION")
-}
-
-/// True when a generic `AstStmt::Drop` targets an APPLICATION PACKAGE object.
-fn drop_target_is_application_package(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.eq_ignore_ascii_case("APPLICATION PACKAGE")
-}
-
-/// True when a generic `AstStmt::Drop` targets a LISTING object.
-fn drop_target_is_listing(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    text.trim().eq_ignore_ascii_case("LISTING")
-}
-
-/// True when a generic `AstStmt::Drop` targets a MANAGED ACCOUNT object.
-fn drop_target_is_managed_account(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.eq_ignore_ascii_case("MANAGED ACCOUNT")
-}
-
-/// True when a generic `AstStmt::Drop` targets an ACCOUNT object (the bare
-/// single-word object, not MANAGED ACCOUNT).
-fn drop_target_is_account(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    text.trim().eq_ignore_ascii_case("ACCOUNT")
-}
-
-/// True when a generic `AstStmt::Drop` targets an ALERT object.
-fn drop_target_is_alert(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    text.trim().eq_ignore_ascii_case("ALERT")
-}
-
-/// True when a generic `AstStmt::Drop` targets a DATA METRIC FUNCTION object.
-fn drop_target_is_data_metric_function(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.eq_ignore_ascii_case("DATA METRIC FUNCTION")
-}
-
-/// Resolve the kind of a generic `AstStmt::Drop` targeting a REPLICATION
-/// GROUP or FAILOVER GROUP object, or `None` if it targets neither.
-fn drop_replication_failover_group_type(
-    s: &ast::AstDrop,
-    sql: &str,
-) -> Option<ir::ReplicationGroupType> {
-    let object_type_span = s.object_type_span?;
-    let text = sql.get(object_type_span.start as usize..object_type_span.end as usize)?;
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.eq_ignore_ascii_case("REPLICATION GROUP") {
-        Some(ir::ReplicationGroupType::Replication)
-    } else if normalized.eq_ignore_ascii_case("FAILOVER GROUP") {
-        Some(ir::ReplicationGroupType::Failover)
-    } else {
-        None
-    }
-}
-
-/// True when a generic `AstStmt::Drop` targets a SECRET object.
-fn drop_target_is_secret(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    text.trim().eq_ignore_ascii_case("SECRET")
-}
-
-/// True when a generic `AstStmt::Drop` targets a SHARE object.
-fn drop_target_is_share(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    text.trim().eq_ignore_ascii_case("SHARE")
-}
-
-/// True when a generic `AstStmt::Drop` targets a SECURITY INTEGRATION.
-fn drop_target_is_security_integration(s: &ast::AstDrop, sql: &str) -> bool {
-    let Some(object_type_span) = s.object_type_span else {
-        return false;
-    };
-    let Some(text) = sql.get(object_type_span.start as usize..object_type_span.end as usize) else {
-        return false;
-    };
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.eq_ignore_ascii_case("SECURITY INTEGRATION")
-}
-
 /// What the query family reads the statements of a script with.
 struct QueryReading<'a> {
     sql: &'a str,
     /// The placeholder spans `sql` was parsed with.
     placeholders: &'a [lexer::token::Span],
+    /// Where the render wrote text the run cannot see
+    /// ([`template::RenderArtifacts::holes`]).
+    holes: template::TemplateHoles<'a>,
     fold: &'a ScriptContextFold,
     /// The script's function catalogs, in the dialect it was parsed in.
     functions: &'a ir::ScriptFunctions,
@@ -9126,9 +9210,6 @@ struct QueryReading<'a> {
     output_columns: bool,
     /// The script's last statement and what reads it as it is lowered here.
     last: Option<&'a dyn ReadsLastStatement>,
-    /// The catalog tags the organization lists as marking a column that
-    /// holds no secret.
-    shown_tags: &'a [rules::ShownColumnTag],
 }
 
 /// What [`QueryReading`] reads a statement at one position with: the
@@ -9140,6 +9221,7 @@ struct QueryPosition<'q> {
     declared: ir::lower::DeclaredNames,
     relations: catalog::RelationsAt<'q>,
     meaning: dialect::SyntaxMeaning,
+    holes: template::TemplateHoles<'q>,
     _values: ir::statement_values::StatementValues,
 }
 
@@ -9151,6 +9233,7 @@ impl QueryPosition<'_> {
             declared: &self.declared,
             meaning: self.meaning,
             relations: self.relations,
+            holes: self.holes,
         }
     }
 }
@@ -9169,6 +9252,7 @@ impl QueryReading<'_> {
             declared: self.fold.declared_at(position),
             relations: self.relations.relations.at(position),
             meaning: self.meaning,
+            holes: self.holes,
             _values: values,
         }
     }
@@ -9228,9 +9312,10 @@ impl QueryReading<'_> {
         let derived_facts = ir::derived_facts::derive_facts_from_indexed_plan(
             self.sql,
             plan,
+            held_plans,
             bindings,
             at.function_catalog,
-            &own_index,
+            held_index.as_ref().unwrap_or(&own_index),
         );
         let catalog_for_facts = self.catalog.map(|_| catalog_ctx);
         // Pass the AST statement's outer span so root `RelPlan::Limit`
@@ -9264,6 +9349,8 @@ pub struct ScriptReading<'a> {
     sql: &'a str,
     /// The placeholder spans `sql` was parsed with.
     placeholders: &'a [lexer::token::Span],
+    /// Where the render wrote text the run cannot see.
+    holes: template::TemplateHoles<'a>,
     fold: &'a ScriptContextFold,
     functions: &'a ir::ScriptFunctions,
     meaning: dialect::SyntaxMeaning,
@@ -9279,11 +9366,14 @@ impl<'a> ScriptReading<'a> {
     /// against `catalog` and `model_catalog`: the relations its statements
     /// make, alter and drop are read as the analysis reads them, `reasoning`
     /// giving what is found of the values a statement makes a relation with.
+    /// `holes` are where the render wrote text the run cannot see
+    /// ([`template::RenderArtifacts::holes`]).
     #[allow(clippy::too_many_arguments)] // the script as read, and what it is read against
     pub fn new(
         script: &ast::AstScript,
         sql: &'a str,
         placeholders: &'a [lexer::token::Span],
+        holes: template::TemplateHoles<'a>,
         fold: &'a ScriptContextFold,
         functions: &'a ir::ScriptFunctions,
         dialect: &dyn dialect::Dialect,
@@ -9295,6 +9385,7 @@ impl<'a> ScriptReading<'a> {
             script,
             sql,
             placeholders,
+            holes,
             fold,
             functions,
             dialect,
@@ -9308,6 +9399,7 @@ impl<'a> ScriptReading<'a> {
         Self {
             sql,
             placeholders,
+            holes,
             fold,
             functions,
             meaning: dialect.syntax_meaning(),
@@ -9337,6 +9429,7 @@ impl<'a> ScriptReading<'a> {
         let query = QueryReading {
             sql: self.sql,
             placeholders: self.placeholders,
+            holes: self.holes,
             fold: self.fold,
             functions: self.functions,
             meaning: self.meaning,
@@ -9346,12 +9439,23 @@ impl<'a> ScriptReading<'a> {
             reasoning: &facts::reasoning::RecognitionOnly,
             output_columns: false,
             last: None,
-            shown_tags: &[],
         };
         let at = query.at(stmt.span().start);
         query
             .lower(stmt, &at, self.relations.take_lowered(stmt.span()))
             .map(|(plan, catalog_ctx, bindings, facts, _)| (plan, catalog_ctx, bindings, facts))
+    }
+}
+
+/// The kind of a statement the query family lowers as the one row its
+/// expressions make: a `RETURN` of a value and a `SET` of variables.
+fn row_statement_kind(stmt: &ast::AstStmt) -> Option<facts::StatementKind> {
+    if let ast::AstStmt::Return { expr: Some(_), .. } = stmt {
+        Some(facts::StatementKind::Return)
+    } else if let ast::AstStmt::SetVariable { .. } = stmt {
+        Some(facts::StatementKind::Set)
+    } else {
+        None
     }
 }
 
@@ -9389,14 +9493,14 @@ fn unload_query_facts(
 /// at), read with `query`: its plan's, what earlier statements made stale,
 /// and the dynamic SQL its expressions run; `None` where it does not lower.
 /// `facts_out` is told when the lowering lost the statement's analysis;
-/// `shown_out` takes its string literals a walk shows safe.
+/// `secrets_out` takes the secrets its walk finds.
 fn query_facts(
     position: usize,
     stmt: &ast::AstStmt,
     query: &QueryReading<'_>,
     script_reasoning: &mut dyn facts::reasoning::ScriptReasoning,
     facts_out: Option<&mut StatementFactsSink<'_>>,
-    mut shown_out: Option<(&dyn dialect::Dialect, &mut facts::secrets::ShownLiterals)>,
+    mut secrets_out: Option<(&dyn dialect::Dialect, &mut facts::secrets::Found)>,
 ) -> Option<facts::StatementFacts> {
     let sql = query.sql;
     let at = query.at(stmt.span().start);
@@ -9413,30 +9517,17 @@ fn query_facts(
         .as_ref()
         .map(|policy| policy.held_plans())
         .unwrap_or_default();
-    if let Some((dialect, shown)) = shown_out.as_mut() {
+    if let Some((dialect, secrets)) = secrets_out.as_mut() {
         let plans: Vec<&ir::RelPlan> = std::iter::once(&rel_plan)
             .chain(held_plans.iter().copied())
             .collect();
-        // A view's column names what its query selects afresh: what a
-        // catalog records of a column of that name tells nothing of it.
-        let mut writes = Vec::new();
-        plan_writes(&rel_plan, &mut writes);
-        let into_view = writes.iter().any(|write| match write {
-            PlanWrite::Insert { target, .. }
-            | PlanWrite::Update { target, .. }
-            | PlanWrite::Merge { target, .. }
-            | PlanWrite::Rows { target } => {
-                at.relations.is_view(query.catalog, target, &at.session)
-            }
-            // A delete stores no value.
-            PlanWrite::Removes { .. } => false,
-        });
         let bodies = policy_facts
             .as_ref()
             .map(|policy| policy.bodies())
             .unwrap_or_default();
         let stated = query.fold.stated_session_at(stmt.span().start);
-        let found = shown_literal_spans(
+        let declared = query.fold.declared_tables_at(stmt.span().start);
+        secrets.extend(statement_secrets(
             stmt,
             &plans,
             &bodies,
@@ -9447,36 +9538,29 @@ fn query_facts(
                 source: sql,
                 dialect: *dialect,
                 functions: function_catalog,
-                tables: query.catalog.filter(|_| !into_view).map(|catalog| {
-                    facts::secrets::CatalogTables {
-                        catalog,
-                        relations: at.relations,
-                        session: &at.session,
-                    }
-                }),
-                written: query.relations.relations.written(),
+                names: query.relations.relations.column_names(),
                 places: facts::secrets::Places {
                     relations: at.relations,
                     catalog: query.catalog,
                     session: &at.session,
                     stated: &stated,
+                    declared: &declared,
                 },
-                shown_tags: query.shown_tags,
             },
-        );
-        shown.spans.extend(found.spans);
-        shown.vetoed.extend(found.vetoed);
+        ));
     }
-    // When lowering bottoms out in an opaque terminal whose reason
-    // means findings were *lost* — not merely a non-query statement
-    // the query path correctly declined — hand the statement span
-    // to the sink, the only channel from here to the report. Drives
-    // confidence; the coverage counts stay parse-defined.
-    if let ir::RelPlan::Opaque { reason, .. } = &rel_plan {
-        if reason.indicates_lost_analysis() {
-            if let Some(sink) = facts_out {
-                sink.record_lost_analysis(stmt.span());
-            }
+    // When lowering reads nothing of the statement, or of a query in it,
+    // hand the statement span to the sink, the only channel from here to
+    // the report. Drives confidence and `--strict`; the coverage counts
+    // stay parse-defined.
+    if let Some(sink) = facts_out {
+        if reads_nothing(&rel_plan) {
+            sink.record_lost_analysis(stmt.span());
+        } else if std::iter::once(&rel_plan)
+            .chain(held_plans.iter().copied())
+            .any(holds_unread_query)
+        {
+            sink.record_read_in_part(stmt.span());
         }
     }
     let catalog_for_facts = query.catalog.map(|_| &catalog_ctx);
@@ -9489,6 +9573,11 @@ fn query_facts(
         &catalog_ctx,
         query.output_columns,
     );
+    // A statement whose plan is the row its expressions make keeps its own
+    // kind, not the `select` the row's would be.
+    if let Some(kind) = row_statement_kind(stmt) {
+        facts.kind = kind;
+    }
     // The tables the session holds: named as one, or a table it writes that
     // an earlier statement of the script made temporary.
     let mut held_by_session = stmt_facts.session_tables.clone();
@@ -9538,16 +9627,15 @@ fn query_facts(
         );
     }
 
-    // Cross-server dynamic-SQL detection: walk the IR plan for
-    // `dblink_exec` / `OPENQUERY`-style function calls and attach
-    // typed `DynamicSqlCall` entries so DYNSQL-CROSS-SERVER /
-    // DYNSQL-CONCAT can fire at the statement level even though
-    // the surface is an expression, not a dedicated statement type.
-    let cross_server_calls = ir::dynamic_sql::collect_cross_server_dynamic_sql_calls(
+    // Function calls that run an argument as SQL text (`dblink_exec`,
+    // `OPENQUERY`, `query_to_xml`): typed `DynamicSqlCall` entries, so the
+    // DYNSQL rules fire at the statement level though the surface is an
+    // expression, not a dedicated statement type.
+    let function_calls = ir::dynamic_sql::collect_function_dynamic_sql_calls(
         &rel_plan,
         script_reasoning.dynamic_sql(),
     );
-    for call_ir in &cross_server_calls {
+    for call_ir in &function_calls {
         facts
             .dynamic_sql_calls
             .push(facts::extract::project_dynamic_sql_call(call_ir));
@@ -9609,6 +9697,10 @@ impl facts::reasoning::TablePlaces for StatementPlaces<'_> {
             schema: table.schema.as_ref().map(|part| part.raw.clone()),
             name: table.name.raw.clone(),
             span: None,
+            unknown: table
+                .unknown
+                .as_ref()
+                .map(facts::identity::UnknownTable::name),
         };
         let resolved = self
             .relations
@@ -9624,11 +9716,10 @@ impl facts::reasoning::TablePlaces for StatementPlaces<'_> {
     }
 }
 
-/// The string literals of `stmt`, lowered to `plans` and the policy
-/// `bodies` with `bindings`, and of the values it holds outside any query,
-/// that a walk shows safe, and the literals it finds to be a secret's value
-/// ([`facts::secrets::plan_literals`], [`facts::secrets::script_literals`]).
-fn shown_literal_spans(
+/// The secrets of `stmt`, lowered to `plans` and the policy `bodies` with
+/// `bindings`, and of the values it holds outside any query
+/// ([`facts::secrets::plan_secrets`], [`facts::secrets::script_secrets`]).
+fn statement_secrets(
     stmt: &ast::AstStmt,
     plans: &[&ir::RelPlan],
     bodies: &[&ir::ScalarExpr],
@@ -9636,12 +9727,12 @@ fn shown_literal_spans(
     session: &ir::SessionContext,
     around: ir::lower::AroundStatement<'_>,
     reading: facts::secrets::Reading<'_>,
-) -> facts::secrets::ShownLiterals {
-    let mut shown = facts::secrets::plan_literals(plans, bodies, bindings, reading);
-    let held = facts::secrets::script_literals(stmt, session, around, reading);
-    shown.spans.extend(held.spans);
-    shown.vetoed.extend(held.vetoed);
-    shown
+) -> facts::secrets::Found {
+    let mut found = facts::secrets::plan_secrets(plans, bodies, bindings, reading);
+    found.extend(facts::secrets::script_secrets(
+        stmt, session, around, reading,
+    ));
+    found
 }
 
 /// Fold one substitution stage's unresolved-variable placeholders (deployment
@@ -9736,14 +9827,19 @@ fn script_context_fold_reading(
     dialect: &dyn dialect::Dialect,
     elsewhere: &dyn facts::reasoning::Reasoning,
 ) -> ScriptContextFold {
-    let mut role_changes: Vec<(u32, facts::IdentName)> = Vec::new();
-    let mut db_changes: Vec<(u32, facts::IdentName)> = Vec::new();
-    let mut schema_changes: Vec<(u32, Option<facts::IdentName>)> = Vec::new();
-    let mut search_path_changes: Vec<(u32, Vec<facts::IdentName>)> = Vec::new();
-    // Whether each path set names the session's user, whose schema the
-    // run does not know.
-    let mut user_path_changes: Vec<(u32, bool)> = Vec::new();
+    // What each statement at any depth sets the session's namespace to,
+    // placed once every body that may not run is known.
+    let mut namespace_events: Vec<NamespaceEvent> = Vec::new();
     let mut routine_search_paths: Vec<(std::ops::Range<u32>, Vec<facts::IdentName>)> = Vec::new();
+    // The bodies of routines the dialect runs in the routine's own namespace.
+    let mut routine_namespaces: Vec<(std::ops::Range<u32>, RoutineNamespace)> = Vec::new();
+    // What the text run inside the text a statement runs is read with.
+    let namespace_budget = std::cell::Cell::new(BodyBudget::FULL);
+    let body_namespace = dialect.syntax_meaning().routine_body_namespace;
+    // The stretch of the script each `CREATE SCHEMA`'s elements cover, with
+    // the schema, and whether the statement read may be one of the last's.
+    let mut schema_element_scopes: Vec<(std::ops::Range<u32>, facts::IdentName)> = Vec::new();
+    let mut in_schema_elements = false;
     // Literals executed as written, (scope, variable name, literal)
     // assignments, and the variables executed, each with its scope.
     let mut dynamic_sql_literals: Vec<ir::dynamic_sql::ExecutedLiteral> = Vec::new();
@@ -9753,6 +9849,12 @@ fn script_context_fold_reading(
         ir::dynamic_sql::ExecutedLiteral,
     )> = Vec::new();
     let mut executed: Vec<(VariableScope, ir::dynamic_sql::ExecutedVariable)> = Vec::new();
+    // Each string literal assigned to each variable, by where its statement
+    // starts.
+    let mut held_literals: std::collections::BTreeMap<
+        FlowVariable,
+        Vec<(u32, ir::dynamic_sql::ExecutedLiteral)>,
+    > = std::collections::BTreeMap::new();
     // The texts assigned and executed, by where their statement starts.
     let mut text_events: Vec<(u32, VariableScope, TextEvent)> = Vec::new();
     // The routines the script creates and calls, and how each variable's
@@ -9786,6 +9888,24 @@ fn script_context_fold_reading(
     let mut statements: Vec<FoldStatement> = Vec::new();
     let mut statement_at: std::collections::BTreeMap<(u32, u32), usize> =
         std::collections::BTreeMap::new();
+    // The statements the script prepares, each with the values every
+    // `EXECUTE` of it binds.
+    let mut prepared: Vec<PreparedStatement> = Vec::new();
+    // Each variable a `SELECT` assigns a selected value, with the span of
+    // the `SELECT` and the value's place in its select list.
+    let mut selected: Vec<(FlowVariable, lexer::token::Span, usize)> = Vec::new();
+    // Each table variable declared, by its batch, where its declaration
+    // starts, its name and its columns in order.
+    let mut declared_tables: Vec<DeclaredTable> = Vec::new();
+    // Each statement that makes, drops or gives a `MODE` to a network rule.
+    let mut network_rules: Vec<NetworkRuleEvent> = Vec::new();
+    // Each statement that makes or drops a principal.
+    let mut principals: Vec<PrincipalEvent> = Vec::new();
+    // What each top-level statement does to a table's properties, and the
+    // table each statement that maintains one acts on.
+    let mut property_changes: Vec<PropertyChange> = Vec::new();
+    let mut maintained: std::collections::BTreeMap<(u32, u32), ir::TableTarget> =
+        std::collections::BTreeMap::new();
     for stmt in &script.stmts {
         // T-SQL's `GO` ends a batch: the next one's variables are its own.
         if let ast::AstStmt::GoBatchSeparator { .. } = stmt {
@@ -9797,6 +9917,29 @@ fn script_context_fold_reading(
                 to,
                 names,
             }));
+        }
+        // T-SQL's schema elements: the statements after a `CREATE SCHEMA`
+        // that make or grant on objects, up to the first that does neither.
+        let element = matches!(
+            stmt,
+            ast::AstStmt::CreateTable(_)
+                | ast::AstStmt::CreateView(_)
+                | ast::AstStmt::Grant(_)
+                | ast::AstStmt::Revoke(_)
+                | ast::AstStmt::Deny(_)
+        );
+        match schema_element_scopes.last_mut() {
+            Some((covered, _)) if in_schema_elements && element => {
+                covered.end = stmt.span().end;
+            }
+            Some(_) | None => in_schema_elements = false,
+        }
+        if let ast::AstStmt::CreateSchema(schema) = stmt {
+            let named = use_target_components(sql, schema.name_span).pop();
+            if let Some(named) = named.filter(|_| schema.elements_follow) {
+                schema_element_scopes.push((schema.span.end..schema.span.end, named));
+                in_schema_elements = true;
+            }
         }
         let declares = declared_variables(stmt, sql);
         if !declares.is_empty() {
@@ -9810,12 +9953,25 @@ fn script_context_fold_reading(
             statement_at
                 .entry((span.start, span.end))
                 .or_insert(statements.len());
+            let at = inner.span().start;
+            let scope = flows.scope_at(&mut open, at, batch);
+            // The innermost routine whose body holds the statement.
+            let holding_routine = open.last().copied();
+            let set = namespace_set(inner, sql, dialect);
+            if !set.is_empty() {
+                namespace_events.push(NamespaceEvent {
+                    span: inner.span(),
+                    set,
+                    routine: holding_routine,
+                });
+            }
             statements.push(FoldStatement {
                 parent: parent.map(|p| first + p),
                 body: holding_body(inner, sql),
                 parameters: ir::dynamic_sql::created_routine(inner)
                     .map(|(_, params)| ir::dynamic_sql::parameter_keys(params, sql))
                     .unwrap_or_default(),
+                scope,
             });
             if !cut_ids.is_empty() && cut_ids.contains(&inner.node_id()) {
                 let span = inner.span();
@@ -9823,16 +9979,24 @@ fn script_context_fold_reading(
             }
             declared.extend(declared_in(inner, sql));
             // A routine's own `SET search_path` is its body's path.
+            // Staged code and a body with no text have no range.
+            let body_start = |body: Option<&ast::AstRoutineBody>, end: u32| {
+                body.and_then(|body| body.span)
+                    .map_or(end, |text| text.start)
+            };
             let routine_path = if let ast::AstStmt::CreateFunction(function) = inner {
                 function
-                    .search_path
-                    .as_ref()
-                    .map(|entries| (entries, function.body_span.start..function.span.end))
+                    .routine()
+                    .and_then(|routine| routine.search_path.as_ref())
+                    .map(|entries| {
+                        let end = function.span.end;
+                        (entries, body_start(function.body(), end)..end)
+                    })
             } else if let ast::AstStmt::CreateProcedure(procedure) = inner {
-                procedure
-                    .search_path
-                    .as_ref()
-                    .map(|entries| (entries, procedure.body_span.start..procedure.span.end))
+                procedure.search_path.as_ref().map(|entries| {
+                    let end = procedure.span.end;
+                    (entries, body_start(procedure.code.body(), end)..end)
+                })
             } else {
                 None
             };
@@ -9844,20 +10008,44 @@ fn script_context_fold_reading(
                     .collect();
                 routine_search_paths.push((body, listed));
             }
-            let at = inner.span().start;
-            let scope = flows.scope_at(&mut open, at, batch);
+            if let ast::AstStmt::DeclareTable {
+                name, column_names, ..
+            } = inner
+            {
+                let columns: Option<Vec<String>> = column_names
+                    .iter()
+                    .map(|column| ir::utils::slice_span(sql, (*column)?).map(str::to_string))
+                    .collect();
+                if let (Some(columns), Some(name)) =
+                    (columns, ir::utils::slice_span(sql, name.span))
+                {
+                    declared_tables.push(DeclaredTable {
+                        batch,
+                        at,
+                        name: IdentKey::new(name),
+                        columns,
+                    });
+                }
+            }
+            for (target, place) in ir::dynamic_sql::selected_into(inner) {
+                if let Some(variable) = names.variable(scope, &target, false) {
+                    selected.push((variable, inner.span(), place));
+                }
+            }
             let texts = ir::dynamic_sql::assigned_texts(inner, sql, dialect);
-            assigned.extend(
-                ir::dynamic_sql::assigned_string_literals(&texts)
-                    .into_iter()
-                    .map(|(text, literal)| {
-                        (
-                            names.scope(scope, &text.name, text.session),
-                            text.name,
-                            literal,
-                        )
-                    }),
-            );
+            for (text, literal) in ir::dynamic_sql::assigned_string_literals(&texts) {
+                if let Some(variable) = names.variable(scope, &text.name, text.session) {
+                    held_literals
+                        .entry(variable)
+                        .or_default()
+                        .push((at, literal.clone()));
+                }
+                assigned.push((
+                    names.scope(scope, &text.name, text.session),
+                    text.name,
+                    literal,
+                ));
+            }
             for text in &texts {
                 flows.assigned(names, scope, text, at);
                 if let Some(variable) = names.variable(scope, &text.name, text.session) {
@@ -9865,20 +10053,41 @@ fn script_context_fold_reading(
                     assignments.push(VariableAssignment {
                         variable,
                         span: inner.span(),
-                        text: match text.choice {
-                            true => None,
-                            false => whole_literal_text(&text.pieces, sql),
-                        },
+                        pieces: (!text.choice).then(|| text.pieces.clone()),
+                        scope,
                     });
                 }
             }
-            unsettled.extend(inner.bodies().iter().filter_map(|body| {
+            let bodies = inner.bodies();
+            unsettled.extend(bodies.iter().filter_map(|body| {
                 Some(UnsettledBody {
                     owner: inner.span(),
                     routine: unsettled_body(body.role)?,
                 })
             }));
-            if !ir::dynamic_sql::routine_calls(inner, sql).is_empty() {
+            for body in &bodies {
+                let (Some(first), Some(last)) = (body.stmts.first(), body.stmts.last()) else {
+                    continue;
+                };
+                let own = body.routine.and_then(|routine| {
+                    routine_namespace(routine, inner.span().start, sql, body_namespace)
+                });
+                if let Some(own) = own {
+                    routine_namespaces.push((first.span().start..last.span().end, own));
+                }
+            }
+            // A call that may set a session variable: a procedure's (the
+            // statement's own, or a table call the dialect may run one by),
+            // or a function's where the dialect's functions may set one.
+            let sets_session = |call: &ir::dynamic_sql::RoutineCall<'_>| {
+                call.node == inner.node_id()
+                    || (call.table && dialect.table_calls_may_run_procedures())
+                    || names.session_variables.set_by_functions()
+            };
+            if ir::dynamic_sql::routine_calls(inner, sql)
+                .iter()
+                .any(sets_session)
+            {
                 calls_end.push(inner.span().end);
             }
             text_events.extend(
@@ -9888,6 +10097,18 @@ fn script_context_fold_reading(
             );
             let pieces = ir::dynamic_sql::executed_pieces(inner, sql, dialect);
             if !pieces.is_empty() {
+                // Text run that changes the namespace changes it as the text,
+                // read, says.
+                if dialect.executed_namespace_change_lasts() {
+                    let set = executed_namespace_set(&pieces, sql, dialect, 0, &namespace_budget);
+                    if !set.is_empty() {
+                        namespace_events.push(NamespaceEvent {
+                            span: inner.span(),
+                            set,
+                            routine: holding_routine,
+                        });
+                    }
+                }
                 flows.executed(names, scope, &pieces, at);
                 dynamic_sql_literals.extend(ir::dynamic_sql::executed_literals(&pieces));
                 executed.extend(
@@ -9901,117 +10122,16 @@ fn script_context_fold_reading(
             if let Some(routine) = flows.created(inner, sql) {
                 open.push(routine);
             }
-        }
-        if let ast::AstStmt::Use(u) = stmt {
-            let plan = ir::lower_use_to_use_plan(u, sql);
-            // The USE takes effect for statements after it.
-            let pos = stmt.span().end;
-            match plan.kind {
-                ir::UseKind::Role => {
-                    if let Some(target) = plan.target {
-                        role_changes.push((
-                            pos,
-                            facts::IdentName::from_parts(target.raw, target.normalized),
-                        ));
-                    }
-                }
-                // `USE DATABASE`, `USE CATALOG` (the first of three name
-                // levels, as in `catalog.schema.table`), `USE SCHEMA`, bare
-                // `USE <db>`, and the qualified `USE <db>.<schema>` forms set
-                // the default namespace that later bare table refs resolve
-                // under.
-                ir::UseKind::Database | ir::UseKind::Catalog | ir::UseKind::Schema => {
-                    let comps = use_target_components(sql, u.object_span);
-                    match (plan.kind, comps.as_slice()) {
-                        // `db.schema` (qualified USE / USE SCHEMA db.schema): set both.
-                        (_, [db, schema]) => {
-                            db_changes.push((pos, db.clone()));
-                            schema_changes.push((pos, Some(schema.clone())));
-                        }
-                        // A database is the schema where the dialect says so.
-                        (ir::UseKind::Database, [db]) => {
-                            match dialect.syntax_meaning().database_level {
-                                dialect::DatabaseLevel::Schema => {
-                                    schema_changes.push((pos, Some(db.clone())))
-                                }
-                                dialect::DatabaseLevel::AboveSchema
-                                | dialect::DatabaseLevel::NotStated => {
-                                    db_changes.push((pos, db.clone()))
-                                }
-                            }
-                        }
-                        (ir::UseKind::Catalog, [db]) => db_changes.push((pos, db.clone())),
-                        (ir::UseKind::Schema, [schema]) => {
-                            schema_changes.push((pos, Some(schema.clone())))
-                        }
-                        // Empty, or more than two components: nothing usable.
-                        _ => {}
-                    }
-                }
-                ir::UseKind::Warehouse | ir::UseKind::SecondaryRoles => {}
-            }
-        }
-        // `SET search_path` lists, past the user's own schema, where a name
-        // written without a schema after it is looked for, in order: one
-        // schema places such a name; more are searched, the first taking
-        // what a statement makes. A reset leaves the dialect's own path.
-        let set_config = set_config_where_written(stmt, sql);
-        if let Some(listed) = set_config {
-            let pos = stmt.span().end;
-            let names_user = listed.iter().any(|schema| schema.normalized == "$user");
-            user_path_changes.push((pos, names_user));
-            let mut listed: Vec<facts::IdentName> = listed
-                .into_iter()
-                .filter(|schema| schema.normalized != "$user")
-                .collect();
-            // A path naming the user's schema places a bare name in none
-            // the run states.
-            if listed.len() == 1 && !names_user {
-                schema_changes.push((pos, listed.pop()));
-                search_path_changes.push((pos, Vec::new()));
-            } else {
-                schema_changes.push((pos, None));
-                search_path_changes.push((pos, listed));
-            }
-        }
-        if let ast::AstStmt::PgSet(set) = stmt {
-            let pos = stmt.span().end;
-            match set.kind {
-                ast::PgSetKind::SetSearchPath => {
-                    let written: Vec<facts::IdentName> = set
-                        .search_path
-                        .iter()
-                        .filter_map(|span| search_path_schema(sql, *span))
-                        .collect();
-                    // A schema not read as a name is one the run does not
-                    // know, as the user's is.
-                    let names_user = written.len() != set.search_path.len()
-                        || written.iter().any(|schema| schema.normalized == "$user");
-                    user_path_changes.push((pos, names_user));
-                    let mut listed: Vec<facts::IdentName> = written
-                        .into_iter()
-                        .filter(|schema| schema.normalized != "$user")
-                        .collect();
-                    if listed.len() == 1 && !names_user {
-                        schema_changes.push((pos, listed.pop()));
-                        search_path_changes.push((pos, Vec::new()));
-                    } else {
-                        schema_changes.push((pos, None));
-                        search_path_changes.push((pos, listed));
-                    }
-                }
-                ast::PgSetKind::ResetSearchPath | ast::PgSetKind::ResetAll => {
-                    schema_changes.push((pos, None));
-                    search_path_changes.push((pos, Vec::new()));
-                    user_path_changes.push((pos, false));
-                }
-                ast::PgSetKind::SetRole
-                | ast::PgSetKind::SetSessionAuthorization
-                | ast::PgSetKind::SetParameter
-                | ast::PgSetKind::ResetRole
-                | ast::PgSetKind::ResetSessionAuthorization
-                | ast::PgSetKind::ResetParameter => {}
-            }
+            PreparedStatement::read(inner, sql, &mut prepared);
+            network_rules.extend(NetworkRuleEvent::of(inner, sql, parent.is_none()));
+            principals.extend(PrincipalEvent::of(inner, sql, parent.is_none()));
+            PropertyChange::read(
+                inner,
+                sql,
+                parent.is_none(),
+                &mut property_changes,
+                &mut maintained,
+            );
         }
         declared_functions.extend(declared_function(stmt, sql));
     }
@@ -10024,12 +10144,33 @@ fn script_context_fold_reading(
                 names,
             }),
     );
-    let variable_texts = variable_timelines(assignments, &unsettled, &flows.routines);
+    let NamespaceChanges {
+        role_changes,
+        db_changes,
+        schema_changes,
+        search_path_changes,
+        user_path_changes,
+        routine_unknown,
+        pending: pending_uses,
+    } = place_namespace_changes(namespace_events, &unsettled, &flows);
+    let variable_texts = variable_timelines(
+        assignments,
+        &unsettled,
+        &flows.routines,
+        names,
+        &calls_end,
+        dialect,
+    );
     let routine_spans: Vec<lexer::token::Span> =
         flows.routines.iter().map(|routine| routine.span).collect();
     // A call's argument that the routine called runs as SQL is text the
     // call runs.
-    let (arguments_run, routine_runs) = flows.arguments_run(names, dialect, elsewhere);
+    let ArgumentsRun {
+        run: arguments_run,
+        may_run,
+        routine_runs,
+        bound: parameter_arguments,
+    } = flows.arguments_run(names, dialect, elsewhere);
     let arguments_run: Vec<ArgumentText> = arguments_run
         .into_iter()
         .filter(|(_, _, pieces)| !pieces.is_empty())
@@ -10052,8 +10193,28 @@ fn script_context_fold_reading(
             ir::dynamic_sql::ExecutedLiteral::Run(_) => None,
         })
         .collect();
+    // Text a call may run is read for its secrets, not as statements run.
+    for (_, scope, pieces) in may_run {
+        dynamic_sql_literals.extend(ir::dynamic_sql::executed_literals(&pieces));
+        executed.extend(
+            ir::dynamic_sql::executed_variables(&pieces)
+                .into_iter()
+                .map(|variable| names.executed(scope, variable)),
+        );
+    }
     let reached = variables_written_into_executed(&executed, &text_events, names);
     executed.extend(reached);
+    // A value a `SELECT` reads into a variable whose text is run is SQL
+    // text the script runs.
+    let run: std::collections::BTreeSet<FlowVariable> = executed
+        .iter()
+        .filter_map(|(scope, variable)| Some((*scope, variable_key(&variable.name, sql)?)))
+        .collect();
+    let run_reads: Vec<(lexer::token::Span, usize)> = selected
+        .into_iter()
+        .filter(|(variable, ..)| run.contains(variable))
+        .map(|(_, select, place)| (select, place))
+        .collect();
     dynamic_sql_literals.extend(executed_variable_literals(&assigned, &executed, sql));
     let through_variables = literals_run_through_variables(text_events, names);
     dynamic_sql_literals.extend(through_variables.spliced);
@@ -10068,9 +10229,16 @@ fn script_context_fold_reading(
         role_changes,
         db_changes,
         schema_changes,
+        pending_uses,
+        use_db_changes: Vec::new(),
+        use_schema_changes: Vec::new(),
+        unknown_at_start: Vec::new(),
+        routine_unknown,
         search_path_changes,
         user_path_changes,
         routine_search_paths,
+        routine_namespaces,
+        schema_element_scopes,
         default_search_path: match dialect.syntax_meaning().default_search_path {
             dialect::DefaultSearchPath::Schemas(schemas) => schemas,
             dialect::DefaultSearchPath::SessionSchema | dialect::DefaultSearchPath::NotStated => {
@@ -10089,6 +10257,433 @@ fn script_context_fold_reading(
         statement_at,
         batch_starts,
         calls_end,
+        held_literals,
+        parameter_arguments,
+        session_variables: names.session_variables,
+        prepared,
+        run_reads,
+        declared_tables,
+        network_rules,
+        principals,
+        property_changes,
+        maintained,
+        run_principals: RunPrincipals::default(),
+        bound: std::collections::BTreeMap::new(),
+    }
+    .resolving_uses()
+}
+
+/// What a statement of a script does to the `MODE` of the network rule it
+/// names ([`ScriptContextFold::network_rule_mode`]).
+#[derive(Debug, Clone)]
+struct NetworkRuleEvent {
+    /// The rule, each part as written, normalized.
+    name: facts::reasoning::TableIdentity,
+    /// Where the statement starts: the session there fills the parts the
+    /// name leaves out.
+    start: u32,
+    /// Where it holds from: the statement's end.
+    from: u32,
+    left: NetworkRuleLeft,
+}
+
+/// What a statement leaves a network rule as ([`NetworkRuleEvent`]).
+#[derive(Debug, Clone)]
+enum NetworkRuleLeft {
+    /// Standing, with this `MODE`.
+    Mode(String),
+    /// `CREATE … IF NOT EXISTS`: standing with this `MODE` where it did not
+    /// stand before, else as it was.
+    IfAbsent(String),
+    /// Dropped.
+    Dropped,
+    /// Made, dropped or given a `MODE` by a statement in a body, which may
+    /// not run, or not where the script stands.
+    Unsettled,
+}
+
+impl NetworkRuleEvent {
+    /// What `stmt`, at the script's top level where `top_level`, does to
+    /// the `MODE` of the network rule it names; `None` for a statement
+    /// that names none, or leaves its `MODE` as it is.
+    fn of(stmt: &ast::AstStmt, sql: &str, top_level: bool) -> Option<Self> {
+        let plan = if let ast::AstStmt::CreateNetworkRule(s) = stmt {
+            ir::lower_create_network_rule_to_network_rule_plan(s, sql)
+        } else if let ast::AstStmt::AlterNetworkRule(s) = stmt {
+            ir::lower_alter_network_rule_to_network_rule_plan(s, sql)
+        } else if let ast::AstStmt::Drop(s) = stmt {
+            let ast::AstObjectKind::NetworkRule = s.object_kind else {
+                return None;
+            };
+            ir::lower_drop_network_rule_to_network_rule_plan(s, sql)
+        } else {
+            return None;
+        };
+        let changed = match plan.action {
+            ir::NetworkRuleAction::Create => plan.mode_given().map(|given| {
+                let mode = given.mode().to_string();
+                match plan.options.disposition {
+                    ir::CreateDisposition::IfNotExists => NetworkRuleLeft::IfAbsent(mode),
+                    ir::CreateDisposition::Create
+                    | ir::CreateDisposition::OrReplace
+                    | ir::CreateDisposition::OrAlter
+                    | ir::CreateDisposition::OrRefresh
+                    | ir::CreateDisposition::Alter => NetworkRuleLeft::Mode(mode),
+                }
+            }),
+            ir::NetworkRuleAction::Alter => plan
+                .mode_given()
+                .map(|given| NetworkRuleLeft::Mode(given.mode().to_string())),
+            ir::NetworkRuleAction::Drop => Some(NetworkRuleLeft::Dropped),
+        }?;
+        Some(Self {
+            name: network_rule_identity(plan.target.as_ref()?)?,
+            start: stmt.span().start,
+            from: stmt.span().end,
+            left: match top_level {
+                true => changed,
+                false => NetworkRuleLeft::Unsettled,
+            },
+        })
+    }
+}
+
+/// A table's name, each part as the dialect compares it, the parts a
+/// statement leaves out filled from its session
+/// ([`ScriptContextFold::table_key`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct TableKey {
+    db: Option<IdentKey>,
+    schema: Option<IdentKey>,
+    name: IdentKey,
+}
+
+/// `table`'s properties after `changes`: each removed key dropped, each
+/// key set given its new value.
+fn apply_properties(table: &mut Vec<facts::SettingFacts>, changes: &[facts::SettingFacts]) {
+    for change in changes {
+        table.retain(|property| property.key.normalized != change.key.normalized);
+        if !change.unset {
+            table.push(change.clone());
+        }
+    }
+}
+
+/// What a top-level statement does to the properties of a table
+/// ([`ScriptContextFold::target_properties_at`]).
+#[derive(Debug, Clone)]
+struct PropertyChange {
+    /// Where the statement starts.
+    at: u32,
+    table: ir::TableTarget,
+    change: PropertyChangeKind,
+}
+
+#[derive(Debug, Clone)]
+enum PropertyChangeKind {
+    /// A `CREATE TABLE` that replaces any table of its name: its own
+    /// properties, none of those before.
+    Replace(Vec<facts::SettingFacts>),
+    /// Properties set or removed, the others kept: `ALTER TABLE … SET |
+    /// UNSET TBLPROPERTIES`, and a `CREATE TABLE` that may leave a table
+    /// of its name as it is.
+    Update(Vec<facts::SettingFacts>),
+    /// `DROP TABLE`: none left.
+    Clear,
+    /// A rename: the properties move to `to`.
+    Rename { to: ir::TableTarget },
+}
+
+impl PropertyChange {
+    /// Record what `stmt` does to a table's properties, where it is a
+    /// top-level statement, and the table it maintains.
+    fn read(
+        stmt: &ast::AstStmt,
+        sql: &str,
+        top_level: bool,
+        changes: &mut Vec<PropertyChange>,
+        maintained: &mut std::collections::BTreeMap<(u32, u32), ir::TableTarget>,
+    ) {
+        let span = stmt.span();
+        let family = ddl_family(stmt, sql, &[]);
+        if let DdlFamily::TableMaintenance(plan) = family {
+            if let Some(target) = plan.target {
+                maintained.insert((span.start, span.end), target);
+            }
+            return;
+        }
+        let DdlFamily::Table(plan, _) = family else {
+            return;
+        };
+        if !top_level {
+            return;
+        }
+        let properties = || {
+            plan.properties
+                .iter()
+                .map(facts::extract::project_table_property)
+                .collect::<Vec<_>>()
+        };
+        let mut push = |table: ir::TableTarget, change| {
+            changes.push(PropertyChange {
+                at: span.start,
+                table,
+                change,
+            })
+        };
+        if let ir::TableAction::Rename = plan.action {
+            for pair in &plan.renames {
+                push(
+                    pair.from.clone(),
+                    PropertyChangeKind::Rename {
+                        to: pair.to.clone(),
+                    },
+                );
+            }
+            return;
+        }
+        let Some(table) = plan.target.clone() else {
+            return;
+        };
+        let change = match plan.action {
+            ir::TableAction::Create => Some(match plan.options.disposition {
+                ir::CreateDisposition::Create | ir::CreateDisposition::OrReplace => {
+                    PropertyChangeKind::Replace(properties())
+                }
+                ir::CreateDisposition::IfNotExists
+                | ir::CreateDisposition::OrAlter
+                | ir::CreateDisposition::Alter
+                | ir::CreateDisposition::OrRefresh => PropertyChangeKind::Update(properties()),
+            }),
+            ir::TableAction::Alter => {
+                (!plan.properties.is_empty()).then(|| PropertyChangeKind::Update(properties()))
+            }
+            ir::TableAction::Drop => Some(PropertyChangeKind::Clear),
+            ir::TableAction::Rename
+            | ir::TableAction::Truncate
+            | ir::TableAction::DropAllRowAccessPolicies => None,
+        };
+        if let Some(change) = change {
+            push(table.clone(), change);
+        }
+        // `ALTER TABLE … RENAME TO <name>`, after what else it changes.
+        if let ast::AstStmt::AlterTable(alter) = stmt {
+            for action in &alter.actions {
+                if let ast::AstAlterTableActionKind::RenameTo { new_name_span, .. } = action.kind {
+                    let to = ir::table_plan::target_from_span(sql, new_name_span);
+                    push(table.clone(), PropertyChangeKind::Rename { to });
+                }
+            }
+        }
+    }
+}
+
+/// What a statement of a script makes of the name of a principal
+/// ([`ScriptContextFold::created_principal_at`]).
+#[derive(Debug, Clone)]
+struct PrincipalEvent {
+    /// The namespace the name is in.
+    namespace: ir::privilege_plan::PrincipalNamespace,
+    /// The name, as the dialect compares a principal's ([`principal_key`]).
+    name: IdentKey,
+    /// Where it holds from: the statement's end.
+    from: u32,
+    /// The principal the name stands for after the statement; `None` where
+    /// the statement drops it, or makes or drops it in a body, which may
+    /// not run, or makes it only where no principal of the name stands.
+    left: Option<ir::privilege_plan::CreatedPrincipal>,
+}
+
+impl PrincipalEvent {
+    /// What `stmt`, at the script's top level where `top_level`, makes of
+    /// the names of the principals it creates or drops: a user, a role or
+    /// an application role, of the database; a login or a server role, of
+    /// the server.
+    fn of(stmt: &ast::AstStmt, sql: &str, top_level: bool) -> Vec<Self> {
+        use ast::types::PrincipalKind as Kind;
+        use ir::privilege_plan::CreatedPrincipal as Created;
+        let principal = |kind: Kind, server_scope: bool| match kind {
+            Kind::User => Some(Created::User),
+            Kind::Role if server_scope => Some(Created::ServerRole),
+            Kind::Role => Some(Created::Role),
+            Kind::ApplicationRole => Some(Created::ApplicationRole),
+            Kind::Login => Some(Created::Login),
+            Kind::Group | Kind::DatabaseRole => None,
+        };
+        let (names, made, left): (Vec<lexer::token::Span>, Created, Option<Created>) =
+            if let ast::AstStmt::CreatePrincipal(create) = stmt {
+                let Some(created) = principal(create.principal_kind, create.server_scope) else {
+                    return Vec::new();
+                };
+                let left = (top_level && !create.if_not_exists).then_some(created);
+                (vec![create.name_span], created, left)
+            } else if let ast::AstStmt::DropPrincipal(drop) = stmt {
+                let Some(dropped) = principal(drop.principal_kind, drop.server_scope) else {
+                    return Vec::new();
+                };
+                (drop.names.clone(), dropped, None)
+            } else {
+                return Vec::new();
+            };
+        names
+            .into_iter()
+            .filter_map(|name| {
+                Some(Self {
+                    namespace: made.namespace(),
+                    name: principal_key(sql, name)?,
+                    from: stmt.span().end,
+                    left,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The principals the scripts of a run create, each known to every script
+/// of it whatever their order: by namespace and name, the principal each
+/// top-level `CREATE` of a script that creates it in any case makes, `None`
+/// where the scripts make principals of the name of more than one kind.
+#[derive(Debug, Clone, Default)]
+pub struct RunPrincipals {
+    known: std::sync::Arc<
+        std::collections::BTreeMap<
+            (ir::privilege_plan::PrincipalNamespace, IdentKey),
+            Option<ir::privilege_plan::CreatedPrincipal>,
+        >,
+    >,
+}
+
+impl RunPrincipals {
+    /// Adds the principals `script`, parsed from `sql`, creates at its top
+    /// level, its names compared as the dialect in force compares a
+    /// principal's.
+    pub fn add_script(&mut self, script: &ast::AstScript, sql: &str) {
+        let known = std::sync::Arc::make_mut(&mut self.known);
+        for stmt in &script.stmts {
+            for event in PrincipalEvent::of(stmt, sql, true) {
+                let Some(made) = event.left else {
+                    continue;
+                };
+                known
+                    .entry((event.namespace, event.name))
+                    .and_modify(|held| {
+                        if *held != Some(made) {
+                            *held = None;
+                        }
+                    })
+                    .or_insert(Some(made));
+            }
+        }
+    }
+
+    /// The principal the run's scripts make of `name` in `namespace`.
+    fn principal(
+        &self,
+        namespace: ir::privilege_plan::PrincipalNamespace,
+        name: &IdentKey,
+    ) -> Option<ir::privilege_plan::CreatedPrincipal> {
+        *self.known.get(&(namespace, name.clone()))?
+    }
+}
+
+/// The principal named at `span` of `sql`, its last part as the dialect
+/// compares a principal's name.
+fn principal_key(sql: &str, span: lexer::token::Span) -> Option<IdentKey> {
+    let written = ir::utils::slice_span(sql, span)?.trim();
+    let last = ir::lower_ddl::split_qualified(written).pop()?;
+    Some(IdentKey::new_as(&last, dialect::NameKind::Principal))
+}
+
+/// The network rule `target` names, each part as written, normalized.
+fn network_rule_identity(
+    target: &ir::NetworkRuleTarget,
+) -> Option<facts::reasoning::TableIdentity> {
+    let parts = ir::lower_ddl::split_qualified(&target.name);
+    let (name, qualifiers) = parts.split_last()?;
+    let mut qualifiers = qualifiers.iter().rev().map(String::as_str);
+    let schema = qualifiers.next();
+    let database = qualifiers.next();
+    Some(facts::reasoning::TableIdentity::from_components(
+        database, schema, name,
+    ))
+}
+
+/// A table variable a script declares ([`ScriptContextFold::declared_tables_at`]).
+#[derive(Debug, Clone)]
+struct DeclaredTable {
+    /// The batch it lives in.
+    batch: usize,
+    /// Where its declaration starts.
+    at: u32,
+    name: IdentKey,
+    /// Its columns' names, in order.
+    columns: Vec<String>,
+}
+
+/// A statement a script prepares (`PREPARE name …`), and the values each
+/// `EXECUTE name` after it, before the name is prepared again, binds.
+#[derive(Debug, Clone)]
+struct PreparedStatement {
+    name: IdentKey,
+    /// The text prepared: the statement PostgreSQL's `PREPARE … AS` holds,
+    /// or the expression MySQL's `PREPARE … FROM` runs.
+    text: lexer::token::Span,
+    /// The values each execution binds, in order, by where each is written.
+    executions: Vec<Vec<(Option<IdentKey>, lexer::token::Span)>>,
+}
+
+impl PreparedStatement {
+    /// Record what `stmt`, a statement of `sql`, prepares or binds.
+    fn read(stmt: &ast::AstStmt, sql: &str, prepared: &mut Vec<PreparedStatement>) {
+        if let ast::AstStmt::PgPrepare(prepare) = stmt {
+            let Some(name) = variable_key(&prepare.name, sql) else {
+                return;
+            };
+            let text = match prepare.from_expr.as_deref() {
+                Some(from) => from.span(),
+                None => prepare.body.span(),
+            };
+            prepared.push(PreparedStatement {
+                name,
+                text,
+                executions: Vec::new(),
+            });
+        } else if let ast::AstStmt::PgExecute(execute) = stmt {
+            let Some(name) = variable_key(&execute.name, sql) else {
+                return;
+            };
+            if let Some(statement) = prepared.iter_mut().rev().find(|p| p.name == name) {
+                statement.executions.push(bound_values(stmt, sql));
+            }
+        }
+    }
+
+    /// Where each value an execution binds to the placeholder written at
+    /// `reference` in the text this statement prepares is written, `sql`
+    /// read under `dialect` ([`BindKey`]); `None` where `reference` is no
+    /// placeholder of that text.
+    fn bound_at(
+        &self,
+        sql: &str,
+        dialect: &dyn dialect::Dialect,
+        reference: lexer::token::Span,
+    ) -> Option<Vec<lexer::token::Span>> {
+        if !(self.text.start <= reference.start && reference.end <= self.text.end) {
+            return None;
+        }
+        let text = sql.get(self.text.start as usize..self.text.end as usize)?;
+        let tokens = crate::ir::normalize::tokenize_in_force(text, dialect).tokens;
+        let at = lexer::token::Span {
+            start: reference.start - self.text.start,
+            end: reference.end - self.text.start,
+        };
+        let bind = BindKey::at(text, &tokens, at)?;
+        Some(
+            self.executions
+                .iter()
+                .filter_map(|values| bind.bound(values))
+                .collect(),
+        )
     }
 }
 
@@ -10140,13 +10735,25 @@ impl ReadsLastStatement for ReadLast<'_> {
 /// outside a routine's body create, rename, alter or drop, as the catalog
 /// they were analysed with is read beside them, none a temporary table, a
 /// session's own, holds; and the tables and columns they left removed
-/// ([`facts::reasoning::EarlierRemovals`]).
+/// ([`facts::reasoning::EarlierRemovals`]). Beside them, the principals
+/// every script of the run creates, whatever their order
+/// ([`RunPrincipals`]).
 #[derive(Debug, Clone, Default)]
 pub struct CarriedRelations {
     relations: catalog::ScriptRelations,
+    principals: RunPrincipals,
 }
 
 impl CarriedRelations {
+    /// What a run whose scripts create `principals` carries before its
+    /// first script.
+    pub fn knowing(principals: RunPrincipals) -> Self {
+        Self {
+            relations: catalog::ScriptRelations::default(),
+            principals,
+        }
+    }
+
     /// Whether no script run so far left a relation it changed.
     pub fn is_empty(&self) -> bool {
         self.relations.is_empty()
@@ -10195,6 +10802,7 @@ fn script_relations(
     script: &ast::AstScript,
     sql: &str,
     placeholders: &[lexer::token::Span],
+    holes: template::TemplateHoles<'_>,
     fold: &ScriptContextFold,
     functions: &ir::ScriptFunctions,
     dialect: &dyn dialect::Dialect,
@@ -10215,6 +10823,7 @@ fn script_relations(
     let mut reading = RelationReading {
         sql,
         placeholders,
+        holes,
         fold,
         functions,
         dialect,
@@ -10249,12 +10858,17 @@ fn script_relations(
     // Each run met is decided where it runs, from the reading's parse of
     // its text: what a run writes holds at every statement of the script.
     let bodies = match runs {
-        RunTexts::Read { dialect, analysed } => {
+        RunTexts::Read {
+            dialect,
+            withheld,
+            analysed,
+        } => {
             let met = std::mem::take(&mut reading.met);
             Some(DynamicBodies::read(
                 sql,
                 fold,
                 dialect,
+                withheld,
                 analysed,
                 Some((&mut reading, &met)),
             ))
@@ -10405,9 +11019,9 @@ fn statement_assigns(
             Assigns::Beside(row)
         }
         // A routine called assigns an argument passed to an `OUT` or
-        // `INOUT` parameter.
+        // `INOUT` parameter; an argument list not read, none.
         ast::AstStmt::Call { args, .. } => {
-            for (position, arg) in args.iter().enumerate() {
+            for (position, arg) in args.as_deref().unwrap_or_default().iter().enumerate() {
                 if let ast::AstExpr::Ident { column_ref, .. } = &arg.value {
                     let span = lexer::token::Span {
                         start: column_ref
@@ -10428,6 +11042,7 @@ fn statement_assigns(
         // Assign no variable.
         ast::AstStmt::SetSelect(_)
         | ast::AstStmt::ValuesQuery(_)
+        | ast::AstStmt::PipeQuery(_)
         | ast::AstStmt::OpaqueContent { .. }
         | ast::AstStmt::GoBatchSeparator { .. }
         | ast::AstStmt::SqlcmdCommand { .. }
@@ -10437,6 +11052,7 @@ fn statement_assigns(
         | ast::AstStmt::MssqlExecuteAs(_)
         | ast::AstStmt::MssqlRevert { .. }
         | ast::AstStmt::MssqlAuditDdl(_)
+        | ast::AstStmt::MssqlEventDdl(_)
         | ast::AstStmt::MssqlSecurityObjectDdl(_)
         | ast::AstStmt::MssqlTryCatch(_)
         | ast::AstStmt::MssqlIf(_)
@@ -10501,6 +11117,10 @@ fn statement_assigns(
         | ast::AstStmt::AlterDatashare(_)
         | ast::AstStmt::CreateSecurityIntegration(_)
         | ast::AstStmt::AlterSecurityIntegration(_)
+        | ast::AstStmt::CreateCatalogIntegration(_)
+        | ast::AstStmt::AlterCatalogIntegration(_)
+        | ast::AstStmt::CreateMcpServer(_)
+        | ast::AstStmt::CreateExternalMcpServer(_)
         | ast::AstStmt::AlterReplicationGroup(_)
         | ast::AstStmt::AlterFailoverGroup(_)
         | ast::AstStmt::AlterPasswordPolicy(_)
@@ -10561,6 +11181,10 @@ fn statement_assigns(
         | ast::AstStmt::CreateService(_)
         | ast::AstStmt::AlterService(_)
         | ast::AstStmt::CreateNotebook(_)
+        | ast::AstStmt::CreateSnapshot(_)
+        | ast::AstStmt::AlterSnapshot(_)
+        | ast::AstStmt::CreateContact(_)
+        | ast::AstStmt::AlterContact(_)
         | ast::AstStmt::AlterNotebook(_)
         | ast::AstStmt::CreateSemanticView(_)
         | ast::AstStmt::AlterSemanticView(_)
@@ -10637,7 +11261,7 @@ fn statement_assigns(
         | ast::AstStmt::PgExecute(_)
         | ast::AstStmt::PgDeallocate(_)
         | ast::AstStmt::PgCopy(_)
-        | ast::AstStmt::PgRefreshMatview(_)
+        | ast::AstStmt::Refresh(_)
         | ast::AstStmt::PgListen(_)
         | ast::AstStmt::PgNotify(_)
         | ast::AstStmt::PgUnlisten(_)
@@ -10667,6 +11291,7 @@ fn statement_assigns(
         | ast::AstStmt::PgDropIndex(_)
         | ast::AstStmt::PgCreateTablespace(_)
         | ast::AstStmt::PgDropTablespace(_)
+        | ast::AstStmt::DbxCommand(_)
         | ast::AstStmt::BqExportData(_)
         | ast::AstStmt::BqLoadData(_)
         | ast::AstStmt::MysqlLoadData(_)
@@ -10789,6 +11414,9 @@ enum WriteHook {
 struct RelationReading<'a> {
     sql: &'a str,
     placeholders: &'a [lexer::token::Span],
+    /// Those of `placeholders` that are the stand-in of a macro call the
+    /// render could not resolve.
+    holes: template::TemplateHoles<'a>,
     fold: &'a ScriptContextFold,
     functions: &'a ir::ScriptFunctions,
     dialect: &'a dyn dialect::Dialect,
@@ -10812,15 +11440,15 @@ struct RelationReading<'a> {
 
 /// A statement running SQL text written whole as one literal, as a
 /// relation reading met it: the literal, where the statement starts, and
-/// the session it runs under ([`RelationReading::note_run_writes`]).
+/// the session it runs under ([`RelationReading::note_run_names`]).
 struct MetRun {
     literal: lexer::token::Span,
     at: u32,
     session: ir::SessionContext,
 }
 
-/// How [`script_relations`] reads what the SQL text a statement runs whole
-/// writes.
+/// How [`script_relations`] reads the names the SQL text a statement runs
+/// whole gives.
 #[derive(Clone, Copy)]
 enum RunTexts<'r> {
     /// With the script, as [`DynamicBodies::read`] reads it under
@@ -10829,10 +11457,12 @@ enum RunTexts<'r> {
     /// that reading's parse of its text ([`RelationReading::decide_read`]).
     Read {
         dialect: &'r dialect::DialectRef,
+        /// The texts every report of the script withholds.
+        withheld: &'r template::WithheldTexts,
         analysed: bool,
     },
-    /// Read with the text that runs this script, which recorded what each
-    /// writes ([`DynamicBodies::run_writes`]).
+    /// Read with the text that runs this script, which recorded the names
+    /// each gives ([`DynamicBodies::run_names`]).
     Recorded(&'r DynamicBodies),
     /// Read by no reading: each text parsed where it is met.
     Parsed,
@@ -11050,7 +11680,8 @@ fn visit_statement_run<'s>(
         };
         let inserted_by = match body.role {
             ast::BodyRole::InsertExec => Some(stmt),
-            ast::BodyRole::Routine
+            ast::BodyRole::Query
+            | ast::BodyRole::Routine
             | ast::BodyRole::Declarations
             | ast::BodyRole::Block
             | ast::BodyRole::Pipe
@@ -11071,7 +11702,7 @@ fn visit_statement_run<'s>(
     }
 }
 
-impl RelationReading<'_> {
+impl<'a> RelationReading<'a> {
     /// Record each routine `stmts`, and the bodies they hold at every
     /// depth, define, `until` the end of the routine whose body holds them
     /// ([`StatementRun::until`]): its name, and whether its body was read.
@@ -11286,7 +11917,9 @@ impl RelationReading<'_> {
                         update_of,
                         sets_row,
                     },
-                    replaces: trigger.or_replace,
+                    replaces: trigger
+                        .or_clause
+                        .is_some_and(|clause| clause.word == ast::AstOrWord::Replace),
                 }]
             }
             // A MySQL trigger of a name in use is not made.
@@ -11335,7 +11968,8 @@ impl RelationReading<'_> {
                 body(),
                 WriteEvents::ANY,
                 false,
-                rule.or_replace,
+                rule.or_clause
+                    .is_some_and(|clause| clause.word == ast::AstOrWord::Replace),
             ),
             ast::AstStmt::CreateTable(create) => {
                 let mut hooks = Vec::new();
@@ -11422,6 +12056,7 @@ impl RelationReading<'_> {
                         | ast::AstAlterTableActionKind::SetColumnMaskingPolicy { .. }
                         | ast::AstAlterTableActionKind::UnsetColumnMaskingPolicy { .. }
                         | ast::AstAlterTableActionKind::SetColumnMask { .. }
+                        | ast::AstAlterTableActionKind::AddColumnMasked { .. }
                         | ast::AstAlterTableActionKind::DropColumnMask { .. }
                         | ast::AstAlterTableActionKind::SetColumnProjectionPolicy { .. }
                         | ast::AstAlterTableActionKind::UnsetColumnProjectionPolicy { .. }
@@ -11507,7 +12142,14 @@ impl RelationReading<'_> {
                         | ast::AstNamedTableAction::RowLevelSecurity
                         | ast::AstNamedTableAction::KeysState
                         | ast::AstNamedTableAction::DropFeature
-                        | ast::AstNamedTableAction::PredictiveOptimization => {}
+                        | ast::AstNamedTableAction::SetLocation
+                        | ast::AstNamedTableAction::ReplaceColumns
+                        | ast::AstNamedTableAction::RefreshSchedule
+                        | ast::AstNamedTableAction::RefreshFiles
+                        | ast::AstNamedTableAction::AddFiles
+                        | ast::AstNamedTableAction::RemoveFiles
+                        | ast::AstNamedTableAction::PredictiveOptimization
+                        | ast::AstNamedTableAction::AppendFrom => {}
                     }
                 }
                 hooks
@@ -11608,6 +12250,7 @@ impl RelationReading<'_> {
             ast::AstStmt::Select(_)
             | ast::AstStmt::SetSelect(_)
             | ast::AstStmt::ValuesQuery(_)
+            | ast::AstStmt::PipeQuery(_)
             | ast::AstStmt::OpaqueContent { .. }
             | ast::AstStmt::GoBatchSeparator { .. }
             | ast::AstStmt::SqlcmdCommand { .. }
@@ -11617,6 +12260,7 @@ impl RelationReading<'_> {
             | ast::AstStmt::MssqlExecuteAs(_)
             | ast::AstStmt::MssqlRevert { .. }
             | ast::AstStmt::MssqlAuditDdl(_)
+            | ast::AstStmt::MssqlEventDdl(_)
             | ast::AstStmt::MssqlSecurityObjectDdl(_)
             | ast::AstStmt::MssqlTryCatch(_)
             | ast::AstStmt::MssqlIf(_)
@@ -11678,6 +12322,10 @@ impl RelationReading<'_> {
             | ast::AstStmt::AlterDatashare(_)
             | ast::AstStmt::CreateSecurityIntegration(_)
             | ast::AstStmt::AlterSecurityIntegration(_)
+            | ast::AstStmt::CreateCatalogIntegration(_)
+            | ast::AstStmt::AlterCatalogIntegration(_)
+            | ast::AstStmt::CreateMcpServer(_)
+            | ast::AstStmt::CreateExternalMcpServer(_)
             | ast::AstStmt::AlterReplicationGroup(_)
             | ast::AstStmt::AlterFailoverGroup(_)
             | ast::AstStmt::AlterPasswordPolicy(_)
@@ -11736,6 +12384,10 @@ impl RelationReading<'_> {
             | ast::AstStmt::CreateService(_)
             | ast::AstStmt::AlterService(_)
             | ast::AstStmt::CreateNotebook(_)
+            | ast::AstStmt::CreateSnapshot(_)
+            | ast::AstStmt::AlterSnapshot(_)
+            | ast::AstStmt::CreateContact(_)
+            | ast::AstStmt::AlterContact(_)
             | ast::AstStmt::AlterNotebook(_)
             | ast::AstStmt::CreateSemanticView(_)
             | ast::AstStmt::AlterSemanticView(_)
@@ -11809,7 +12461,7 @@ impl RelationReading<'_> {
             | ast::AstStmt::PgExecute(_)
             | ast::AstStmt::PgDeallocate(_)
             | ast::AstStmt::PgCopy(_)
-            | ast::AstStmt::PgRefreshMatview(_)
+            | ast::AstStmt::Refresh(_)
             | ast::AstStmt::PgListen(_)
             | ast::AstStmt::PgNotify(_)
             | ast::AstStmt::PgUnlisten(_)
@@ -11836,6 +12488,7 @@ impl RelationReading<'_> {
             | ast::AstStmt::PgDropIndex(_)
             | ast::AstStmt::PgCreateTablespace(_)
             | ast::AstStmt::PgDropTablespace(_)
+            | ast::AstStmt::DbxCommand(_)
             | ast::AstStmt::BqExportData(_)
             | ast::AstStmt::BqLoadData(_)
             | ast::AstStmt::MysqlLoadData(_)
@@ -11961,6 +12614,16 @@ impl RelationReading<'_> {
         self.ddl_inputs_in(self.sql, self.placeholders, at, session)
     }
 
+    /// Where the render wrote text the run cannot see in `sql`: the
+    /// script's where `sql` is the script's text, none in any other.
+    fn holes_in(&self, sql: &str) -> template::TemplateHoles<'a> {
+        if sql == self.sql {
+            self.holes
+        } else {
+            template::TemplateHoles::default()
+        }
+    }
+
     /// [`Self::ddl_inputs`] for a statement of the text `sql`, whose
     /// placeholders are at `placeholders`.
     fn ddl_inputs_in<'i>(
@@ -11973,6 +12636,7 @@ impl RelationReading<'_> {
         ir::IrLowerInputs {
             source: sql,
             placeholder_spans: placeholders,
+            holes: self.holes_in(sql),
             strict: ir::StrictMode::Permissive,
             func_catalog: self.functions.at(at),
             session,
@@ -12509,10 +13173,12 @@ impl RelationReading<'_> {
                 Some(query) => {
                     let declared = self.query_relation_columns(&query, at);
                     let every = declared.as_ref().is_none_or(|declared| declared.every);
+                    let in_order = declared.as_ref().is_none_or(|declared| declared.in_order);
                     self.relations.requery(
                         &key,
                         declared.map(|declared| declared.columns),
                         every,
+                        in_order,
                         site,
                     );
                 }
@@ -12561,54 +13227,14 @@ impl RelationReading<'_> {
         self.relations.forget_ended_triggers(span.start);
         self.change_triggers(stmt, site);
         self.drop_routines(stmt, site);
-        // What it writes and names; a statement writing rows that the
-        // relational lowering reads, where it is lowered below.
-        let deferred = match (
-            statement_effect(stmt, self.sql),
-            ir::lower_dispatch::route(stmt),
-        ) {
-            (StatementEffect::Rows, ir::lower_dispatch::StatementRoute::Relational) => true,
-            (
-                StatementEffect::Rows,
-                ir::lower_dispatch::StatementRoute::Ddl
-                | ir::lower_dispatch::StatementRoute::Opaque
-                | ir::lower_dispatch::StatementRoute::Separator,
-            )
-            | (
-                StatementEffect::Nothing
-                | StatementEffect::Defines(_)
-                | StatementEffect::Alters
-                | StatementEffect::Loads
-                | StatementEffect::RunsText
-                | StatementEffect::Calls
-                | StatementEffect::Runs(_)
-                | StatementEffect::Holds(_)
-                | StatementEffect::DefinesPipe(_)
-                | StatementEffect::RefreshesPipe(_)
-                | StatementEffect::Anything,
-                ir::lower_dispatch::StatementRoute::Relational
-                | ir::lower_dispatch::StatementRoute::Ddl
-                | ir::lower_dispatch::StatementRoute::Opaque
-                | ir::lower_dispatch::StatementRoute::Separator,
-            ) => false,
-        };
-        if deferred {
-            self.note_function_calls(stmt, self.sql, span.start);
-        } else {
-            self.note_effect(
-                stmt,
-                self.sql,
-                self.placeholders,
-                span.start,
-                &session,
-                None,
-            );
-        }
+        // The names it gives a table or a column.
+        self.note_effect(stmt, self.sql, self.placeholders, span.start, &session);
         match change_beside_plan(stmt, self.sql) {
             Some(ChangeBesidePlan::Makes { target, temporary }) => {
                 let edit = RelationEdit::Create {
                     columns: None,
                     every_column: true,
+                    in_order: true,
                     temporary,
                     session_temporary: false,
                     if_not_exists: false,
@@ -12617,12 +13243,8 @@ impl RelationReading<'_> {
                     reruns: &[],
                     query: None,
                     keys: Vec::new(),
-                    view: false,
                 };
                 let made = ddl_target_table(&target);
-                // The table holds the values its statement writes.
-                let place = self.stated_place(&made, span.start);
-                self.relations.written_mut().record(&place, None);
                 self.edit(&made, edit, site);
                 return;
             }
@@ -12675,16 +13297,6 @@ impl RelationReading<'_> {
                 if self.reasoning.provides_analysis() =>
             {
                 let lowered = self.lower_relational(stmt, &session, span.start);
-                if deferred {
-                    self.note_effect(
-                        stmt,
-                        self.sql,
-                        self.placeholders,
-                        span.start,
-                        &session,
-                        lowered.as_ref(),
-                    );
-                }
                 // A plan read only in part, or not lowered, is not read;
                 // else what it calls is read.
                 let read = lowered
@@ -12696,21 +13308,6 @@ impl RelationReading<'_> {
                     self.unread(site);
                 }
                 lowered
-            }
-            // A statement writing rows is lowered for the columns it
-            // writes, and released: kept until the evaluator's turn, the
-            // plans of a long script's writes would all be held at once.
-            ir::lower_dispatch::StatementRoute::Relational if deferred => {
-                let lowered = self.lower_relational(stmt, &session, span.start);
-                self.note_effect(
-                    stmt,
-                    self.sql,
-                    self.placeholders,
-                    span.start,
-                    &session,
-                    lowered.as_ref(),
-                );
-                return;
             }
             ir::lower_dispatch::StatementRoute::Relational => None,
             ir::lower_dispatch::StatementRoute::Ddl => {
@@ -12798,6 +13395,7 @@ impl RelationReading<'_> {
                 | ir::ddl_plan::DdlAction::Revoke
                 | ir::ddl_plan::DdlAction::Execute
                 | ir::ddl_plan::DdlAction::Configure
+                | ir::ddl_plan::DdlAction::Inspect
                 | ir::ddl_plan::DdlAction::ControlFlow
                 | ir::ddl_plan::DdlAction::Transaction
                 | ir::ddl_plan::DdlAction::Backup
@@ -12852,19 +13450,6 @@ impl RelationReading<'_> {
                 } else {
                     Vec::new()
                 };
-                // A table made from a query holds the values it writes.
-                if from_query.get() && !reruns_query {
-                    let place = self.stated_place(&target, span.start);
-                    let written = self.relations.written_mut();
-                    match &declared {
-                        Some(declared) if declared.every => {
-                            for made in &declared.columns {
-                                written.record(&place, Some(&made.column.name.name));
-                            }
-                        }
-                        Some(_) | None => written.record(&place, None),
-                    }
-                }
                 // The query a view runs on each read, read again at a
                 // write into a relation it reads.
                 let query = (reruns_query && !reruns.is_empty()).then(|| {
@@ -12883,6 +13468,7 @@ impl RelationReading<'_> {
                     catalog::name_unnamed_keys(&mut keys, &[]);
                 }
                 let every_column = declared.as_ref().is_none_or(|declared| declared.every);
+                let in_order = declared.as_ref().is_none_or(|declared| declared.in_order);
                 let temporary = plan.options.temporary
                     || matches!(stmt, ast::AstStmt::CreateTable(table) if ir::table_plan::names_a_temporary_table(&table.name));
                 let names_its_columns = matches!(
@@ -12892,24 +13478,24 @@ impl RelationReading<'_> {
                 );
                 let fails_where_it_exists = names_its_columns
                     && clone_of.is_none()
-                    && !plan.options.or_replace
-                    && !plan.options.if_not_exists;
+                    && !plan.options.disposition.or_replace()
+                    && !plan.options.disposition.if_not_exists();
                 let edit = RelationEdit::Create {
                     columns: declared.map(|declared| declared.columns),
                     every_column,
+                    in_order,
                     temporary,
                     session_temporary: plan.options.temporary
                         && matches!(
                             self.meaning.temporary_tables,
                             dialect::TemporaryTables::SessionSchema { .. }
                         ),
-                    if_not_exists: plan.options.if_not_exists,
+                    if_not_exists: plan.options.disposition.if_not_exists(),
                     clone_of: clone_of.as_ref(),
                     fails_where_it_exists,
                     reruns: &reruns,
                     query,
                     keys,
-                    view: reruns_query,
                 };
                 self.edit(&target, edit, site);
             }
@@ -13004,15 +13590,6 @@ impl RelationReading<'_> {
             // A load adds rows whose values are not known.
             ir::ddl_plan::DdlAction::BulkLoad => {
                 keep(lowered);
-                // It writes every column of its table: an export does not.
-                let exports = matches!(
-                    stmt,
-                    ast::AstStmt::PgCopy(copy) if matches!(copy.direction, ast::PgCopyDirection::To)
-                );
-                if let Some(target) = target.as_ref().filter(|_| !exports) {
-                    let place = self.stated_place(target, span.start);
-                    self.relations.written_mut().record(&place, None);
-                }
                 if let Some(target) = target.filter(|_| self.reasoning.provides_analysis()) {
                     let kind = if plan.options.replaces_duplicates {
                         catalog::WriteKind::Replace
@@ -13051,6 +13628,7 @@ impl RelationReading<'_> {
             | ir::ddl_plan::DdlAction::Grant
             | ir::ddl_plan::DdlAction::Revoke
             | ir::ddl_plan::DdlAction::Configure
+            | ir::ddl_plan::DdlAction::Inspect
             | ir::ddl_plan::DdlAction::ControlFlow
             | ir::ddl_plan::DdlAction::Transaction
             | ir::ddl_plan::DdlAction::Backup
@@ -13281,7 +13859,6 @@ impl RelationReading<'_> {
                 self.placeholders,
                 stmt.span().start,
                 &session,
-                None,
             );
         }
         if !self.reasoning.provides_analysis() {
@@ -13323,12 +13900,9 @@ impl RelationReading<'_> {
             .resolution(self.catalog, table, &self.fold.stated_session_at(at))
     }
 
-    /// Record what `stmt`, a statement of `sql` (whose placeholders are at
-    /// `placeholders`) starting at `at` under `session`, writes and the
-    /// names it gives a table or a column, as its effect states
-    /// ([`statement_effect`]); `lowered`, its plan where it is lowered
-    /// already. What the run cannot read of it writes any column under any
-    /// name.
+    /// Record the names `stmt`, a statement of `sql` (whose placeholders are
+    /// at `placeholders`) starting at `at` under `session`, gives a table or
+    /// a column, as its effect states ([`statement_effect`]).
     fn note_effect(
         &mut self,
         stmt: &ast::AstStmt,
@@ -13336,32 +13910,21 @@ impl RelationReading<'_> {
         placeholders: &[lexer::token::Span],
         at: u32,
         session: &ir::SessionContext,
-        lowered: Option<&LoweredQuery>,
     ) {
-        self.note_function_calls(stmt, sql, at);
         match statement_effect(stmt, sql) {
             StatementEffect::Nothing => {}
-            StatementEffect::Rows => match lowered {
-                Some(lowered) => self.note_written_columns(lowered, session, at),
-                None => match self.lower_in(stmt, sql, at, session) {
-                    Some(lowered) => self.note_written_columns(&lowered, session, at),
-                    None => self.relations.written_mut().record_anything(),
-                },
-            },
             StatementEffect::Defines(made) => {
                 self.note_made(stmt, made, sql, placeholders, at, session)
             }
-            StatementEffect::Alters | StatementEffect::Loads => {
-                self.note_changed(stmt, sql, placeholders, at, session)
-            }
-            StatementEffect::RunsText => self.note_run_writes(stmt, sql, session, at),
-            StatementEffect::Calls => self.note_call(stmt, sql, placeholders, at, session),
+            StatementEffect::Alters => self.note_changed(stmt, sql, placeholders, at, session),
+            StatementEffect::RunsText => self.note_run_names(stmt, sql, session, at),
+            StatementEffect::Calls => self.note_rename_calls(stmt, sql, at),
             // A statement it holds, each statement of its bodies included.
             StatementEffect::Runs(held) => {
                 let mut inner = Vec::new();
                 flatten_stmts_for_rules(held, &mut inner);
                 for inner in inner {
-                    self.note_effect(inner, sql, placeholders, at, session, None);
+                    self.note_effect(inner, sql, placeholders, at, session);
                 }
             }
             // Each statement a value holds: `(EXECUTE IMMEDIATE …)`, a
@@ -13377,82 +13940,31 @@ impl RelationReading<'_> {
                 };
                 for value in values {
                     for inner in ir::dynamic_sql::collect_inner_stmts_from_expr(value) {
-                        self.note_effect(inner, sql, placeholders, at, session, None);
+                        self.note_effect(inner, sql, placeholders, at, session);
                     }
                 }
             }
-            StatementEffect::DefinesPipe(pipe) => self.note_pipe(pipe, sql, at, session),
-            StatementEffect::RefreshesPipe(pipe) => {
-                let defined = ir::utils::slice_span(sql, pipe.name_span)
-                    .and_then(written_table_name)
-                    .is_some_and(|name| self.relations.defines_pipe(&routine_identity(&name), at));
-                if !defined {
-                    self.relations.written_mut().record_anything();
-                }
-            }
-            StatementEffect::Anything => self.relations.written_mut().record_anything(),
         }
     }
 
-    /// Record that `pipe`, a statement of `sql` starting at `at` under
-    /// `session`, defines a pipe, and what the statement it loads with
-    /// writes and names, read from its text through its own effect
-    /// ([`Self::note_effect`]); any column under any name where that
-    /// statement is not read.
-    fn note_pipe(
-        &mut self,
-        pipe: &ast::AstCreatePipe,
-        sql: &str,
-        at: u32,
-        session: &ir::SessionContext,
-    ) {
-        if let Some(name) = ir::utils::slice_span(sql, pipe.name_span).and_then(written_table_name)
-        {
-            self.relations.define_pipe(routine_identity(&name), at);
-        }
-        let Some(body) = pipe
-            .copy_body_span
-            .and_then(|span| ir::utils::slice_span(sql, span))
-        else {
-            self.relations.written_mut().record_anything();
-            return;
-        };
-        let tokens = lex_body(body, self.dialect);
-        let Some(script) = parse_body(body, &tokens, self.dialect) else {
-            self.relations.written_mut().record_anything();
-            return;
-        };
-        self.parsing_runs(|reading| reading.note_text_writes(&script, body, at, session));
-    }
-
-    /// Record what the run does in the session beside the script writes
-    /// and names: each statement of a text read, through its own effect
-    /// ([`Self::note_effect`]); every column of a table a seed loads, in
-    /// any schema; any column under any name for text not read or not
-    /// parsed.
+    /// Record the names the run gives in the session beside the script:
+    /// each statement of a text read, through its own effect
+    /// ([`Self::note_effect`]).
     fn note_session_sql(&mut self, texts: &[template::artifacts::SessionSql]) {
         let session = self.fold.session_context_at(0);
         for text in texts {
             let text = match text {
-                template::artifacts::SessionSql::Read(text) => text,
-                template::artifacts::SessionSql::Unread => {
-                    self.relations.written_mut().record_anything();
-                    continue;
-                }
-                template::artifacts::SessionSql::Seed(table) => {
-                    let table = catalog::Resolution::Any(
-                        crate::context::node_metadata::TableRef::new(table.clone()),
-                    );
-                    self.relations.written_mut().record(&table, None);
-                    continue;
-                }
+                template::artifacts::SessionSql::Read(text)
+                | template::artifacts::SessionSql::Hook { sql: text, .. } => text,
+                template::artifacts::SessionSql::Unread
+                | template::artifacts::SessionSql::UnreadHook { .. }
+                | template::artifacts::SessionSql::Seed(_) => continue,
             };
             let tokens = lex_body(text, self.dialect);
             let Some(script) = parse_body(text, &tokens, self.dialect) else {
-                self.relations.written_mut().record_anything();
                 continue;
             };
-            self.parsing_runs(|reading| reading.note_text_writes(&script, text, 0, &session));
+            self.parsing_runs(|reading| reading.note_text_names(&script, text, 0, &session));
         }
     }
 
@@ -13471,6 +13983,7 @@ impl RelationReading<'_> {
             declared: &declared,
             meaning: self.meaning,
             relations,
+            holes: self.holes_in(sql),
         };
         ir::lower::lower_query_with_declared_names(
             stmt,
@@ -13498,11 +14011,10 @@ impl RelationReading<'_> {
         ir::lower_ddl_stmt(stmt, &self.ddl_inputs_in(sql, placeholders, at, session))
     }
 
-    /// Record what the relation `stmt` makes ([`Made`]) holds and names: a
-    /// table the values its query writes and the names of the table it
-    /// clones; a view each column's names for the table columns its query
-    /// shows; a synonym or a stream the names of the relation it stands
-    /// for. A relation whose name is not read may be any.
+    /// Record the names the relation `stmt` makes ([`Made`]) gives: a table
+    /// the names of the table it clones; a view each column's names for the
+    /// table columns its query shows; a synonym or a stream the names of the
+    /// relation it stands for.
     fn note_made(
         &mut self,
         stmt: &ast::AstStmt,
@@ -13516,31 +14028,16 @@ impl RelationReading<'_> {
             .ddl_plan_in(stmt, sql, placeholders, at, session)
             .and_then(|plan| plan.target.as_ref().map(ddl_target_table));
         let Some(target) = target else {
-            self.relations.written_mut().record_anything();
             return;
         };
         let place = self.stated_place(&target, at);
         match made {
             Made::Table(made) => {
-                match made_rows(made, sql) {
-                    MadeRows::Own => {}
-                    MadeRows::Clone(source) => {
-                        let source = self.stated_place(&source, at);
-                        self.relations.written_mut().same_table(&place, &source);
-                    }
-                    MadeRows::Unstated => self.relations.written_mut().record_anything(),
-                }
-                let (declared, from_query) = self.made_columns(stmt, sql, at, session);
-                if from_query {
-                    let written = self.relations.written_mut();
-                    match declared {
-                        Some(declared) if declared.every => {
-                            for made in &declared.columns {
-                                written.record(&place, Some(&made.column.name.name));
-                            }
-                        }
-                        Some(_) | None => written.record(&place, None),
-                    }
+                if let Some(source) = clone_source(made, sql) {
+                    let source = self.stated_place(&source, at);
+                    self.relations
+                        .column_names_mut()
+                        .same_table(&place, &source);
                 }
             }
             Made::View => self.note_view(stmt, sql, &target, at, session),
@@ -13554,53 +14051,23 @@ impl RelationReading<'_> {
     }
 
     /// Record that `place` and the relation `referent` names are one
-    /// table; that any may be written where `referent` is not read.
+    /// table.
     fn same_as(
         &mut self,
         place: &catalog::Resolution,
         referent: Option<crate::context::node_metadata::TableRef>,
         at: u32,
     ) {
-        match referent {
-            Some(referent) => {
-                let referent = self.stated_place(&referent, at);
-                self.relations.written_mut().same_table(place, &referent);
-            }
-            None => self.relations.written_mut().record_anything(),
+        if let Some(referent) = referent {
+            let referent = self.stated_place(&referent, at);
+            self.relations
+                .column_names_mut()
+                .same_table(place, &referent);
         }
     }
 
-    /// The columns of the relation `stmt` makes, a statement of `sql`
-    /// starting at `at` under `session`, and whether a query gives them.
-    fn made_columns(
-        &self,
-        stmt: &ast::AstStmt,
-        sql: &str,
-        at: u32,
-        session: &ir::SessionContext,
-    ) -> (Option<DeclaredColumns>, bool) {
-        let from_query = std::cell::Cell::new(false);
-        let query_columns = |query: &ast::AstStmt| {
-            from_query.set(true);
-            self.query_columns(stmt, query, sql, session, at, None).0
-        };
-        let like_columns = |source: &ast::AstObjectRef| self.like_columns(source, sql, session, at);
-        let declared = declared_columns(
-            stmt,
-            sql,
-            self.meaning,
-            session,
-            &query_columns,
-            &like_columns,
-        );
-        (declared, from_query.get())
-    }
-
-    /// Record what `stmt`, a change of a relation's schema or a load,
-    /// writes and names: each column of the table a load writes; the
-    /// renames and swaps of a change, a namespace's changing the name of
-    /// every table in it. One whose plan or target is not read may write
-    /// or rename any.
+    /// Record the names `stmt`, a change of a relation's schema, gives: the
+    /// renames and swaps it makes.
     fn note_changed(
         &mut self,
         stmt: &ast::AstStmt,
@@ -13610,161 +14077,38 @@ impl RelationReading<'_> {
         session: &ir::SessionContext,
     ) {
         let Some(plan) = self.ddl_plan_in(stmt, sql, placeholders, at, session) else {
-            self.relations.written_mut().record_anything();
             return;
         };
         let Some(target) = plan.target.as_ref().map(ddl_target_table) else {
-            self.relations.written_mut().record_anything();
             return;
         };
         let place = self.stated_place(&target, at);
-        if ir::lower_ddl::changes_a_namespace(&plan) {
-            self.relations.written_mut().record_anything();
-            return;
-        }
-        match plan.action {
-            ir::ddl_plan::DdlAction::BulkLoad => {
-                self.relations.written_mut().record(&place, None);
-            }
-            ir::ddl_plan::DdlAction::Alter | ir::ddl_plan::DdlAction::Rename => {
-                for mutation in &plan.schema_mutations {
-                    match mutation {
-                        ir::ddl_plan::DdlSchemaMutation::RenameColumn { from, to } => self
-                            .relations
-                            .written_mut()
-                            .same_column(&place, from, &place, to),
-                        ir::ddl_plan::DdlSchemaMutation::RenameTo { new_target, source } => {
-                            let from = match source {
-                                Some(source) => self.stated_place(&ddl_target_table(source), at),
-                                None => place.clone(),
-                            };
-                            let to = self.stated_place(&ddl_target_table(new_target), at);
-                            self.relations.written_mut().same_table(&from, &to);
-                        }
-                        ir::ddl_plan::DdlSchemaMutation::SwapWith { other } => {
-                            let other = self.stated_place(&ddl_target_table(other), at);
-                            self.relations.written_mut().same_table(&place, &other);
-                        }
-                        // A link the plan does not state may join any
-                        // name to any column.
-                        ir::ddl_plan::DdlSchemaMutation::NamesUnread => {
-                            self.relations.written_mut().record_anything()
-                        }
-                        ir::ddl_plan::DdlSchemaMutation::AddColumn { .. }
-                        | ir::ddl_plan::DdlSchemaMutation::DropColumn { .. }
-                        | ir::ddl_plan::DdlSchemaMutation::SetColumnTags { .. }
-                        | ir::ddl_plan::DdlSchemaMutation::UnsetColumnTags { .. }
-                        | ir::ddl_plan::DdlSchemaMutation::SetColumnType { .. }
-                        | ir::ddl_plan::DdlSchemaMutation::ColumnsUnread => {}
-                    }
+        for mutation in &plan.schema_mutations {
+            match mutation {
+                ir::ddl_plan::DdlSchemaMutation::RenameColumn { from, to } => self
+                    .relations
+                    .column_names_mut()
+                    .same_column(&place, from, &place, to),
+                ir::ddl_plan::DdlSchemaMutation::RenameTo { new_target, source } => {
+                    let from = match source {
+                        Some(source) => self.stated_place(&ddl_target_table(source), at),
+                        None => place.clone(),
+                    };
+                    let to = self.stated_place(&ddl_target_table(new_target), at);
+                    self.relations.column_names_mut().same_table(&from, &to);
                 }
-            }
-            // A restore puts back values the run does not read.
-            ir::ddl_plan::DdlAction::Restore => {
-                self.relations.written_mut().record(&place, None);
-            }
-            ir::ddl_plan::DdlAction::Create
-            | ir::ddl_plan::DdlAction::Drop
-            | ir::ddl_plan::DdlAction::Truncate
-            | ir::ddl_plan::DdlAction::Comment
-            | ir::ddl_plan::DdlAction::Refresh
-            | ir::ddl_plan::DdlAction::Grant
-            | ir::ddl_plan::DdlAction::Revoke
-            | ir::ddl_plan::DdlAction::Execute
-            | ir::ddl_plan::DdlAction::Configure
-            | ir::ddl_plan::DdlAction::ControlFlow
-            | ir::ddl_plan::DdlAction::Transaction
-            | ir::ddl_plan::DdlAction::Backup => {}
-        }
-    }
-
-    /// Record what a call `stmt` makes, a statement of `sql` starting at
-    /// `at`, writes and names: the rename a routine of the dialect's that
-    /// renames makes ([`dialect::Dialect::rename_routine`]); nothing for
-    /// another routine of the dialect that runs no text or command, nor
-    /// for one the run defines with a body it reads, which is read where
-    /// it is defined; any column under any name for every other routine.
-    fn note_call(
-        &mut self,
-        stmt: &ast::AstStmt,
-        sql: &str,
-        placeholders: &[lexer::token::Span],
-        at: u32,
-        session: &ir::SessionContext,
-    ) {
-        let called = self
-            .ddl_plan_in(stmt, sql, placeholders, at, session)
-            .and_then(|plan| plan.target.as_ref().map(ddl_target_table));
-        let Some(called) = called else {
-            self.relations.written_mut().record_anything();
-            return;
-        };
-        if self.note_rename_calls(stmt, sql, at) {
-            return;
-        }
-        // The routine's parts as a routine's name folds them, as the
-        // dialect names its own routines.
-        let written: Vec<&str> = [&called.db, &called.schema]
-            .into_iter()
-            .flatten()
-            .map(String::as_str)
-            .chain([called.name.as_str()])
-            .collect();
-        let folded = dialect::normalize_routine_name(&written);
-        let parts: Vec<&str> = folded.iter().map(String::as_str).collect();
-        let documented = self.dialect.system_routine(&parts).map(|routine| {
-            routine.forms.iter().all(|form| {
-                form.parameters
-                    .iter()
-                    .map(|parameter| parameter.reads)
-                    .chain(form.rest)
-                    .all(|reads| match reads {
-                        dialect::ArgumentUse::Value
-                        | dialect::ArgumentUse::Name
-                        | dialect::ArgumentUse::Flag
-                        | dialect::ArgumentUse::Credential
-                        | dialect::ArgumentUse::ConnectionString => true,
-                        dialect::ArgumentUse::RunsSql
-                        | dialect::ArgumentUse::RunsSqlRemotely
-                        | dialect::ArgumentUse::Command => false,
-                    })
-            })
-        });
-        let read = match documented {
-            Some(runs_nothing) => runs_nothing,
-            None => self
-                .relations
-                .runs_read_routine(&routine_identity(&called), at),
-        };
-        if !read {
-            self.relations.written_mut().record_anything();
-        }
-    }
-
-    /// Record that each function `stmt`, a statement of `sql` starting at
-    /// `at`, calls may write any column under any name where a function the
-    /// dialect lets a user define may write ([`may_write_rows`]): one it
-    /// does not build in, that the run does not define with a body it reads.
-    fn note_function_calls(&mut self, stmt: &ast::AstStmt, sql: &str, at: u32) {
-        for call in ir::dynamic_sql::routine_calls(stmt, sql) {
-            let statement = call.node == stmt.node_id();
-            if statement || !may_write_rows(self.dialect, call.table) {
-                continue;
-            }
-            let Some(name) = ir::utils::slice_span(sql, call.name) else {
-                self.relations.written_mut().record_anything();
-                continue;
-            };
-            let parts = ir::lower::routine_name(name);
-            if names_builtin_function(&parts, self.dialect) {
-                continue;
-            }
-            let read = written_table_name(name).is_some_and(|called| {
-                self.relations
-                    .runs_read_routine(&routine_identity(&called), at)
-            });
-            if !read {
-                self.relations.written_mut().record_anything();
+                ir::ddl_plan::DdlSchemaMutation::SwapWith { other } => {
+                    let other = self.stated_place(&ddl_target_table(other), at);
+                    self.relations.column_names_mut().same_table(&place, &other);
+                }
+                ir::ddl_plan::DdlSchemaMutation::NamesUnread
+                | ir::ddl_plan::DdlSchemaMutation::AddColumn { .. }
+                | ir::ddl_plan::DdlSchemaMutation::DropColumn { .. }
+                | ir::ddl_plan::DdlSchemaMutation::PlaceColumn { .. }
+                | ir::ddl_plan::DdlSchemaMutation::SetColumnTags { .. }
+                | ir::ddl_plan::DdlSchemaMutation::UnsetColumnTags { .. }
+                | ir::ddl_plan::DdlSchemaMutation::SetColumnType { .. }
+                | ir::ddl_plan::DdlSchemaMutation::ColumnsUnread => {}
             }
         }
     }
@@ -13773,17 +14117,13 @@ impl RelationReading<'_> {
     /// `at`, makes of the dialect's rename routine
     /// ([`dialect::Dialect::rename_routine`]): a column's, where the kind
     /// it gives is a column's, else a table's, its new name in the same
-    /// schema. A name not written as one string renames any. Whether
-    /// `stmt` calls the routine.
-    fn note_rename_calls(&mut self, stmt: &ast::AstStmt, sql: &str, at: u32) -> bool {
+    /// schema.
+    fn note_rename_calls(&mut self, stmt: &ast::AstStmt, sql: &str, at: u32) {
         let Some(rename) = self.dialect.rename_routine() else {
-            return false;
+            return;
         };
-        let mut renames_any = false;
         for call in ir::dynamic_sql::routine_calls(stmt, sql) {
             let Some(name) = ir::utils::slice_span(sql, call.name) else {
-                // A call whose name is not read may be the rename routine's.
-                self.relations.written_mut().record_anything();
                 continue;
             };
             let parts = ir::lower::routine_name(name);
@@ -13795,7 +14135,6 @@ impl RelationReading<'_> {
             if !renames {
                 continue;
             }
-            renames_any = true;
             // Each argument by the parameter it is written to: by name,
             // else by its place.
             let parameters = [rename.object, rename.new_name, rename.kind];
@@ -13821,7 +14160,6 @@ impl RelationReading<'_> {
                 }
             }
             let [Some(object), Some(new_name), kind] = given else {
-                self.relations.written_mut().record_anything();
                 continue;
             };
             let column = kind
@@ -13830,15 +14168,13 @@ impl RelationReading<'_> {
             if column {
                 let mut parts = ir::lower_ddl::split_qualified(object.trim());
                 let Some(column_name) = parts.pop() else {
-                    self.relations.written_mut().record_anything();
                     continue;
                 };
                 let Some(table) = written_table_name(&parts.join(".")) else {
-                    self.relations.written_mut().record_anything();
                     continue;
                 };
                 let table = self.stated_place(&table, at);
-                self.relations.written_mut().same_column(
+                self.relations.column_names_mut().same_column(
                     &table,
                     &column_name,
                     &table,
@@ -13846,7 +14182,6 @@ impl RelationReading<'_> {
                 );
             } else {
                 let Some(table) = written_table_name(&object) else {
-                    self.relations.written_mut().record_anything();
                     continue;
                 };
                 let renamed = crate::context::node_metadata::TableRef {
@@ -13857,10 +14192,11 @@ impl RelationReading<'_> {
                     self.stated_place(&table, at),
                     self.stated_place(&renamed, at),
                 );
-                self.relations.written_mut().same_table(&table, &renamed);
+                self.relations
+                    .column_names_mut()
+                    .same_table(&table, &renamed);
             }
         }
-        renames_any
     }
 
     /// Record the names the columns of `view`, a view, a materialized view
@@ -13924,7 +14260,6 @@ impl RelationReading<'_> {
             }
         }
         if scanned.is_empty() && sources.is_none() {
-            self.relations.written_mut().record_anything();
             return;
         }
         self.note_view_names(view, declared.as_ref(), sources, (&scanned, renames), at);
@@ -13936,7 +14271,7 @@ impl RelationReading<'_> {
     /// where its columns and their sources are known; else that it names
     /// each table its query reads (`read`), whose columns it shows under
     /// their names, where the query gives no value a name of its own (an
-    /// `UNPIVOT`'s value columns), and any name where it does.
+    /// `UNPIVOT`'s value columns).
     fn note_view_names(
         &mut self,
         view: &crate::context::node_metadata::TableRef,
@@ -13954,7 +14289,7 @@ impl RelationReading<'_> {
                 for (column, sources) in declared.columns.iter().zip(sources) {
                     for (table, name) in sources {
                         let table = self.stated_place(&table, at);
-                        self.relations.written_mut().same_column(
+                        self.relations.column_names_mut().same_column(
                             &place,
                             &column.column.name.name,
                             &table,
@@ -13963,23 +14298,24 @@ impl RelationReading<'_> {
                     }
                 }
             }
-            None if renames => self.relations.written_mut().record_anything(),
+            // A query that gives a value a name of its own (an `UNPIVOT`'s
+            // value columns) names no table's columns under theirs.
+            None if renames => {}
             None => {
                 for table in read {
                     let table = self.stated_place(table, at);
-                    self.relations.written_mut().same_table(&place, &table);
+                    self.relations.column_names_mut().same_table(&place, &table);
                 }
             }
         }
     }
 
-    /// Record what the SQL text `stmt`, a statement of `sql` starting at
-    /// `at` under `session`, runs writes and names: the statement a
-    /// PostgreSQL `PREPARE … AS` prepares, through its own effect
+    /// Record the names the SQL text `stmt`, a statement of `sql` starting
+    /// at `at` under `session`, runs gives: the statement a PostgreSQL
+    /// `PREPARE … AS` prepares, through its own effect
     /// ([`Self::note_effect`]); a text written whole as one literal as
-    /// [`Self::runs`] says it is read; any column under any name where the
-    /// text is built.
-    fn note_run_writes(
+    /// [`Self::runs`] says it is read.
+    fn note_run_names(
         &mut self,
         stmt: &ast::AstStmt,
         sql: &str,
@@ -13988,40 +14324,36 @@ impl RelationReading<'_> {
     ) {
         if let ast::AstStmt::PgPrepare(prepare) = stmt {
             if prepare.from_expr.is_none() {
-                self.note_effect(&prepare.body, sql, &[], at, session, None);
+                self.note_effect(&prepare.body, sql, &[], at, session);
                 return;
             }
         }
-        let Some(run) = ir::dynamic_sql::sql_run(stmt, sql) else {
-            self.relations.written_mut().record_anything();
+        if ir::dynamic_sql::sql_run(stmt, sql).is_none_or(|run| run.sql.is_none()) {
+            return;
+        }
+        let pieces = ir::dynamic_sql::executed_pieces(stmt, sql, self.dialect);
+        let [ir::dynamic_sql::TextPiece::Literal(literal)] = pieces.as_slice() else {
             return;
         };
-        let pieces = ir::dynamic_sql::executed_pieces(stmt, sql, self.dialect);
-        let literal = match (run.sql, pieces.as_slice()) {
-            (Some(_), [ir::dynamic_sql::TextPiece::Literal(literal)]) => *literal,
-            (Some(_) | None, _) => {
-                self.relations.written_mut().record_anything();
-                return;
-            }
-        };
+        let literal = *literal;
         match self.runs {
             RunTexts::Read { .. } => self.met.push(MetRun {
                 literal,
                 at,
                 session: session.clone(),
             }),
-            RunTexts::Recorded(bodies) => match bodies.run_writes(literal) {
-                Some(writes) => self.relations.written_mut().merge(writes),
-                None => self.relations.written_mut().record_anything(),
-            },
+            RunTexts::Recorded(bodies) => {
+                if let Some(names) = bodies.run_names(literal) {
+                    self.relations.column_names_mut().merge(names);
+                }
+            }
             RunTexts::Parsed => self.parse_run_text(literal, sql, at, session),
         }
     }
 
-    /// Record what the text of the literal at `literal` in `sql`, run by a
-    /// statement starting at `at` under `session`, writes and names, its
-    /// text parsed here ([`Self::note_text_writes`]); any column under any
-    /// name where it does not decode or parse.
+    /// Record the names the text of the literal at `literal` in `sql`, run
+    /// by a statement starting at `at` under `session`, gives, its text
+    /// parsed here ([`Self::note_text_names`]).
     fn parse_run_text(
         &mut self,
         literal: lexer::token::Span,
@@ -14035,24 +14367,21 @@ impl RelationReading<'_> {
             })
             .map(|(text, _)| text);
         let Some(text) = text else {
-            self.relations.written_mut().record_anything();
             return;
         };
         let tokens = lex_body(&text, self.dialect);
         let Some(script) = parse_body(&text, &tokens, self.dialect) else {
-            self.relations.written_mut().record_anything();
             return;
         };
         drop(tokens);
-        self.note_text_writes(&script, &text, at, session);
+        self.note_text_names(&script, &text, at, session);
     }
 
-    /// Record what `script`, the parse of SQL text `text` a statement
-    /// starting at `at` under `session` runs, writes and names: each of its
-    /// statements through its own effect ([`Self::note_effect`]). The one
-    /// place a run text's writes are decided, from whichever parse of it
-    /// is made first.
-    fn note_text_writes(
+    /// Record the names `script`, the parse of SQL text `text` a statement
+    /// starting at `at` under `session` runs, gives: each of its statements
+    /// through its own effect ([`Self::note_effect`]). The one place a run
+    /// text's names are decided, from whichever parse of it is made first.
+    fn note_text_names(
         &mut self,
         script: &ast::AstScript,
         text: &str,
@@ -14060,36 +14389,34 @@ impl RelationReading<'_> {
         session: &ir::SessionContext,
     ) {
         for inner in flat_stmts_for_rules(script) {
-            self.note_effect(inner, text, &[], at, session, None);
+            self.note_effect(inner, text, &[], at, session);
         }
     }
 
-    /// Decide what a text the reading of the script's run texts parsed to
-    /// `script` writes, for each of `runs`, the runs of it met; any column
-    /// under any name where it does not parse. What the text writes itself,
-    /// recorded here too, and the runs of text it holds in turn, met to be
-    /// decided as the reading reads them.
+    /// Decide the names a text the reading of the script's run texts parsed
+    /// to `script` gives, for each of `runs`, the runs of it met. What the
+    /// text names itself, recorded here too, and the runs of text it holds
+    /// in turn, met to be decided as the reading reads them.
     fn decide_read(
         &mut self,
         runs: &[&MetRun],
         text: &str,
         script: Option<&ast::AstScript>,
-    ) -> (facts::secrets::WrittenColumns, Vec<MetRun>) {
+    ) -> (facts::secrets::ColumnNames, Vec<MetRun>) {
         let outer = std::mem::take(&mut self.met);
-        let writes = self.recording(|reading| {
-            for run in runs {
-                match script {
-                    Some(script) => reading.note_text_writes(script, text, run.at, &run.session),
-                    None => reading.relations.written_mut().record_anything(),
+        let names = self.recording(|reading| {
+            if let Some(script) = script {
+                for run in runs {
+                    reading.note_text_names(script, text, run.at, &run.session);
                 }
             }
         });
-        (writes, std::mem::replace(&mut self.met, outer))
+        (names, std::mem::replace(&mut self.met, outer))
     }
 
-    /// Decide what the text of each of `runs`, runs met of one literal of
-    /// `src` the reading did not parse, writes, from a parse made here.
-    fn decide_unread(&mut self, runs: &[&MetRun], src: &str) -> facts::secrets::WrittenColumns {
+    /// Decide the names the text of each of `runs`, runs met of one literal
+    /// of `src` the reading did not parse, gives, from a parse made here.
+    fn decide_unread(&mut self, runs: &[&MetRun], src: &str) -> facts::secrets::ColumnNames {
         self.parsing_runs(|reading| {
             reading.recording(|reading| {
                 for run in runs {
@@ -14099,13 +14426,12 @@ impl RelationReading<'_> {
         })
     }
 
-    /// What `note` records as written and named, recorded beside what was
-    /// before.
-    fn recording(&mut self, note: impl FnOnce(&mut Self)) -> facts::secrets::WrittenColumns {
-        let before = std::mem::take(self.relations.written_mut());
+    /// What `note` records as named, recorded beside what was before.
+    fn recording(&mut self, note: impl FnOnce(&mut Self)) -> facts::secrets::ColumnNames {
+        let before = std::mem::take(self.relations.column_names_mut());
         note(self);
-        let noted = std::mem::replace(self.relations.written_mut(), before);
-        self.relations.written_mut().merge(&noted);
+        let noted = std::mem::replace(self.relations.column_names_mut(), before);
+        self.relations.column_names_mut().merge(&noted);
         noted
     }
 
@@ -14122,104 +14448,6 @@ impl RelationReading<'_> {
     /// `stmt`, the statement starting at `at`, lowered as the query
     /// evaluator lowers it, under `session`, over the relations the
     /// statements before it made.
-    /// Record the columns `lowered`, a statement, writes values into
-    /// ([`catalog::ScriptRelations::written`]): those an `INSERT`, an
-    /// `UPDATE` or a `MERGE` names, and every column of a table written by
-    /// position.
-    fn note_written_columns(
-        &mut self,
-        lowered: &LoweredQuery,
-        session: &ir::SessionContext,
-        at: u32,
-    ) {
-        let (plan, _, bindings, ..) = lowered;
-        let mut writes = Vec::new();
-        plan_writes(plan, &mut writes);
-        let relations = self.relations.at(at);
-        let catalog = self.catalog;
-        let stated = self.fold.stated_session_at(at);
-        let mut noted: Vec<(catalog::Resolution, Option<String>)> = Vec::new();
-        // Each table by the name it resolves to under the session the run
-        // states; one written by position, each column it is known to have,
-        // where every one is known.
-        let mut columns = |target: &crate::context::node_metadata::TableRef,
-                           columns: &[ir::ColumnId]| {
-            let place = relations.resolution(catalog, target, &stated);
-            if columns.is_empty() {
-                let known = relations
-                    .catalogued_table(catalog, target, session)
-                    .filter(|table| {
-                        !table.columns.is_empty()
-                            && relations.lists_every_column(table)
-                            && catalog.is_none_or(|catalog| catalog.listed_columns(table).is_some())
-                    });
-                match known {
-                    Some(table) => noted.extend(
-                        table
-                            .columns
-                            .iter()
-                            .map(|column| (place.clone(), Some(column.name.name.clone()))),
-                    ),
-                    None => noted.push((place.clone(), None)),
-                }
-            }
-            for column in columns {
-                noted.push((
-                    place.clone(),
-                    bindings
-                        .get(*column)
-                        .map(|binding| binding.display_name.clone()),
-                ));
-            }
-        };
-        for write in writes {
-            match write {
-                PlanWrite::Insert {
-                    target,
-                    target_columns,
-                    ..
-                } => columns(target, target_columns),
-                PlanWrite::Update {
-                    target,
-                    assignments,
-                    ..
-                } => {
-                    for assignment in assignments {
-                        columns(target, &assignment.columns);
-                    }
-                }
-                PlanWrite::Merge {
-                    target, branches, ..
-                } => {
-                    for branch in branches {
-                        match &branch.action {
-                            ir::MergeAction::Insert { target_columns, .. } => {
-                                columns(target, target_columns)
-                            }
-                            ir::MergeAction::Update { assignments } => {
-                                for assignment in assignments {
-                                    columns(target, &assignment.columns);
-                                }
-                            }
-                            ir::MergeAction::InsertStar { .. }
-                            | ir::MergeAction::InsertAllByName { .. }
-                            | ir::MergeAction::UpdateSetStar { .. }
-                            | ir::MergeAction::UpdateAllByName { .. } => columns(target, &[]),
-                            ir::MergeAction::Delete | ir::MergeAction::DoNothing => {}
-                        }
-                    }
-                }
-                PlanWrite::Rows { target } => columns(target, &[]),
-                // A delete stores no value.
-                PlanWrite::Removes { .. } => {}
-            }
-        }
-        let written = self.relations.written_mut();
-        for (table, column) in noted {
-            written.record(&table, column.as_deref());
-        }
-    }
-
     fn lower_relational(
         &self,
         stmt: &ast::AstStmt,
@@ -14232,6 +14460,7 @@ impl RelationReading<'_> {
             declared: &declared,
             meaning: self.meaning,
             relations,
+            holes: self.holes,
         };
         ir::lower::lower_query_with_declared_names(
             stmt,
@@ -14276,6 +14505,7 @@ impl RelationReading<'_> {
                 declared: &declared,
                 meaning: self.meaning,
                 relations,
+                holes: self.holes_in(sql),
             };
             ir::lower::lower_query_with_declared_names(
                 stmt,
@@ -14346,7 +14576,11 @@ impl RelationReading<'_> {
             && self
                 .catalog
                 .is_none_or(|catalog| catalog.listed_columns(table).is_some());
-        (!table.columns.is_empty()).then(|| (table.columns.clone(), every))
+        (!table.columns.is_empty()).then(|| LikeColumns {
+            columns: table.columns.clone(),
+            every,
+            in_order: table.columns_in_order,
+        })
     }
 
     /// What the statement `lowered` holds, the statement starting at `at`,
@@ -14558,39 +14792,24 @@ enum PlanWrite<'p> {
     },
 }
 
-/// What a statement does to the columns a run writes and the names it
-/// gives them ([`statement_effect`]). Each statement says its effect: one
-/// the run cannot read writes any column under any name.
+/// The names a statement gives a table or a column beyond its own
+/// ([`statement_effect`]).
 #[derive(Debug, Clone, Copy)]
 enum StatementEffect<'s> {
-    /// Writes no column and names none.
+    /// Gives none.
     Nothing,
-    /// Writes the rows its plan writes ([`plan_writes`]).
-    Rows,
     /// Makes a relation ([`Made`]).
     Defines(Made<'s>),
-    /// Changes a relation's or a namespace's schema: the renames and swaps
-    /// it makes.
+    /// Changes a relation's schema: the renames and swaps it makes.
     Alters,
-    /// Loads rows into its table: every column of it.
-    Loads,
     /// Runs SQL text: each statement of a text read whole.
     RunsText,
-    /// Calls a routine: what the dialect documents its own routine does, or
-    /// what the body the run defines it with does.
+    /// Calls a routine: the rename the dialect's rename routine makes.
     Calls,
     /// Has a task run the statement it holds: that statement's effect.
     Runs(&'s ast::AstStmt),
     /// Evaluates values ([`Held`]): the effect of each statement they hold.
     Holds(Held<'s>),
-    /// Defines a pipe: the effect of the statement it loads with, read
-    /// from its text; any where that is not read.
-    DefinesPipe(&'s ast::AstCreatePipe),
-    /// Has a pipe load again: the effect of the pipe the run defines, else
-    /// any.
-    RefreshesPipe(&'s ast::AstAlterPipe),
-    /// May write any column under any name.
-    Anything,
 }
 
 /// The values a statement evaluates, which may hold statements
@@ -14627,7 +14846,7 @@ enum MadeTable<'s> {
     /// `CREATE TABLE`.
     Create(&'s ast::AstCreateTable),
     /// `CACHE TABLE`.
-    Cache(&'s ast::AstCacheTable),
+    Cache,
     /// BigQuery `CREATE SNAPSHOT TABLE`.
     Snapshot,
 }
@@ -14642,6 +14861,7 @@ fn statement_effect<'s>(stmt: &'s ast::AstStmt, sql: &str) -> StatementEffect<'s
         S::Select { .. }
         | S::SetSelect { .. }
         | S::ValuesQuery { .. }
+        | S::PipeQuery { .. }
         | S::Insert { .. }
         | S::ReplaceInto { .. }
         | S::MultiInsert { .. }
@@ -14651,9 +14871,9 @@ fn statement_effect<'s>(stmt: &'s ast::AstStmt, sql: &str) -> StatementEffect<'s
         | S::Explain { .. }
         | S::Perform { .. }
         | S::MysqlDo { .. }
-        | S::PipeChain { .. } => StatementEffect::Rows,
+        | S::PipeChain { .. } => StatementEffect::Nothing,
         S::CreateTable(table) => StatementEffect::Defines(Made::Table(MadeTable::Create(table))),
-        S::CacheTable(cache) => StatementEffect::Defines(Made::Table(MadeTable::Cache(cache))),
+        S::CacheTable { .. } => StatementEffect::Defines(Made::Table(MadeTable::Cache)),
         S::BqCreateSnapshotTable { .. } => {
             StatementEffect::Defines(Made::Table(MadeTable::Snapshot))
         }
@@ -14667,17 +14887,18 @@ fn statement_effect<'s>(stmt: &'s ast::AstStmt, sql: &str) -> StatementEffect<'s
         | S::MysqlRenameTable { .. }
         | S::AlterSchema { .. }
         | S::AlterDatabase { .. } => StatementEffect::Alters,
+        S::ExecuteImmediate { .. } | S::PgPrepare { .. } => StatementEffect::RunsText,
+        S::Call { .. } | S::ExecuteTask { .. } => StatementEffect::Calls,
+        // Text the run does not read, a load, and a routine, trigger, event,
+        // task or block: what a body holds is read statement by statement
+        // ([`ast::AstStmt::bodies`]).
         S::MssqlBulkInsert { .. }
         | S::CopyIntoTable { .. }
         | S::RedshiftCopy { .. }
         | S::BqLoadData { .. }
         | S::MysqlLoadData { .. }
-        | S::Restore { .. } => StatementEffect::Loads,
-        S::ExecuteImmediate { .. } | S::PgPrepare { .. } => StatementEffect::RunsText,
-        S::Call { .. } | S::ExecuteTask { .. } => StatementEffect::Calls,
-        // Text not read as a statement, or read only in part, and a script
-        // run from a file the run does not read.
-        S::OpaqueContent { .. }
+        | S::Restore { .. }
+        | S::OpaqueContent { .. }
         | S::Error { .. }
         | S::ClauseFragment { .. }
         | S::JinjaPlaceholder { .. }
@@ -14686,12 +14907,8 @@ fn statement_effect<'s>(stmt: &'s ast::AstStmt, sql: &str) -> StatementEffect<'s
         | S::PsqlGexec { .. }
         | S::PgExecute { .. }
         | S::MssqlRestore { .. }
-        | S::CreateFlow { .. } => StatementEffect::Anything,
-        // A routine, trigger, event, task or block holding no body the run
-        // read ([`ast::AstStmt::bodies`]): what it runs is not read. One
-        // holding a body writes what the body's statements do, each read on
-        // its own.
-        S::CreateProcedure { .. }
+        | S::CreateFlow { .. }
+        | S::CreateProcedure { .. }
         | S::CreateFunction { .. }
         | S::CreateTableFunction { .. }
         | S::DoBlock { .. }
@@ -14700,45 +14917,26 @@ fn statement_effect<'s>(stmt: &'s ast::AstStmt, sql: &str) -> StatementEffect<'s
         | S::CreateMysqlTrigger { .. }
         | S::CreateEvent { .. }
         | S::CreateTask { .. }
-        | S::CreateAlert { .. } => match stmt.bodies().is_empty() {
-            true => StatementEffect::Anything,
-            false => StatementEffect::Nothing,
-        },
-        // A body a new `DO` gives that did not parse runs what the run does
-        // not read; one parsed is a body, read statement by statement.
-        S::AlterEvent(event) => match (event.do_span, stmt.bodies().is_empty()) {
-            (Some(_), true) => StatementEffect::Anything,
-            (Some(_), false) | (None, _) => StatementEffect::Nothing,
-        },
-        // A subscription copies and replicates another server's tables into
-        // tables of its own: the statement does not say which.
-        S::PgSubscription { .. } => StatementEffect::Anything,
-        S::CreatePipe(pipe) => StatementEffect::DefinesPipe(pipe),
-        S::AlterPipe(pipe) => match &pipe.action.kind {
-            ast::AstAlterPipeActionKind::Refresh { .. } => StatementEffect::RefreshesPipe(pipe),
-            ast::AstAlterPipeActionKind::Set { .. }
-            | ast::AstAlterPipeActionKind::SetTag { .. }
-            | ast::AstAlterPipeActionKind::UnsetTag { .. } => StatementEffect::Nothing,
-        },
+        | S::CreateAlert { .. }
+        | S::AlterEvent { .. }
+        | S::PgSubscription { .. }
+        | S::CreatePipe { .. }
+        | S::AlterPipe { .. } => StatementEffect::Nothing,
         S::Let { expr, .. } | S::Assign { expr, .. } => {
             StatementEffect::Holds(Held::Value(Some(expr)))
         }
         S::Return { expr, .. } => StatementEffect::Holds(Held::Value(expr.as_deref())),
         S::Declare { variables, .. } => StatementEffect::Holds(Held::Declared(variables)),
         S::SetVariable { values, .. } => StatementEffect::Holds(Held::Values(values)),
-        // An export reads its table; a load writes every column of it.
-        S::PgCopy(copy) => match copy.direction {
-            ast::PgCopyDirection::From => StatementEffect::Loads,
-            ast::PgCopyDirection::To => StatementEffect::Nothing,
-        },
+        S::PgCopy { .. } => StatementEffect::Nothing,
         // `ALTER TASK … MODIFY AS` gives the task the statement it holds,
-        // which the task runs; a statement not parsed may write anything.
-        // Its other actions run nothing beyond the body already read.
+        // which the task runs.
         S::AlterTask(task) => match &task.action.kind {
             ast::AstAlterTaskActionKind::ModifyAs { body: Ok(body), .. } => {
                 StatementEffect::Runs(body)
             }
-            ast::AstAlterTaskActionKind::ModifyAs { body: Err(_), .. } => StatementEffect::Anything,
+            ast::AstAlterTaskActionKind::ModifyAs { body: Err(_), .. }
+            | ast::AstAlterTaskActionKind::Unknown { .. } => StatementEffect::Nothing,
             ast::AstAlterTaskActionKind::Resume { .. }
             | ast::AstAlterTaskActionKind::Suspend { .. }
             | ast::AstAlterTaskActionKind::AddAfter { .. }
@@ -14757,24 +14955,15 @@ fn statement_effect<'s>(stmt: &'s ast::AstStmt, sql: &str) -> StatementEffect<'s
             Some(_) => StatementEffect::RunsText,
             None => StatementEffect::Calls,
         },
-        // A sqlcmd command that sets the client's state sends nothing; one
-        // that reads a file, connects, runs a command or an editor, or
-        // sends a query runs what the run does not read.
-        S::SqlcmdCommand { action, .. } => match action {
-            ast::SqlcmdAction::Client { .. } => StatementEffect::Nothing,
-            ast::SqlcmdAction::Include { .. }
-            | ast::SqlcmdAction::Connect { .. }
-            | ast::SqlcmdAction::OsCommand
-            | ast::SqlcmdAction::Edit
-            | ast::SqlcmdAction::ExitQuery { .. } => StatementEffect::Anything,
-        },
-        // Writes no column and names none.
+        S::SqlcmdCommand { .. } => StatementEffect::Nothing,
+        // Names none.
         S::GoBatchSeparator { .. }
         | S::Reconfigure { .. }
         | S::MssqlServerCommand { .. }
         | S::MssqlExecuteAs { .. }
         | S::MssqlRevert { .. }
         | S::MssqlAuditDdl { .. }
+        | S::MssqlEventDdl { .. }
         | S::MssqlSecurityObjectDdl { .. }
         | S::MssqlTryCatch { .. }
         | S::MssqlIf { .. }
@@ -14833,6 +15022,10 @@ fn statement_effect<'s>(stmt: &'s ast::AstStmt, sql: &str) -> StatementEffect<'s
         | S::AlterDatashare { .. }
         | S::CreateSecurityIntegration { .. }
         | S::AlterSecurityIntegration { .. }
+        | S::CreateCatalogIntegration { .. }
+        | S::AlterCatalogIntegration { .. }
+        | S::CreateMcpServer { .. }
+        | S::CreateExternalMcpServer { .. }
         | S::AlterReplicationGroup { .. }
         | S::AlterFailoverGroup { .. }
         | S::AlterPasswordPolicy { .. }
@@ -14886,6 +15079,10 @@ fn statement_effect<'s>(stmt: &'s ast::AstStmt, sql: &str) -> StatementEffect<'s
         | S::CreateService { .. }
         | S::AlterService { .. }
         | S::CreateNotebook { .. }
+        | S::CreateSnapshot { .. }
+        | S::AlterSnapshot { .. }
+        | S::CreateContact { .. }
+        | S::AlterContact { .. }
         | S::AlterNotebook { .. }
         | S::CreateSemanticView { .. }
         | S::AlterSemanticView { .. }
@@ -14941,7 +15138,7 @@ fn statement_effect<'s>(stmt: &'s ast::AstStmt, sql: &str) -> StatementEffect<'s
         | S::AlterIndex { .. }
         | S::Reindex { .. }
         | S::PgDeallocate { .. }
-        | S::PgRefreshMatview { .. }
+        | S::Refresh { .. }
         | S::PgListen { .. }
         | S::PgNotify { .. }
         | S::PgUnlisten { .. }
@@ -14970,6 +15167,7 @@ fn statement_effect<'s>(stmt: &'s ast::AstStmt, sql: &str) -> StatementEffect<'s
         | S::PgDropIndex { .. }
         | S::PgCreateTablespace { .. }
         | S::PgDropTablespace { .. }
+        | S::DbxCommand { .. }
         | S::BqExportData { .. }
         | S::BqAssert { .. }
         | S::BqDropSnapshotTable { .. }
@@ -15051,10 +15249,10 @@ fn statement_effect<'s>(stmt: &'s ast::AstStmt, sql: &str) -> StatementEffect<'s
     }
 }
 
-/// Each write `plan`, a statement's plan, makes into a relation: its own,
-/// each data-modifying CTE's, and that of the statement an `EXPLAIN
-/// ANALYZE` runs. Every variant is listed, so a new one that writes breaks
-/// the build.
+/// Each write `plan`, a statement's plan, makes into a relation: its own
+/// and each data-modifying CTE's. The statement an `EXPLAIN ANALYZE` runs
+/// is a statement of its own. Every variant is listed, so a new one that
+/// writes breaks the build.
 fn plan_writes<'p>(plan: &'p ir::RelPlan, writes: &mut Vec<PlanWrite<'p>>) {
     use ir::RelPlan;
     match plan {
@@ -15070,7 +15268,7 @@ fn plan_writes<'p>(plan: &'p ir::RelPlan, writes: &mut Vec<PlanWrite<'p>>) {
             target,
             target_columns,
             source,
-            overwrite: *overwrite == Some(ir::OverwriteScope::Table),
+            overwrite: matches!(overwrite, Some(ir::OverwriteScope::Table)),
             on_conflict: on_conflict.as_ref(),
             kind: insert_kind(*replace_into, overwrite.is_some(), on_conflict.as_ref()),
         }),
@@ -15123,11 +15321,7 @@ fn plan_writes<'p>(plan: &'p ir::RelPlan, writes: &mut Vec<PlanWrite<'p>>) {
             }
             plan_writes(body, writes);
         }
-        RelPlan::Explain { body, options, .. } => {
-            if options.analyze {
-                plan_writes(body, writes);
-            }
-        }
+        RelPlan::Explain { .. } => {}
         // A query, or a relation made from one: no row is written.
         RelPlan::Scan { .. }
         | RelPlan::Values { .. }
@@ -15145,6 +15339,7 @@ fn plan_writes<'p>(plan: &'p ir::RelPlan, writes: &mut Vec<PlanWrite<'p>>) {
         | RelPlan::CreateTableForm { .. }
         | RelPlan::DerivedTable { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::Unnest { .. }
         | RelPlan::Pivot { .. }
         | RelPlan::Unpivot { .. }
@@ -15155,6 +15350,35 @@ fn plan_writes<'p>(plan: &'p ir::RelPlan, writes: &mut Vec<PlanWrite<'p>>) {
         | RelPlan::ParseRecovery { .. }
         | RelPlan::Opaque { .. } => {}
     }
+}
+
+/// Whether `plan`, a node of a statement's plan, stands for text the
+/// lowering read nothing of: text it could not structure or took for
+/// ill-formed, or an opaque one whose reason means findings were lost, not
+/// a statement the query path correctly declined.
+fn reads_nothing(plan: &ir::RelPlan) -> bool {
+    matches!(
+        plan,
+        ir::RelPlan::ParseRecovery { .. } | ir::RelPlan::InvalidInput { .. }
+    ) || matches!(plan, ir::RelPlan::Opaque { reason, .. } if reason.indicates_lost_analysis())
+}
+
+/// Whether `plan` or a query in it, at any depth, [`reads_nothing`].
+fn holds_unread_query(plan: &ir::RelPlan) -> bool {
+    use ir::visitor::{walk_rel_plan, RelPlanVisitor};
+
+    struct Unread(bool);
+
+    impl<'p> RelPlanVisitor<'p> for Unread {
+        fn visit_rel_plan(&mut self, plan: &'p ir::RelPlan) {
+            self.0 |= reads_nothing(plan);
+            walk_rel_plan(self, plan);
+        }
+    }
+
+    let mut unread = Unread(false);
+    unread.visit_rel_plan(plan);
+    unread.0
 }
 
 /// What reading a statement's plan finds of the parts not read
@@ -15169,7 +15393,7 @@ struct PlanRuns {
 }
 
 /// What `plan`, a statement's plan, holds that is not read, at every depth
-/// it runs; the statement an `EXPLAIN` without `ANALYZE` shows is not run.
+/// it runs; the statement an `EXPLAIN` holds is not read here.
 fn plan_runs(plan: &ir::RelPlan) -> PlanRuns {
     use ir::visitor::{walk_rel_plan, walk_scalar_expr, RelPlanVisitor};
 
@@ -15223,7 +15447,8 @@ enum PlanNodeRun {
     Runs,
     /// The parser recovered past it, or could not structure it.
     Partial,
-    /// It shows a statement without running it.
+    /// It holds a statement it does not run as part of itself: one an
+    /// `EXPLAIN` shows, or runs as a statement of its own (`ANALYZE`).
     Shown,
 }
 
@@ -15233,9 +15458,8 @@ fn plan_node_run(plan: &ir::RelPlan) -> PlanNodeRun {
     use ir::RelPlan;
     match plan {
         RelPlan::ParseRecovery { .. } | RelPlan::Opaque { .. } => PlanNodeRun::Partial,
-        RelPlan::Explain { options, .. } if !options.analyze => PlanNodeRun::Shown,
-        RelPlan::Explain { .. }
-        | RelPlan::Insert { .. }
+        RelPlan::Explain { .. } => PlanNodeRun::Shown,
+        RelPlan::Insert { .. }
         | RelPlan::Update { .. }
         | RelPlan::Merge { .. }
         | RelPlan::MultiInsert { .. }
@@ -15257,6 +15481,7 @@ fn plan_node_run(plan: &ir::RelPlan) -> PlanNodeRun {
         | RelPlan::CreateTableForm { .. }
         | RelPlan::DerivedTable { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::Unnest { .. }
         | RelPlan::Pivot { .. }
         | RelPlan::Unpivot { .. }
@@ -15660,7 +15885,7 @@ fn listed_table(query: &ast::AstStmt, sql: &str) -> Option<facts::reasoning::Tab
     let [from] = select.from.as_slice() else {
         return None;
     };
-    let view = ir::lower_ddl::target_from_name(&from.as_table_ref()?.name, sql)?;
+    let view = ir::lower_ddl::target_from_name(from.as_table_ref()?.source.named()?, sql)?;
     let is = |part: Option<&str>, name: &str| {
         part.is_some_and(|part| IdentKey::new(part) == IdentKey::new(name))
     };
@@ -15785,7 +16010,11 @@ fn procedure_rename(exec: &ast::AstMssqlExec, sql: &str) -> Option<ProcedureRena
     if !crate::dialect::normalize_identifier(procedure).eq_ignore_ascii_case("sp_rename") {
         return None;
     }
-    let args = facts::extract::project_call_arguments(&exec.args, sql);
+    let args = facts::extract::project_call_arguments(
+        exec.args.as_deref().unwrap_or_default(),
+        sql,
+        documented_routine(sql, exec.procedure_name_span),
+    );
     let arg = |name: &str, position: u32| {
         args.iter()
             .find(|arg| arg.name.as_deref() == Some(name))
@@ -15893,14 +16122,16 @@ fn written_table_name(written: &str) -> Option<crate::context::node_metadata::Ta
     Some(table)
 }
 
-/// The table reference a DDL target names, its parts as written.
+/// The table reference a DDL target names, its parts as written, where
+/// they are written.
 fn ddl_target_table(target: &ir::ddl_plan::DdlTarget) -> crate::context::node_metadata::TableRef {
     crate::context::node_metadata::TableRef {
         server: None,
         db: target.db.clone(),
         schema: target.schema.clone(),
         name: target.name.clone(),
-        span: None,
+        span: Some(target.span),
+        unknown: None,
     }
 }
 
@@ -15922,67 +16153,25 @@ fn cloned_table(stmt: &ast::AstStmt, sql: &str) -> Option<crate::context::node_m
     Some(ddl_target_table(&target))
 }
 
-/// Where the rows of a table a statement makes come from, beside the query
-/// it writes ([`made_rows`]).
-enum MadeRows {
-    /// Its own: none of another relation's, or a query's it writes.
-    Own,
-    /// A clone of this table: its rows under the made table's name.
-    Clone(crate::context::node_metadata::TableRef),
-    /// Another relation's, by a link the statement does not state: a
-    /// clone whose source is not read, a copy, a partition of or a child
-    /// of another table, an archive or a snapshot restored, a cached query,
-    /// a query not parsed, a column computed from others.
-    Unstated,
-}
-
-/// Where the rows of the table `made`, made by a statement of `sql`, come
-/// from.
-fn made_rows(made: MadeTable<'_>, sql: &str) -> MadeRows {
+/// The table whose columns the table `made`, made by a statement of `sql`,
+/// has under their names: the source of a clone it names.
+fn clone_source(made: MadeTable<'_>, sql: &str) -> Option<crate::context::node_metadata::TableRef> {
     match made {
-        MadeTable::Create(table) => {
-            // A query written but not parsed gives rows the run cannot read.
-            let query_unread = match &table.ctas_query {
-                Some(Err(_)) => true,
-                Some(Ok(_)) | None => false,
-            };
-            let linked = query_unread
-                || table.partition_of.is_some()
-                || !table.inherits.is_empty()
-                || table
-                    .columns
-                    .iter()
-                    .any(|column| column.virtual_expr_span.is_some());
-            match table.variant {
-                ast::AstCreateTableVariant::Clone => {
-                    let source = table
-                        .clone_source
-                        .as_ref()
-                        .and_then(|source| ir::lower_ddl::target_from_name(source, sql));
-                    match (source, linked) {
-                        (Some(source), false) => MadeRows::Clone(ddl_target_table(&source)),
-                        (Some(_), true) | (None, _) => MadeRows::Unstated,
-                    }
-                }
-                ast::AstCreateTableVariant::Copy
-                | ast::AstCreateTableVariant::FromArchive
-                | ast::AstCreateTableVariant::FromSnapshotSet => MadeRows::Unstated,
-                ast::AstCreateTableVariant::Plain
-                | ast::AstCreateTableVariant::Like
-                | ast::AstCreateTableVariant::Ctas
-                | ast::AstCreateTableVariant::UsingTemplate => match linked {
-                    true => MadeRows::Unstated,
-                    false => MadeRows::Own,
-                },
-            }
-        }
-        MadeTable::Cache(cache) => match cache.query {
-            Some(_) => MadeRows::Unstated,
-            None => MadeRows::Own,
+        MadeTable::Create(table) => match table.variant {
+            ast::AstCreateTableVariant::Clone => table
+                .clone_source
+                .as_ref()
+                .and_then(|source| ir::lower_ddl::target_from_name(source, sql))
+                .map(|source| ddl_target_table(&source)),
+            ast::AstCreateTableVariant::Copy
+            | ast::AstCreateTableVariant::FromArchive
+            | ast::AstCreateTableVariant::FromSnapshotSet
+            | ast::AstCreateTableVariant::Plain
+            | ast::AstCreateTableVariant::Like
+            | ast::AstCreateTableVariant::Ctas
+            | ast::AstCreateTableVariant::UsingTemplate => None,
         },
-        // A snapshot holds its source's rows; the plan does not state the
-        // source.
-        MadeTable::Snapshot => MadeRows::Unstated,
+        MadeTable::Cache | MadeTable::Snapshot => None,
     }
 }
 
@@ -16020,8 +16209,11 @@ fn item_name(
         if item.assign_target.is_some() {
             return None;
         }
-        let name = match (&item.alias, &item.expr) {
-            (Some(alias), _) => &alias.ident,
+        let name = match (
+            item.alias.as_ref().and_then(ast::AstSelectAlias::name),
+            &item.expr,
+        ) {
+            (Some(alias), _) => alias,
             (None, ast::AstExpr::Ident { column_ref, .. }) => &column_ref.name,
             (None, _) => return None,
         };
@@ -16059,10 +16251,13 @@ struct QueryColumn {
     value: catalog::MadeValue,
 }
 
-/// The columns a relation's query gives, by position.
+/// The columns a relation's query gives: by position, then those it lists
+/// at positions it does not know.
 struct QueryColumns {
     columns: Vec<QueryColumn>,
-    /// Whether columns the query does not place may follow.
+    /// How many of `columns`, from the first, are at their positions.
+    placed: usize,
+    /// Whether columns the query does not list may follow.
     open: bool,
 }
 
@@ -16072,6 +16267,8 @@ struct DeclaredColumns {
     columns: Vec<catalog::MadeColumn>,
     /// Whether they are every column a reader can name.
     every: bool,
+    /// Whether they are in the relation's order, where they are every one.
+    in_order: bool,
 }
 
 /// The name, as written, a star of `items` gives by `RENAME` to the column
@@ -16172,33 +16369,42 @@ fn query_output_columns<'c>(
                 }),
                 ItemName::Star => None,
             })
-            .collect::<Option<_>>()?;
+            .collect::<Option<Vec<_>>>()?;
         return Some(QueryColumns {
+            placed: columns.len(),
             columns,
             open: false,
         });
     };
     let (input, items) = lowered.body.naming_select_at_root()?;
-    let (placed, _) = ir::schema::positioned_items(items);
+    let (placed, rest) = ir::schema::positioned_items(items);
     let outputs = lowered.body.positional_columns();
     // A first branch that places fewer columns than its set operation has
     // names those it places.
-    let open = outputs.open || placed.len() < outputs.known.len();
+    let open = !outputs.lists_every_column() || placed.len() < outputs.known.len();
+    // The items the naming select lists without placing name the columns
+    // the query lists without placing, in the same order.
+    let listed_items = match rest {
+        ir::schema::Unplaced::Listed(listed) => listed,
+        ir::schema::Unplaced::Nothing | ir::schema::Unplaced::Open => Vec::new(),
+    };
+    let at_positions = outputs.known.len().min(placed.len());
     // The column of a table `source` finds that `item` reads bare.
     let read = |item: &ir::ProjectExpr| -> Option<&'c catalog::CatalogColumn> {
         let ir::ScalarExpr::Column { column, .. } = item.as_written(input) else {
             return None;
         };
-        let (table, name) = lowered.known.column_origin(*column)?;
+        let (table, key) = lowered.known.column_origin(*column)?;
+        // A position has no catalog name.
+        let name = key.name()?;
         source(table)?
             .columns
             .iter()
             .find(|held| IdentKey::new_as(&held.name.name, dialect::NameKind::Column) == *name)
     };
     let columns = outputs
-        .known
-        .iter()
-        .zip(&placed)
+        .columns()
+        .zip(placed.iter().chain(&listed_items))
         .map(|(output, index)| {
             let ir::ProjectItem::Expr(item) = items.get(*index)? else {
                 return None;
@@ -16211,13 +16417,33 @@ fn query_output_columns<'c>(
                     .get(item.output)
                     .map(|binding| catalog::CatalogIdent::from_name(binding.display_name.clone()))
             };
+            // A star's column of no table (a join's merged column, a
+            // reference's, a function's) as lowering names it: a merged
+            // column by its folded name, spelled to read back as it.
+            let of_no_table = || {
+                let ir::ScalarExpr::Column { column, .. } = item.as_written(input) else {
+                    return None;
+                };
+                let display = &lowered.bindings.get(item.output)?.display_name;
+                let name = match &lowered.bindings.get(*column)?.origin {
+                    ir::ColumnOrigin::Table { .. } | ir::ColumnOrigin::Unattributed { .. } => None,
+                    ir::ColumnOrigin::Merged { .. } => {
+                        ir::lower::written_as(&IdentKey::from_normalized(display.clone()))
+                    }
+                    ir::ColumnOrigin::Computed { .. }
+                    | ir::ColumnOrigin::SetOp { .. }
+                    | ir::ColumnOrigin::OuterRef { .. }
+                    | ir::ColumnOrigin::RecursiveRef { .. } => Some(display.clone()),
+                };
+                name.map(catalog::CatalogIdent::from_name)
+            };
             let name = match written.iter().find(|(span, _)| *span == item.span) {
                 Some((_, ItemName::Written(name))) => Some(catalog::CatalogIdent::from_name(name)),
                 // A column a star renames is named as its `RENAME` writes it,
                 // one it replaces as the column its `REPLACE` entry replaces
                 // (spelled as lowering names the item where the two agree),
-                // whatever the replacement reads; one of a source not read
-                // has no name known.
+                // whatever the replacement reads; a table's column the
+                // catalog does not name has no name known.
                 Some((_, ItemName::Star)) => match &item.alias {
                     Some(alias) => renamed_as(items, alias, sql).or_else(text),
                     None => match replaced(items, item.output) {
@@ -16226,7 +16452,9 @@ fn query_output_columns<'c>(
                                 IdentKey::new_as(&name.name, dialect::NameKind::Column) == *column
                             })
                             .or_else(|| Some(catalog::CatalogIdent::from_name(column.as_str()))),
-                        None => read(item).map(|held| held.name.clone()),
+                        None => read(item)
+                            .map(|held| held.name.clone())
+                            .or_else(of_no_table),
                     },
                 },
                 Some((_, ItemName::Unwritten)) | None => text(),
@@ -16234,17 +16462,26 @@ fn query_output_columns<'c>(
             let tags = read(item).map(|held| held.tags.clone()).unwrap_or_default();
             let value = lowered
                 .reasoning
-                .map(|reasoning| made_value(reasoning, lowered.body, *output))
+                .map(|reasoning| made_value(reasoning, lowered.body, output))
                 .unwrap_or_default();
             Some(QueryColumn { name, tags, value })
         })
-        .collect::<Option<_>>()?;
-    Some(QueryColumns { columns, open })
+        .collect::<Option<Vec<_>>>()?;
+    Some(QueryColumns {
+        placed: at_positions.min(columns.len()),
+        columns,
+        open,
+    })
 }
 
-/// The columns of a table another is made `LIKE`, and whether they are
-/// every column it has.
-type LikeColumns = (Vec<catalog::CatalogColumn>, bool);
+/// The columns of a table another is made `LIKE`.
+struct LikeColumns {
+    columns: Vec<catalog::CatalogColumn>,
+    /// Whether they are every column it has.
+    every: bool,
+    /// Whether they are in its order.
+    in_order: bool,
+}
 
 /// The columns of the primary key the table constraints of `table` declare,
 /// each normalized.
@@ -16324,6 +16561,7 @@ fn added_keys(alter: &ast::AstAlterTable, sql: &str) -> Vec<catalog::CatalogCons
             | ast::AstAlterTableActionKind::SetColumnMaskingPolicy(_)
             | ast::AstAlterTableActionKind::UnsetColumnMaskingPolicy { .. }
             | ast::AstAlterTableActionKind::SetColumnMask { .. }
+            | ast::AstAlterTableActionKind::AddColumnMasked { .. }
             | ast::AstAlterTableActionKind::DropColumnMask { .. }
             | ast::AstAlterTableActionKind::SetColumnProjectionPolicy(_)
             | ast::AstAlterTableActionKind::UnsetColumnProjectionPolicy { .. }
@@ -16400,6 +16638,8 @@ fn constraint_key(
         ast::AstConstraintKind::ForeignKey { columns, .. } => {
             (catalog::CatalogConstraintKind::ForeignKey, columns)
         }
+        // An expectation declares no key.
+        ast::AstConstraintKind::Expect { .. } => return None,
     };
     let named: Vec<String> = columns
         .iter()
@@ -16500,19 +16740,31 @@ fn declared_columns(
             dialect::ShorterColumnList::NamesTheFirst => true,
             dialect::ShorterColumnList::NotStated => false,
         };
+        // Only a column the query places is the one at a listed position.
         let (by_position, rest, every) = match query {
-            Some(query) if !query.open && query.columns.len() == count => {
+            Some(mut query) if !query.open && query.columns.len() == count => {
+                query.columns.truncate(query.placed);
                 (query.columns, Vec::new(), true)
             }
-            Some(query) if names_the_first && query.columns.len() >= count => {
+            Some(query)
+                if names_the_first
+                    && query.columns.len() >= count
+                    && query.placed == query.columns.len() =>
+            {
                 let mut by_position = query.columns;
                 let rest = by_position.split_off(count);
                 let every = !query.open && rest.iter().all(|column| column.name.is_some());
                 (by_position, rest, every)
             }
-            // Columns the query names may follow the listed ones: the
-            // positions it places give their tags.
-            Some(query) if names_the_first && query.open => (query.columns, Vec::new(), false),
+            // Columns the query names may follow the listed ones, or sit at
+            // positions it does not know: the positions it places give
+            // their tags.
+            Some(mut query)
+                if names_the_first && (query.open || query.placed < query.columns.len()) =>
+            {
+                query.columns.truncate(query.placed);
+                (query.columns, Vec::new(), false)
+            }
             Some(_) | None => (Vec::new(), Vec::new(), true),
         };
         let mut by_position = by_position.into_iter();
@@ -16545,7 +16797,11 @@ fn declared_columns(
             })
             .collect::<Option<_>>()?;
         columns.extend(rest.into_iter().filter_map(made));
-        Some(DeclaredColumns { columns, every })
+        Some(DeclaredColumns {
+            columns,
+            every,
+            in_order: true,
+        })
     }
     // The columns `listed` names beside those of `query`
     // ([`dialect::TypedCreateAs::AddsColumns`]): each listed name the
@@ -16597,21 +16853,31 @@ fn declared_columns(
                 }
             }
         }
-        let (columns, every) = match query {
+        let (columns, every, in_order) = match query {
             Some(query) => {
                 own.extend(query.columns);
-                (own, query.every)
+                (own, query.every, query.in_order)
             }
-            None => (own, false),
+            None => (own, false, false),
         };
-        Some(DeclaredColumns { columns, every })
+        Some(DeclaredColumns {
+            columns,
+            every,
+            in_order,
+        })
     }
     // The columns of `query`: every column a reader can name, where the
-    // query places and names all of them.
+    // query lists and names all of them; in its order where it places
+    // them all.
     fn named(query: QueryColumns) -> DeclaredColumns {
         let every = !query.open && query.columns.iter().all(|column| column.name.is_some());
+        let in_order = query.placed == query.columns.len();
         let columns = query.columns.into_iter().filter_map(made).collect();
-        DeclaredColumns { columns, every }
+        DeclaredColumns {
+            columns,
+            every,
+            in_order,
+        }
     }
     if let ast::AstStmt::CreateTable(table) = stmt {
         let query = || match &table.ctas_query {
@@ -16645,9 +16911,15 @@ fn declared_columns(
         if !like.is_empty() {
             let mut made = Vec::new();
             let mut every = true;
+            let mut in_order = true;
             for source in like {
-                let (columns, all) = like_columns(source)?;
+                let LikeColumns {
+                    columns,
+                    every: all,
+                    in_order: ordered,
+                } = like_columns(source)?;
                 every &= all;
+                in_order &= ordered;
                 made.extend(columns.into_iter().map(|column| catalog::MadeColumn {
                     column,
                     written: Vec::new(),
@@ -16667,6 +16939,7 @@ fn declared_columns(
             return Some(DeclaredColumns {
                 columns: made,
                 every,
+                in_order,
             });
         }
         if table.columns_span.is_none() {
@@ -16681,8 +16954,8 @@ fn declared_columns(
     }
     if let ast::AstStmt::CreateView(view) = stmt {
         let query = || match &view.query {
-            Ok(query) => query_columns(query),
-            Err(_) => None,
+            Some(Ok(query)) => query_columns(query),
+            Some(Err(_)) | None => None,
         };
         if view.columns_span.is_none() && view.column_list_id.is_none() {
             return query().map(named);
@@ -16702,7 +16975,574 @@ fn declared_columns(
 struct VariableAssignment {
     variable: FlowVariable,
     span: lexer::token::Span,
-    text: Option<String>,
+    /// The pieces of the text it writes, read in `scope`; `None` for a
+    /// value that is one of several texts.
+    pieces: Option<Vec<ir::dynamic_sql::TextPiece>>,
+    scope: VariableScope,
+}
+
+/// What a change of the session sets one of its parts to.
+#[derive(Debug, Clone)]
+enum PartSet<T> {
+    /// The value the statement names.
+    To(T),
+    /// A value the run does not know: the statement may not run, may run
+    /// again, or runs text the run does not read.
+    Unknown,
+}
+
+impl<T> PartSet<T> {
+    fn known(&self) -> Option<&T> {
+        match self {
+            PartSet::To(value) => Some(value),
+            PartSet::Unknown => None,
+        }
+    }
+}
+
+/// What one statement sets the session's role and namespace to.
+#[derive(Debug, Default)]
+struct NamespaceSet {
+    role: Option<facts::IdentName>,
+    db: Option<PartSet<facts::IdentName>>,
+    /// `To(None)`: no schema, from a reset of the search path.
+    schema: Option<PartSet<Option<facts::IdentName>>>,
+    search_path: Option<Vec<facts::IdentName>>,
+    /// Whether a path set names the session's user, whose schema the run
+    /// does not know.
+    user_path: Option<bool>,
+    /// A `USE` written with `IDENTIFIER(…)`, read at its statement.
+    pending: Option<PendingUse>,
+}
+
+/// A `USE` whose target is written with `IDENTIFIER(…)`: what it sets is
+/// read at its statement, once the values its variables and the caller's
+/// markers hold there are known ([`ScriptContextFold::resolving_uses`]).
+#[derive(Debug, Clone)]
+struct PendingUse {
+    kind: ir::UseKind,
+    /// The target's text.
+    text: String,
+    /// Where the statement starts.
+    at: u32,
+    schema_after_catalog: dialect::SchemaAfterCatalogChange,
+    database_level: dialect::DatabaseLevel,
+}
+
+/// The database and schema a `USE` of `kind` naming `parts` sets, as the
+/// dialect says setting the catalog alone sets the schema
+/// (`schema_after_catalog`) and what a database is (`database_level`):
+/// `Some` for a part it sets, a schema set to `None` being the catalog's
+/// default one.
+fn use_namespace(
+    kind: ir::UseKind,
+    parts: &[facts::IdentName],
+    schema_after_catalog: dialect::SchemaAfterCatalogChange,
+    database_level: dialect::DatabaseLevel,
+) -> (Option<facts::IdentName>, Option<Option<facts::IdentName>>) {
+    let catalog_set = |db: &facts::IdentName| {
+        let schema = match schema_after_catalog {
+            dialect::SchemaAfterCatalogChange::Named(schema) => {
+                Some(Some(facts::IdentName::plain(schema)))
+            }
+            dialect::SchemaAfterCatalogChange::CatalogDefault => Some(None),
+            dialect::SchemaAfterCatalogChange::NotStated => None,
+        };
+        (Some(db.clone()), schema)
+    };
+    match (kind, parts) {
+        // `db.schema` (qualified USE / USE SCHEMA db.schema): set both.
+        (_, [db, schema]) => (Some(db.clone()), Some(Some(schema.clone()))),
+        // A database is the schema where the dialect says so.
+        (ir::UseKind::Database, [db]) => match database_level {
+            dialect::DatabaseLevel::Schema => (None, Some(Some(db.clone()))),
+            dialect::DatabaseLevel::AboveSchema | dialect::DatabaseLevel::NotStated => {
+                catalog_set(db)
+            }
+        },
+        (ir::UseKind::Catalog, [db]) => catalog_set(db),
+        (ir::UseKind::Schema, [schema]) => (None, Some(Some(schema.clone()))),
+        // Empty, more than two parts, or a kind that sets no namespace.
+        (
+            ir::UseKind::Database
+            | ir::UseKind::Catalog
+            | ir::UseKind::Schema
+            | ir::UseKind::Role
+            | ir::UseKind::Warehouse
+            | ir::UseKind::SecondaryRoles,
+            _,
+        ) => (None, None),
+    }
+}
+
+impl NamespaceSet {
+    /// A database and schema the run does not know.
+    fn unknown() -> Self {
+        Self {
+            db: Some(PartSet::Unknown),
+            schema: Some(PartSet::Unknown),
+            ..Self::default()
+        }
+    }
+
+    /// `set` after this one: each part it sets replaces this one's.
+    fn follow(&mut self, set: NamespaceSet) {
+        self.role = set.role.or(self.role.take());
+        self.db = set.db.or(self.db.take());
+        self.schema = set.schema.or(self.schema.take());
+        self.search_path = set.search_path.or(self.search_path.take());
+        self.user_path = set.user_path.or(self.user_path.take());
+        self.pending = set.pending.or(self.pending.take());
+    }
+
+    fn is_empty(&self) -> bool {
+        self.role.is_none()
+            && self.db.is_none()
+            && self.schema.is_none()
+            && self.search_path.is_none()
+            && self.user_path.is_none()
+            && self.pending.is_none()
+    }
+
+    /// The parts of the namespace it sets; both, for a `USE` whose text is
+    /// read at its statement.
+    fn parts(&self) -> Vec<ir::SessionPart> {
+        let mut parts = Vec::new();
+        if self.db.is_some() || self.pending.is_some() {
+            parts.push(ir::SessionPart::Database);
+        }
+        if self.schema.is_some() || self.pending.is_some() {
+            parts.push(ir::SessionPart::Schema);
+        }
+        parts
+    }
+}
+
+/// A statement that sets the session's role or namespace, and the routine
+/// whose body holds it.
+struct NamespaceEvent {
+    span: lexer::token::Span,
+    set: NamespaceSet,
+    routine: Option<usize>,
+}
+
+/// Each part of the session's role and namespace by where a change of it
+/// takes effect, ascending, and the parts not known within stretches of
+/// routine bodies.
+#[derive(Default)]
+struct NamespaceChanges {
+    role_changes: Vec<(u32, facts::IdentName)>,
+    db_changes: Vec<(u32, PartSet<facts::IdentName>)>,
+    schema_changes: Vec<(u32, PartSet<Option<facts::IdentName>>)>,
+    search_path_changes: Vec<(u32, Vec<facts::IdentName>)>,
+    user_path_changes: Vec<(u32, bool)>,
+    routine_unknown: Vec<(std::ops::Range<u32>, Vec<ir::SessionPart>)>,
+    /// Each `USE` written with `IDENTIFIER(…)` that runs where it is
+    /// written, by where it takes effect.
+    pending: Vec<(u32, PendingUse)>,
+}
+
+impl NamespaceChanges {
+    /// `set` in force from `at`.
+    fn apply(&mut self, at: u32, set: NamespaceSet) {
+        self.pending
+            .extend(set.pending.map(|pending| (at, pending)));
+        self.role_changes.extend(set.role.map(|role| (at, role)));
+        self.db_changes.extend(set.db.map(|db| (at, db)));
+        self.schema_changes
+            .extend(set.schema.map(|schema| (at, schema)));
+        self.search_path_changes
+            .extend(set.search_path.map(|path| (at, path)));
+        self.user_path_changes
+            .extend(set.user_path.map(|user| (at, user)));
+    }
+
+    /// `parts` not known from `at`.
+    fn unknown_from(&mut self, at: u32, parts: &[ir::SessionPart]) {
+        for part in parts {
+            match part {
+                ir::SessionPart::Database => self.db_changes.push((at, PartSet::Unknown)),
+                ir::SessionPart::Schema => self.schema_changes.push((at, PartSet::Unknown)),
+            }
+        }
+    }
+}
+
+/// Where each statement's change of the session takes effect. A statement
+/// that runs once where it is written sets it from its end. One in a body
+/// that may not run, or may run again, leaves the parts it sets unknown
+/// from the start of the outermost statement holding that body, as an
+/// assignment leaves its variable ([`variable_timelines`]). One in a
+/// routine's body leaves them unknown in the rest of the body, and after
+/// each call of the routine.
+fn place_namespace_changes(
+    events: Vec<NamespaceEvent>,
+    unsettled: &[UnsettledBody],
+    flows: &TextFlows<'_>,
+) -> NamespaceChanges {
+    let mut out = NamespaceChanges::default();
+    let mut changing: std::collections::BTreeMap<usize, Vec<ir::SessionPart>> =
+        std::collections::BTreeMap::new();
+    for event in events {
+        let span = event.span;
+        let holds = |owner: lexer::token::Span| {
+            owner.start <= span.start
+                && span.end <= owner.end
+                && (owner.start, owner.end) != (span.start, span.end)
+        };
+        let routine = unsettled
+            .iter()
+            .filter(|body| body.routine && holds(body.owner))
+            .map(|body| body.owner)
+            .min_by_key(|owner| owner.end - owner.start);
+        let within = |owner: lexer::token::Span| {
+            routine.is_none_or(|routine| routine.start <= owner.start && owner.end <= routine.end)
+        };
+        let outermost = unsettled
+            .iter()
+            .filter(|body| !body.routine && holds(body.owner) && within(body.owner))
+            .map(|body| body.owner.start)
+            .min();
+        let parts = event.set.parts();
+        match (routine, outermost) {
+            (Some(routine), _) => {
+                if parts.is_empty() {
+                    continue;
+                }
+                let from = outermost.unwrap_or(span.end);
+                out.routine_unknown.push((from..routine.end, parts.clone()));
+                if let Some(id) = event.routine {
+                    changing.entry(id).or_default().extend(parts);
+                }
+            }
+            (None, Some(from)) => out.unknown_from(from, &parts),
+            (None, None) => out.apply(span.end, event.set),
+        }
+    }
+    // A call of a routine whose body changes the namespace leaves those
+    // parts unknown after it.
+    for call in &flows.calls {
+        let Some(last) = call.name.last() else {
+            continue;
+        };
+        for id in flows.named.get(last).into_iter().flatten() {
+            if let Some(parts) = changing.get(id) {
+                out.unknown_from(call.owner.end, parts);
+            }
+        }
+    }
+    out.role_changes.sort_by_key(|(at, _)| *at);
+    out.db_changes.sort_by_key(|(at, _)| *at);
+    out.schema_changes.sort_by_key(|(at, _)| *at);
+    out.search_path_changes.sort_by_key(|(at, _)| *at);
+    out.user_path_changes.sort_by_key(|(at, _)| *at);
+    out
+}
+
+/// What `stmt` sets the session's role and namespace to: `USE`, `SET
+/// search_path` and its reset.
+fn namespace_set(stmt: &ast::AstStmt, sql: &str, dialect: &dyn dialect::Dialect) -> NamespaceSet {
+    let mut set = NamespaceSet::default();
+    if let ast::AstStmt::Use(u) = stmt {
+        let plan = ir::lower_use_to_use_plan(u, sql);
+        match plan.kind {
+            ir::UseKind::Role => {
+                if let Some(target) = plan.target {
+                    set.role = Some(facts::IdentName::from_parts(
+                        target.raw,
+                        target.normalized,
+                        facts::identity::TextOrigin::Name(target.span),
+                    ));
+                }
+            }
+            // `USE DATABASE`, `USE CATALOG` (the first of three name
+            // levels, as in `catalog.schema.table`), `USE SCHEMA`, bare
+            // `USE <db>`, and the qualified `USE <db>.<schema>` forms set
+            // the default namespace that later bare table refs resolve
+            // under.
+            ir::UseKind::Database | ir::UseKind::Catalog | ir::UseKind::Schema => {
+                let meaning = dialect.syntax_meaning();
+                let written = ir::utils::slice_span(sql, u.object_span).unwrap_or_default();
+                // A target written with `IDENTIFIER(…)` is read at the
+                // statement, under the values in force there.
+                if ir::utils::written_with_identifier(written) {
+                    set.pending = Some(PendingUse {
+                        kind: plan.kind,
+                        text: written.trim().to_string(),
+                        at: stmt.span().start,
+                        schema_after_catalog: meaning.schema_after_catalog_change,
+                        database_level: meaning.database_level,
+                    });
+                } else {
+                    let (db, schema) = use_namespace(
+                        plan.kind,
+                        &use_target_components(sql, u.object_span),
+                        meaning.schema_after_catalog_change,
+                        meaning.database_level,
+                    );
+                    set.db = db.map(PartSet::To);
+                    set.schema = schema.map(PartSet::To);
+                }
+            }
+            ir::UseKind::Warehouse | ir::UseKind::SecondaryRoles => {}
+        }
+    }
+    // `SET search_path` lists, past the user's own schema, where a name
+    // written without a schema after it is looked for, in order: one
+    // schema places such a name; more are searched, the first taking
+    // what a statement makes. A reset leaves the dialect's own path.
+    let set_config = set_config_where_written(stmt, sql);
+    if let Some(listed) = set_config {
+        let names_user = listed.iter().any(|schema| schema.normalized == "$user");
+        set.user_path = Some(names_user);
+        let mut listed: Vec<facts::IdentName> = listed
+            .into_iter()
+            .filter(|schema| schema.normalized != "$user")
+            .collect();
+        // A path naming the user's schema places a bare name in none
+        // the run states.
+        if listed.len() == 1 && !names_user {
+            set.schema = Some(PartSet::To(listed.pop()));
+            set.search_path = Some(Vec::new());
+        } else {
+            set.schema = Some(PartSet::To(None));
+            set.search_path = Some(listed);
+        }
+    }
+    if let ast::AstStmt::PgSet(pg_set) = stmt {
+        match pg_set.kind {
+            ast::PgSetKind::SetSearchPath => {
+                let written: Vec<facts::IdentName> = pg_set
+                    .search_path
+                    .iter()
+                    .filter_map(|span| search_path_schema(sql, *span))
+                    .collect();
+                // A schema not read as a name is one the run does not
+                // know, as the user's is.
+                let names_user = written.len() != pg_set.search_path.len()
+                    || written.iter().any(|schema| schema.normalized == "$user");
+                set.user_path = Some(names_user);
+                let mut listed: Vec<facts::IdentName> = written
+                    .into_iter()
+                    .filter(|schema| schema.normalized != "$user")
+                    .collect();
+                if listed.len() == 1 && !names_user {
+                    set.schema = Some(PartSet::To(listed.pop()));
+                    set.search_path = Some(Vec::new());
+                } else {
+                    set.schema = Some(PartSet::To(None));
+                    set.search_path = Some(listed);
+                }
+            }
+            ast::PgSetKind::ResetSearchPath | ast::PgSetKind::ResetAll => {
+                set.schema = Some(PartSet::To(None));
+                set.search_path = Some(Vec::new());
+                set.user_path = Some(false);
+            }
+            ast::PgSetKind::SetRole
+            | ast::PgSetKind::SetSessionAuthorization
+            | ast::PgSetKind::SetParameter
+            | ast::PgSetKind::ResetRole
+            | ast::PgSetKind::ResetSessionAuthorization
+            | ast::PgSetKind::ResetParameter
+            | ast::PgSetKind::ShowParameter => {}
+        }
+    }
+    set
+}
+
+/// What the text `pieces` run (`depth` levels inside text a script runs)
+/// sets the session's namespace to: what each of its statements that
+/// changes it sets, in order, as [`namespace_set`] reads it, the text read
+/// with each value whose text is not known as text the run does not know.
+/// A part a statement names through such a value is not known, and so is
+/// the namespace where a statement of the text is not read.
+fn executed_namespace_set(
+    pieces: &[ir::dynamic_sql::TextPiece],
+    sql: &str,
+    dialect: &dyn dialect::Dialect,
+    depth: usize,
+    budget: &std::cell::Cell<BodyBudget>,
+) -> NamespaceSet {
+    let Some((text, unknown)) = run_text(pieces, sql) else {
+        return NamespaceSet::unknown();
+    };
+    // Text inside text a statement runs is charged to `budget`; past it,
+    // the text is not read.
+    if depth > 0 && !BodyBudget::charge(budget, &text) {
+        return NamespaceSet::unknown();
+    }
+    let tokens = crate::ir::normalize::tokenize_in_force(&text, dialect).tokens;
+    let Ok(script) = parser::try_parse_script_with_unknown_text(&text, &tokens, dialect, &unknown)
+    else {
+        return NamespaceSet::unknown();
+    };
+    let mut statements = Vec::new();
+    for stmt in &script.stmts {
+        flatten_stmts_for_rules(stmt, &mut statements);
+    }
+    let mut out = NamespaceSet::default();
+    for stmt in statements {
+        // A statement not read may be one that changes it.
+        if is_unparsed_statement(stmt) {
+            return NamespaceSet::unknown();
+        }
+        let set = namespace_set(stmt, &text, dialect);
+        let set = match set.is_empty() {
+            true => match ir::dynamic_sql::sql_run(stmt, &text) {
+                // Text this text runs, read in turn to the depth bodies are.
+                Some(_) if depth + 1 < BodyBudget::MAX_DEPTH => executed_namespace_set(
+                    &ir::dynamic_sql::executed_pieces(stmt, &text, dialect),
+                    &text,
+                    dialect,
+                    depth + 1,
+                    budget,
+                ),
+                Some(_) => NamespaceSet::unknown(),
+                None => continue,
+            },
+            false => set,
+        };
+        // A part named through text the run does not know is not known.
+        let span = stmt.span();
+        let names_unknown = set.pending.is_some() || unknown.iter().any(|at| at.overlaps(span));
+        let set = match names_unknown {
+            true => {
+                let parts = set.parts();
+                NamespaceSet {
+                    role: set.role,
+                    db: parts
+                        .contains(&ir::SessionPart::Database)
+                        .then_some(PartSet::Unknown),
+                    schema: parts
+                        .contains(&ir::SessionPart::Schema)
+                        .then_some(PartSet::Unknown),
+                    ..NamespaceSet::default()
+                }
+            }
+            false => set,
+        };
+        out.follow(set);
+    }
+    out
+}
+
+/// The SQL text `pieces`, of `sql`, write, for reading what it does: each
+/// literal's text, and a hole marker for each value whose text is not known
+/// ([`ir::dynamic_sql::hole_marker`]), with the span of each marker; `None`
+/// where a literal does not decode.
+fn run_text(
+    pieces: &[ir::dynamic_sql::TextPiece],
+    sql: &str,
+) -> Option<(String, Vec<lexer::token::Span>)> {
+    use ir::dynamic_sql::TextPiece;
+    let mut text = String::new();
+    let mut unknown = Vec::new();
+    for piece in pieces {
+        let written = match piece {
+            TextPiece::Literal(literal) => Some(ir::span_extract::string_literal_value(
+                ir::utils::slice_span(sql, *literal)?,
+            )?),
+            TextPiece::QuotedLiteral(at) | TextPiece::Verbatim(at) => {
+                Some(ir::utils::slice_span(sql, *at)?.to_string())
+            }
+            TextPiece::TemplateText { text, .. } => text.clone(),
+            TextPiece::Variable { .. }
+            | TextPiece::Value { .. }
+            | TextPiece::Rewritten { .. }
+            | TextPiece::Choice { .. }
+            | TextPiece::Break => None,
+        };
+        match written {
+            Some(written) => text.push_str(&written),
+            None => {
+                let marker = ir::dynamic_sql::hole_marker(unknown.len());
+                let start = text.len() as u32;
+                text.push_str(&marker);
+                unknown.push(lexer::token::Span {
+                    start,
+                    end: text.len() as u32,
+                });
+            }
+        }
+    }
+    Some((text, unknown))
+}
+
+/// The namespace a routine's body runs in where it is the routine's own,
+/// which nothing in the body changes: each part the routine's name writes,
+/// unknown where the statement computes the name when it runs; `None` for a
+/// part the session gives where the routine is created, at `created_at`.
+#[derive(Debug, Clone)]
+struct RoutineNamespace {
+    db: Option<PartSet<facts::IdentName>>,
+    schema: Option<PartSet<facts::IdentName>>,
+    created_at: u32,
+}
+
+/// The namespace `routine`'s body runs in, created by a statement starting
+/// at `created_at`, where `meaning` puts it in the routine's own.
+fn routine_namespace(
+    routine: ast::DefinedRoutine,
+    created_at: u32,
+    sql: &str,
+    meaning: dialect::RoutineBodyNamespace,
+) -> Option<RoutineNamespace> {
+    let own = match (meaning, routine.kind) {
+        (
+            dialect::RoutineBodyNamespace::RoutineDatabase,
+            ast::DefinedRoutineKind::Procedure | ast::DefinedRoutineKind::Function,
+        ) => true,
+        (
+            dialect::RoutineBodyNamespace::OwnersRightsProcedure,
+            ast::DefinedRoutineKind::Procedure,
+        ) => match routine.rights {
+            None | Some(ast::ExecuteAsMode::Owner) => true,
+            Some(
+                ast::ExecuteAsMode::Caller
+                | ast::ExecuteAsMode::RestrictedCaller
+                | ast::ExecuteAsMode::Creator
+                | ast::ExecuteAsMode::User { .. },
+            ) => false,
+        },
+        (
+            dialect::RoutineBodyNamespace::OwnersRightsProcedure,
+            ast::DefinedRoutineKind::Function,
+        )
+        | (
+            dialect::RoutineBodyNamespace::NotStated,
+            ast::DefinedRoutineKind::Procedure | ast::DefinedRoutineKind::Function,
+        ) => false,
+    };
+    if !own {
+        return None;
+    }
+    let raw = ir::utils::slice_span(sql, routine.name_span)?.trim();
+    let unknown = RoutineNamespace {
+        db: Some(PartSet::Unknown),
+        schema: Some(PartSet::Unknown),
+        created_at,
+    };
+    if ir::utils::written_at_run_time(raw) {
+        return Some(unknown);
+    }
+    let written = ir::utils::identifier_string_name(raw).unwrap_or_else(|| raw.to_string());
+    let parts: Vec<facts::IdentName> = ir::lower_ddl::split_qualified(&written)
+        .iter()
+        .map(|part| facts::IdentName::plain(part.as_str()))
+        .collect();
+    let (db, schema) = match parts.as_slice() {
+        [_] => (None, None),
+        [schema, _] => (None, Some(schema.clone())),
+        [db, schema, _] => (Some(db.clone()), Some(schema.clone())),
+        // A name not read as one to three parts names no namespace known.
+        [] | [_, _, _, _, ..] => return Some(unknown),
+    };
+    Some(RoutineNamespace {
+        db: db.map(PartSet::To),
+        schema: schema.map(PartSet::To),
+        created_at,
+    })
 }
 
 /// A statement holding a body that may not run, or may run again, where the
@@ -16729,21 +17569,52 @@ fn unsettled_body(role: ast::BodyRole) -> Option<bool> {
         ast::BodyRole::Declarations
         | ast::BodyRole::Block
         | ast::BodyRole::Pipe
+        | ast::BodyRole::Query
         | ast::BodyRole::InsertExec => None,
     }
 }
 
-/// The text of `pieces` where they are one string literal written whole.
-fn whole_literal_text(pieces: &[ir::dynamic_sql::TextPiece], sql: &str) -> Option<String> {
-    let [ir::dynamic_sql::TextPiece::Literal(literal)] = pieces else {
+/// The text `id` of `held` holds, its literals those of `sql`, read as a
+/// variable's text spliced in place is ([`held_parts`]): `None` past those
+/// bounds, at a break, and where a literal of it does not decode.
+fn held_string(
+    held: &[HeldText],
+    id: HeldId,
+    sql: &str,
+    dialect: &dyn dialect::Dialect,
+    decoded: &mut DecodedLiterals,
+) -> Option<String> {
+    let parts = held_parts(held, id)?;
+    let joined = JoinedRun::of(sql, &parts, dialect, decoded);
+    (joined.pieces.len() == parts.len()).then_some(joined.text)
+}
+
+/// What `timeline` says its variable holds at `position`: the last value
+/// set before it; none known for a session variable where a call ends
+/// between, as a caller's-rights procedure may set it.
+fn held_at<'t, T>(
+    timeline: &'t [(u32, Option<T>)],
+    position: u32,
+    session: bool,
+    calls_end: &[u32],
+) -> Option<&'t T> {
+    let (from, text) = timeline
+        .iter()
+        .filter(|(from, _)| *from <= position)
+        .max_by_key(|(from, _)| *from)?;
+    let called = session && calls_end.iter().any(|end| (*from..=position).contains(end));
+    if called {
         return None;
-    };
-    ir::span_extract::string_literal_value(ir::utils::slice_span(sql, *literal)?)
+    }
+    text.as_ref()
 }
 
 /// What each variable holds, from where, in order: the text an assignment
 /// writes from the end of its statement, unknown (`None`) where it writes
-/// any other value. An assignment in a body that may not run, or may run
+/// any other value. Each text is held as its pieces, a variable written in
+/// it by reference to the text that variable holds where the statement
+/// starts, and read as a variable's text spliced in place is
+/// ([`held_string`]). An assignment in a body that may not run, or may run
 /// again, leaves its variable unknown from the start of the outermost
 /// statement holding that body, within the variable's own routine for a
 /// routine's variable.
@@ -16751,12 +17622,21 @@ fn variable_timelines(
     assignments: Vec<VariableAssignment>,
     unsettled: &[UnsettledBody],
     routines: &[CreatedRoutine],
+    names: VariableNames<'_>,
+    calls_end: &[u32],
+    dialect: &dyn dialect::Dialect,
 ) -> std::collections::BTreeMap<FlowVariable, Vec<(u32, Option<String>)>> {
-    let mut out: std::collections::BTreeMap<FlowVariable, Vec<(u32, Option<String>)>> =
+    let mut held: Vec<HeldText> = Vec::new();
+    let mut timelines: std::collections::BTreeMap<FlowVariable, Vec<(u32, Option<HeldId>)>> =
         std::collections::BTreeMap::new();
     for assignment in assignments {
-        let span = assignment.span;
-        let own_routine = match assignment.variable.0 {
+        let VariableAssignment {
+            variable,
+            span,
+            pieces,
+            scope,
+        } = assignment;
+        let own_routine = match variable.0 {
             VariableScope::Routine(id) => routines.get(id).map(|routine| routine.span),
             VariableScope::Session | VariableScope::Batch(_) => None,
         };
@@ -16778,16 +17658,37 @@ fn variable_timelines(
             })
             .map(|body| body.owner.start)
             .min();
-        let entry = match outermost {
-            Some(from) => (from, None),
-            None => (span.end, assignment.text),
+        let entry = match (outermost, pieces) {
+            (Some(from), _) => (from, None),
+            (None, None) => (span.end, None),
+            (None, Some(pieces)) => {
+                let in_force = |written: FlowVariable| {
+                    let session = written.0 == VariableScope::Session;
+                    held_at(timelines.get(&written)?, span.start, session, calls_end).copied()
+                };
+                let text = splice_variables(pieces, scope, in_force, &held, names);
+                held.push(text);
+                (span.end, Some(HeldId(held.len() - 1)))
+            }
         };
-        out.entry(assignment.variable).or_default().push(entry);
+        timelines.entry(variable).or_default().push(entry);
     }
-    for timeline in out.values_mut() {
-        timeline.sort_by_key(|(from, _)| *from);
-    }
-    out
+    let mut decoded = DecodedLiterals::new();
+    timelines
+        .into_iter()
+        .map(|(variable, mut timeline)| {
+            timeline.sort_by_key(|(from, _)| *from);
+            let texts = timeline
+                .into_iter()
+                .map(|(from, id)| {
+                    let text =
+                        id.and_then(|id| held_string(&held, id, names.sql, dialect, &mut decoded));
+                    (from, text)
+                })
+                .collect();
+            (variable, texts)
+        })
+        .collect()
 }
 
 /// The function the top-level statement `stmt` defines: where the statement
@@ -16801,7 +17702,8 @@ fn declared_function(
     let (name_span, returns) = if let ast::AstStmt::CreateFunction(s) = stmt {
         (
             s.name_span,
-            s.returns
+            s.routine()
+                .and_then(|routine| routine.returns)
                 .map_or(ast::AstFunctionReturns::Scalar, |clause| clause.kind),
         )
     } else if let ast::AstStmt::CreateTableFunction(s) = stmt {
@@ -16824,7 +17726,7 @@ fn declared_in(stmt: &ast::AstStmt, sql: &str) -> Vec<DeclaredScope> {
         .filter_map(|param| declared_name(param.name_span?, sql))
         .collect();
     if let ast::AstStmt::For(f) = stmt {
-        own.extend(declared_name(f.loop_var_span, sql));
+        own.extend(f.loop_var_span.and_then(|span| declared_name(span, sql)));
     }
     let own = (!own.is_empty()).then_some(DeclaredScope {
         from: span.start,
@@ -16852,7 +17754,7 @@ fn routine_parameters(stmt: &ast::AstStmt) -> &[ast::AstProcedureParam] {
     if let ast::AstStmt::CreateProcedure(p) = stmt {
         &p.params
     } else if let ast::AstStmt::CreateFunction(f) = stmt {
-        &f.params
+        f.params()
     } else if let ast::AstStmt::CreateTableFunction(f) = stmt {
         &f.params
     } else {
@@ -16878,8 +17780,75 @@ fn declared_variables(stmt: &ast::AstStmt, sql: &str) -> Vec<IdentKey> {
 /// The name written at `span`, keyed as a column's name is, as lowering
 /// looks a bare name up.
 fn declared_name(span: lexer::token::Span, sql: &str) -> Option<IdentKey> {
-    sql.get(span.start as usize..span.end as usize)
-        .map(|name| IdentKey::new_as(name, ir::normalize::NameKind::Column))
+    let written = sql.get(span.start as usize..span.end as usize)?;
+    // A name written `IDENTIFIER('r')` (Databricks) is the one its text names.
+    let named = ir::utils::identifier_string_name(written);
+    Some(IdentKey::new_as(
+        named.as_deref().unwrap_or(written),
+        ir::normalize::NameKind::Column,
+    ))
+}
+
+/// The value `parameter` binds, read as the type it is bound as (a string
+/// where it names none); `None` for text that is no value of its type.
+fn bound_value(parameter: &analyzer::BoundParameter) -> Option<ir::statement_values::BoundValue> {
+    use facts::literal::DataTypeKind as K;
+    use ir::statement_values::BoundValue;
+    let Some(value) = parameter.value.as_ref() else {
+        return Some(BoundValue::Null);
+    };
+    let Some(type_name) = parameter.type_name.as_deref() else {
+        return Some(BoundValue::Text(value.clone()));
+    };
+    let written = value.trim();
+    match facts::extract::classify_catalog_data_type(type_name).kind {
+        K::Char | K::Varchar | K::Text | K::NChar | K::NVarchar | K::Clob => {
+            Some(BoundValue::Text(value.clone()))
+        }
+        K::Boolean => match written.to_ascii_lowercase().as_str() {
+            "true" => Some(BoundValue::Boolean(true)),
+            "false" => Some(BoundValue::Boolean(false)),
+            _ => None,
+        },
+        K::TinyInt | K::SmallInt | K::Integer | K::BigInt => written
+            .parse::<i128>()
+            .ok()
+            .map(|_| BoundValue::Integer(written.to_string())),
+        K::Real | K::Double | K::Numeric | K::Decimal => written
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite())
+            .map(|_| BoundValue::Number(written.to_string())),
+        K::Binary
+        | K::Varbinary
+        | K::Blob
+        | K::Bytes
+        | K::Date
+        | K::Time
+        | K::Timestamp
+        | K::TimestampTz
+        | K::TimestampLtz
+        | K::TimestampNtz
+        | K::Interval
+        | K::Array
+        | K::Map
+        | K::Object
+        | K::Struct
+        | K::Variant
+        | K::Json
+        | K::Jsonb
+        | K::Uuid
+        | K::Geography
+        | K::Geometry
+        | K::Vector
+        | K::Inet
+        | K::Cidr
+        | K::MacAddr
+        | K::Other(_) => Some(BoundValue::Typed {
+            type_name: type_name.trim().to_string(),
+            value: value.clone(),
+        }),
+    }
 }
 
 /// Names a script declares, for the statements that start in `from..to`.
@@ -17066,7 +18035,8 @@ fn literals_run_through_variables(
                 let Some(variable) = names.variable(scope, &assigned.name, assigned.session) else {
                     continue;
                 };
-                let text = splice_variables(assigned.pieces, scope, &texts, &held, names);
+                let latest = |variable: FlowVariable| texts.get(&variable).copied();
+                let text = splice_variables(assigned.pieces, scope, latest, &held, names);
                 texts.insert(variable, HeldId(held.len()));
                 held.push(text);
             }
@@ -17078,7 +18048,8 @@ fn literals_run_through_variables(
                     ..
                 }] = pieces.as_slice()
                 else {
-                    let text = splice_variables(pieces, scope, &texts, &held, names);
+                    let latest = |variable: FlowVariable| texts.get(&variable).copied();
+                    let text = splice_variables(pieces, scope, latest, &held, names);
                     push_spliced_runs(&text.pieces, &held, &mut long_spliced, &mut out.spliced);
                     continue;
                 };
@@ -17116,7 +18087,7 @@ const SPLICED_TEXT_PIECES: usize = 64;
 /// place ([`held_literal`], written quoted where the variable is), or the
 /// literals of its text of several pieces ([`held_parts`]), each joining
 /// them to the literals written beside them, so the string literals of the
-/// text they make are read whole ([`push_run_comment_spans`]). A literal
+/// text they make are read whole ([`JoinedRun`]). A literal
 /// longer than [`SPLICED_LITERAL_BYTES`] already in `long_spliced` is a
 /// break.
 fn push_spliced_runs(
@@ -17240,13 +18211,13 @@ fn variable_key(span: &lexer::token::Span, sql: &str) -> Option<IdentKey> {
 }
 
 /// `pieces`, written in `scope`, with each variable written in them spliced
-/// in by reference to the text it holds in `texts` (of `held`), marked
+/// in by reference to the text `texts` says it holds (of `held`), marked
 /// quoted where it is written quoted. A variable with no text, or written
 /// quoted where its text is not one literal written whole, is a break.
 fn splice_variables(
     pieces: Vec<ir::dynamic_sql::TextPiece>,
     scope: VariableScope,
-    texts: &std::collections::BTreeMap<FlowVariable, HeldId>,
+    texts: impl Fn(FlowVariable) -> Option<HeldId>,
     held: &[HeldText],
     names: VariableNames<'_>,
 ) -> HeldText {
@@ -17283,7 +18254,7 @@ fn splice_variables(
         };
         let found = names
             .variable(scope, name, session)
-            .and_then(|variable| texts.get(&variable).copied())
+            .and_then(&texts)
             .filter(|id| !quoted || held_literal(held, *id).is_some());
         out.pieces.push(match found {
             Some(id) => HeldPiece::Held { id, quoted },
@@ -17393,6 +18364,23 @@ impl VariableNames<'_> {
             variable_key(name, self.sql)?,
         ))
     }
+
+    /// The variable a reference written whole at `reference` reads, in a
+    /// statement whose variables live in `statement`: a session variable
+    /// where the dialect writes a reference to one so (`$name`).
+    fn referenced(
+        self,
+        statement: VariableScope,
+        reference: &lexer::token::Span,
+    ) -> Option<FlowVariable> {
+        let written = self
+            .sql
+            .get(reference.start as usize..reference.end as usize)?;
+        match self.session_variables.session_reference(written) {
+            Some(name) => Some((VariableScope::Session, ir::dynamic_sql::variable_key(name))),
+            None => self.variable(statement, reference, false),
+        }
+    }
 }
 
 /// Whether a body in this role is the body of a routine: its variables are
@@ -17410,6 +18398,7 @@ fn is_routine_body(role: ast::BodyRole) -> bool {
         | ast::BodyRole::Catch
         | ast::BodyRole::ExceptionHandler
         | ast::BodyRole::HandlerAction
+        | ast::BodyRole::Query
         | ast::BodyRole::InsertExec => false,
     }
 }
@@ -17482,6 +18471,19 @@ struct CreatedRoutine {
     unread: bool,
 }
 
+/// Where the calls of a script bind arguments to routine parameters
+/// ([`TextFlows::arguments_run`]).
+#[derive(Debug, Clone, Default)]
+struct BoundArguments {
+    /// Each argument bound to each parameter of a routine the script
+    /// defines.
+    parameters: std::collections::BTreeMap<FlowVariable, Vec<lexer::token::Span>>,
+    /// Each argument bound to a parameter of a routine another script
+    /// defines that takes a secret: its name says so, or the routine writes
+    /// it where a secret's value goes ([`facts::reasoning::ParameterRun::secret`]).
+    secret_elsewhere: Vec<lexer::token::Span>,
+}
+
 /// A call of a named routine ([`TextFlows`]): whether it is a statement
 /// (`EXEC p`, `CALL p`) rather than a function call, where its statement
 /// starts, the scope of its variables, the name called, and each argument
@@ -17496,6 +18498,8 @@ struct ScriptCall<'a> {
     scope: VariableScope,
     name: Vec<IdentKey>,
     arguments: Vec<(Option<IdentKey>, Option<&'a ast::AstExpr>)>,
+    /// The value of each argument that is one string literal, in order.
+    texts: Vec<Option<String>>,
 }
 
 impl ScriptCall<'_> {
@@ -17637,10 +18641,18 @@ impl<'a> TextFlows<'a> {
             if name.is_empty() {
                 continue;
             }
-            let arguments = call
+            let arguments: Vec<(Option<IdentKey>, Option<&ast::AstExpr>)> = call
                 .arguments
                 .into_iter()
                 .map(|(name, value)| (name.and_then(|name| variable_key(&name, sql)), value))
+                .collect();
+            let texts = arguments
+                .iter()
+                .map(|(_, value)| {
+                    let span = (*value)?.span();
+                    let text = sql.get(span.start as usize..span.end as usize)?;
+                    crate::ir::span_extract::string_literal_value(text)
+                })
                 .collect();
             self.calls.push(ScriptCall {
                 statement: call.node == stmt.node_id(),
@@ -17650,6 +18662,7 @@ impl<'a> TextFlows<'a> {
                 scope,
                 name,
                 arguments,
+                texts,
             });
         }
     }
@@ -17697,15 +18710,20 @@ impl<'a> TextFlows<'a> {
     /// the run holds no definition of has every argument read as written
     /// into the text run. Each variable's ways grow at most three times,
     /// and each argument's text is read once. With them, the text of each
-    /// argument a routine of the dialect runs as SQL, by the statement that
-    /// calls it.
+    /// argument one of several routines a name binds to may run whole, the
+    /// text of each argument a routine of the dialect runs as SQL, by the
+    /// statement that calls it, and where each call binds its arguments
+    /// ([`ArgumentsRun`]).
     fn arguments_run(
         self,
         names: VariableNames<'_>,
         dialect: &dyn dialect::Dialect,
         elsewhere: &dyn facts::reasoning::Reasoning,
-    ) -> (Vec<ArgumentText>, Vec<RoutineRun>) {
+    ) -> ArgumentsRun {
         use ir::dynamic_sql::TextPiece;
+        // Each argument bound to a parameter that takes a secret of a
+        // routine another script defines.
+        let mut secret_elsewhere: Vec<lexer::token::Span> = Vec::new();
         // Each argument a parameter is bound to, as (call, argument).
         let mut bound: std::collections::BTreeMap<FlowVariable, Vec<(usize, usize)>> =
             std::collections::BTreeMap::new();
@@ -17761,6 +18779,17 @@ impl<'a> TextFlows<'a> {
             }
             for definition in &definitions {
                 for (position, param) in definition.parameters.iter().enumerate() {
+                    let named_secret = param
+                        .name
+                        .as_ref()
+                        .is_some_and(|name| lexega_syntax::secrets::is_secret_name(name.as_str()));
+                    if named_secret || param.secret {
+                        let value = call
+                            .bound_argument(position, param.name.as_ref())
+                            .and_then(|argument| call.arguments.get(argument))
+                            .and_then(|(_, value)| *value);
+                        secret_elsewhere.extend(value.map(|value| value.span()));
+                    }
                     let how = match param.run {
                         Some(facts::reasoning::ArgumentRun::Whole) => RunWays {
                             whole: true,
@@ -17809,7 +18838,8 @@ impl<'a> TextFlows<'a> {
                         (
                             Some(
                                 dialect::ArgumentUse::RunsSql
-                                | dialect::ArgumentUse::RunsSqlRemotely,
+                                | dialect::ArgumentUse::RunsSqlRemotely
+                                | dialect::ArgumentUse::RunsSqlInJob,
                             ),
                             _,
                         ) => {
@@ -17827,7 +18857,8 @@ impl<'a> TextFlows<'a> {
                             None,
                             Some(
                                 dialect::ArgumentUse::RunsSql
-                                | dialect::ArgumentUse::RunsSqlRemotely,
+                                | dialect::ArgumentUse::RunsSqlRemotely
+                                | dialect::ArgumentUse::RunsSqlInJob,
                             ),
                         ) => RunWays {
                             whole: true,
@@ -17861,8 +18892,32 @@ impl<'a> TextFlows<'a> {
                 ambiguous.insert(c);
             }
         }
+        // Where each argument bound to each parameter is written.
+        let parameters = bound
+            .iter()
+            .map(|(param, arguments)| {
+                let spans = arguments
+                    .iter()
+                    .filter_map(|&(c, a)| {
+                        self.calls
+                            .get(c)
+                            .and_then(|call| call.arguments.get(a))
+                            .and_then(|(_, value)| *value)
+                            .map(|value| value.span())
+                    })
+                    .collect();
+                (param.clone(), spans)
+            })
+            .collect();
+        let parameter_arguments = BoundArguments {
+            parameters,
+            secret_elsewhere,
+        };
         if bound.is_empty() && outside.is_empty() {
-            return (Vec::new(), Vec::new());
+            return ArgumentsRun {
+                bound: parameter_arguments,
+                ..ArgumentsRun::default()
+            };
         }
         let mut texts: std::collections::BTreeMap<(usize, usize), Vec<TextPiece>> =
             std::collections::BTreeMap::new();
@@ -17963,23 +19018,50 @@ impl<'a> TextFlows<'a> {
             })
             .collect();
         let mut out = Vec::new();
+        let mut may_run = Vec::new();
         for ((c, a), how) in run {
             let Some((at, scope)) = self.calls.get(c).map(|call| (call.at, call.scope)) else {
                 continue;
             };
+            let text = text_of((c, a));
+            // A routine of several a name binds to that runs the argument
+            // whole may run it: its text is read for what it masks alone.
             let how = if ambiguous.contains(&c) {
+                if how.whole {
+                    may_run.push((at, scope, text.clone()));
+                }
                 how.written_into()
             } else {
                 how
             };
             out.extend(
-                argument_run_texts(text_of((c, a)), how)
+                argument_run_texts(text, how)
                     .into_iter()
                     .map(|pieces| (at, scope, pieces)),
             );
         }
-        (out, routine_runs)
+        ArgumentsRun {
+            run: out,
+            may_run,
+            routine_runs,
+            bound: parameter_arguments,
+        }
     }
+}
+
+/// What [`TextFlows::arguments_run`] reads of a script's calls.
+#[derive(Default)]
+struct ArgumentsRun {
+    /// The text of each argument a routine called runs.
+    run: Vec<ArgumentText>,
+    /// The text of each argument one of the routines a name binds to runs
+    /// whole, where another may not: what it masks is read, never the
+    /// statements it runs.
+    may_run: Vec<ArgumentText>,
+    /// Each argument a routine of the dialect runs as SQL.
+    routine_runs: Vec<RoutineRun>,
+    /// Where the calls bind arguments to parameters.
+    bound: BoundArguments,
 }
 
 /// The text of an argument a routine of the dialect runs as SQL
@@ -17997,14 +19079,6 @@ pub struct RoutineRun {
 /// call a procedure.
 fn may_run_sql_text(dialect: &dyn dialect::Dialect, table: bool) -> bool {
     dialect.user_functions_run_sql_text() || (table && dialect.table_calls_may_run_procedures())
-}
-
-/// Whether a function call may write rows in `dialect`: a function a user
-/// defines can run SQL text it is passed, or write where the dialect's data
-/// says such a function may ([`dialect::Dialect::user_functions_write`]);
-/// read as a `table` by a `FROM`, it may call a procedure.
-fn may_write_rows(dialect: &dyn dialect::Dialect, table: bool) -> bool {
-    may_run_sql_text(dialect, table) || dialect.user_functions_write()
 }
 
 /// Whether a call naming the parts `name` names a function `dialect`
@@ -18057,9 +19131,11 @@ fn system_routine_uses(
     let written: Vec<dialect::WrittenArgument<'_>> = call
         .arguments
         .iter()
-        .map(|(name, value)| dialect::WrittenArgument {
+        .zip(&call.texts)
+        .map(|((name, value), text)| dialect::WrittenArgument {
             name: name.as_ref().map(IdentKey::as_str),
             value: value.map_or(dialect::WrittenValue::Other, dialect::WrittenValue::of),
+            text: text.as_deref(),
         })
         .collect();
     Some(
@@ -18145,13 +19221,12 @@ fn routine_name(span: lexer::token::Span, sql: &str) -> Vec<IdentKey> {
 /// slice-and-normalize but keeps every component (a namespace can be
 /// `db.schema`).
 fn use_target_components(sql: &str, span: lexer::token::Span) -> Vec<facts::IdentName> {
-    let raw = match sql.get(span.start as usize..span.end as usize) {
-        Some(s) => s.trim(),
-        None => return Vec::new(),
+    let Some(raw) = ir::use_plan::use_object_name(sql, span) else {
+        return Vec::new();
     };
-    ir::lower_ddl::split_qualified(raw)
+    ir::lower_ddl::split_qualified(&raw)
         .iter()
-        .map(|component| facts::IdentName::new(component.as_str()))
+        .map(|component| facts::IdentName::plain(component.as_str()))
         .collect()
 }
 
@@ -18168,11 +19243,26 @@ pub struct ScriptContextFold {
     role_changes: Vec<(u32, facts::IdentName)>,
     /// (effect_position, database) — the default database set by
     /// `USE DATABASE` / bare `USE <db>` / the db side of `USE <db>.<schema>`.
-    db_changes: Vec<(u32, facts::IdentName)>,
+    /// Unknown from a change the run cannot place.
+    db_changes: Vec<(u32, PartSet<facts::IdentName>)>,
     /// (effect_position, schema) — the default schema set by `USE SCHEMA`
     /// / the schema side of `USE <db>.<schema>` / `SET search_path`; `None`
-    /// from a reset of the search path.
-    schema_changes: Vec<(u32, Option<facts::IdentName>)>,
+    /// from a reset of the search path; unknown as the database is.
+    schema_changes: Vec<(u32, PartSet<Option<facts::IdentName>>)>,
+    /// Each `USE` written with `IDENTIFIER(…)` that runs where it is
+    /// written, by where it takes effect, and what it sets
+    /// ([`Self::resolving_uses`]), read into `use_db_changes` and
+    /// `use_schema_changes`, which the readers take beside the changes
+    /// above.
+    pending_uses: Vec<(u32, PendingUse)>,
+    use_db_changes: Vec<(u32, PartSet<facts::IdentName>)>,
+    use_schema_changes: Vec<(u32, PartSet<Option<facts::IdentName>>)>,
+    /// The parts the run starts the script in that hold a value it does
+    /// not know: each until a change above sets it.
+    unknown_at_start: Vec<ir::SessionPart>,
+    /// The parts not known within stretches of routine bodies, after a
+    /// statement of the body changes them.
+    routine_unknown: Vec<(std::ops::Range<u32>, Vec<ir::SessionPart>)>,
     /// (effect_position, schemas) — the schemas a `SET search_path` of more
     /// than one schema lists, searched in order while no schema is set;
     /// empty from any other change of the schema, which leaves the
@@ -18185,6 +19275,13 @@ pub struct ScriptContextFold {
     /// under that path, each by the range of the script it covers and the
     /// schemas it lists.
     routine_search_paths: Vec<(std::ops::Range<u32>, Vec<facts::IdentName>)>,
+    /// The bodies of routines that run in the routine's own namespace, each
+    /// by the range of the script it covers and the parts its name gives.
+    routine_namespaces: Vec<(std::ops::Range<u32>, RoutineNamespace)>,
+    /// The schema elements of each T-SQL `CREATE SCHEMA`, by the range of
+    /// the script they cover: a name written without a schema there is one
+    /// of the new schema, whatever the session's is.
+    schema_element_scopes: Vec<(std::ops::Range<u32>, facts::IdentName)>,
     /// The schemas the dialect looks for a name written without one in,
     /// where the script sets none; empty where the connection decides.
     default_search_path: &'static [&'static str],
@@ -18220,17 +19317,270 @@ pub struct ScriptContextFold {
     batch_starts: Vec<u32>,
     /// Where each statement that calls a routine ends, in order.
     calls_end: Vec<u32>,
+    /// Each string literal assigned to each variable, with where its
+    /// statement starts.
+    held_literals:
+        std::collections::BTreeMap<FlowVariable, Vec<(u32, ir::dynamic_sql::ExecutedLiteral)>>,
+    /// Where each argument a call of the script binds to a routine's
+    /// parameter is written.
+    parameter_arguments: BoundArguments,
+    /// Which of the dialect's variables every statement reads.
+    session_variables: ir::dynamic_sql::SessionVariables,
+    /// The statements the script prepares, with the values each execution
+    /// of them binds.
+    prepared: Vec<PreparedStatement>,
+    /// Each value a `SELECT` reads into a variable whose text a statement
+    /// runs: the span of the `SELECT` and the value's place in its select
+    /// list.
+    run_reads: Vec<(lexer::token::Span, usize)>,
+    /// Each table variable the script declares.
+    declared_tables: Vec<DeclaredTable>,
+    /// Each statement that makes, drops or gives a `MODE` to a network
+    /// rule, in script order ([`Self::network_rule_mode`]).
+    network_rules: Vec<NetworkRuleEvent>,
+    /// Each statement that makes or drops a principal, in script order
+    /// ([`Self::created_principal_at`]).
+    principals: Vec<PrincipalEvent>,
+    /// What each top-level statement does to a table's properties, in
+    /// script order ([`Self::target_properties_at`]).
+    property_changes: Vec<PropertyChange>,
+    /// The table each statement that maintains one acts on, by the
+    /// statement's span.
+    maintained: std::collections::BTreeMap<(u32, u32), ir::TableTarget>,
+    /// The principals the run's scripts create ([`Self::knowing_principals`]).
+    run_principals: RunPrincipals,
+    /// The values the caller binds to the text's parameter markers, by
+    /// their key ([`Self::binding`]).
+    bound: std::collections::BTreeMap<IdentKey, ir::statement_values::BoundValue>,
 }
 
 impl ScriptContextFold {
+    /// What the variable written at `reference` of `sql`, the script read
+    /// under `dialect`, holds there: the text of each string literal
+    /// assigned to it before the statement that writes it, and, for a
+    /// routine's parameter, each literal of the argument a call of the
+    /// script binds to it ([`literals_written`]), or what the variable that
+    /// argument names holds; for a placeholder of a statement the script
+    /// prepares, each value an execution of it binds, read as an argument
+    /// is. None for a reference in no statement of the script.
+    pub(crate) fn literals_held_at(
+        &self,
+        sql: &str,
+        dialect: &dyn dialect::Dialect,
+        reference: lexer::token::Span,
+    ) -> Vec<lexer::token::Span> {
+        self.literals_held(sql, dialect, reference, true)
+    }
+
+    /// The variable the reference written at `reference` of `sql` reads, as
+    /// the innermost statement of the script holding it scopes it, with
+    /// where that statement starts. None for a reference in no statement of
+    /// the script.
+    fn variable_at(&self, sql: &str, reference: lexer::token::Span) -> Option<(u32, FlowVariable)> {
+        // The innermost statement holding the reference: the last to start
+        // at or before it that ends at or after it, the shortest of those
+        // starting together.
+        let mut holding: Option<((u32, u32), usize)> = None;
+        for (&(start, end), &index) in self
+            .statement_at
+            .range(..=(reference.start, u32::MAX))
+            .rev()
+        {
+            if holding.is_some_and(|((held, _), _)| start < held) {
+                break;
+            }
+            if end >= reference.end {
+                holding = Some(((start, end), index));
+            }
+        }
+        let ((start, _), index) = holding?;
+        let names = VariableNames {
+            sql,
+            session_variables: self.session_variables,
+        };
+        let variable = names.referenced(self.statements.get(index)?.scope, &reference)?;
+        Some((start, variable))
+    }
+
+    /// The columns, in order, of each table variable declared before `at`
+    /// in the batch holding it, by its name; the last declaration of a name
+    /// stands.
+    pub(crate) fn declared_tables_at(&self, at: u32) -> Vec<(IdentKey, Vec<String>)> {
+        let batch = self
+            .batch_starts
+            .iter()
+            .filter(|start| **start <= at)
+            .count();
+        let mut out: Vec<(IdentKey, Vec<String>)> = Vec::new();
+        for table in self
+            .declared_tables
+            .iter()
+            .filter(|table| table.batch == batch && table.at < at)
+        {
+            out.retain(|(name, _)| *name != table.name);
+            out.push((table.name.clone(), table.columns.clone()));
+        }
+        out
+    }
+
+    /// The parameter of a procedure or function the script creates that the
+    /// reference written at `reference` of `sql` reads: the span of the
+    /// statement creating the routine, and the parameter's key.
+    fn parameter_at(
+        &self,
+        sql: &str,
+        reference: lexer::token::Span,
+    ) -> Option<(lexer::token::Span, IdentKey)> {
+        let (_, (scope, key)) = self.variable_at(sql, reference)?;
+        let routine = match scope {
+            VariableScope::Routine(id) => *self.routine_spans.get(id)?,
+            VariableScope::Session | VariableScope::Batch(_) => return None,
+        };
+        let created = self
+            .statement_at
+            .get(&(routine.start, routine.end))
+            .and_then(|&at| self.statements.get(at))?;
+        created.parameters.contains(&key).then_some((routine, key))
+    }
+
+    /// [`Self::literals_held_at`], following an argument that names a
+    /// variable to what it holds where `follow`.
+    fn literals_held(
+        &self,
+        sql: &str,
+        dialect: &dyn dialect::Dialect,
+        reference: lexer::token::Span,
+        follow: bool,
+    ) -> Vec<lexer::token::Span> {
+        let bound: Vec<lexer::token::Span> = self
+            .prepared
+            .iter()
+            .filter_map(|prepared| prepared.bound_at(sql, dialect, reference))
+            .flatten()
+            .collect();
+        if !bound.is_empty() {
+            let mut out = Vec::new();
+            for value in bound {
+                out.extend(literals_written(sql, dialect, value));
+                if follow {
+                    out.extend(self.literals_held(sql, dialect, value, false));
+                }
+            }
+            return out;
+        }
+        let Some((start, variable)) = self.variable_at(sql, reference) else {
+            return Vec::new();
+        };
+        let content = |span: lexer::token::Span| {
+            lexega_syntax::secrets::string_literal_content(span, sql, dialect)
+        };
+        let mut out: Vec<lexer::token::Span> = self
+            .held_literals
+            .get(&variable)
+            .into_iter()
+            .flatten()
+            .filter(|(at, _)| *at < start)
+            .flat_map(|(_, literal)| match literal {
+                ir::dynamic_sql::ExecutedLiteral::Whole(span) => vec![content(*span)],
+                ir::dynamic_sql::ExecutedLiteral::Run(parts) => parts
+                    .iter()
+                    .map(|part| part.within.unwrap_or_else(|| content(part.literal)))
+                    .collect(),
+            })
+            .collect();
+        for argument in self
+            .parameter_arguments
+            .parameters
+            .get(&variable)
+            .into_iter()
+            .flatten()
+        {
+            out.extend(literals_written(sql, dialect, *argument));
+            if follow {
+                out.extend(self.literals_held(sql, dialect, *argument, false));
+            }
+        }
+        out
+    }
+
+    /// The values each execution of the statement the script prepares from
+    /// the text at `text` binds ([`bound_values`]).
+    fn executions_of(
+        &self,
+        text: lexer::token::Span,
+    ) -> Vec<Vec<(Option<IdentKey>, lexer::token::Span)>> {
+        self.prepared
+            .iter()
+            .filter(|prepared| prepared.text == text)
+            .flat_map(|prepared| prepared.executions.iter().cloned())
+            .collect()
+    }
+
+    /// Each literal of each argument a call of the script binds to a
+    /// parameter whose name says secret, of a routine this script or
+    /// another of the run defines ([`literals_written`]), or what the
+    /// variable that argument names holds.
+    pub(crate) fn secret_parameter_arguments(
+        &self,
+        sql: &str,
+        dialect: &dyn dialect::Dialect,
+    ) -> Vec<lexer::token::Span> {
+        self.secret_bound_arguments()
+            .flat_map(|argument| {
+                let mut held = literals_written(sql, dialect, *argument);
+                held.extend(self.literals_held(sql, dialect, *argument, false));
+                held
+            })
+            .collect()
+    }
+
+    /// Where each argument a call of the script binds to a parameter that
+    /// takes a secret is written: one whose name says secret, of a routine
+    /// this script or another of the run defines, or one another script's
+    /// routine writes in a secret's place.
+    fn secret_bound_arguments(&self) -> impl Iterator<Item = &lexer::token::Span> {
+        let bound = &self.parameter_arguments;
+        bound
+            .parameters
+            .iter()
+            .filter(|((_, key), _)| lexega_syntax::secrets::is_secret_name(key.as_str()))
+            .flat_map(|(_, arguments)| arguments)
+            .chain(&bound.secret_elsewhere)
+    }
+
+    /// The parameters of the procedures and functions the script creates
+    /// that the references written at `places` of `sql` read, each a place
+    /// a secret's value goes, and those passed to a parameter that takes a
+    /// secret: each the span of the statement creating its routine, and its
+    /// key.
+    fn secret_parameters(
+        &self,
+        sql: &str,
+        places: &[lexer::token::Span],
+    ) -> Vec<(lexer::token::Span, IdentKey)> {
+        let mut out: Vec<(lexer::token::Span, IdentKey)> = places
+            .iter()
+            .chain(self.secret_bound_arguments())
+            .filter_map(|place| self.parameter_at(sql, *place))
+            .collect();
+        out.sort_by(|(a, a_key), (b, b_key)| {
+            (a.start, a.end, a_key.as_str()).cmp(&(b.start, b.end, b_key.as_str()))
+        });
+        out.dedup();
+        out
+    }
+
     /// The texts the script's variables are known to hold at the statement
     /// that starts at `position`, in force while the guard lives: a name
     /// written `IDENTIFIER($v)` or `IDENTIFIER(:v)` in a statement lowered
     /// then is the name its variable holds. A session variable is unknown
-    /// after a call: a caller's-rights procedure may set it.
+    /// after a call: a caller's-rights procedure may set it. A parameter
+    /// marker `:p` reads the value bound to it ([`Self::binding`]) where no
+    /// variable of the statement's scope is declared or set under its name;
+    /// a string bound so is also the name `IDENTIFIER(:p)` names.
     pub fn enter_statement(&self, position: u32) -> ir::statement_values::StatementValues {
         let local = self.scope_at(position);
-        let values = self
+        let mut values: std::collections::BTreeMap<_, _> = self
             .variable_texts
             .iter()
             .filter_map(|((scope, key), timeline)| {
@@ -18238,19 +19588,94 @@ impl ScriptContextFold {
                 if !session && *scope != local {
                     return None;
                 }
-                let (from, text) = timeline.iter().rev().find(|(from, _)| *from <= position)?;
-                let called = session
-                    && self
-                        .calls_end
-                        .iter()
-                        .any(|end| (*from..=position).contains(end));
-                if called {
-                    return None;
-                }
-                Some(((session, key.clone()), text.clone()?))
+                let text = held_at(timeline, position, session, &self.calls_end)?;
+                Some(((session, key.clone()), text.clone()))
             })
             .collect();
-        ir::statement_values::StatementValues::enter(values)
+        let mut bound = std::collections::BTreeMap::new();
+        for (key, value) in &self.bound {
+            let declared = self.declared.iter().any(|scope| {
+                (scope.from..scope.to).contains(&position) && scope.names.contains(key)
+            });
+            let set = self.variable_texts.iter().any(|((scope, set), timeline)| {
+                *scope == local && set == key && timeline.iter().any(|(from, _)| *from <= position)
+            });
+            if declared || set {
+                continue;
+            }
+            if let ir::statement_values::BoundValue::Text(text) = value {
+                values
+                    .entry((false, key.clone()))
+                    .or_insert_with(|| text.clone());
+            }
+            bound.insert(key.clone(), value.clone());
+        }
+        ir::statement_values::StatementValues::enter(values, bound)
+    }
+
+    /// The fold with `parameters` bound to the text's parameter markers
+    /// (`:name`), as the caller sends them with the text
+    /// ([`Self::enter_statement`]). A value is read as the type it is bound
+    /// as; one that is not a value of that type is bound to nothing.
+    pub fn binding(mut self, parameters: &[analyzer::BoundParameter]) -> Self {
+        self.bound = parameters
+            .iter()
+            .filter_map(|parameter| {
+                let value = bound_value(parameter)?;
+                Some((ir::dynamic_sql::variable_key(&parameter.name), value))
+            })
+            .collect();
+        self.resolving_uses()
+    }
+
+    /// The fold with what each `USE` written with `IDENTIFIER(…)` sets read
+    /// at its statement, under the values its variables and the caller's
+    /// markers hold there ([`Self::enter_statement`]): the catalog and
+    /// schema the text names, or, where the text is not known, each part
+    /// the statement may set unknown.
+    fn resolving_uses(mut self) -> Self {
+        let mut db = Vec::new();
+        let mut schema = Vec::new();
+        for (effect, pending) in &self.pending_uses {
+            let _values = self.enter_statement(pending.at);
+            match ir::utils::identifier_string_name(&pending.text) {
+                Some(name) => {
+                    let parts: Vec<facts::IdentName> = ir::lower_ddl::split_qualified(&name)
+                        .iter()
+                        .map(|part| facts::IdentName::plain(part.as_str()))
+                        .collect();
+                    let (set_db, set_schema) = use_namespace(
+                        pending.kind,
+                        &parts,
+                        pending.schema_after_catalog,
+                        pending.database_level,
+                    );
+                    db.extend(set_db.map(|set| (*effect, PartSet::To(set))));
+                    schema.extend(set_schema.map(|set| (*effect, PartSet::To(set))));
+                }
+                None => {
+                    db.push((*effect, PartSet::Unknown));
+                    schema.push((*effect, PartSet::Unknown));
+                }
+            }
+        }
+        db.sort_by_key(|(at, _)| *at);
+        schema.sort_by_key(|(at, _)| *at);
+        self.use_db_changes = db;
+        self.use_schema_changes = schema;
+        self
+    }
+
+    /// The change of the database in force at `position`: the last before
+    /// it, a resolved `USE` among them.
+    fn db_change_at(&self, position: u32) -> Option<&PartSet<facts::IdentName>> {
+        latest_change_at(&self.db_changes, &self.use_db_changes, position)
+    }
+
+    /// The change of the schema in force at `position`, as
+    /// [`Self::db_change_at`].
+    fn schema_change_at(&self, position: u32) -> Option<&PartSet<Option<facts::IdentName>>> {
+        latest_change_at(&self.schema_changes, &self.use_schema_changes, position)
     }
 
     /// The scope a statement that starts at `position` reads its own
@@ -18356,17 +19781,90 @@ impl ScriptContextFold {
     /// The fold with `session` as the namespace in force from the start
     /// of the script: each part it names holds until a `USE` sets that
     /// part, so [`Self::session_context_at`] answers a part no `USE`
-    /// before a position has set with `session`'s.
+    /// before a position has set with `session`'s, a part `session` does
+    /// not know included.
     pub fn starting_under(mut self, session: &ir::SessionContext) -> Self {
-        let at_start = |name: &str| (0, facts::IdentName::new(name));
         if let Some(db) = session.db.as_deref() {
-            self.db_changes.insert(0, at_start(db));
+            self.db_changes
+                .insert(0, (0, PartSet::To(facts::IdentName::plain(db))));
         }
         if let Some(schema) = session.schema.as_deref() {
-            let (at, schema) = at_start(schema);
-            self.schema_changes.insert(0, (at, Some(schema)));
+            self.schema_changes
+                .insert(0, (0, PartSet::To(Some(facts::IdentName::plain(schema)))));
         }
+        self.unknown_at_start.clone_from(&session.unknown);
         self
+    }
+
+    /// The parts the session holds at `position` whose value the run does
+    /// not know: those the last change before `position` leaves unknown,
+    /// those it started in not knowing that no change before `position`
+    /// set, and those a routine's body changes before `position` in it.
+    fn unknown_at(&self, position: u32) -> Vec<ir::SessionPart> {
+        let own = self.routine_namespace_at(position);
+        [ir::SessionPart::Database, ir::SessionPart::Schema]
+            .into_iter()
+            .filter(|part| {
+                // A routine's own namespace, in its body: the part its name
+                // writes, else the session's where it is created.
+                if let Some(own) = own {
+                    let written = match part {
+                        ir::SessionPart::Database => own.db.as_ref(),
+                        ir::SessionPart::Schema => own.schema.as_ref(),
+                    };
+                    return match written {
+                        Some(written) => written.known().is_none(),
+                        None => self.unknown_at(own.created_at).contains(part),
+                    };
+                }
+                let last_unknown = match part {
+                    ir::SessionPart::Database => self
+                        .db_change_at(position)
+                        .map(|change| change.known().is_none()),
+                    ir::SessionPart::Schema => self
+                        .schema_change_at(position)
+                        .map(|change| change.known().is_none()),
+                };
+                let in_routine = self
+                    .routine_unknown
+                    .iter()
+                    .any(|(range, parts)| range.contains(&position) && parts.contains(part));
+                in_routine || last_unknown.unwrap_or_else(|| self.unknown_at_start.contains(part))
+            })
+            .collect()
+    }
+
+    /// What the script's statements leave the database and schema as after
+    /// its last statement: each part the last statement to set it names.
+    pub fn namespace_left(&self) -> analyzer::NamespaceLeft {
+        // What the session starts in is in force from position 0; a
+        // statement's change from where the statement ends.
+        let set_by_statement = |at: &u32| *at > 0;
+        analyzer::NamespaceLeft {
+            database: latest_change_at(&self.db_changes, &self.use_db_changes, u32::MAX)
+                .filter(|_| {
+                    self.db_changes
+                        .iter()
+                        .chain(&self.use_db_changes)
+                        .any(|(at, _)| set_by_statement(at))
+                })
+                .map(|db| match db {
+                    PartSet::To(db) => analyzer::DatabaseLeft::Named(db.raw.clone()),
+                    PartSet::Unknown => analyzer::DatabaseLeft::Unknown,
+                }),
+            schema: latest_change_at(&self.schema_changes, &self.use_schema_changes, u32::MAX)
+                .filter(|_| {
+                    self.schema_changes
+                        .iter()
+                        .chain(&self.use_schema_changes)
+                        .any(|(at, _)| set_by_statement(at))
+                })
+                .map(|schema| match schema {
+                    PartSet::To(Some(schema)) => analyzer::SchemaLeft::Named(schema.raw.clone()),
+                    PartSet::To(None) => analyzer::SchemaLeft::Unnamed,
+                    PartSet::Unknown => analyzer::SchemaLeft::Unknown,
+                }),
+        }
     }
 
     /// Active role at a byte position: the last change at or before it.
@@ -18395,9 +19893,66 @@ impl ScriptContextFold {
     }
 
     /// The session at `position`, the dialect's own path taken where the
-    /// run sets none and `dialect_path` holds.
+    /// run sets none and `dialect_path` holds, with the parts it holds that
+    /// the run does not know. A schema the statement's own scope sets (a
+    /// `CREATE SCHEMA`'s elements, a routine's path) is known there.
     fn session_at(&self, position: u32, dialect_path: bool) -> ir::SessionContext {
-        let db = last_change_at(&self.db_changes, position).map(|d| d.raw.clone());
+        let mut session = self.session_named_at(position, dialect_path);
+        let own_schema = self.schema_of_elements_at(position).is_some()
+            || self.routine_search_path_at(position).is_some();
+        session.unknown = self
+            .unknown_at(position)
+            .into_iter()
+            .filter(|part| match part {
+                ir::SessionPart::Database => true,
+                ir::SessionPart::Schema => !own_schema,
+            })
+            .collect();
+        // A part the run does not know names nothing; no path places a
+        // name in a schema it does not know.
+        if session.unknown.contains(&ir::SessionPart::Database) {
+            session.db = None;
+        }
+        if session.unknown.contains(&ir::SessionPart::Schema) {
+            session.schema = None;
+            session.search_path.clear();
+        }
+        session
+    }
+
+    /// The parts of the session at `position` each change before it, or
+    /// the run's start, names ([`Self::session_at`]).
+    fn session_named_at(&self, position: u32, dialect_path: bool) -> ir::SessionContext {
+        // A routine's own namespace, in its body: each part its name
+        // writes, else the session's where it is created.
+        if let Some(own) = self.routine_namespace_at(position) {
+            let created = self.session_named_at(own.created_at, dialect_path);
+            let db = match &own.db {
+                Some(db) => db.known().map(|d| d.raw.clone()),
+                None => created.db,
+            };
+            return match &own.schema {
+                Some(schema) => ir::SessionContext {
+                    db,
+                    schema: schema.known().map(|s| s.raw.clone()),
+                    search_path: Vec::new(),
+                    unknown: Vec::new(),
+                },
+                None => ir::SessionContext { db, ..created },
+            };
+        }
+        let db = self
+            .db_change_at(position)
+            .and_then(PartSet::known)
+            .map(|d| d.raw.clone());
+        if let Some(schema) = self.schema_of_elements_at(position) {
+            return ir::SessionContext {
+                db,
+                schema: Some(schema.raw.clone()),
+                search_path: Vec::new(),
+                unknown: Vec::new(),
+            };
+        }
         // A path naming the session's user places a bare name in a schema
         // the run does not know: as the run states it, none.
         let names_user =
@@ -18407,6 +19962,7 @@ impl ScriptContextFold {
                 db,
                 schema: None,
                 search_path: Vec::new(),
+                unknown: Vec::new(),
             };
         }
         // A routine's own path, in its body.
@@ -18416,15 +19972,19 @@ impl ScriptContextFold {
                     db,
                     schema: Some(schema.raw.clone()),
                     search_path: Vec::new(),
+                    unknown: Vec::new(),
                 },
                 [] | [_, _, ..] => ir::SessionContext {
                     db,
                     schema: None,
                     search_path: listed.iter().map(|s| s.raw.clone()).collect(),
+                    unknown: Vec::new(),
                 },
             };
         }
-        let schema = last_change_at(&self.schema_changes, position)
+        let schema = self
+            .schema_change_at(position)
+            .and_then(PartSet::known)
             .and_then(Option::as_ref)
             .map(|s| s.raw.clone());
         // Where no schema is set, the path a `SET search_path` lists, else
@@ -18445,6 +20005,7 @@ impl ScriptContextFold {
             db,
             schema,
             search_path,
+            unknown: Vec::new(),
         }
     }
 
@@ -18458,17 +20019,181 @@ impl ScriptContextFold {
             .map(|(_, listed)| listed.as_slice())
     }
 
+    /// The namespace of the innermost routine whose body holds `position`,
+    /// where the body runs in the routine's own.
+    fn routine_namespace_at(&self, position: u32) -> Option<&RoutineNamespace> {
+        self.routine_namespaces
+            .iter()
+            .rev()
+            .find(|(range, _)| range.contains(&position))
+            .map(|(_, own)| own)
+    }
+
+    /// The schema whose `CREATE SCHEMA` holds `position` among its
+    /// schema elements.
+    fn schema_of_elements_at(&self, position: u32) -> Option<&facts::IdentName> {
+        self.schema_element_scopes
+            .iter()
+            .find(|(covered, _)| covered.contains(&position))
+            .map(|(_, schema)| schema)
+    }
+
     /// The database and schema a bare name resolves under at `position`.
     fn namespace_at(
         &self,
         position: u32,
     ) -> (Option<&facts::IdentName>, Option<&facts::IdentName>) {
-        let schema = match self.routine_search_path_at(position) {
-            Some([schema]) => Some(schema),
-            Some([] | [_, _, ..]) => None,
-            None => last_change_at(&self.schema_changes, position).and_then(Option::as_ref),
+        // A routine's own namespace, in its body: each part its name
+        // writes, else the session's where it is created.
+        if let Some(own) = self.routine_namespace_at(position) {
+            let (db, schema) = self.namespace_at(own.created_at);
+            return (
+                own.db.as_ref().map_or(db, PartSet::known),
+                own.schema.as_ref().map_or(schema, PartSet::known),
+            );
+        }
+        let schema = match (
+            self.schema_of_elements_at(position),
+            self.routine_search_path_at(position),
+        ) {
+            (Some(schema), _) | (None, Some([schema])) => Some(schema),
+            (None, Some([] | [_, _, ..])) => None,
+            (None, None) => self
+                .schema_change_at(position)
+                .and_then(PartSet::known)
+                .and_then(Option::as_ref),
         };
-        (last_change_at(&self.db_changes, position), schema)
+        // A part the run does not know at `position` names nothing.
+        let unknown = self.unknown_at(position);
+        let db = self
+            .db_change_at(position)
+            .and_then(PartSet::known)
+            .filter(|_| !unknown.contains(&ir::SessionPart::Database));
+        let schema = schema.filter(|_| {
+            !unknown.contains(&ir::SessionPart::Schema)
+                || self.schema_of_elements_at(position).is_some()
+                || self.routine_search_path_at(position).is_some()
+        });
+        (db, schema)
+    }
+
+    /// `name` with the database and schema it leaves out given by the
+    /// session at `position`.
+    fn qualified_at(
+        &self,
+        name: &facts::reasoning::TableIdentity,
+        position: u32,
+    ) -> facts::reasoning::TableIdentity {
+        let (database, schema) = self.namespace_at(position);
+        facts::reasoning::TableIdentity {
+            database: name
+                .database
+                .clone()
+                .or_else(|| database.map(|database| IdentKey::new(&database.raw))),
+            schema: name
+                .schema
+                .clone()
+                .or_else(|| schema.map(|schema| IdentKey::new(&schema.raw))),
+            name: name.name.clone(),
+        }
+    }
+
+    /// Where the `MODE` of the network rule `plan`, the statement at
+    /// `statement`, acts on is known from: the statement, where it gives
+    /// one; else, for a statement at the script's top level, the last
+    /// earlier statement that made the rule or gave it a `MODE`, naming it
+    /// alike once the session fills the parts each leaves out. A statement
+    /// between them that may name the rule and may not, or one in a body,
+    /// leaves the mode unknown.
+    pub(crate) fn network_rule_mode(
+        &self,
+        plan: &ir::NetworkRulePlan,
+        statement: lexer::token::Span,
+    ) -> ir::NetworkRuleModeKnown {
+        use ir::NetworkRuleModeKnown as Known;
+        if let Some(given) = plan.mode_given() {
+            return Known::Given(given);
+        }
+        let named = plan.target.as_ref().and_then(network_rule_identity);
+        let Some(name) = named.filter(|_| self.holders(statement).next().is_none()) else {
+            return Known::Unknown;
+        };
+        let target = self.qualified_at(&name, statement.start);
+        let mut if_absent: Option<&str> = None;
+        for event in self
+            .network_rules
+            .iter()
+            .rev()
+            .filter(|event| event.from <= statement.start)
+        {
+            let named = self.qualified_at(&event.name, event.start);
+            if !named.partial_match(&target) {
+                continue;
+            }
+            if named != target {
+                return Known::Unknown;
+            }
+            match &event.left {
+                NetworkRuleLeft::Mode(mode) => return Known::Earlier(mode.clone()),
+                NetworkRuleLeft::IfAbsent(mode) => if_absent = Some(mode),
+                NetworkRuleLeft::Dropped => {
+                    return if_absent
+                        .map_or(Known::Unknown, |mode| Known::Earlier(mode.to_string()))
+                }
+                NetworkRuleLeft::Unsettled => return Known::Unknown,
+            }
+        }
+        Known::Unknown
+    }
+
+    /// The principal of `namespace` the name written at `name` of `sql`
+    /// stands for at `at`: the one the last statement before `at` naming
+    /// it, at the script's top level, creates; where no statement before
+    /// `at` names it, the one the dialect in force has built in, else the
+    /// one the run's scripts create ([`Self::knowing_principals`]). None
+    /// where the last statement naming it drops it or makes it in a body,
+    /// and where neither the dialect nor the run knows it.
+    pub(crate) fn created_principal_at(
+        &self,
+        sql: &str,
+        name: lexer::token::Span,
+        at: u32,
+        namespace: ir::privilege_plan::PrincipalNamespace,
+    ) -> Option<ir::privilege_plan::CreatedPrincipal> {
+        use dialect::BuiltinPrincipalKind as Builtin;
+        use ir::privilege_plan::CreatedPrincipal as Created;
+        let key = principal_key(sql, name)?;
+        if let Some(event) = self
+            .principals
+            .iter()
+            .rev()
+            .filter(|event| event.from <= at)
+            .find(|event| event.namespace == namespace && event.name == key)
+        {
+            return event.left;
+        }
+        let builtin = ir::normalize::dialect_in_force()
+            .builtin_principals()
+            .iter()
+            .find_map(|principal| {
+                let created = match principal.kind {
+                    Builtin::User => Created::User,
+                    Builtin::DatabaseRole => Created::Role,
+                    Builtin::ServerRole => Created::ServerRole,
+                };
+                (created.namespace() == namespace
+                    && IdentKey::new_as(principal.name, dialect::NameKind::Principal) == key)
+                    .then_some(created)
+            });
+        builtin.or_else(|| self.run_principals.principal(namespace, &key))
+    }
+
+    /// The fold, `run` the principals the run's scripts create, which a
+    /// name no statement of this script makes or drops before it stands
+    /// for (`Self::created_principal_at`).
+    pub fn knowing_principals(mut self, run: &RunPrincipals) -> Self {
+        self.run_principals = run.clone();
+        self
     }
 
     /// The `ScriptContext` to overlay onto the statement at `span`: its
@@ -18481,8 +20206,65 @@ impl ScriptContextFold {
                 active_role: Some(r),
             }),
             enclosing: self.bodies_holding(span),
+            target_properties: self.target_properties_at(span),
             ..facts::ScriptContext::default()
         }
+    }
+
+    /// The table `table`, written in a statement at `position`, names: each
+    /// part it leaves out is the session's there.
+    fn table_key(&self, table: &ir::TableTarget, position: u32) -> TableKey {
+        let session = self.session_context_at(position);
+        let part = |written: &Option<String>, session: Option<String>| {
+            written.clone().or(session).map(|part| IdentKey::new(&part))
+        };
+        TableKey {
+            db: part(&table.db, session.db),
+            schema: part(&table.schema, session.schema),
+            name: IdentKey::new(&table.name),
+        }
+    }
+
+    /// The properties the top-level statements before the statement at
+    /// `span` set on the table it maintains, the last value of each key
+    /// ([`facts::ScriptContext::target_properties`]).
+    fn target_properties_at(&self, span: lexer::token::Span) -> Vec<facts::SettingFacts> {
+        let Some(target) = self.maintained.get(&(span.start, span.end)) else {
+            return Vec::new();
+        };
+        let mut tables: std::collections::BTreeMap<TableKey, Vec<facts::SettingFacts>> =
+            std::collections::BTreeMap::new();
+        for change in self
+            .property_changes
+            .iter()
+            .take_while(|c| c.at < span.start)
+        {
+            let key = self.table_key(&change.table, change.at);
+            match &change.change {
+                PropertyChangeKind::Replace(properties) => {
+                    let table = tables.entry(key).or_default();
+                    table.clear();
+                    apply_properties(table, properties);
+                }
+                PropertyChangeKind::Update(properties) => {
+                    apply_properties(tables.entry(key).or_default(), properties);
+                }
+                PropertyChangeKind::Clear => {
+                    tables.remove(&key);
+                }
+                PropertyChangeKind::Rename { to } => {
+                    let moved = tables.remove(&key);
+                    let to = self.table_key(to, change.at);
+                    match moved {
+                        Some(properties) => tables.insert(to, properties),
+                        None => tables.remove(&to),
+                    };
+                }
+            }
+        }
+        tables
+            .remove(&self.table_key(target, span.start))
+            .unwrap_or_default()
     }
 }
 
@@ -18494,6 +20276,8 @@ struct FoldStatement {
     parent: Option<usize>,
     body: Option<facts::EnclosingKind>,
     parameters: Vec<IdentKey>,
+    /// Where the variables it names live.
+    scope: VariableScope,
 }
 
 /// The body `stmt` holds statements in, as a statement held there names
@@ -18502,7 +20286,7 @@ struct FoldStatement {
 fn holding_body(stmt: &ast::AstStmt, sql: &str) -> Option<facts::EnclosingKind> {
     use facts::{ControlFlowKind as Flow, EnclosingKind as Body};
     let name = |span: lexer::token::Span| {
-        facts::IdentName::new(ir::utils::slice_span(sql, span).unwrap_or("").trim())
+        facts::IdentName::written(ir::utils::slice_span(sql, span).unwrap_or("").trim(), span)
     };
     let flow = |flow_kind: Flow| Some(Body::ControlFlow { flow_kind });
     if let ast::AstStmt::CreateProcedure(p) = stmt {
@@ -18532,6 +20316,10 @@ fn holding_body(stmt: &ast::AstStmt, sql: &str) -> Option<facts::EnclosingKind> 
     } else if let ast::AstStmt::CreateTask(t) = stmt {
         Some(Body::Task {
             name: name(t.name_span),
+        })
+    } else if let ast::AstStmt::CreatePipe(p) = stmt {
+        Some(Body::Pipe {
+            name: name(p.name_span),
         })
     } else if let ast::AstStmt::PgCreateRule(r) = stmt {
         Some(Body::Rule {
@@ -18567,8 +20355,11 @@ fn holding_body(stmt: &ast::AstStmt, sql: &str) -> Option<facts::EnclosingKind> 
 fn search_path_schema(sql: &str, span: lexer::token::Span) -> Option<facts::IdentName> {
     let written = ir::utils::slice_span(sql, span)?;
     Some(match ir::span_extract::string_literal_value(written) {
-        Some(value) => facts::IdentName::new(format!("\"{}\"", value.replace('"', "\"\""))),
-        None => facts::IdentName::new(written),
+        // A string's value, read from the string at `span`.
+        Some(value) => {
+            facts::IdentName::written(format!("\"{}\"", value.replace('"', "\"\"")), span)
+        }
+        None => facts::IdentName::written(written, span),
     })
 }
 
@@ -18657,9 +20448,32 @@ fn set_config_search_path(stmt: &ast::AstStmt, sql: &str) -> Option<Vec<facts::I
         path.split(',')
             .map(str::trim)
             .filter(|entry| !entry.is_empty())
-            .map(facts::IdentName::new)
+            .map(facts::IdentName::plain)
             .collect(),
     )
+}
+
+/// The later of the last change of `changes` and of `more` at or before
+/// `position` ([`last_change_at`]); one of `more` where both are at one
+/// place.
+fn latest_change_at<'a, T>(
+    changes: &'a [(u32, T)],
+    more: &'a [(u32, T)],
+    position: u32,
+) -> Option<&'a T> {
+    let last = |list: &'a [(u32, T)]| {
+        list.partition_point(|(at, _)| *at <= position)
+            .checked_sub(1)
+            .map(|index| &list[index])
+    };
+    match (last(changes), last(more)) {
+        (Some((at, change)), Some((more_at, more_change))) => match more_at >= at {
+            true => Some(more_change),
+            false => Some(change),
+        },
+        (Some((_, change)), None) | (None, Some((_, change))) => Some(change),
+        (None, None) => None,
+    }
 }
 
 fn last_change_at<T>(changes: &[(u32, T)], position: u32) -> Option<&T> {
@@ -18696,7 +20510,8 @@ pub struct StrictViolation {
 /// Behavior per mode:
 /// - [`StrictMode::Permissive`]: always empty.
 /// - [`StrictMode::Strict`]: one violation per unparsed or unsupported
-///   statement the analyzer had to skip. Unimplemented statement types
+///   statement the analyzer had to skip, and per statement read in part
+///   (`E_STRICT_PARTIAL`). Unimplemented statement types
 ///   get a distinct error code so CI can accept-list them separately
 ///   from real regressions, and so do sqlcmd commands that run what the
 ///   analysis did not read (`E_STRICT_NOT_READ`).
@@ -18707,95 +20522,33 @@ pub fn enforce_strict_mode(
     report: &analyzer::AnalysisReport,
     opts: &AnalysisOptions,
 ) -> Vec<StrictViolation> {
-    use analyzer::SkipReason;
-
-    let mut out = Vec::new();
-
-    if matches!(opts.strict, StrictMode::Permissive) {
-        return out;
-    }
-
-    // Strict / pedantic: flag unparsed or skipped constructs.
-    for skipped in &report.skipped_details {
-        match &skipped.reason {
-            SkipReason::UnparsedConstruct => {
-                out.push(StrictViolation {
-                    code: "E_STRICT_OPAQUE",
-                    message: format!(
-                        "unparsed construct at line {}: {}",
-                        skipped.line_number, skipped.statement_prefix
-                    ),
-                    line: Some(skipped.line_number),
-                });
-            }
-            SkipReason::SqlcmdCommand(runs) => {
-                out.push(StrictViolation {
-                    code: "E_STRICT_NOT_READ",
-                    message: format!(
-                        "sqlcmd command at line {} {}: {}",
-                        skipped.line_number,
-                        runs.describe(),
-                        skipped.statement_prefix
-                    ),
-                    line: Some(skipped.line_number),
-                });
-            }
-            SkipReason::UnimplementedStatementType => {
-                out.push(StrictViolation {
-                    code: "E_STRICT_UNIMPLEMENTED",
-                    message: format!(
-                        "unimplemented statement at line {}: {}",
-                        skipped.line_number, skipped.statement_prefix
-                    ),
-                    line: Some(skipped.line_number),
-                });
-            }
-            SkipReason::Other(msg) => {
-                out.push(StrictViolation {
-                    code: "E_STRICT_SKIPPED",
-                    message: format!(
-                        "skipped statement at line {} ({})",
-                        skipped.line_number, msg
-                    ),
-                    line: Some(skipped.line_number),
-                });
-            }
-        }
-    }
-
-    // Pedantic additionally fails closed on post-parse analysis loss: a
-    // statement that parsed (so it is absent from `skipped_details`) but whose
-    // analysis could not be completed — recorded as an analysis limitation with
-    // degraded confidence. This is the comprehensive coverage gate; `strict`
-    // stays parse/skip-level so existing CI gates are unaffected. Only genuine
-    // give-ups populate `analysis_limitations` — missing optional input (no
-    // catalog, unresolved template, unknown function) does not, so pedantic
-    // does not fail on inputs the engine was simply never given.
-    if matches!(opts.strict, StrictMode::Pedantic) {
-        for limitation in &report.analysis_limitations {
-            out.push(StrictViolation {
-                code: "E_STRICT_INCOMPLETE_ANALYSIS",
-                message: format!(
-                    "incomplete analysis at line {}: {}",
-                    limitation.line_number,
-                    limitation.limitations.join("; ")
-                ),
-                line: Some(limitation.line_number),
-            });
-        }
-    }
-
-    out
+    // A statement not read whole, then (pedantic only) each analysis
+    // limitation: the statements read in part or not analyzed and each
+    // construct inside a statement the analysis gave up on. Only genuine
+    // give-ups are limitations; missing optional input (no catalog, an
+    // unresolved template, an unknown function) is not.
+    let found = analyzer::statement_gaps(report, None);
+    found
+        .gaps
+        .iter()
+        .chain(&found.limited)
+        .filter(|gap| gap.refused_under(opts.strict))
+        .map(|gap| StrictViolation {
+            code: gap.code(),
+            message: gap.message(),
+            line: Some(gap.line),
+        })
+        .collect()
 }
 
 /// Parse a `--strict` CLI value / `LEXEGA_STRICT` env var value into
 /// a [`StrictMode`]. Accepts case-insensitive values:
 ///
 /// * `off` / `0` / `false` / `no` — no strict checks (default).
-/// * `strict` / `on` / `1` / `true` / `yes` — fail on unparsed or
-///   unsupported statements.
-/// * `pedantic` — strictest; also fails on any statement whose analysis
-///   could not be completed (post-parse coverage loss).
+/// * `strict` / `on` / `1` / `true` / `yes` — fail on a statement that
+///   was not parsed, was read in part, or parsed and was not analyzed.
+/// * `pedantic` — strictest; also fails on every analysis limitation,
+///   a construct inside a statement the analysis gave up on included.
 ///
 /// Returns `Err(invalid_value)` on unknown input so the CLI can surface a
 /// clean error message.
@@ -18869,7 +20622,7 @@ mod scan_index_tests {
                     .iter()
                     .map(|table| table.name.clone())
                     .collect(),
-                last.plan.has_where(),
+                last.plan.some_branch_has_where(),
             ));
         };
         let reading = analyse(Some(&mut reader));
@@ -18955,11 +20708,19 @@ mod built_text_tests {
     /// A reading of a script that runs nothing, as T-SQL.
     fn reading() -> DynamicBodies {
         let dialect = dialect::mssql();
+        let _scope = ir::set_normalization_dialect(dialect.name());
         let tokens = lexer::tokenize_with_dialect("", dialect.as_ref()).tokens;
         let script = parser::try_parse_script_with_dialect("", &tokens, dialect.as_ref())
             .expect("the empty script parses");
         let fold = script_context_fold(&script, "", dialect.as_ref());
-        DynamicBodies::read("", &fold, &dialect, true, None)
+        DynamicBodies::read(
+            "",
+            &fold,
+            &dialect,
+            &template::WithheldTexts::default(),
+            true,
+            None,
+        )
     }
 
     fn text(k: usize) -> String {
@@ -19082,11 +20843,19 @@ mod run_body_tests {
     /// The reading of the Snowflake script `src`, kept for analysis.
     fn reading_of(src: &str) -> DynamicBodies {
         let dialect = dialect::snowflake();
+        let _scope = ir::set_normalization_dialect(dialect.name());
         let tokens = lexer::tokenize_with_dialect(src, dialect.as_ref()).tokens;
         let script = parser::try_parse_script_with_dialect(src, &tokens, dialect.as_ref())
             .expect("the script parses");
         let fold = script_context_fold(&script, src, dialect.as_ref());
-        DynamicBodies::read(src, &fold, &dialect, true, None)
+        DynamicBodies::read(
+            src,
+            &fold,
+            &dialect,
+            &template::WithheldTexts::default(),
+            true,
+            None,
+        )
     }
 
     #[test]
@@ -19107,7 +20876,7 @@ mod run_body_tests {
         let texts: Vec<String> = literals
             .into_iter()
             .map(|(start, end)| {
-                let (_, text, _) = bodies
+                let (_, text, _, _) = bodies
                     .analyze_literal(
                         lexer::token::Span { start, end },
                         &facts::reasoning::RecognitionOnly,

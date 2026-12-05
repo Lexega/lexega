@@ -105,6 +105,9 @@ type CatalogTable struct {
 	Name    CatalogIdent    `json:"name"`
 	Kind    string          `json:"kind,omitempty"`
 	Columns []CatalogColumn `json:"columns,omitempty"`
+	// ColumnsInOrder says Columns lists the table's columns in the order
+	// the table declares them.
+	ColumnsInOrder bool `json:"columns_in_order,omitempty"`
 
 	RowCountEstimate     *uint64 `json:"row_count_estimate,omitempty"`
 	RowCountEstimateAsOf *string `json:"row_count_estimate_as_of,omitempty"`
@@ -187,25 +190,27 @@ type CatalogPolicyReference struct {
 // === Grant Graph Structures ===
 // These enable pre-execution analysis of effective access changes.
 
-// CatalogRoleEdge represents a role hierarchy edge (GRANT ROLE parent TO ROLE child)
+// CatalogRoleEdge represents a role hierarchy edge (GRANT ROLE parent TO ROLE child).
+// A role or user name is a CatalogIdent, case-sensitive where the role or
+// user was created quoted, as a table's name is.
 type CatalogRoleEdge struct {
-	ParentRole  string `json:"parent"`                 // Role being granted
-	ChildRole   string `json:"child"`                  // Role receiving the grant
-	GrantOption bool   `json:"grant_option,omitempty"` // WITH GRANT OPTION
+	ParentRole  CatalogIdent `json:"parent"`                 // Role being granted
+	ChildRole   CatalogIdent `json:"child"`                  // Role receiving the grant
+	GrantOption bool         `json:"grant_option,omitempty"` // WITH GRANT OPTION
 }
 
 // CatalogObjectPrivilege represents a privilege grant on an object
 type CatalogObjectPrivilege struct {
-	Role       string `json:"role"`        // Role with the privilege
-	Privilege  string `json:"privilege"`   // SELECT, INSERT, USAGE, OWNERSHIP, etc.
-	ObjectType string `json:"object_type"` // TABLE, VIEW, SCHEMA, DATABASE, WAREHOUSE
-	ObjectFQN  string `json:"object"`      // DB.SCHEMA.OBJECT fully qualified name
+	Role       CatalogIdent `json:"role"`        // Role with the privilege
+	Privilege  string       `json:"privilege"`   // SELECT, INSERT, USAGE, OWNERSHIP, etc.
+	ObjectType string       `json:"object_type"` // TABLE, VIEW, SCHEMA, DATABASE, WAREHOUSE
+	ObjectFQN  string       `json:"object"`      // DB.SCHEMA.OBJECT fully qualified name
 }
 
 // CatalogUserRole represents a role assignment to a user
 type CatalogUserRole struct {
-	User string `json:"user"`
-	Role string `json:"role"`
+	User CatalogIdent `json:"user"`
+	Role CatalogIdent `json:"role"`
 }
 
 // CatalogGrants contains the grant graph for effective access analysis
@@ -582,12 +587,15 @@ func matches_any_ident_filter(candidate string, filters []string) bool {
 	return false
 }
 
-func openSnowflake(ctx context.Context, args pullArgs) (*sql.DB, gosnowflake.Config, error) {
+// snowflakeConfig is the driver configuration for a pull. The driver's own
+// telemetry stays off: the connection carries only the catalog queries.
+func snowflakeConfig(args pullArgs) (gosnowflake.Config, error) {
 	cfg := gosnowflake.Config{
-		Account:   args.Account,
-		User:      args.User,
-		Role:      args.Role,
-		Warehouse: args.Warehouse,
+		Account:          args.Account,
+		User:             args.User,
+		Role:             args.Role,
+		Warehouse:        args.Warehouse,
+		DisableTelemetry: true,
 	}
 
 	switch strings.ToLower(strings.TrimSpace(args.Auth)) {
@@ -595,7 +603,7 @@ func openSnowflake(ctx context.Context, args pullArgs) (*sql.DB, gosnowflake.Con
 		cfg.Authenticator = gosnowflake.AuthTypeSnowflake
 		pwBytes, err := resolvePasswordBytes(args)
 		if err != nil {
-			return nil, gosnowflake.Config{}, err
+			return gosnowflake.Config{}, err
 		}
 		cfg.Password = string(pwBytes)
 		zeroBytes(pwBytes)
@@ -606,25 +614,33 @@ func openSnowflake(ctx context.Context, args pullArgs) (*sql.DB, gosnowflake.Con
 		cfg.Authenticator = gosnowflake.AuthTypeOAuth
 		tokBytes, err := resolveTokenBytes(args)
 		if err != nil {
-			return nil, gosnowflake.Config{}, err
+			return gosnowflake.Config{}, err
 		}
 		cfg.Token = string(tokBytes)
 		zeroBytes(tokBytes)
 	case "jwt":
 		cfg.Authenticator = gosnowflake.AuthTypeJwt
 		if strings.TrimSpace(args.PrivateKeyPath) == "" {
-			return nil, gosnowflake.Config{}, errors.New("--private-key-path is required for jwt auth")
+			return gosnowflake.Config{}, errors.New("--private-key-path is required for jwt auth")
 		}
 		key, err := loadPKCS8RSAPrivateKeyFromPEM(args.PrivateKeyPath)
 		if err != nil {
-			return nil, gosnowflake.Config{}, err
+			return gosnowflake.Config{}, err
 		}
 		cfg.PrivateKey = key
 	default:
-		return nil, gosnowflake.Config{}, fmt.Errorf("unsupported auth: %s", args.Auth)
+		return gosnowflake.Config{}, fmt.Errorf("unsupported auth: %s", args.Auth)
 	}
 
 	if err := cfg.Validate(); err != nil {
+		return gosnowflake.Config{}, err
+	}
+	return cfg, nil
+}
+
+func openSnowflake(ctx context.Context, args pullArgs) (*sql.DB, gosnowflake.Config, error) {
+	cfg, err := snowflakeConfig(args)
+	if err != nil {
 		return nil, gosnowflake.Config{}, err
 	}
 
@@ -853,7 +869,7 @@ func pullDatabase(ctx context.Context, db *sql.DB, dbName string, maxTables int,
 	}
 
 	columnsSQL := fmt.Sprintf(
-		"SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE FROM %s.INFORMATION_SCHEMA.COLUMNS",
+		"SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, ORDINAL_POSITION FROM %s.INFORMATION_SCHEMA.COLUMNS",
 		quoteIdent(dbName),
 	)
 	colRows, err := queryRows(ctx, db, columnsSQL)
@@ -1090,7 +1106,7 @@ func pullDatabase(ctx context.Context, db *sql.DB, dbName string, maxTables int,
 	}
 
 	// columnsBySchemaTable: schema -> table -> []col
-	colsByST := make(map[string]map[string][]CatalogColumn)
+	colsByST := make(map[string]map[string][]orderedColumn)
 	for _, r := range colRows {
 		sch := getFieldCI(r, "table_schema")
 		tbl := getFieldCI(r, "table_name")
@@ -1099,7 +1115,7 @@ func pullDatabase(ctx context.Context, db *sql.DB, dbName string, maxTables int,
 			continue
 		}
 		if _, ok := colsByST[sch]; !ok {
-			colsByST[sch] = make(map[string][]CatalogColumn)
+			colsByST[sch] = make(map[string][]orderedColumn)
 		}
 		dt := getFieldCI(r, "data_type")
 		var dtPtr *string
@@ -1117,10 +1133,13 @@ func pullDatabase(ctx context.Context, db *sql.DB, dbName string, maxTables int,
 			nullablePtr = &b
 		}
 
-		colsByST[sch][tbl] = append(colsByST[sch][tbl], CatalogColumn{
-			Name:     identFromName(col),
-			DataType: dtPtr,
-			Nullable: nullablePtr,
+		colsByST[sch][tbl] = append(colsByST[sch][tbl], orderedColumn{
+			position: parseIntDefault(getFieldCI(r, "ordinal_position"), 0),
+			column: CatalogColumn{
+				Name:     identFromName(col),
+				DataType: dtPtr,
+				Nullable: nullablePtr,
+			},
 		})
 	}
 
@@ -1147,10 +1166,7 @@ func pullDatabase(ctx context.Context, db *sql.DB, dbName string, maxTables int,
 			commentPtr = &c
 		}
 
-		cols := colsByST[sch][tbl]
-		sort.Slice(cols, func(i, j int) bool {
-			return strings.ToUpper(cols[i].Name.Name) < strings.ToUpper(cols[j].Name.Name)
-		})
+		cols, inOrder := inDeclaredOrder(colsByST[sch][tbl])
 
 		// Stats (SHOW TABLES).
 		var rowCountPtr *uint64
@@ -1207,6 +1223,7 @@ func pullDatabase(ctx context.Context, db *sql.DB, dbName string, maxTables int,
 			Name:             identFromName(tbl),
 			Kind:             kind,
 			Columns:          cols,
+			ColumnsInOrder:   inOrder,
 			RowCountEstimate: rowCountPtr,
 			RowCountEstimateAsOf: func() *string {
 				if rowCountPtr == nil {
@@ -1266,9 +1283,9 @@ func pullDatabase(ctx context.Context, db *sql.DB, dbName string, maxTables int,
 }
 
 func identFromName(name string) CatalogIdent {
-	// Best-effort heuristic: information_schema does not tell us whether the identifier
-	// was quoted at creation time. If a name contains lowercase letters, it must have
-	// been quoted and therefore should be treated as case-sensitive.
+	// Snowflake reports a table's, role's or user's name as it stores it, not
+	// whether it was quoted when created. A name with a lowercase letter must
+	// have been quoted, so it is case-sensitive.
 	caseSensitive := false
 	for _, r := range name {
 		if r >= 'a' && r <= 'z' {
@@ -1967,20 +1984,9 @@ func pullGrantGraph(ctx context.Context, db *sql.DB, maxPrivileges int) (*Catalo
 		progressf("  warning: GRANTS_TO_ROLES query failed (may lack ACCOUNT_USAGE access): %v", err)
 	} else {
 		for _, r := range roleRows {
-			parent := getFieldCI(r, "parent_role")
-			child := getFieldCI(r, "child_role")
-			grantOptStr := strings.ToUpper(strings.TrimSpace(getFieldCI(r, "grant_option")))
-			grantOpt := grantOptStr == "TRUE" || grantOptStr == "YES"
-
-			if parent == "" || child == "" {
-				continue
+			if edge, ok := roleEdgeFromRow(r); ok {
+				grants.RoleHierarchy = append(grants.RoleHierarchy, edge)
 			}
-
-			grants.RoleHierarchy = append(grants.RoleHierarchy, CatalogRoleEdge{
-				ParentRole:  parent,
-				ChildRole:   child,
-				GrantOption: grantOpt,
-			})
 		}
 		progressf("  role hierarchy: %d edges", len(grants.RoleHierarchy))
 	}
@@ -2009,33 +2015,9 @@ func pullGrantGraph(ctx context.Context, db *sql.DB, maxPrivileges int) (*Catalo
 		progressf("  warning: object privileges query failed: %v", err)
 	} else {
 		for _, r := range privRows {
-			role := getFieldCI(r, "role")
-			priv := getFieldCI(r, "privilege")
-			objType := getFieldCI(r, "object_type")
-			objDB := getFieldCI(r, "obj_database")
-			objSchema := getFieldCI(r, "obj_schema")
-			objName := getFieldCI(r, "obj_name")
-
-			if role == "" || priv == "" || objName == "" {
-				continue
+			if privilege, ok := objectPrivilegeFromRow(r); ok {
+				grants.ObjectPrivileges = append(grants.ObjectPrivileges, privilege)
 			}
-
-			// Build FQN
-			var fqn string
-			if objDB != "" && objSchema != "" {
-				fqn = fmt.Sprintf("%s.%s.%s", objDB, objSchema, objName)
-			} else if objDB != "" {
-				fqn = fmt.Sprintf("%s.%s", objDB, objName)
-			} else {
-				fqn = objName
-			}
-
-			grants.ObjectPrivileges = append(grants.ObjectPrivileges, CatalogObjectPrivilege{
-				Role:       role,
-				Privilege:  priv,
-				ObjectType: objType,
-				ObjectFQN:  fqn,
-			})
 		}
 		progressf("  object privileges: %d grants", len(grants.ObjectPrivileges))
 		if len(grants.ObjectPrivileges) >= maxPrivileges {
@@ -2057,17 +2039,9 @@ func pullGrantGraph(ctx context.Context, db *sql.DB, maxPrivileges int) (*Catalo
 		progressf("  warning: user roles query failed: %v", err)
 	} else {
 		for _, r := range userRows {
-			user := getFieldCI(r, "user_name")
-			role := getFieldCI(r, "role_name")
-
-			if user == "" || role == "" {
-				continue
+			if assignment, ok := userRoleFromRow(r); ok {
+				grants.UserRoles = append(grants.UserRoles, assignment)
 			}
-
-			grants.UserRoles = append(grants.UserRoles, CatalogUserRole{
-				User: user,
-				Role: role,
-			})
 		}
 		progressf("  user roles: %d assignments", len(grants.UserRoles))
 	}
@@ -2078,4 +2052,95 @@ func pullGrantGraph(ctx context.Context, db *sql.DB, maxPrivileges int) (*Catalo
 	}
 
 	return grants, nil
+}
+
+// roleEdgeFromRow is the role hierarchy edge of a GRANTS_TO_ROLES row that
+// grants a role to a role; false when either role is missing. Each role is
+// named as Snowflake stores it (identFromName).
+func roleEdgeFromRow(r map[string]string) (CatalogRoleEdge, bool) {
+	parent := getFieldCI(r, "parent_role")
+	child := getFieldCI(r, "child_role")
+	if parent == "" || child == "" {
+		return CatalogRoleEdge{}, false
+	}
+	grantOpt := strings.ToUpper(strings.TrimSpace(getFieldCI(r, "grant_option")))
+	return CatalogRoleEdge{
+		ParentRole:  identFromName(parent),
+		ChildRole:   identFromName(child),
+		GrantOption: grantOpt == "TRUE" || grantOpt == "YES",
+	}, true
+}
+
+// objectPrivilegeFromRow is the privilege of a GRANTS_TO_ROLES row on an
+// object; false when the role, privilege or object is missing.
+func objectPrivilegeFromRow(r map[string]string) (CatalogObjectPrivilege, bool) {
+	role := getFieldCI(r, "role")
+	priv := getFieldCI(r, "privilege")
+	objType := getFieldCI(r, "object_type")
+	objDB := getFieldCI(r, "obj_database")
+	objSchema := getFieldCI(r, "obj_schema")
+	objName := getFieldCI(r, "obj_name")
+	if role == "" || priv == "" || objName == "" {
+		return CatalogObjectPrivilege{}, false
+	}
+	var fqn string
+	if objDB != "" && objSchema != "" {
+		fqn = fmt.Sprintf("%s.%s.%s", objDB, objSchema, objName)
+	} else if objDB != "" {
+		fqn = fmt.Sprintf("%s.%s", objDB, objName)
+	} else {
+		fqn = objName
+	}
+	return CatalogObjectPrivilege{
+		Role:       identFromName(role),
+		Privilege:  priv,
+		ObjectType: objType,
+		ObjectFQN:  fqn,
+	}, true
+}
+
+// userRoleFromRow is the role assignment of a GRANTS_TO_USERS row; false
+// when the user or role is missing.
+func userRoleFromRow(r map[string]string) (CatalogUserRole, bool) {
+	user := getFieldCI(r, "user_name")
+	role := getFieldCI(r, "role_name")
+	if user == "" || role == "" {
+		return CatalogUserRole{}, false
+	}
+	return CatalogUserRole{User: identFromName(user), Role: identFromName(role)}, true
+}
+
+// orderedColumn is a column with the position its table declares it at,
+// from 1; 0 where the catalog did not say.
+type orderedColumn struct {
+	position int
+	column   CatalogColumn
+}
+
+// inDeclaredOrder lists columns in the order their table declares them,
+// and says whether every one had its position; a column with none comes
+// after those with one, by name.
+func inDeclaredOrder(columns []orderedColumn) ([]CatalogColumn, bool) {
+	sorted := append([]orderedColumn(nil), columns...)
+	inOrder := len(sorted) > 0
+	for _, c := range sorted {
+		if c.position <= 0 {
+			inOrder = false
+		}
+	}
+	sort.SliceStable(sorted, func(i, j int) bool {
+		a, b := sorted[i], sorted[j]
+		if (a.position > 0) != (b.position > 0) {
+			return a.position > 0
+		}
+		if a.position != b.position {
+			return a.position < b.position
+		}
+		return strings.ToUpper(a.column.Name.Name) < strings.ToUpper(b.column.Name.Name)
+	})
+	out := make([]CatalogColumn, 0, len(sorted))
+	for _, c := range sorted {
+		out = append(out, c.column)
+	}
+	return out, inOrder
 }

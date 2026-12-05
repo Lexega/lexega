@@ -46,6 +46,11 @@ pub struct IrLowerInputs<'a> {
     /// credential value overlapping one is no literal. Empty for text
     /// parsed without any.
     pub placeholder_spans: &'a [Span],
+    /// Where a render wrote text the run cannot see: the stand-ins of
+    /// macro calls it could not resolve, a name there an unknown value,
+    /// and the names of variables the run has no value for, a name there
+    /// a variable.
+    pub holes: crate::template::TemplateHoles<'a>,
     /// Strict-mode policy. Permissive permits opaque fall-through to
     /// [`super::plan::RelPlan::Opaque`] / typed
     /// [`super::error::LowerError`](crate::ir::lower::LowerError) terminals; strict modes refuse
@@ -134,8 +139,9 @@ pub enum LoweredStatement {
     /// catalog context or sibling facts to carry.
     ///
     /// `privilege_plan` is `Some` exactly when the source statement is
-    /// `AstStmt::Grant` / `AstStmt::Revoke`; lowered alongside `plan`
-    /// by [`super::lower_dispatch::lower_stmt`].
+    /// `AstStmt::Grant` / `AstStmt::Revoke` / `AstStmt::Deny` /
+    /// `AstStmt::AlterAuthorization`; lowered alongside `plan` by
+    /// [`super::lower_dispatch::lower_stmt`].
     Ddl {
         plan: DdlPlan,
         privilege_plan: Option<super::PrivilegePlan>,

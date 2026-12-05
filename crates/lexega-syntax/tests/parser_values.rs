@@ -225,3 +225,48 @@ fn test_values_many_rows() {
     let result = parse_stmt_from_str(sql);
     assert!(result.is_some(), "Failed to parse VALUES with many rows");
 }
+
+/// Databricks writes a row of one expression without parentheses; a
+/// parenthesized list is still a row of its items. Formatting keeps every
+/// token, parentheses included.
+#[test]
+fn test_values_rows_without_parentheses() {
+    use lexega_syntax::ast::AstStmt;
+    let dialect = lexega_syntax::dialect::databricks();
+    let rows_of = |stmt: &AstStmt| -> Vec<usize> {
+        match stmt {
+            AstStmt::ValuesQuery(query) => query.values.rows.iter().map(Vec::len).collect(),
+            AstStmt::Insert(insert) => insert.values_rows.iter().map(Vec::len).collect(),
+            other => panic!("a VALUES query or an INSERT: {other:?}"),
+        }
+    };
+    for (sql, rows) in [
+        ("VALUES 1, 2, 3", vec![1, 1, 1]),
+        ("VALUES 1, (2 + 3) * 4", vec![1, 1]),
+        ("VALUES (1, 'a'), (2, 'b')", vec![2, 2]),
+        ("VALUES (1), 2", vec![1, 1]),
+        ("INSERT INTO t VALUES 1, (2 + 3) * 4", vec![1, 1]),
+        ("INSERT INTO t VALUES (1, 2), 3", vec![2, 1]),
+    ] {
+        let script = lexega_syntax::parse_sql_with_dialect(sql, dialect.as_ref()).expect("parses");
+        assert_eq!(script.stmts.len(), 1, "{sql}");
+        assert_eq!(rows_of(&script.stmts[0]), rows, "{sql}");
+        let config = lexega_syntax::FormatterConfig {
+            dialect: dialect.clone(),
+            ..Default::default()
+        };
+        let formatted = lexega_syntax::format_sql_with_config(sql, &config).expect("formats");
+        lexega_syntax::verify_formatting_safe_with_dialect(sql, &formatted, dialect.as_ref())
+            .expect("keeps every token");
+    }
+    // Snowflake has no such row.
+    let snowflake = lexega_syntax::dialect::snowflake();
+    let script = lexega_syntax::parse_sql_with_dialect("VALUES 1, 2", snowflake.as_ref());
+    assert!(
+        script.map_or(true, |script| !matches!(
+            script.stmts.first(),
+            Some(AstStmt::ValuesQuery(_))
+        )),
+        "Snowflake reads no bare row"
+    );
+}

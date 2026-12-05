@@ -19,6 +19,7 @@
 //! - property pairs are space-separated (no comma between pairs); commas
 //!   appear only inside `( … )` value lists — handled by the shared walker
 
+use crate::ast::AstOrWord;
 use crate::ast::AstStmt;
 use crate::ast::{AstAlterFileFormat, AstAlterFileFormatActionKind, AstCreateFileFormat};
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
@@ -38,7 +39,7 @@ impl<'a> Parser<'a> {
         let create_span = create_tok.span;
 
         // Optional OR REPLACE
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
 
         // Optional { TEMP | TEMPORARY | VOLATILE }
         let (transient_span, volatile) = match self.peek_non_trivia() {
@@ -70,7 +71,7 @@ impl<'a> Parser<'a> {
         let mut end = name_span.end;
 
         // Property bag: TYPE / COMPRESSION / format options / COMMENT
-        let properties = walk_object_properties(self);
+        let properties = walk_object_properties(self)?;
         if let Some(last) = properties.last() {
             end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
         }
@@ -84,7 +85,7 @@ impl<'a> Parser<'a> {
             node_id: self.id_gen.next(),
             span: stmt_span,
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             transient_span,
             volatile,
             file_format_span,
@@ -223,7 +224,7 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::Set) => {
                 self.advance(); // consume SET
                 let set_span = action_tok.span;
-                let properties = walk_object_properties(self);
+                let properties = walk_object_properties(self)?;
                 if properties.is_empty() {
                     return Err(ParseError::new(
                         self.current_span(),

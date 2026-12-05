@@ -19,8 +19,8 @@ use schemars::JsonSchema;
 use crate::lexer::token::Span;
 
 use super::catalog::{CatalogTag, ColumnLineage, Nullability, TaintLabel};
-use super::expr::{Expr, FuncCallExpr};
-use super::identity::{ColumnRef, IdentName, ScopeIdentity, TableRef};
+use super::expr::{ComparisonOp, Expr, FuncCallExpr};
+use super::identity::{ColumnRef, IdentName, ScopeIdentity, TableRef, WrittenText};
 
 /// A literal string argument passed to an `OPENROWSET(...)` call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,7 +29,7 @@ use super::identity::{ColumnRef, IdentName, ScopeIdentity, TableRef};
 pub struct OpenrowsetArgFacts {
     /// The literal string value as written in the SQL source, including
     /// the surrounding single quotes.
-    pub value: String,
+    pub value: WrittenText,
     /// The `key=value` entries the string writes read as a connection
     /// string (`Server=s;UID=u;PWD=…;`), in order. For `OPENROWSET`'s
     /// `'data source';'user';'password'` run, its strings under the keys
@@ -53,7 +53,7 @@ pub struct ConnectionStringEntry {
     /// secret is masked in every report; a custom rule message that
     /// interpolates it shows it unmasked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value_literal: Option<String>,
+    pub value_literal: Option<WrittenText>,
 }
 
 /// A T-SQL `OPENROWSET(...)` table-valued function call observed in a
@@ -72,6 +72,50 @@ pub struct FunctionCallEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<IdentName>,
     pub source_span: Option<Span>,
+    /// The clause the call is written in, the innermost where several hold
+    /// it; absent for a call anywhere else (a select list, a value set or
+    /// inserted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<ClauseSite>,
+}
+
+/// The clause a function call is written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ClauseSite {
+    /// A `SELECT`'s `WHERE`.
+    Where,
+    Having,
+    Qualify,
+    /// A join's `ON`.
+    JoinOn,
+    /// An `UPDATE`'s `WHERE`.
+    UpdateWhere,
+    /// A `DELETE`'s `WHERE`.
+    DeleteWhere,
+    /// A `MERGE`'s `ON`: which target rows match which source rows.
+    MergeOn,
+    /// A `MERGE` branch's `WHEN … AND` condition.
+    MergeWhen,
+    /// An `ASOF` join's `MATCH_CONDITION`.
+    AsofMatch,
+}
+
+impl From<&PredicateKind> for ClauseSite {
+    fn from(kind: &PredicateKind) -> Self {
+        match kind {
+            PredicateKind::Where => Self::Where,
+            PredicateKind::Having => Self::Having,
+            PredicateKind::Qualify => Self::Qualify,
+            PredicateKind::JoinOn { .. } => Self::JoinOn,
+            PredicateKind::UpdateWhere => Self::UpdateWhere,
+            PredicateKind::DeleteWhere => Self::DeleteWhere,
+            PredicateKind::MergeOn => Self::MergeOn,
+            PredicateKind::MergeWhen { .. } => Self::MergeWhen,
+            PredicateKind::AsofMatch => Self::AsofMatch,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -97,7 +141,7 @@ pub struct FileExportFacts {
     pub kind: FileExportTargetKind,
     /// The file-path string literal as written in the SQL source,
     /// including the surrounding quotes.
-    pub file_path: String,
+    pub file_path: WrittenText,
 }
 
 /// File-export form of a `SELECT ... INTO` file target.
@@ -127,6 +171,12 @@ pub struct QueryFacts {
     /// they are listed in the order of those references.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tables_used: Vec<TableEvent>,
+    /// Each table function the statement reads rows from, at any depth: in
+    /// any scope, a CTE, a derived table or a subquery in an expression
+    /// (`WHERE id IN (SELECT id FROM read_files('/raw'))`), in the order
+    /// written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads_function: Vec<FunctionRead>,
     pub scopes: Vec<ScopeFacts>,
     /// T-SQL `OPENROWSET(...)` calls observed in this query's FROM
     /// clause. Empty for queries that do not reference `OPENROWSET`.
@@ -153,21 +203,39 @@ pub struct QueryFacts {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_exports: Vec<FileExportFacts>,
 
-    /// Convenience properties — outer-scope-only (equivalent to
-    /// `scopes[0].<property>`).
+    /// The statement's outer query has a `WHERE`: an `UPDATE` or `DELETE`
+    /// its own, an `INSERT … SELECT` or `CREATE … AS SELECT` its query's.
+    /// A `MERGE` always has one, its `ON`. A set operation (`UNION`,
+    /// `INTERSECT`, `EXCEPT`, `MINUS`) has one only when every branch has
+    /// one: a branch without one reads its tables whole. The `WHERE` of a
+    /// CTE or derived table counts where the outer query's rows come
+    /// through it unchanged: one read on a side no outer join pads, whose
+    /// body only filters, projects or sorts its rows (`WITH done AS
+    /// (SELECT … WHERE status = 'done') SELECT … FROM done`). A `WHERE` in
+    /// a subquery does not count.
     pub has_where: bool,
     /// The predicate that bounds the statement (an `UPDATE` / `DELETE`
     /// `WHERE`, a `MERGE … ON`, the outer scope's `WHERE`) holds on every
     /// row: `1 = 1`, `TRUE`, `x IS NULL OR x IS NOT NULL`, or `x = x` and
-    /// `x IS NOT NULL` where the catalog declares `x` NOT NULL.
+    /// `x IS NOT NULL` where the catalog declares `x` NOT NULL. For a set
+    /// operation, the `WHERE` of some branch does. Where the outer query's
+    /// rows also pass the `WHERE` of a CTE or derived table (`has_where`),
+    /// every one of those predicates and the outer query's does.
     #[serde(default)]
     pub has_tautology_where: bool,
     /// The predicate that bounds the statement holds on every row except,
     /// at most, rows in which a column it compares with itself (`x = x`),
     /// or whose every value its disjuncts cover (`x = 1 OR x <> 1`), is
-    /// NULL. True whenever `has_tautology_where` is.
+    /// NULL; for a set operation, that of some branch. True whenever
+    /// `has_tautology_where` is.
     #[serde(default)]
     pub has_non_null_tautology_where: bool,
+    /// The predicate that bounds the statement, the one
+    /// `has_tautology_where` judges, holds text the parser did not read,
+    /// at any depth (`WHERE coalesce(id, 1 +) = 5`); for a set operation,
+    /// that of some branch.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub where_unparsed: bool,
     pub has_limit: bool,
     pub has_qualify: bool,
     pub has_having: bool,
@@ -197,10 +265,11 @@ pub struct QueryFacts {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub column_constraints: Vec<ColumnConstraintEvent>,
 
-    /// Per-OR-expression tautology events: an OR-disjunction whose
-    /// branches cover the entire value space (e.g., `x = 1 OR x <> 1`,
-    /// `x IS NULL OR x IS NOT NULL`), meaning the OR-branch contributes
-    /// no filtering.
+    /// Predicates true for every non-NULL value of a column, each one
+    /// filtering at most the rows where it is NULL: an OR-disjunction
+    /// whose branches cover the entire value space (`x = 1 OR x <> 1`,
+    /// `x IS NULL OR x IS NOT NULL`), or a column compared with itself
+    /// (`x = x`, `x >= x`, `NOT (x <> x)`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub or_tautologies: Vec<OrTautologyEvent>,
 
@@ -274,12 +343,27 @@ pub struct QueryFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_rows: Option<TargetRowsFacts>,
 
-    /// What an `INSERT OVERWRITE` (Snowflake, Databricks) replaces: every
-    /// row of its target (`table`), or the rows of the partitions its
-    /// `PARTITION (…)` clause names (`partitions`). Absent for an insert
+    /// What an insert replaces. An `INSERT OVERWRITE` (Snowflake,
+    /// Databricks) replaces every row of its target (`table`), or the rows
+    /// of the partitions its `PARTITION (…)` clause names (`partitions`).
+    /// A Databricks `INSERT INTO … REPLACE WHERE <condition>` replaces the
+    /// rows the condition matches (`matching_rows`), or every row
+    /// (`table`) where the condition holds for every row, such as
+    /// `REPLACE WHERE true`. Absent for an insert
     /// that keeps the rows its target holds, and for any other statement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overwrite: Option<OverwriteFacts>,
+
+    /// How an insert matches the columns its source returns to its
+    /// target's columns: `by_position` where it names no column (the
+    /// source's first column is written to the target's first, and so on),
+    /// `listed` where it names the columns it writes (a column list, a
+    /// MySQL `SET` list), `by_name` for Databricks' `INSERT INTO t BY NAME
+    /// <query>` (each column the query returns is written to the target's
+    /// column of the same name). Absent for `DEFAULT VALUES`, a multi-table
+    /// insert and any other statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_columns: Option<InsertColumnsFacts>,
 
     /// T-SQL table hints applied to a table reference or INSERT target
     /// in this statement. One entry per `WITH (...)` hint occurrence.
@@ -297,6 +381,9 @@ pub struct QueryFacts {
     /// none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output_columns: Vec<super::diff::OutputColumnFact>,
+    /// Where each condition of the query and of its subqueries is written.
+    #[serde(skip)]
+    pub(crate) clauses: Vec<(Span, ClauseSite)>,
 }
 
 impl QueryFacts {
@@ -307,6 +394,7 @@ impl QueryFacts {
             reads_table,
             writes_table,
             tables_used,
+            reads_function,
             scopes,
             openrowset_calls,
             opendatasource_calls,
@@ -315,6 +403,7 @@ impl QueryFacts {
             has_where,
             has_tautology_where,
             has_non_null_tautology_where,
+            where_unparsed,
             has_limit,
             has_qualify,
             has_having,
@@ -336,13 +425,16 @@ impl QueryFacts {
             merge,
             target_rows,
             overwrite,
+            insert_columns,
             table_hints,
             output_columns,
+            clauses: _,
         } = self;
         scopes.iter().all(ScopeFacts::holds_nothing)
             && reads_table.is_empty()
             && writes_table.is_empty()
             && tables_used.is_empty()
+            && reads_function.is_empty()
             && openrowset_calls.is_empty()
             && opendatasource_calls.is_empty()
             && function_calls.is_empty()
@@ -350,6 +442,7 @@ impl QueryFacts {
             && !(*has_where
                 || *has_tautology_where
                 || *has_non_null_tautology_where
+                || *where_unparsed
                 || *has_limit
                 || *has_qualify
                 || *has_having
@@ -371,6 +464,7 @@ impl QueryFacts {
             && merge.is_none()
             && target_rows.is_none()
             && overwrite.is_none()
+            && insert_columns.is_none()
             && table_hints.is_empty()
             && output_columns.is_empty()
     }
@@ -493,7 +587,21 @@ pub struct TargetRowsFacts {
     pub cap: Option<RowCapFacts>,
 }
 
-/// What an `INSERT OVERWRITE` replaces ([`QueryFacts::overwrite`]).
+/// How an insert matches its source's columns to its target's
+/// ([`QueryFacts::insert_columns`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InsertColumnsFacts {
+    /// No column is named: by position.
+    ByPosition,
+    /// The statement names the columns it writes.
+    Listed,
+    /// `BY NAME`: each source column to the target column of its name.
+    ByName,
+}
+
+/// What an insert replaces ([`QueryFacts::overwrite`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -502,6 +610,9 @@ pub enum OverwriteFacts {
     Table,
     /// The rows of the partitions its `PARTITION (…)` clause names.
     Partitions,
+    /// The rows its `REPLACE WHERE` condition matches, or the rows that
+    /// match a row of the source by `REPLACE USING` or `REPLACE ON`.
+    MatchingRows,
 }
 
 /// How a write reaches the rows of one table it writes
@@ -576,6 +687,9 @@ pub struct TargetQueryFacts {
     /// (`WHERE 1 = 1` does not count).
     #[serde(default, skip_serializing_if = "is_false")]
     pub where_filters: bool,
+    /// Its `WHERE` holds text the parser did not read, at any depth.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub where_unparsed: bool,
     /// Each row cap it puts on the rows (`TOP`, `LIMIT`, `FETCH`,
     /// `OFFSET`), outermost first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -659,7 +773,16 @@ pub enum MergeActionFacts {
     DoNothing,
 }
 
-/// One group of repeated subquery occurrences sharing a structural shape.
+/// One group of two or more subqueries of one kind (scalar, or
+/// quantified: `IN`, `= ANY`, …) that share a structure: the same
+/// tables, joins, filters, grouping and select items, compared by the
+/// relations and columns they read. A column of a table, view, CTE or
+/// model is read as that relation's column, whatever alias the query
+/// gives the relation, and so is a correlated column of the enclosing
+/// query: `(SELECT COUNT(*) FROM payments x WHERE x.id = p.id)` and the
+/// same subquery over `p2.id` share a structure where `p` and `p2` both
+/// read `payments`, and do not where `p2` reads `orders`. A column of a
+/// derived table, a table function or `VALUES` is read by its name.
 /// `occurrences` lists the source span of each repeated instance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -776,10 +899,18 @@ pub struct ColumnReferenceEvent {
     ///   VALUES, TVF).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_catalog: Option<bool>,
-    /// `true` when the reference is unqualified and the attached catalog
-    /// declares the same column name on two or more in-scope source tables
-    /// (e.g. `SELECT id FROM users JOIN orders ON …` when both declare `id`).
-    /// Always `false` without an attached catalog or for qualified references.
+    /// `true` when the reference is unqualified and two or more in-scope
+    /// sources are known to have a column of that name: a table the
+    /// attached catalog declares it on, a model reference whose model's
+    /// export names it, a table function known to yield it, a source
+    /// whose alias's column list names it, or a `VALUES` list, CTE or
+    /// derived table that lists it. For example `SELECT id FROM users
+    /// JOIN orders ON …` when the catalog declares `id` on both, a join of
+    /// two model references whose exports both name `id`, or `SELECT id
+    /// FROM (VALUES (1)) a (id), (VALUES (2)) b (id)`. A column a `USING`
+    /// or `NATURAL` join merges counts once, unless a source outside the
+    /// join is known to have the name too. Set with or without an
+    /// attached catalog; always `false` for qualified references.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_ambiguous: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -893,16 +1024,28 @@ pub struct ScopeFacts {
     #[serde(default)]
     pub has_multiple_partition_schemes: bool,
 
-    /// `true` when at least one GROUP BY key references a catalog column
-    /// classified as high-cardinality.
+    /// `true` when at least one GROUP BY key's value is made from a
+    /// high-cardinality column (see `high_cardinality_group_by_columns`).
     #[serde(default)]
     pub has_high_cardinality_group_by: bool,
 
-    /// The distinct high-cardinality columns referenced by this scope's
-    /// GROUP BY keys, in source order. A single entry is the ordinary
-    /// per-entity rollup (`GROUP BY customer_id`); two or more distinct
-    /// near-unique keys multiply the group count toward one group per
-    /// row. Empty when no GROUP BY key references such a column.
+    /// The distinct high-cardinality columns the values of this scope's
+    /// GROUP BY keys are made from, in source order, each by its name as
+    /// the statement writes it (`raw`; `normalized` is the name folded). A
+    /// key is high-cardinality by the columns its value
+    /// is made from, never by its alias: an alias is the query's label,
+    /// not its data. A key is followed through select items, CTEs,
+    /// derived tables and set operations to the columns of the tables,
+    /// models and table functions it is made from, and each of those is
+    /// classified by its own name. A window call's value is made from its
+    /// arguments, not its `PARTITION BY`, `ORDER BY` or frame offsets; an
+    /// aggregate's from its arguments, not its `FILTER`, `WITHIN GROUP` or
+    /// argument ordering. A key made from several such columns, as through
+    /// the branches of a set operation, counts once, by the first; a
+    /// column two keys are made from counts once. A single entry is the
+    /// ordinary per-entity rollup (`GROUP BY customer_id`); two or more
+    /// distinct near-unique keys multiply the group count toward one group
+    /// per row. Empty when no GROUP BY key is made from such a column.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub high_cardinality_group_by_columns: Vec<IdentName>,
 
@@ -979,6 +1122,10 @@ pub struct TableEvent {
     /// Omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub temporary: bool,
+    /// The storage credential the read names: Databricks `FROM
+    /// delta.`s3://…` WITH (CREDENTIAL my_cred)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<IdentName>,
 }
 
 /// The catalog-declared kind of a database object.
@@ -1007,6 +1154,9 @@ pub enum TableAccessKind {
     Updated,
     Truncated,
     InsertedInto,
+    /// The table a `CREATE TABLE … AS <query>` makes and fills with the
+    /// query's rows.
+    Created,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1213,6 +1363,10 @@ pub struct PredicateNode {
     pub root: Expr,
     pub scope_id: ScopeIdentity,
     pub source_span: Option<Span>,
+    /// Where the condition itself is written, an item it names by alias
+    /// included.
+    #[serde(skip)]
+    pub(crate) extent: Vec<Span>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub null_effects: Vec<PredicateNullEffect>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1269,7 +1423,7 @@ pub struct PredicateCrossScopeEffect {
     pub(crate) upstream_origin: super::algebra::ConstraintOrigin,
     /// Where the source writes the predicate `consumer_constraint` is
     /// read from.
-    #[serde(skip)]
+    #[serde(skip, default = "super::identity::TextOrigin::printed")]
     pub(crate) consumer_origin: super::identity::TextOrigin,
 }
 
@@ -1277,14 +1431,18 @@ impl PredicateCrossScopeEffect {
     /// The effect on `column` of the upstream constraint
     /// `upstream_constraint` the boundary `upstream` holds, the consumer's
     /// own constraint `consumer_constraint` relating to it as
-    /// `relationship`; made of text outside the statement until
-    /// [`Self::written_at`] places it.
+    /// `relationship`. The upstream constraint is written at `upstream_at` (`None` for text
+    /// outside the statement) and the consumer's predicate at
+    /// `consumer_at`: a report masks each where it prints it and that text
+    /// is masked.
     pub fn new(
         column: ColumnRef,
         upstream: super::algebra::UpstreamFactsRef,
         upstream_constraint: super::algebra::UpstreamConstraint,
         consumer_constraint: Option<super::algebra::UpstreamConstraint>,
         relationship: CrossScopeConstraintRelationship,
+        upstream_at: Option<Span>,
+        consumer_at: Span,
     ) -> Self {
         Self {
             column,
@@ -1292,50 +1450,32 @@ impl PredicateCrossScopeEffect {
             upstream_constraint,
             consumer_constraint,
             relationship,
-            upstream_origin: super::algebra::ConstraintOrigin::Elsewhere,
-            consumer_origin: super::identity::TextOrigin::default(),
+            upstream_origin: super::algebra::ConstraintOrigin::of(upstream_at),
+            consumer_origin: super::identity::TextOrigin::Value(consumer_at),
         }
-    }
-
-    /// These effects, their upstream constraint written at `upstream`
-    /// (`None` for text outside the statement) and their consumer's at
-    /// `consumer`: a report masks each where it prints it and that text is
-    /// masked.
-    pub fn written_at(mut self, upstream: Option<Span>, consumer: Option<Span>) -> Self {
-        self.upstream_origin = super::algebra::ConstraintOrigin::of(upstream);
-        self.consumer_origin = super::identity::TextOrigin(consumer);
-        self
-    }
-
-    /// Whether the upstream constraint is made of text outside the
-    /// statement.
-    pub(crate) fn quotes_text_elsewhere(&self) -> bool {
-        matches!(
-            self.upstream_origin,
-            super::algebra::ConstraintOrigin::Elsewhere
-        )
     }
 }
 
-/// An effect as it serializes: each constraint's values masked where a
-/// report prints it and the text they are written in is masked.
+/// An effect as it serializes: each secret a constraint's values hold
+/// masked where a report prints it
+/// (`super::algebra::ConstraintOrigin::printed`).
 impl Serialize for PredicateCrossScopeEffect {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let mut out = serializer.serialize_struct("PredicateCrossScopeEffect", 5)?;
         out.serialize_field("column", &self.column)?;
         out.serialize_field("upstream", &self.upstream)?;
-        match self.upstream_origin.masked_in_print() {
-            true => {
-                out.serialize_field("upstream_constraint", &self.upstream_constraint.masked())?
-            }
-            false => out.serialize_field("upstream_constraint", &self.upstream_constraint)?,
-        }
+        out.serialize_field(
+            "upstream_constraint",
+            &self
+                .upstream_constraint
+                .printed(&|text| self.upstream_origin.printed(text)),
+        )?;
         match &self.consumer_constraint {
-            Some(consumer) if self.consumer_origin.masked_in_print() => {
-                out.serialize_field("consumer_constraint", &consumer.masked())?
-            }
-            Some(consumer) => out.serialize_field("consumer_constraint", consumer)?,
+            Some(consumer) => out.serialize_field(
+                "consumer_constraint",
+                &consumer.printed(&|text| self.consumer_origin.printed_text(text)),
+            )?,
             None => out.skip_field("consumer_constraint")?,
         }
         out.serialize_field("relationship", &self.relationship)?;
@@ -1387,9 +1527,9 @@ pub struct PredicateNullEffect {
     #[serde(default)]
     pub drops_padded_row: bool,
     pub aggregate_derived: bool,
-    /// `true` when the predicate contains a bare `<>` or `!=`
-    /// comparison whose left- or right-hand side is the column itself
-    /// (not wrapped in a function).
+    /// `true` when the predicate compares the column itself (not wrapped
+    /// in a function) with `<>`, `!=`, `<> ANY (…)`, `<> ALL (…)` or
+    /// `NOT IN`, over a list or a subquery.
     #[serde(default)]
     pub inequality_compared: bool,
     /// `true` when the column is compared directly to a literal `NULL`
@@ -1397,8 +1537,16 @@ pub struct PredicateNullEffect {
     /// operator. Such comparisons are always UNKNOWN and match no rows;
     /// `IS NULL` / `IS NOT NULL` is almost always intended. The
     /// null-safe operators (`IS DISTINCT FROM`, `<=>`) do not set this.
+    /// `null_literal_operators` says which operators compared it.
     #[serde(default)]
     pub null_literal_compared: bool,
+    /// The operator of each comparison of the column itself (not wrapped
+    /// in a function) with a literal `NULL`, each once, in the order the
+    /// predicate writes them: `col = NULL` gives `eq`, `col <> NULL` and
+    /// `col != NULL` give `not_eq`, `NULL < col` gives `lt`. Every other
+    /// comparison of the column in the predicate leaves it as it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub null_literal_operators: Vec<ComparisonOp>,
     /// `true` when an inner join's condition below the predicate rejects
     /// NULL for the column and no outer join pads it after: the join
     /// drops the rows where it is NULL, so the rows the predicate reads
@@ -1689,6 +1837,19 @@ pub struct TableFunctionEvent {
     pub source_span: Option<Span>,
 }
 
+/// A table function a statement reads rows from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct FunctionRead {
+    /// The function's name: as written, or the function catalog's name
+    /// for a function it holds.
+    pub name: IdentName,
+    #[serde(default)]
+    pub origin: FunctionOrigin,
+    pub source_span: Option<Span>,
+}
+
 /// Where a called function is defined.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -1711,7 +1872,7 @@ pub enum FunctionOrigin {
 /// checks) and inconsistencies detected when all of those comparisons
 /// are taken together. Comparison values are stored as strings.
 /// Multiple inconsistencies can co-occur on the same column.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", schemars(rename = "ColumnConstraintChange"))]
@@ -1722,11 +1883,11 @@ pub struct ColumnConstraintEvent {
 
     /// `col = lit` comparisons.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub eq_values: Vec<String>,
+    pub eq_values: Vec<WrittenText>,
 
     /// `col <> lit` / `col != lit` comparisons.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub not_eq_values: Vec<String>,
+    pub not_eq_values: Vec<WrittenText>,
 
     /// `col > lit` / `col >= lit` comparisons. Plural because the same
     /// column can carry multiple lower bounds (e.g., `x > 3 AND x > 5`).
@@ -1751,81 +1912,6 @@ pub struct ColumnConstraintEvent {
     pub anomalies: Vec<ColumnConstraintAnomaly>,
 }
 
-/// A column's constraints as they serialize: each value masked where a
-/// report prints them and the text of the comparisons holds a literal it
-/// does not show (`super::secrets::masked_in_print`).
-impl Serialize for ColumnConstraintEvent {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Bound<'a> {
-            value: &'a str,
-            inclusive: bool,
-        }
-        #[derive(Serialize)]
-        struct Printed<'a> {
-            column: &'a IdentName,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            source_span: Option<Span>,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            eq_values: Vec<&'a str>,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            not_eq_values: Vec<&'a str>,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            lower_bounds: Vec<Bound<'a>>,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            upper_bounds: Vec<Bound<'a>>,
-            is_null_asserted: bool,
-            is_not_null_asserted: bool,
-            #[serde(skip_serializing_if = "<[_]>::is_empty")]
-            anomalies: &'a [ColumnConstraintAnomaly],
-        }
-        let masked = super::secrets::masked_in_print(self.source_span);
-        let shown = |value: &str| -> String {
-            match masked {
-                true => super::MASKED_VALUE.to_string(),
-                false => value.to_string(),
-            }
-        };
-        let eq: Vec<String> = self.eq_values.iter().map(|v| shown(v)).collect();
-        let not_eq: Vec<String> = self.not_eq_values.iter().map(|v| shown(v)).collect();
-        let lower: Vec<String> = self.lower_bounds.iter().map(|b| shown(&b.value)).collect();
-        let upper: Vec<String> = self.upper_bounds.iter().map(|b| shown(&b.value)).collect();
-        let bounds = |values: &'_ [String], facts: &[RangeBoundFact]| -> Vec<(String, bool)> {
-            values
-                .iter()
-                .zip(facts)
-                .map(|(value, fact)| (value.clone(), fact.inclusive))
-                .collect()
-        };
-        let lower = bounds(&lower, &self.lower_bounds);
-        let upper = bounds(&upper, &self.upper_bounds);
-        Printed {
-            column: &self.column,
-            source_span: self.source_span,
-            eq_values: eq.iter().map(String::as_str).collect(),
-            not_eq_values: not_eq.iter().map(String::as_str).collect(),
-            lower_bounds: lower
-                .iter()
-                .map(|(value, inclusive)| Bound {
-                    value,
-                    inclusive: *inclusive,
-                })
-                .collect(),
-            upper_bounds: upper
-                .iter()
-                .map(|(value, inclusive)| Bound {
-                    value,
-                    inclusive: *inclusive,
-                })
-                .collect(),
-            is_null_asserted: self.is_null_asserted,
-            is_not_null_asserted: self.is_not_null_asserted,
-            anomalies: &self.anomalies,
-        }
-        .serialize(serializer)
-    }
-}
-
 /// One bound from a column's range list (`lower_bounds` or
 /// `upper_bounds`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1835,7 +1921,7 @@ impl Serialize for ColumnConstraintEvent {
 pub struct RangeBoundFact {
     /// The literal value as a string (compared numerically when
     /// possible by the predicate engine).
-    pub value: String,
+    pub value: WrittenText,
     /// `true` for `>=` / `<=`; `false` for `>` / `<`.
     pub inclusive: bool,
 }
@@ -1859,9 +1945,10 @@ pub enum ColumnConstraintAnomaly {
     AtomSubsumed,
 }
 
-/// One detected OR-branch tautology: the disjunction's branches together
-/// cover the entire value space, so the OR-expression contributes no
-/// filtering.
+/// One predicate true for every non-NULL value of `column`: an
+/// OR-disjunction whose branches together cover the entire value space,
+/// or the column compared with itself. It filters at most the rows where
+/// the column is NULL.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]

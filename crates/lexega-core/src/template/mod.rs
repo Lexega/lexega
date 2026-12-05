@@ -18,6 +18,7 @@
 pub mod artifacts;
 pub mod context;
 pub mod deployvars;
+pub mod profile;
 pub mod records;
 pub mod snowsql;
 pub mod source_map;
@@ -196,6 +197,39 @@ impl<'de> serde::de::Visitor<'de> for LastKeyWinsVisitor {
 /// The file that makes a directory the root of a dbt project.
 pub const PROJECT_FILE: &str = "dbt_project.yml";
 
+/// The file dbt reads its connection profiles from.
+pub const PROFILES_FILE: &str = "profiles.yml";
+
+/// The `profiles.yml` dbt reads for the project whose root is
+/// `project_root`, as dbt looks for it: in the folder `DBT_PROFILES_DIR`
+/// names, else in the project's root, else in `~/.dbt`. The file named may
+/// not exist. `None` where `DBT_PROFILES_DIR` is not set, the project's
+/// root holds none and the home folder is not known.
+pub fn profiles_file(project_root: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("DBT_PROFILES_DIR") {
+        return Some(PathBuf::from(dir).join(PROFILES_FILE));
+    }
+    if let Some(own) = project_root
+        .map(|root| root.join(PROFILES_FILE))
+        .filter(|file| file.is_file())
+    {
+        return Some(own);
+    }
+    home_dir().map(|home| home.join(".dbt").join(PROFILES_FILE))
+}
+
+/// The user's home folder.
+#[cfg(feature = "cli")]
+fn home_dir() -> Option<PathBuf> {
+    dirs::home_dir()
+}
+
+/// The user's home folder: not known without the `cli` feature.
+#[cfg(not(feature = "cli"))]
+fn home_dir() -> Option<PathBuf> {
+    None
+}
+
 /// The directories a dbt project's `dbt_project.yml` names, each from the
 /// project's root, as dbt-core reads them: a key left out, or null, is
 /// dbt's default.
@@ -214,6 +248,8 @@ pub struct ProjectPaths {
     pub analysis_paths: Vec<String>,
     /// `seed-paths`, else `seeds`.
     pub seed_paths: Vec<String>,
+    /// `function-paths`, else `functions`.
+    pub function_paths: Vec<String>,
     /// `packages-install-path`, else `dbt_packages`.
     pub packages_install_path: String,
 }
@@ -233,6 +269,8 @@ struct PathKeys {
     analysis_paths: Option<Vec<String>>,
     #[serde(rename = "seed-paths", default, deserialize_with = "path_list")]
     seed_paths: Option<Vec<String>>,
+    #[serde(rename = "function-paths", default, deserialize_with = "path_list")]
+    function_paths: Option<Vec<String>>,
     #[serde(rename = "packages-install-path", default)]
     packages_install_path: Option<String>,
 }
@@ -289,6 +327,7 @@ impl From<PathKeys> for ProjectPaths {
             test_paths: or(keys.test_paths, "tests"),
             analysis_paths: or(keys.analysis_paths, "analyses"),
             seed_paths: or(keys.seed_paths, "seeds"),
+            function_paths: or(keys.function_paths, "functions"),
             packages_install_path: keys
                 .packages_install_path
                 .unwrap_or_else(|| "dbt_packages".to_string()),
@@ -303,6 +342,20 @@ impl Default for ProjectPaths {
 }
 
 impl ProjectPaths {
+    /// Every folder dbt reads a project's resources and properties files
+    /// from (dbt-core's `Project.all_source_paths`): the model, seed,
+    /// snapshot, analysis, macro, test and function paths.
+    pub fn source_paths(&self) -> impl Iterator<Item = &String> {
+        self.model_paths
+            .iter()
+            .chain(&self.seed_paths)
+            .chain(&self.snapshot_paths)
+            .chain(&self.analysis_paths)
+            .chain(&self.macro_paths)
+            .chain(&self.test_paths)
+            .chain(&self.function_paths)
+    }
+
     /// The paths `project_file`, the text of a `dbt_project.yml`, names,
     /// or why it does not read: the key and its line and column.
     pub fn parse(project_file: &str) -> Result<Self, serde_yaml_ng::Error> {
@@ -429,6 +482,36 @@ pub fn macro_path_owners(tree: &impl ProjectTree, file: &Path) -> Vec<MacroPathO
     owners
 }
 
+/// The root of the dbt project whose configuration `file` is: its
+/// `dbt_project.yml`, `packages.yml` or `dependencies.yml`, or a YAML file
+/// under one of its model, seed, snapshot, analysis, macro or test paths.
+/// The nearest project above `file` decides; a file in its packages install
+/// path is none.
+pub fn dbt_config_project(tree: &impl ProjectTree, file: &Path) -> Option<PathBuf> {
+    let file = lexically_normal(file);
+    let (root, paths) = file
+        .ancestors()
+        .skip(1)
+        .find_map(|dir| Some((dir.to_path_buf(), tree.project_at(dir)?)))?;
+    let name = file.file_name()?.to_str()?;
+    if file.parent() == Some(root.as_path())
+        && [PROJECT_FILE, "packages.yml", "dependencies.yml"].contains(&name)
+    {
+        return Some(root);
+    }
+    let yaml = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"));
+    if !yaml || file.starts_with(lexically_normal(&root.join(&paths.packages_install_path))) {
+        return None;
+    }
+    let under = paths
+        .source_paths()
+        .any(|dir| file.starts_with(lexically_normal(&root.join(dir))));
+    under.then_some(root)
+}
+
 /// What the project at `root`, of `paths`, makes of `file`, a lexically
 /// normal path standing to it as `standing` says: `None` where none of its
 /// paths holds it.
@@ -476,6 +559,41 @@ fn held(
         .filter(|dir| claims(&lexically_normal(&root.join(dir))))
         .any(under)
         .then(|| Held::Macro(MacroPathOwner::Project(root.to_path_buf())))
+}
+
+/// The root of the dbt project `start` is in: the nearest directory at or
+/// above it holding a `dbt_project.yml`, unless that one lies in the
+/// packages install path of a project enclosing it, which installed it and
+/// renders it, as dbt compiles an installed package's models within the run
+/// of the project that installed it. `None` outside every project.
+/// `projects` is the run's reading of the projects, each of whose files it
+/// reads once.
+pub fn project_root_above(start: &Path, projects: &impl ProjectTree) -> Option<PathBuf> {
+    let roots: Vec<(&Path, ProjectPaths)> = start
+        .ancestors()
+        .filter_map(|dir| projects.project_at(dir).map(|paths| (dir, paths)))
+        .collect();
+    let installs: Vec<PathBuf> = roots
+        .iter()
+        .skip(1)
+        .map(|(root, paths)| comparable(&root.join(&paths.packages_install_path)))
+        .collect();
+    roots
+        .iter()
+        .enumerate()
+        .find(|(nearest, (root, _))| {
+            let enclosing = &installs[*nearest..];
+            enclosing.is_empty() || {
+                let root = comparable(root);
+                !enclosing.iter().any(|install| root.starts_with(install))
+            }
+        })
+        .map(|(_, (root, _))| root.to_path_buf())
+}
+
+/// `path` as the file system resolves it, where it does; as given otherwise.
+fn comparable(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The working tree's dbt projects as one run reads them: each
@@ -538,7 +656,9 @@ pub fn lexically_normal(path: &Path) -> PathBuf {
 /// Run the substitution pre-passes over `source`, then `render` the
 /// substituted text. The pre-passes' unresolved references go to
 /// `unresolved` and fold into the returned placeholder statistics, so
-/// they lower analysis confidence.
+/// they lower analysis confidence. The values `vars` read from the
+/// environment are withheld from every report of the render
+/// ([`RenderArtifacts::withheld`]).
 pub fn render_substituted<E>(
     source: &str,
     dialect: &Option<crate::dialect::DialectRef>,
@@ -561,13 +681,18 @@ pub fn render_substituted<E>(
     // the analyzed text; each attach is gated on byte-identity.
     artifacts.extend_placeholder_spans_if_current(&prepared.sql, &prepared.placeholders);
     artifacts.extend_placeholder_spans_if_current(&deploy.sql, &deploy.placeholders);
+    if let Some(vars) = vars {
+        artifacts.withheld = artifacts.withheld.union(&vars.env().withheld());
+    }
     Ok(artifacts)
 }
 
-pub use artifacts::RenderArtifacts;
+pub use artifacts::{
+    JinjaComments, RenderArtifacts, TemplateHoles, UndecidedBranch, WithheldTexts,
+};
 pub use context::{
-    CommandLineOnlyKey, ContextError, SnowsqlConfigRead, SubstitutionSettings, VariableContext,
-    VariableSource,
+    CommandLineOnlyKey, ContextError, EnvAllowlist, EnvRead, SnowsqlConfigRead,
+    SubstitutionSettings, VariableContext, VariableSource,
 };
 pub use deployvars::{
     DeployVarsPrep, SubstitutionConfig, SubstitutionConfigError, SubstitutionSyntax,
@@ -591,6 +716,7 @@ mod tests {
             test_paths: vec!["tests".to_string()],
             analysis_paths: vec!["analyses".to_string()],
             seed_paths: vec!["seeds".to_string()],
+            function_paths: vec!["functions".to_string()],
             packages_install_path: "dbt_packages".to_string(),
         };
         for text in [

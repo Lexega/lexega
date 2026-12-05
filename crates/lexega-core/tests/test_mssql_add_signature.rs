@@ -132,7 +132,11 @@ fn test_inline_password_redacted() {
         !json.contains("sig_secret_zz"),
         "signing password leaked into report"
     );
-    let display = redact_secrets_for_display(sql, &dialect::mssql());
+    let display = redact_secrets_for_display(
+        sql,
+        &dialect::mssql(),
+        &lexega_core::template::WithheldTexts::default(),
+    );
     assert!(
         !display.contains("sig_secret_zz"),
         "signing password leaked into display surface: {display}"

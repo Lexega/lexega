@@ -11,6 +11,7 @@
 //! recognition surface is whether it is external and published, and what it
 //! exposes; which exposures are acceptable is YAML.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{types::AstListingAction, AstAlterListing, AstCreateListing, AstDrop, NodeId};
 use crate::ir::utils::slice_span;
 use crate::lexer::token::Span;
@@ -27,6 +28,8 @@ pub enum ListingAction {
 pub(crate) enum ListingAlterActionIr {
     Set,
     Unset,
+    Publish,
+    Unpublish,
     Other,
 }
 
@@ -38,8 +41,8 @@ pub struct ListingTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct ListingOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -50,10 +53,12 @@ pub struct ListingPlan {
     pub options: ListingOptions,
     /// `EXTERNAL` — published to the public Marketplace.
     pub is_external: bool,
-    /// `PUBLISH` value (CREATE or `ALTER … SET`).
+    /// `PUBLISH = <value>` (CREATE, `ALTER … SET` or `ALTER … AS
+    /// <manifest>`).
     pub publish: Option<bool>,
     /// The shared object name the listing exposes.
-    pub shared_object: Option<String>,
+    /// The object shared, dequoted, and where it is written.
+    pub shared_object: Option<(String, Span)>,
     pub(crate) actions: Vec<ListingAlterActionIr>,
     pub node_id: NodeId,
     pub span: Span,
@@ -64,13 +69,12 @@ pub fn lower_create_listing_to_plan(s: &AstCreateListing, source: &str) -> Listi
         action: ListingAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: ListingOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         is_external: s.is_external,
         publish: bool_from_span(source, s.publish_span),
-        shared_object: dequote_text(source, s.shared_object_span),
+        shared_object: dequote_text(source, s.shared_object_span).zip(s.shared_object_span),
         actions: Vec::new(),
         node_id: s.node_id,
         span: s.span,
@@ -82,8 +86,7 @@ pub fn lower_alter_listing_to_plan(s: &AstAlterListing, source: &str) -> Listing
         action: ListingAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: ListingOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         is_external: false,
@@ -103,8 +106,7 @@ pub fn lower_drop_listing_to_plan(s: &AstDrop, source: &str) -> ListingPlan {
             .as_ref()
             .map(|name| target_from_span(source, name.span)),
         options: ListingOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         is_external: false,
@@ -120,6 +122,8 @@ fn classify_alter_action(action: AstListingAction) -> ListingAlterActionIr {
     match action {
         AstListingAction::Set => ListingAlterActionIr::Set,
         AstListingAction::Unset => ListingAlterActionIr::Unset,
+        AstListingAction::Publish => ListingAlterActionIr::Publish,
+        AstListingAction::Unpublish => ListingAlterActionIr::Unpublish,
         AstListingAction::Other => ListingAlterActionIr::Other,
     }
 }

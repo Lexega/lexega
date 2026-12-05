@@ -349,3 +349,190 @@ fn test_alter_table_set_tag_no_tblproperties_finding() {
         "SET TAG should not trigger DBX-TBL-PROPS-CHG"
     );
 }
+
+// ─── the properties a statement sets or removes ─────────────────────────────
+
+// Deleted-file retention under 7 days is reported however the length is
+// written, on ALTER TABLE and on CREATE TABLE.
+#[test]
+fn retention_set_below_seven_days_is_reported() {
+    for sql in [
+        "ALTER TABLE prod.silver.orders SET TBLPROPERTIES ('delta.deletedFileRetentionDuration' = 'interval 1 hours');",
+        "ALTER TABLE prod.silver.orders SET TBLPROPERTIES ('delta.deletedFileRetentionDuration' = 'interval 0 hours');",
+        "ALTER TABLE prod.silver.orders SET TBLPROPERTIES (delta.deletedFileRetentionDuration = '2 days');",
+        "ALTER TABLE t SET TBLPROPERTIES ('delta.appendOnly' = 'true', 'DELTA.DELETEDFILERETENTIONDURATION' = 'INTERVAL 90 MINUTES');",
+        "CREATE TABLE prod.silver.orders (id INT) TBLPROPERTIES ('delta.deletedFileRetentionDuration' = 'interval 6 days 23 hours');",
+    ] {
+        let report = dbx_analyze(sql);
+        assert!(has_finding(&report, "DBX-TBL-RETENTION-LOW"), "{sql}");
+    }
+    for sql in [
+        "ALTER TABLE prod.silver.orders SET TBLPROPERTIES ('delta.deletedFileRetentionDuration' = 'interval 7 days');",
+        "ALTER TABLE prod.silver.orders SET TBLPROPERTIES ('delta.deletedFileRetentionDuration' = 'interval 2 weeks');",
+        "ALTER TABLE prod.silver.orders SET TBLPROPERTIES ('delta.enableDeletionVectors' = 'true');",
+        "ALTER TABLE prod.silver.orders UNSET TBLPROPERTIES ('delta.deletedFileRetentionDuration');",
+        "CREATE TABLE prod.silver.orders (id INT) TBLPROPERTIES ('delta.logRetentionDuration' = 'interval 60 days');",
+        // A length in months has no fixed number of hours.
+        "ALTER TABLE prod.silver.orders SET TBLPROPERTIES ('delta.deletedFileRetentionDuration' = 'interval 1 month');",
+    ] {
+        let report = dbx_analyze(sql);
+        assert!(!has_finding(&report, "DBX-TBL-RETENTION-LOW"), "{sql}");
+    }
+}
+
+#[test]
+fn log_retention_set_below_thirty_days_is_reported() {
+    let low = dbx_analyze(
+        "ALTER TABLE prod.silver.orders SET TBLPROPERTIES ('delta.logRetentionDuration' = 'interval 3 days');",
+    );
+    assert!(has_finding(&low, "DBX-TBL-LOGRET-LOW"));
+    assert!(!has_finding(&low, "DBX-TBL-RETENTION-LOW"));
+    let kept = dbx_analyze(
+        "ALTER TABLE prod.silver.orders SET TBLPROPERTIES ('delta.logRetentionDuration' = 'interval 30 days');",
+    );
+    assert!(!has_finding(&kept, "DBX-TBL-LOGRET-LOW"));
+}
+
+// Turning append-only off, or letting a pipeline reset the table, is told
+// from any other property change.
+#[test]
+fn append_only_off_and_reset_allowed_are_reported() {
+    for sql in [
+        "ALTER TABLE prod.audit.events SET TBLPROPERTIES ('delta.appendOnly' = 'false');",
+        "ALTER TABLE prod.audit.events SET TBLPROPERTIES (delta.appendOnly = false);",
+        "ALTER TABLE prod.audit.events UNSET TBLPROPERTIES ('delta.appendOnly');",
+        "ALTER TABLE prod.audit.events UNSET TBLPROPERTIES IF EXISTS (delta.appendOnly, 'owner');",
+    ] {
+        assert!(
+            has_finding(&dbx_analyze(sql), "DBX-TBL-APPENDONLY-OFF"),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "ALTER TABLE prod.audit.events SET TBLPROPERTIES ('delta.appendOnly' = 'true');",
+        "ALTER TABLE prod.audit.events SET TBLPROPERTIES ('owner' = 'false');",
+        "ALTER TABLE prod.audit.events UNSET TBLPROPERTIES ('owner');",
+    ] {
+        assert!(
+            !has_finding(&dbx_analyze(sql), "DBX-TBL-APPENDONLY-OFF"),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "ALTER TABLE prod.bronze.raw SET TBLPROPERTIES ('pipelines.reset.allowed' = 'true');",
+        "ALTER TABLE prod.bronze.raw UNSET TBLPROPERTIES ('pipelines.reset.allowed');",
+    ] {
+        assert!(
+            has_finding(&dbx_analyze(sql), "DBX-TBL-RESET-ALLOWED"),
+            "{sql}"
+        );
+    }
+    assert!(!has_finding(
+        &dbx_analyze(
+            "ALTER TABLE prod.bronze.raw SET TBLPROPERTIES ('pipelines.reset.allowed' = 'false');"
+        ),
+        "DBX-TBL-RESET-ALLOWED"
+    ));
+}
+
+// The general property rules still report every change.
+#[test]
+fn property_changes_are_still_reported_as_changes() {
+    assert!(has_finding(
+        &dbx_analyze(
+            "ALTER TABLE t SET TBLPROPERTIES ('delta.deletedFileRetentionDuration' = 'interval 1 hours');"
+        ),
+        "DBX-TBL-PROPS-CHG"
+    ));
+    assert!(has_finding(
+        &dbx_analyze("ALTER TABLE t UNSET TBLPROPERTIES ('delta.appendOnly');"),
+        "DBX-TBL-PROPS-RMV"
+    ));
+}
+
+// ─── ALTER STREAMING TABLE ──────────────────────────────────────────────────
+
+// A streaming table's governance changes are reported as a table's are, and
+// its refresh schedule is not read as a column change.
+#[test]
+fn alter_streaming_table_is_read_as_a_table_change() {
+    for (sql, rule) in [
+        (
+            "ALTER STREAMING TABLE main.s.events ALTER COLUMN email DROP MASK;",
+            "TBL-MASK-RMV",
+        ),
+        (
+            "ALTER STREAMING TABLE main.s.events DROP ROW FILTER;",
+            "TBL-RAP-RMV",
+        ),
+    ] {
+        let report = dbx_analyze(sql);
+        assert!(has_finding(&report, rule), "{sql}");
+        assert!(report.skipped_details.is_empty(), "{sql}");
+    }
+    for sql in [
+        "ALTER STREAMING TABLE my_st ADD TRIGGER ON UPDATE;",
+        "ALTER STREAMING TABLE my_st ALTER TRIGGER ON UPDATE AT MOST EVERY INTERVAL 1 hour;",
+        "ALTER STREAMING TABLE my_st ALTER SCHEDULE EVERY 1 HOUR;",
+        "ALTER STREAMING TABLE my_st ALTER SCHEDULE CRON '0 0 0 * * ? *' AT TIME ZONE 'America/Los_Angeles';",
+        "ALTER STREAMING TABLE my_st ADD SCHEDULE REFRESH EVERY 2 DAYS;",
+        "ALTER STREAMING TABLE my_st DROP SCHEDULE;",
+        "ALTER STREAMING TABLE my_st SET OWNER TO `someone@databricks.com`;",
+    ] {
+        let report = dbx_analyze(sql);
+        assert!(report.skipped_details.is_empty(), "{sql}");
+        assert_eq!(report.summary.statements_analyzed, 1, "{sql}");
+        for rule in ["TBL-COL-ADD", "TBL-COL-DROP", "TBL-COL-ALTER"] {
+            assert!(!raises(&report, rule), "{sql}: {rule}");
+        }
+        dbx_format_and_verify(sql);
+    }
+    // A column of an ordinary table named for a schedule word is a column.
+    for sql in [
+        "ALTER TABLE main.s.jobs ADD COLUMN schedule STRING;",
+        "ALTER TABLE main.s.jobs ADD schedule STRING;",
+    ] {
+        assert!(raises(&dbx_analyze(sql), "TBL-COL-ADD"), "{sql}");
+    }
+}
+
+/// Whether the report holds `rule_id`, as a finding or as context.
+fn raises(report: &lexega_core::analyzer::AnalysisReport, rule_id: &str) -> bool {
+    report.entries().any(|entry| {
+        let RuleMatch::Analysis(group) = entry;
+        group.matched_rule == rule_id
+    })
+}
+
+// ─── tags ───────────────────────────────────────────────────────────────────
+
+// Databricks writes a table's and a column's tags as `TAGS ( … )`: the tag
+// rules report them as they report Snowflake's `SET TAG`.
+#[test]
+fn databricks_tags_set_and_unset_are_reported() {
+    for (sql, rule) in [
+        (
+            "ALTER TABLE prod.s.t SET TAGS ('pii' = 'true', 'owner' = 'data');",
+            "TBL-TAG-ADD",
+        ),
+        ("ALTER TABLE prod.s.t UNSET TAGS ('pii');", "TBL-TAG-RMV"),
+        (
+            "ALTER TABLE prod.s.t ALTER COLUMN email SET TAGS ('pii' = 'email');",
+            "TBL-TAG-ADD",
+        ),
+        (
+            "ALTER TABLE prod.s.t ALTER COLUMN email UNSET TAGS ('pii');",
+            "TBL-TAG-RMV",
+        ),
+        ("ALTER STREAMING TABLE st SET TAGS ('pii');", "TBL-TAG-ADD"),
+    ] {
+        let report = dbx_analyze(sql);
+        assert!(raises(&report, rule), "{sql}: {rule}");
+        assert!(report.skipped_details.is_empty(), "{sql}");
+        assert_eq!(report.summary.statements_partial, 0, "{sql}");
+        dbx_format_and_verify(sql);
+    }
+    // A property list is not a tag list.
+    let report = dbx_analyze("ALTER TABLE prod.s.t SET TBLPROPERTIES ('pii' = 'true');");
+    assert!(!raises(&report, "TBL-TAG-ADD"));
+}

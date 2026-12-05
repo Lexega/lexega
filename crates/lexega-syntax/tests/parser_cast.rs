@@ -884,3 +884,31 @@ fn an_odbc_extract_or_position_keeps_its_braces() {
         "{expr:?}"
     );
 }
+
+// A type's precision and scale may be parameter markers, as in the SQL a
+// Databricks `EXECUTE IMMEDIATE … USING` runs; the statement is read, and
+// formatting keeps every token.
+#[test]
+fn test_type_arguments_may_be_parameter_markers() {
+    use lexega_syntax::ast::AstStmt;
+    let dialect = lexega_syntax::dialect::databricks();
+    for sql in [
+        "SELECT CAST(1 AS DECIMAL(?, ?));",
+        "SELECT 1::DECIMAL(:precision, :scale);",
+        "SELECT CAST(1 AS VARCHAR(:n));",
+    ] {
+        let script = lexega_syntax::parse_sql_with_dialect(sql, &*dialect).expect("parses");
+        assert!(
+            matches!(script.stmts.as_slice(), [AstStmt::Select(_)]),
+            "{sql}: {:?}",
+            script.stmts
+        );
+        let config = lexega_syntax::FormatterConfig {
+            dialect: dialect.clone(),
+            ..Default::default()
+        };
+        let formatted = lexega_syntax::format_sql_with_config(sql, &config).expect("formats");
+        lexega_syntax::verify_formatting_safe_with_dialect(sql, &formatted, dialect.as_ref())
+            .expect("keeps every token");
+    }
+}

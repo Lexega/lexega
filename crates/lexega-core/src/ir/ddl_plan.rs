@@ -46,7 +46,7 @@
 
 use std::rc::Rc;
 
-use crate::ast::NodeId;
+use crate::ast::{AstOrClause, AstOrWord, NodeId};
 use crate::facts::identity::ObjectKind;
 use crate::lexer::Span;
 
@@ -164,14 +164,6 @@ pub struct DdlPlan {
     /// [`crate::facts::ddl::DdlFacts::trigger_state`] split for the
     /// same reason.
     pub pg_trigger_state: Option<IrTriggerStateDetail>,
-    /// `SET` / `RESET` session-config statement typed kind identity.
-    /// Populated only when this `DdlPlan` originated from
-    /// [`crate::ast::AstStmt::PgSet`]; `None` for every other AST kind.
-    /// Carries the typed [`IrPgSessionAction`] so the facts-side
-    /// projection can curate it into the public
-    /// [`crate::facts::ddl::PgSessionAction`] vocabulary without
-    /// re-walking the AST.
-    pub pg_session: Option<IrPgSessionDetail>,
     /// BigQuery `ASSERT expr [AS description]` typed identity.
     /// Populated only when this `DdlPlan` originated from
     /// [`crate::ast::AstStmt::BqAssert`]; `None` for every other AST
@@ -311,6 +303,8 @@ pub struct IrBqOptionsDetail {
 pub struct IrBqLiteral {
     /// The literal's decoded value.
     pub value: String,
+    /// Where the literal is written.
+    pub span: Span,
     /// The password of each URL the literal holds with user information,
     /// decoded; one a placeholder overlaps is left out.
     pub url_password_literals: Vec<String>,
@@ -325,6 +319,8 @@ pub struct IrBqOptionPair {
     /// Raw string-literal value with surrounding quotes stripped and
     /// `''` escapes unfolded.
     pub value_literal: String,
+    /// Where the value is written.
+    pub value_span: Span,
 }
 
 /// IR-side typed identity of an MSSQL `SET <option> <value>` statement.
@@ -406,6 +402,8 @@ pub struct IrBqAssertDetail {
 pub struct IrBqAssertDescription {
     /// Raw source text of the description literal (quotes included).
     pub text: String,
+    /// Where the literal is written.
+    pub span: Span,
 }
 
 /// IR-internal typed identity of a BigQuery `CREATE MODEL` statement.
@@ -435,6 +433,8 @@ pub struct IrBqCreateModelDetail {
 pub struct IrBqRemoteConnection {
     /// Raw source text of the connection identifier.
     pub connection_text: String,
+    /// Where the identifier is written.
+    pub span: Span,
 }
 
 /// IR-internal typed identity of a BigQuery `EXPORT DATA` statement.
@@ -479,6 +479,8 @@ pub struct IrBqFilterClause {
     /// Raw source text of the filter expression (clause body, without
     /// the leading keyword).
     pub text: String,
+    /// Where the expression is written.
+    pub span: Span,
 }
 
 /// IR-internal typed option bag for `CREATE / ALTER { USER | ROLE |
@@ -497,8 +499,9 @@ pub struct PrincipalOptionsIr {
     /// A clause that sets the password is written, whatever its value.
     pub password_set: bool,
     /// MySQL `'user'@'host'` host literal content (no surrounding
-    /// quotes). `None` for non-MySQL or unqualified forms.
-    pub mysql_host: Option<String>,
+    /// quotes), and where it is written. `None` for non-MySQL or
+    /// unqualified forms.
+    pub mysql_host: Option<(String, Span)>,
     /// T-SQL `SERVER ROLE` (vs database `ROLE`).
     pub server_scope: bool,
     /// T-SQL `ADD MEMBER <p>` / `DROP MEMBER <p>` clause on ALTER.
@@ -647,7 +650,7 @@ impl DdlPlan {
         use DdlAction as A;
         // SHOW carries a populated `show` sibling regardless of object kind;
         // DESCRIBE shares the verb but has no sibling and stays Opaque.
-        if matches!(self.action, A::Configure) && self.show.is_some() {
+        if matches!(self.action, A::Inspect) && self.show.is_some() {
             return Some(K::Show);
         }
         let kind = match (self.action, &self.object_kind) {
@@ -695,6 +698,7 @@ impl DdlPlan {
             (A::Create, O::Pipe) => K::CreatePipe,
             (A::Alter, O::Pipe) => K::AlterPipe,
             (A::Drop, O::Pipe) => K::DropPipe,
+            (A::Create, O::Flow) => K::CreateFlow,
             (A::Create, O::Stream) => K::CreateStream,
             (A::Alter, O::Stream) => K::AlterStream,
             (A::Drop, O::Stream) => K::DropStream,
@@ -714,6 +718,10 @@ impl DdlPlan {
             (A::Create, O::ExternalSchema) => K::CreateExternalSchema,
             (A::Create, O::SecurityIntegration) => K::CreateSecurityIntegration,
             (A::Alter, O::SecurityIntegration) => K::AlterSecurityIntegration,
+            (A::Create, O::CatalogIntegration) => K::CreateCatalogIntegration,
+            (A::Create, O::McpServer) => K::CreateMcpServer,
+            (A::Create, O::ExternalMcpServer) => K::CreateExternalMcpServer,
+            (A::Alter, O::CatalogIntegration) => K::AlterCatalogIntegration,
             (A::Alter, O::ReplicationGroup) => K::AlterReplicationGroup,
             (A::Alter, O::FailoverGroup) => K::AlterFailoverGroup,
             _ => return None,
@@ -732,8 +740,8 @@ impl DdlPlan {
 /// [`AstAlterTableActionKind::AddColumn`],
 /// [`AstAlterTableActionKind::DropColumn`],
 /// [`AstAlterTableActionKind::RenameColumn`] and a `CHANGE` that renames,
-/// `SWAP WITH`, a column's `SET TAG` / `UNSET TAG`, and every action whose
-/// effect on the columns is not read.
+/// a column moved (`FIRST`, `AFTER col`), `SWAP WITH`, a column's `SET TAG`
+/// / `UNSET TAG`, and every action whose effect on the columns is not read.
 /// The actions read as keeping the columns carry no mutation; they are
 /// represented at the IR layer only via their per-category aggregate
 /// flags on [`super::table_plan::TableAlterFlags`].
@@ -752,10 +760,14 @@ pub enum DdlSchemaMutation {
         new_target: DdlTarget,
         source: Option<DdlTarget>,
     },
-    /// `ALTER TABLE x ADD COLUMN col …` — column count grows.
-    /// `column_name` is the un-normalized identifier text from the
-    /// AST; normalization happens at consumer lookup time.
-    AddColumn { column_name: String },
+    /// `ALTER TABLE x ADD COLUMN col …` — column count grows, the column
+    /// put where `placement` says. `column_name` is the un-normalized
+    /// identifier text from the AST; normalization happens at consumer
+    /// lookup time.
+    AddColumn {
+        column_name: String,
+        placement: ColumnPlacement,
+    },
     /// `ALTER TABLE x DROP COLUMN col` — column count shrinks.
     /// `column_name` is the un-normalized identifier text from the
     /// AST.
@@ -764,6 +776,14 @@ pub enum DdlSchemaMutation {
     /// changes. Both names are the un-normalized identifier text from
     /// the AST.
     RenameColumn { from: String, to: String },
+    /// MySQL `MODIFY | CHANGE … FIRST | AFTER col`, `ALTER COLUMN col
+    /// FIRST | AFTER other`: the column moves where `placement` says and is
+    /// otherwise kept. `column_name` is the un-normalized identifier text,
+    /// the new name of a column a `CHANGE` renames.
+    PlaceColumn {
+        column_name: String,
+        placement: ColumnPlacement,
+    },
     /// `ALTER TABLE x SWAP WITH other` — the two tables exchange
     /// contents, columns included.
     SwapWith { other: DdlTarget },
@@ -806,6 +826,17 @@ pub enum DdlSchemaMutation {
     NamesUnread,
 }
 
+/// Where a column goes among a table's columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnPlacement {
+    /// After every other column.
+    Last,
+    /// Before every other column.
+    First,
+    /// Directly after the column of this name, un-normalized.
+    After(String),
+}
+
 /// Abstract verb performed by a DDL statement.
 ///
 /// Closed enum — adding a variant is a design action, not a
@@ -839,6 +870,9 @@ pub enum DdlAction {
     /// `SET <option>` / `USE <database|schema|role>` — session or
     /// connection-state change.
     Configure,
+    /// `SHOW` / `DESCRIBE` — read the definition or metadata of the
+    /// target.
+    Inspect,
     /// Procedural control flow: `BEGIN .. END` blocks, `IF`,
     /// `WHILE`, `FOR`, `RETURN`, `RAISE` / `SIGNAL` / `RESIGNAL`.
     ControlFlow,
@@ -873,6 +907,88 @@ pub struct DdlTarget {
     pub span: Span,
 }
 
+/// What a CREATE does where its object exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CreateDisposition {
+    /// Fails.
+    #[default]
+    Create,
+    /// `IF NOT EXISTS`: does nothing.
+    IfNotExists,
+    /// `OR REPLACE`: replaces it.
+    OrReplace,
+    /// `OR ALTER`: alters it to the definition.
+    OrAlter,
+    /// `ALTER VIEW … AS`: the view exists, and the statement restates its
+    /// definition.
+    Alter,
+    /// `OR REFRESH`: refreshes it.
+    OrRefresh,
+}
+
+impl CreateDisposition {
+    /// The disposition of a CREATE written with `or_clause` and, where
+    /// `if_not_exists`, `IF NOT EXISTS`. A written OR clause decides: it is
+    /// the destructive one where both are written.
+    pub fn of(or_clause: Option<AstOrClause>, if_not_exists: bool) -> Self {
+        match or_clause.map(|clause| clause.word) {
+            Some(AstOrWord::Replace) => CreateDisposition::OrReplace,
+            Some(AstOrWord::Alter) => CreateDisposition::OrAlter,
+            Some(AstOrWord::Refresh) => CreateDisposition::OrRefresh,
+            None if if_not_exists => CreateDisposition::IfNotExists,
+            None => CreateDisposition::Create,
+        }
+    }
+
+    /// `OR REPLACE`.
+    pub fn or_replace(self) -> bool {
+        match self {
+            CreateDisposition::OrReplace => true,
+            CreateDisposition::Create
+            | CreateDisposition::IfNotExists
+            | CreateDisposition::OrAlter
+            | CreateDisposition::OrRefresh
+            | CreateDisposition::Alter => false,
+        }
+    }
+
+    /// `OR ALTER`.
+    pub fn or_alter(self) -> bool {
+        match self {
+            CreateDisposition::OrAlter => true,
+            CreateDisposition::Create
+            | CreateDisposition::IfNotExists
+            | CreateDisposition::OrReplace
+            | CreateDisposition::OrRefresh
+            | CreateDisposition::Alter => false,
+        }
+    }
+
+    /// `OR REFRESH`.
+    pub fn or_refresh(self) -> bool {
+        match self {
+            CreateDisposition::OrRefresh => true,
+            CreateDisposition::Create
+            | CreateDisposition::IfNotExists
+            | CreateDisposition::OrReplace
+            | CreateDisposition::OrAlter
+            | CreateDisposition::Alter => false,
+        }
+    }
+
+    /// `IF NOT EXISTS`.
+    pub fn if_not_exists(self) -> bool {
+        match self {
+            CreateDisposition::IfNotExists => true,
+            CreateDisposition::Create
+            | CreateDisposition::OrReplace
+            | CreateDisposition::OrAlter
+            | CreateDisposition::OrRefresh
+            | CreateDisposition::Alter => false,
+        }
+    }
+}
+
 /// Typed flag bag for DDL options.
 ///
 /// All flags default to `false`. New flags are added inline as
@@ -880,14 +996,10 @@ pub struct DdlTarget {
 /// is the typed alternative to a string-keyed property map.
 #[derive(Debug, Clone, Default)]
 pub struct DdlOptions {
-    /// `CREATE OR REPLACE …`.
-    pub or_replace: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     /// `CREATE … IF NOT EXISTS` / `DROP … IF EXISTS`.
     pub if_exists: bool,
-    /// `CREATE … IF NOT EXISTS`. Distinguished from `if_exists`
-    /// because `DROP IF EXISTS` and `CREATE IF NOT EXISTS` carry
-    /// different finding semantics.
-    pub if_not_exists: bool,
     /// `CREATE TEMPORARY …` / `CREATE TEMP …`.
     pub temporary: bool,
     /// `CREATE TRANSIENT …` (Snowflake).
@@ -909,6 +1021,15 @@ pub struct DdlOptions {
     /// MySQL `LOAD DATA … REPLACE`: a row loaded that meets a row held on
     /// a unique key replaces it, the row held deleted first.
     pub replaces_duplicates: bool,
+    /// Databricks `REFRESH … FULL`.
+    pub full_refresh: bool,
+    /// Databricks `LOAD DATA … OVERWRITE`.
+    pub overwrite: bool,
+    /// Snowflake `COPY GRANTS`: the replaced object's grants are kept.
+    pub copy_grants: bool,
+    /// Databricks `PRIVATE`: a pipeline's materialized view or streaming
+    /// table kept out of the catalog.
+    pub private: bool,
 }
 
 /// Typed sibling carrier for `ALTER DOMAIN`. Lives on
@@ -1045,30 +1166,101 @@ pub enum IrTriggerStateAction {
     EnableReplica,
 }
 
-/// Typed sibling carrier for `SET` / `RESET` session-config
-/// statements. Lives on [`DdlPlan::pg_session`]; `None` for every
-/// other AST kind. Distinct from [`IrTriggerStateDetail`] and from
-/// the DDL alter-action carriers — `SET`/`RESET` is session config,
-/// not DDL semantics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IrPgSessionDetail {
-    pub action: IrPgSessionAction,
+/// What a `CLONE` copies, and the point in time it copies it at.
+#[derive(Debug, Clone)]
+pub struct CloneOrigin {
+    /// The source's name.
+    pub source: Span,
+    pub time_travel: Option<IrTimeTravel>,
 }
 
-/// IR-side typed identity of a `SET` / `RESET` statement. 1:1 mirror
-/// of [`crate::ast::PgSetKind`]; the facts boundary curates this
-/// 9-variant enum down to the public 3-variant
-/// [`crate::facts::ddl::PgSessionAction`] (`SetRole` +
-/// `SetSessionAuthorization` + `Other`).
+/// A clone's `AT | BEFORE ( … )`, `TIMESTAMP AS OF …`, `VERSION AS OF …`
+/// or `FOR SYSTEM_TIME AS OF …`.
+#[derive(Debug, Clone)]
+pub struct IrTimeTravel {
+    /// `BEFORE` rather than `AT` (or `AS OF`).
+    pub before: bool,
+    pub point: IrTimeTravelPoint,
+    /// The point's value, where it is written as one literal, and where.
+    pub value_literal: Option<(String, Span)>,
+}
+
+/// What a time travel clause's value gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IrPgSessionAction {
-    SetRole,
-    SetSessionAuthorization,
-    SetSearchPath,
-    SetParameter,
-    ResetRole,
-    ResetSessionAuthorization,
-    ResetSearchPath,
-    ResetParameter,
-    ResetAll,
+pub enum IrTimeTravelPoint {
+    Timestamp,
+    Offset,
+    Statement,
+    Stream,
+    Version,
+}
+
+impl CloneOrigin {
+    /// The origin of a clone of the object `source` names, at `time_travel`.
+    pub fn of(
+        source: Span,
+        time_travel: Option<&crate::ast::AstTimeTravelClause>,
+        text: &str,
+    ) -> Self {
+        Self {
+            source,
+            time_travel: time_travel.map(|clause| time_travel_of(clause, text)),
+        }
+    }
+}
+
+fn time_travel_of(clause: &crate::ast::AstTimeTravelClause, text: &str) -> IrTimeTravel {
+    use crate::ast::{AstTimeTravelClause as C, AstTimeTravelKind as K, DatabricksTimeTravelKind};
+    let literal = |expr: &crate::ast::AstExpr| {
+        let span = expr.span();
+        matches!(expr, crate::ast::AstExpr::Literal { .. })
+            .then(|| crate::ir::utils::slice_span(text, span))
+            .flatten()
+            .map(|written| {
+                (
+                    crate::ir::span_extract::literal_value_or_name(written.trim()),
+                    span,
+                )
+            })
+    };
+    match clause {
+        C::SnowflakeAtBefore(at) => {
+            let (point, expr) = match &at.kind {
+                K::Timestamp(expr) => (IrTimeTravelPoint::Timestamp, expr),
+                K::Offset(expr) => (IrTimeTravelPoint::Offset, expr),
+                K::Statement(expr) => (IrTimeTravelPoint::Statement, expr),
+                K::Stream(expr) => (IrTimeTravelPoint::Stream, expr),
+            };
+            IrTimeTravel {
+                before: at.is_before,
+                point,
+                value_literal: literal(expr),
+            }
+        }
+        C::ForSystemTime(system_time) => IrTimeTravel {
+            before: false,
+            point: IrTimeTravelPoint::Timestamp,
+            value_literal: system_time.expr.as_deref().and_then(literal),
+        },
+        C::DatabricksAsOf(as_of) => {
+            let point = match as_of.kind {
+                DatabricksTimeTravelKind::Timestamp => IrTimeTravelPoint::Timestamp,
+                DatabricksTimeTravelKind::Version => IrTimeTravelPoint::Version,
+                // `table@v<n>` names a version; `table@<yyyyMMddHHmmssSSS>` a time.
+                DatabricksTimeTravelKind::AtSign => {
+                    match crate::ir::utils::slice_span(text, as_of.expr.span()) {
+                        Some(written) if written.trim_start().starts_with(['v', 'V']) => {
+                            IrTimeTravelPoint::Version
+                        }
+                        Some(_) | None => IrTimeTravelPoint::Timestamp,
+                    }
+                }
+            };
+            IrTimeTravel {
+                before: false,
+                point,
+                value_literal: literal(&as_of.expr),
+            }
+        }
+    }
 }

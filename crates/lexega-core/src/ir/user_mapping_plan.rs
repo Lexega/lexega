@@ -13,6 +13,7 @@
 //! the OPTIONS as a typed key / value-literal list. The remote password is
 //! already registered for output redaction by the parser.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::types::{AstAlterUserMapping, AstCreateUserMapping, AstDropUserMapping};
 use crate::ast::NodeId;
 use crate::lexer::token::Span;
@@ -33,8 +34,8 @@ pub struct UserMappingPlan {
     pub server_span: Span,
     /// True when the mapping is `FOR PUBLIC` (applies to every local role).
     pub is_public: bool,
-    /// `IF NOT EXISTS` present (CREATE).
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     /// `IF EXISTS` present (DROP).
     pub if_exists: bool,
     /// OPTIONS entries: `(key, value_literal)`. `value_literal` is the
@@ -49,7 +50,8 @@ pub struct UserMappingOptionIr {
     pub key: String,
     /// Where the source writes the key.
     pub key_span: Span,
-    pub value_literal: Option<String>,
+    /// The value as written, and where.
+    pub value_literal: Option<(String, Span)>,
 }
 
 fn span_text(source: &str, span: Span) -> String {
@@ -72,7 +74,7 @@ fn lower_options(
             value_literal: o.value_literal_span.and_then(|v| {
                 source
                     .get(v.start as usize..v.end as usize)
-                    .map(|s| s.to_string())
+                    .map(|s| (s.to_string(), v))
             }),
         })
         .collect()
@@ -87,7 +89,7 @@ pub fn lower_create_user_mapping_to_plan(
         server: span_text(source, s.server_span),
         server_span: s.server_span,
         is_public: s.is_public,
-        if_not_exists: s.if_not_exists,
+        disposition: CreateDisposition::of(None, s.if_not_exists),
         if_exists: false,
         options: lower_options(source, &s.options),
         node_id: s.node_id,
@@ -101,7 +103,7 @@ pub fn lower_alter_user_mapping_to_plan(s: &AstAlterUserMapping, source: &str) -
         server: span_text(source, s.server_span),
         server_span: s.server_span,
         is_public: s.is_public,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: false,
         options: lower_options(source, &s.options),
         node_id: s.node_id,
@@ -115,7 +117,7 @@ pub fn lower_drop_user_mapping_to_plan(s: &AstDropUserMapping, source: &str) -> 
         server: span_text(source, s.server_span),
         server_span: s.server_span,
         is_public: s.is_public,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: s.if_exists,
         options: Vec::new(),
         node_id: s.node_id,

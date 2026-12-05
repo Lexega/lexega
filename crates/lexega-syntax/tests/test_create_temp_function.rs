@@ -83,7 +83,10 @@ fn test_parse_create_or_replace_temp_function() {
     assert_eq!(script.stmts.len(), 1);
     match &script.stmts[0] {
         AstStmt::CreateFunction(func_stmt) => {
-            let or_replace_span = func_stmt.or_replace_span;
+            let or_replace_span = func_stmt
+                .or_clause
+                .filter(|c| c.word == lexega_syntax::ast::AstOrWord::Replace)
+                .map(|c| c.span);
             let temp_keyword_span = func_stmt.temp_keyword_span;
             assert!(or_replace_span.is_some(), "should capture OR REPLACE span");
             assert!(
@@ -168,7 +171,10 @@ fn test_parse_create_or_replace_temp_aggregate_function() {
     assert_eq!(script.stmts.len(), 1);
     match &script.stmts[0] {
         AstStmt::CreateFunction(func_stmt) => {
-            let or_replace_span = func_stmt.or_replace_span;
+            let or_replace_span = func_stmt
+                .or_clause
+                .filter(|c| c.word == lexega_syntax::ast::AstOrWord::Replace)
+                .map(|c| c.span);
             let temp_keyword_span = func_stmt.temp_keyword_span;
             let aggregate_keyword_span = func_stmt.aggregate_keyword_span;
             assert!(or_replace_span.is_some(), "OR REPLACE should be captured");

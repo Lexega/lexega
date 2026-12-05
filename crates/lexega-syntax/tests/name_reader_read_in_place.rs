@@ -103,7 +103,7 @@ fn create_table_reads_the_names_its_options_hold_whole() {
         text(sql, table.tag_span),
         "WITH TAG (gov.comment.cost_center = 'x')"
     );
-    assert_eq!(table.table_comment_span, None, "{sql}");
+    assert_eq!(table.comment, None, "{sql}");
     assert_eq!(table.with_contact_span, None, "{sql}");
 
     let sql = "CREATE TABLE crm.o (id INT) WITH ROW ACCESS POLICY gov.tag.rap ON (id);";
@@ -666,7 +666,7 @@ fn alter_table_owner_and_schema_actions_keep_the_name() {
         (
             dialect::postgres(),
             "ALTER TABLE crm.o OWNER TO CURRENT_USER;",
-            None,
+            Some("CURRENT_USER"),
             None,
         ),
         (
@@ -926,4 +926,80 @@ fn alter_table_drop_column_list_ends_where_the_next_action_starts() {
         })
         .collect();
     assert_eq!(named, [vec!["a"], vec!["b"], vec!["schema"]], "{sql}");
+}
+
+#[test]
+fn a_created_relations_name_ends_before_the_clause_written_after_it() {
+    let databricks = dialect::databricks();
+    for (sql, name) in [
+        (
+            "CREATE STREAMING TABLE telemetry_bronze SCHEDULE EVERY 1 HOUR AS SELECT * FROM \
+             STREAM(main.iot.raw);",
+            "telemetry_bronze",
+        ),
+        (
+            "CREATE OR REFRESH STREAMING TABLE main.iot.triggered TRIGGER ON UPDATE AT MOST \
+             EVERY INTERVAL 1 hour AS SELECT * FROM STREAM src;",
+            "main.iot.triggered",
+        ),
+        (
+            "CREATE TABLE invoice_sink FLOW INSERT BY NAME SELECT * FROM \
+             STREAM(main.billing.invoices);",
+            "invoice_sink",
+        ),
+        (
+            "CREATE TABLE clicks PARTITIONED BY (region) FLOW INSERT BY NAME SELECT * FROM \
+             STREAM(main.web.clicks);",
+            "clicks",
+        ),
+        // A part goes on through what is written against it.
+        ("CREATE TABLE ${env}_db.s.t (a INT);", "${env}_db.s.t"),
+        (
+            "CREATE TABLE {{ target.schema }}.orders_{{ run }} (a INT);",
+            "{{ target.schema }}.orders_{{ run }}",
+        ),
+        ("CREATE TABLE crm . orders (a INT);", "crm . orders"),
+    ] {
+        let table = table_in(&databricks, sql);
+        assert_eq!(name_text(sql, Some(&table.name)), name, "{sql}");
+        formats_token_safe(&databricks, sql);
+    }
+    let sql = "CREATE MATERIALIZED VIEW daily_sales SCHEDULE EVERY 1 DAY AS SELECT region FROM \
+               main.sales.orders;";
+    let script = parse_sql_with_dialect(sql, &*databricks).expect("parses");
+    let [AstStmt::CreateView(view)] = script.stmts.as_slice() else {
+        panic!("{sql}: {:?}", script.stmts);
+    };
+    assert_eq!(name_text(sql, Some(&view.name)), "daily_sales", "{sql}");
+    formats_token_safe(&databricks, sql);
+}
+
+#[test]
+fn a_query_written_without_as_is_printed_without_one() {
+    for (dialect, sql) in [
+        (
+            dialect::databricks(),
+            "CREATE TABLE invoice_sink FLOW INSERT BY NAME SELECT * FROM \
+             STREAM(main.billing.invoices);",
+        ),
+        (dialect::mysql(), "CREATE TABLE t2 SELECT a FROM t1;"),
+    ] {
+        let table = table_in(&dialect, sql);
+        assert_eq!(table.variant, AstCreateTableVariant::Ctas, "{sql}");
+        assert!(table.as_span.is_none(), "{sql}");
+        let config = FormatterConfig {
+            dialect: dialect.clone(),
+            ..Default::default()
+        };
+        let formatted = format_sql_with_config(sql, &config).expect("formats");
+        assert!(
+            !formatted
+                .split_whitespace()
+                .any(|word| word.eq_ignore_ascii_case("AS")),
+            "{sql}\n{formatted}"
+        );
+    }
+    let sql = "CREATE TABLE t2 AS SELECT a FROM t1;";
+    let table = table_in(&dialect::databricks(), sql);
+    assert_eq!(text(sql, table.as_span), "AS");
 }

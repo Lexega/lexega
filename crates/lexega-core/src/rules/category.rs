@@ -76,6 +76,10 @@ pub(crate) fn category_of_rule(p: &Predicate) -> RuleCategory {
     if s.paths.iter().any(|segs| is_policy_path(segs)) {
         return RuleCategory::DataProtection;
     }
+    // An owner has every privilege on the object, whatever its kind.
+    if s.paths.iter().any(|segs| is_owner_path(segs)) {
+        return RuleCategory::AccessControl;
+    }
     if let Some(kind) = s.kinds.first() {
         return category_of_kind(*kind);
     }
@@ -191,6 +195,14 @@ fn is_policy_path(segs: &[String]) -> bool {
         [a, b, c, ..] => {
             a == "ddl" && (b == "table" || b == "view") && POLICY_FIELDS.contains(&c.as_str())
         }
+        _ => false,
+    }
+}
+
+/// `ddl.new_owner`: the principal an `OWNER TO` makes the owner.
+fn is_owner_path(segs: &[String]) -> bool {
+    match segs {
+        [a, b, ..] => a == "ddl" && b == "new_owner",
         _ => false,
     }
 }

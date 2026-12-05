@@ -3,8 +3,7 @@
 
 //! The shapes SQL Server names are written in, each read whole as the name it is.
 
-mod name_shapes;
-
+use crate::name_shapes::reads_whole;
 use lexega_syntax::ast::{
     AstGrantObject, AstGrantShape, AstMssqlPrincipalSource, AstObjectKind, AstRevokeShape,
     AstSecurityPredicateKind, PolicyState, SignerKind,
@@ -14,7 +13,6 @@ use lexega_syntax::{
     format_sql_with_config, parse_sql_with_dialect, verify_formatting_safe_with_dialect, AstStmt,
     DialectRef, FormatterConfig, Span,
 };
-use name_shapes::reads_whole;
 
 fn one_statement(sql: &str, dialect: &DialectRef) -> AstStmt {
     let script = parse_sql_with_dialect(sql, &**dialect).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
@@ -39,6 +37,284 @@ fn formats_without_loss(sql: &str, dialect: &DialectRef) {
 
 /// The ways a one-part name is written.
 const ONE_PART_NAMES: [&str; 3] = ["lnk_srv", "[LNK SRV X]", "lnk_srv_{{ var('env') }}"];
+
+/// `CREATE SCHEMA name AUTHORIZATION owner` keeps the owner and leaves no
+/// text unread, the owner written in each way a one-part name is.
+#[test]
+fn mssql_create_schema_keeps_the_owner() {
+    let mssql = dialect::mssql();
+    for owner in ONE_PART_NAMES {
+        for sql in [
+            format!("CREATE SCHEMA etl AUTHORIZATION {owner};"),
+            format!("CREATE SCHEMA [Staging] AUTHORIZATION {owner}"),
+        ] {
+            let AstStmt::CreateSchema(schema) = one_statement(&sql, &mssql) else {
+                panic!("{sql}: not CREATE SCHEMA");
+            };
+            let owned_by = schema
+                .authorization
+                .unwrap_or_else(|| panic!("{sql}: no owner"));
+            assert_eq!(at(&sql, owned_by), owner, "{sql}");
+            assert!(schema.extras.is_empty(), "{sql}: {:?}", schema.extras);
+            assert_eq!(schema.span.end, owned_by.end, "{sql}");
+            formats_without_loss(&sql, &mssql);
+        }
+    }
+}
+
+/// A schema element written after `CREATE SCHEMA` with no terminator
+/// between is a statement of its own, and the schema says one follows.
+#[test]
+fn mssql_create_schema_says_whether_schema_elements_follow() {
+    let mssql = dialect::mssql();
+    for (sql, statements, follow) in [
+        (
+            "CREATE SCHEMA etl AUTHORIZATION dbo CREATE TABLE t (a INT)",
+            2,
+            true,
+        ),
+        ("CREATE SCHEMA etl\nCREATE VIEW v AS SELECT 1 AS a", 2, true),
+        (
+            "CREATE SCHEMA etl AUTHORIZATION dbo GRANT SELECT ON SCHEMA::etl TO r",
+            2,
+            true,
+        ),
+        (
+            "CREATE SCHEMA etl AUTHORIZATION dbo DENY SELECT ON SCHEMA::etl TO r",
+            2,
+            true,
+        ),
+        (
+            "CREATE SCHEMA AUTHORIZATION etl_owner CREATE TABLE t (a INT)",
+            2,
+            true,
+        ),
+        (
+            "CREATE SCHEMA etl AUTHORIZATION dbo;\nCREATE TABLE t (a INT)",
+            2,
+            false,
+        ),
+        (
+            "CREATE SCHEMA etl AUTHORIZATION dbo\nGO\nCREATE TABLE t (a INT)",
+            3,
+            false,
+        ),
+        ("CREATE SCHEMA etl AUTHORIZATION dbo\nSELECT 1", 2, false),
+        ("CREATE SCHEMA etl", 1, false),
+    ] {
+        let script =
+            parse_sql_with_dialect(sql, &*mssql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(script.stmts.len(), statements, "{sql}: {:?}", script.stmts);
+        let Some(AstStmt::CreateSchema(schema)) = script.stmts.first() else {
+            panic!("{sql}: {:?}", script.stmts);
+        };
+        assert_eq!(schema.elements_follow, follow, "{sql}");
+        assert!(schema.extras.is_empty(), "{sql}: {:?}", schema.extras);
+    }
+    // PostgreSQL ends a statement at its terminator: the elements are the
+    // statement's own text.
+    let pg = dialect::postgres();
+    let sql = "CREATE SCHEMA crm AUTHORIZATION app_owner CREATE TABLE t (a int);";
+    let AstStmt::CreateSchema(schema) = one_statement(sql, &pg) else {
+        panic!("{sql}: not CREATE SCHEMA");
+    };
+    assert!(!schema.elements_follow, "{sql}");
+}
+
+/// `ALTER DATABASE name MODIFY NAME = new_name` renames the database: the
+/// new name is read whole, in each way a one-part name is written, and
+/// `MODIFY FILE` stays an action of its own.
+#[test]
+fn mssql_alter_database_modify_name_keeps_the_new_name() {
+    use lexega_syntax::ast::AstAlterDatabaseActionKind;
+    let mssql = dialect::mssql();
+    for new_name in ONE_PART_NAMES {
+        for sql in [
+            format!("ALTER DATABASE Shop MODIFY NAME = {new_name};"),
+            format!("ALTER DATABASE [Shop] MODIFY NAME = {new_name}"),
+        ] {
+            let AstStmt::AlterDatabase(alter) = one_statement(&sql, &mssql) else {
+                panic!("{sql}: not ALTER DATABASE");
+            };
+            let AstAlterDatabaseActionKind::ModifyName { new_name_span, .. } = alter.action.kind
+            else {
+                panic!("{sql}: {:?}", alter.action.kind);
+            };
+            assert_eq!(at(&sql, new_name_span), new_name, "{sql}");
+            assert_eq!(alter.span.end, new_name_span.end, "{sql}");
+            assert!(alter.extras.is_empty(), "{sql}: {:?}", alter.extras);
+            formats_without_loss(&sql, &mssql);
+        }
+    }
+    let sql = "ALTER DATABASE Shop MODIFY FILE (NAME = Shop_log, SIZE = 100MB);";
+    let AstStmt::AlterDatabase(alter) = one_statement(sql, &mssql) else {
+        panic!("{sql}: not ALTER DATABASE");
+    };
+    assert!(
+        matches!(alter.action.kind, AstAlterDatabaseActionKind::Unknown(_)),
+        "{sql}: {:?}",
+        alter.action.kind
+    );
+}
+
+/// `ALTER SCHEMA name TRANSFER [entity type ::] securable` is read whole:
+/// the entity type where one is written, and the securable's name in each
+/// way it is written. The statement ends with the name.
+#[test]
+fn mssql_alter_schema_transfer_keeps_the_entity_type_and_the_securable() {
+    use lexega_syntax::ast::{AstAlterSchemaActionKind, AstSchemaTransferEntityKind as E};
+    let mssql = dialect::mssql();
+    for (class, kind) in [
+        ("", None),
+        ("OBJECT::", Some(E::Object)),
+        ("Object :: ", Some(E::Object)),
+        ("TYPE::", Some(E::Type)),
+        ("XML SCHEMA COLLECTION::", Some(E::XmlSchemaCollection)),
+    ] {
+        for securable in ["dbo.orders", "[dbo].[Order Lines]", "orders", "type.object"] {
+            for sql in [
+                format!("ALTER SCHEMA archive TRANSFER {class}{securable};"),
+                format!("ALTER SCHEMA [archive] TRANSFER {class}{securable}\nSELECT 1"),
+            ] {
+                let script = parse_sql_with_dialect(&sql, &*mssql)
+                    .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                let Some(AstStmt::AlterSchema(alter)) = script.stmts.first() else {
+                    panic!("{sql}: {:?}", script.stmts);
+                };
+                let AstAlterSchemaActionKind::Transfer {
+                    entity,
+                    securable_span,
+                    ..
+                } = alter.action.kind
+                else {
+                    panic!("{sql}: {:?}", alter.action.kind);
+                };
+                assert_eq!(entity.map(|entity| entity.kind), kind, "{sql}");
+                if let Some(entity) = entity {
+                    assert_eq!(at(&sql, entity.span), class.trim_end(), "{sql}");
+                }
+                assert_eq!(at(&sql, securable_span), securable, "{sql}");
+                assert_eq!(alter.span.end, securable_span.end, "{sql}");
+                assert!(alter.extras.is_empty(), "{sql}: {:?}", alter.extras);
+                assert_eq!(
+                    script.stmts.len(),
+                    if sql.ends_with("SELECT 1") { 2 } else { 1 },
+                    "{sql}: {:?}",
+                    script.stmts
+                );
+                formats_without_loss(&sql, &mssql);
+            }
+        }
+    }
+}
+
+/// `CREATE EVENT SESSION`, `ALTER EVENT SESSION` and `CREATE EVENT
+/// NOTIFICATION` are statements of their own, read whole: the name, what
+/// the object is on, and the clauses, which end the statement where no
+/// semicolon does.
+#[test]
+fn mssql_event_session_and_notification_are_read_whole() {
+    use lexega_syntax::ast::{AstMssqlEventDdlKind as K, AstMssqlEventScope as On};
+    let mssql = dialect::mssql();
+    for (head, clauses, kind, queue) in [
+        (
+            "CREATE EVENT SESSION {name} ON SERVER",
+            "ADD EVENT sqlserver.login (ACTION (sqlserver.client_hostname) \
+             WHERE (sqlserver.is_system = 0)),\nADD EVENT sqlserver.error_reported\n\
+             ADD TARGET package0.event_file (SET filename = N'logins.xel')\n\
+             WITH (MAX_MEMORY = 4096 KB, STARTUP_STATE = ON)",
+            K::CreateSession,
+            None,
+        ),
+        ("CREATE EVENT SESSION {name} ON DATABASE", "", K::CreateSession, None),
+        (
+            "ALTER EVENT SESSION {name} ON SERVER",
+            "STATE = START",
+            K::AlterSession,
+            None,
+        ),
+        (
+            "ALTER EVENT SESSION {name} ON DATABASE",
+            "DROP EVENT sqlserver.login, ADD TARGET package0.ring_buffer WITH (MAX_MEMORY = 1 MB)",
+            K::AlterSession,
+            None,
+        ),
+        (
+            "CREATE EVENT NOTIFICATION {name} ON SERVER",
+            "FOR Object_Created TO SERVICE 'NotifyService', '8140a771-3c4b-4479-8ac0-81008ab17984'",
+            K::CreateNotification,
+            None,
+        ),
+        (
+            "CREATE EVENT NOTIFICATION {name} ON QUEUE dbo.[Expense Queue]",
+            "WITH FAN_IN FOR QUEUE_ACTIVATION, BROKER_QUEUE_DISABLED TO SERVICE 'svc', 'current database'",
+            K::CreateNotification,
+            Some("dbo.[Expense Queue]"),
+        ),
+    ] {
+        for name in ONE_PART_NAMES {
+            let statement = format!("{} {clauses}", head.replace("{name}", name));
+            let statement = statement.trim_end();
+            for sql in [
+                format!("{statement};"),
+                format!("{statement}\nSELECT 1"),
+                format!("{statement}\nGO\n"),
+            ] {
+                let script = parse_sql_with_dialect(&sql, &*mssql)
+                    .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                let Some(AstStmt::MssqlEventDdl(event)) = script.stmts.first() else {
+                    panic!("{sql}: {:?}", script.stmts);
+                };
+                assert_eq!(event.kind, kind, "{sql}");
+                assert_eq!(at(&sql, event.name_span), name, "{sql}");
+                assert_eq!(at(&sql, event.span), statement, "{sql}");
+                match (event.scope, queue) {
+                    (On::Queue { name_span }, Some(queue)) => {
+                        assert_eq!(at(&sql, name_span), queue, "{sql}")
+                    }
+                    (On::Server | On::Database, None) => {}
+                    (scope, _) => panic!("{sql}: {scope:?}"),
+                }
+                assert_eq!(
+                    event.trailing_span.map(|span| at(&sql, span).trim()),
+                    (!clauses.is_empty()).then_some(clauses),
+                    "{sql}"
+                );
+                assert!(
+                    !script
+                        .stmts
+                        .iter()
+                        .any(|stmt| matches!(stmt, AstStmt::OpaqueContent { .. })),
+                    "{sql}: {:?}",
+                    script.stmts
+                );
+                assert_eq!(
+                    script.stmts.len(),
+                    if sql.ends_with(';') { 1 } else { 2 },
+                    "{sql}: {:?}",
+                    script.stmts
+                );
+                formats_without_loss(&sql, &mssql);
+            }
+        }
+    }
+    // MySQL names an event where T-SQL writes the kind.
+    let mysql = dialect::mysql();
+    for sql in [
+        "CREATE EVENT session ON SCHEDULE EVERY 1 DAY DO DELETE FROM t WHERE a < 1;",
+        "CREATE EVENT notification ON SCHEDULE EVERY 1 DAY DO SELECT 1;",
+    ] {
+        assert!(
+            matches!(one_statement(sql, &mysql), AstStmt::CreateEvent(_)),
+            "{sql}"
+        );
+    }
+    let sql = "ALTER EVENT session ON SCHEDULE EVERY 2 DAY;";
+    assert!(
+        matches!(one_statement(sql, &mysql), AstStmt::AlterEvent(_)),
+        "{sql}"
+    );
+}
 
 #[test]
 fn mssql_bulk_insert_table_name() {
@@ -381,19 +657,9 @@ fn mssql_deny_keeps_the_object_typed_as_a_grant_types_it() {
     let ms = dialect::mssql();
     for name in OBJECT_NAMES {
         for (class, kind) in [
-            (
-                "",
-                AstObjectKind::Other {
-                    lexemes: vec!["OBJECT".to_string()],
-                },
-            ),
+            ("", AstObjectKind::SchemaObject),
             ("SCHEMA::", AstObjectKind::Schema),
-            (
-                "OBJECT::",
-                AstObjectKind::Other {
-                    lexemes: vec!["OBJECT".to_string()],
-                },
-            ),
+            ("OBJECT::", AstObjectKind::SchemaObject),
         ] {
             for tail in ["", " CASCADE", " CASCADE AS dbo"] {
                 let sql = format!("DENY SELECT ON {class}{name} TO app_user{tail};");
@@ -403,6 +669,7 @@ fn mssql_deny_keeps_the_object_typed_as_a_grant_types_it() {
                 let object = deny.object_span.expect("object");
                 let Some(AstGrantObject::Single {
                     object_kind,
+                    kind_span,
                     name_span,
                     ..
                 }) = object.object
@@ -410,6 +677,12 @@ fn mssql_deny_keeps_the_object_typed_as_a_grant_types_it() {
                     panic!("{sql}: {:?}", object.object);
                 };
                 assert_eq!(object_kind, kind, "{sql}");
+                // The class span is the written class, absent where none is.
+                assert_eq!(
+                    kind_span.map(|span| format!("{}::", at(&sql, span))),
+                    (!class.is_empty()).then(|| class.to_string()),
+                    "{sql}"
+                );
                 assert_eq!(at(&sql, name_span), name, "{sql}");
                 assert_eq!(
                     at(&sql, object.target_span).trim(),
@@ -461,7 +734,7 @@ fn mssql_grant_and_revoke_keep_the_as_principal() {
         let AstGrantShape::Privilege(body) = &grant_stmt.shape else {
             panic!("{grant}: {:?}", grant_stmt.shape);
         };
-        let as_principal = body.as_principal.as_ref().expect("AS principal");
+        let as_principal = body.grantor.as_ref().expect("AS principal");
         assert_eq!(
             at(&grant, as_principal.principal_name_span),
             principal,
@@ -479,7 +752,7 @@ fn mssql_grant_and_revoke_keep_the_as_principal() {
             let AstRevokeShape::Privilege(body) = &revoke_stmt.shape else {
                 panic!("{revoke}: {:?}", revoke_stmt.shape);
             };
-            let as_principal = body.as_principal.as_ref().expect("AS principal");
+            let as_principal = body.grantor.as_ref().expect("AS principal");
             assert_eq!(
                 at(&revoke, as_principal.principal_name_span),
                 principal,
@@ -502,10 +775,10 @@ fn mssql_grant_and_revoke_without_as_keep_none() {
     let AstStmt::Grant(grant) = one_statement(sql, &ms) else {
         panic!("{sql}: not GRANT");
     };
-    assert!(matches!(&grant.shape, AstGrantShape::Privilege(b) if b.as_principal.is_none()));
+    assert!(matches!(&grant.shape, AstGrantShape::Privilege(b) if b.grantor.is_none()));
     let sql = "REVOKE SELECT ON dbo.t FROM u1;";
     let AstStmt::Revoke(revoke) = one_statement(sql, &ms) else {
         panic!("{sql}: not REVOKE");
     };
-    assert!(matches!(&revoke.shape, AstRevokeShape::Privilege(b) if b.as_principal.is_none()));
+    assert!(matches!(&revoke.shape, AstRevokeShape::Privilege(b) if b.grantor.is_none()));
 }

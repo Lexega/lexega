@@ -40,6 +40,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
                     b.declare_token,
                     b.begin_span,
                     b.begin_token,
+                    b.not_atomic_span,
                     &b.decls,
                     &b.body,
                     &b.exception,
@@ -359,7 +360,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
         AstStmt::Break {
             break_span,
             break_token,
-            label_token,
+            label_span,
             when_span,
             condition,
             semicolon_token,
@@ -372,9 +373,9 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
                 printer.push_keyword_span(*break_span);
             }
             // Emit optional label target (e.g., `outer` in `LEAVE outer;`)
-            if let Some(lbl_id) = label_token {
+            if let Some(label) = label_span {
                 printer.space();
-                printer.push_token_id(*lbl_id);
+                printer.push_span(*label);
             }
             format_loop_control_condition(printer, *when_span, condition.as_deref())?;
             // Emit semicolon if present
@@ -385,7 +386,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
         AstStmt::Continue {
             continue_span,
             continue_token,
-            label_token,
+            label_span,
             when_span,
             condition,
             semicolon_token,
@@ -397,9 +398,9 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
                 printer.push_keyword_span(*continue_span);
             }
             // Emit optional label target (e.g., `inner` in `ITERATE inner;`)
-            if let Some(lbl_id) = label_token {
+            if let Some(label) = label_span {
                 printer.space();
-                printer.push_token_id(*lbl_id);
+                printer.push_span(*label);
             }
             format_loop_control_condition(printer, *when_span, condition.as_deref())?;
             // Emit semicolon if present
@@ -680,9 +681,11 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
         // Every other statement is no scripting construct: it formats as at
         // the top of a script, inside a block or a procedure body alike.
         AstStmt::ValuesQuery(_)
+        | AstStmt::PipeQuery(_)
         | AstStmt::MssqlExecuteAs(_)
         | AstStmt::MssqlRevert { .. }
         | AstStmt::MssqlAuditDdl(_)
+        | AstStmt::MssqlEventDdl(_)
         | AstStmt::MssqlSecurityObjectDdl(_)
         | AstStmt::MysqlSet(_)
         | AstStmt::MysqlUnlockTables(_)
@@ -736,6 +739,10 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
         | AstStmt::AlterDatashare(_)
         | AstStmt::CreateSecurityIntegration(_)
         | AstStmt::AlterSecurityIntegration(_)
+        | AstStmt::CreateCatalogIntegration(_)
+        | AstStmt::AlterCatalogIntegration(_)
+        | AstStmt::CreateMcpServer(_)
+        | AstStmt::CreateExternalMcpServer(_)
         | AstStmt::AlterReplicationGroup(_)
         | AstStmt::AlterFailoverGroup(_)
         | AstStmt::AlterPasswordPolicy(_)
@@ -794,6 +801,10 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
         | AstStmt::CreateService(_)
         | AstStmt::AlterService(_)
         | AstStmt::CreateNotebook(_)
+        | AstStmt::CreateSnapshot(_)
+        | AstStmt::AlterSnapshot(_)
+        | AstStmt::CreateContact(_)
+        | AstStmt::AlterContact(_)
         | AstStmt::AlterNotebook(_)
         | AstStmt::CreateSemanticView(_)
         | AstStmt::AlterSemanticView(_)
@@ -865,7 +876,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
         | AstStmt::PgExecute(_)
         | AstStmt::PgDeallocate(_)
         | AstStmt::PgCopy(_)
-        | AstStmt::PgRefreshMatview(_)
+        | AstStmt::Refresh(_)
         | AstStmt::PgListen(_)
         | AstStmt::PgNotify(_)
         | AstStmt::PgUnlisten(_)
@@ -894,6 +905,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
         | AstStmt::PgDropIndex(_)
         | AstStmt::PgCreateTablespace(_)
         | AstStmt::PgDropTablespace(_)
+        | AstStmt::DbxCommand(_)
         | AstStmt::BqExportData(_)
         | AstStmt::BqLoadData(_)
         | AstStmt::MysqlLoadData(_)
@@ -1032,6 +1044,7 @@ fn format_block_content(
     declare_token: Option<crate::cst::TokenId>,
     begin_span: Span,
     begin_token: Option<crate::cst::TokenId>,
+    not_atomic_span: Option<Span>,
     decls: &[AstStmt],
     body: &[AstStmt],
     exception: &Option<AstExceptionSection>,
@@ -1086,6 +1099,11 @@ fn format_block_content(
         printer.push_token_id(token_id);
     } else {
         printer.push_keyword_span(begin_span);
+    }
+    // Databricks' `NOT ATOMIC`, as written.
+    if let Some(not_atomic) = not_atomic_span {
+        printer.space();
+        printer.push_words_span(not_atomic);
     }
     printer.newline();
     printer.indent_up();
@@ -2258,8 +2276,8 @@ fn format_for(
     printer: &mut Printer,
     for_span: Span,
     for_token: Option<crate::cst::TokenId>,
-    loop_var_span: Span,
-    in_span: Span,
+    loop_var_span: Option<Span>,
+    in_span: Option<Span>,
     in_token: Option<crate::cst::TokenId>,
     range_span: Span,
     body_keyword_span: Span,
@@ -2279,15 +2297,19 @@ fn format_for(
         printer.push_keyword_span(for_span);
     }
     printer.space();
-    // Use push_identifier_span to emit trivia attached to loop variable
-    printer.push_identifier_span(loop_var_span);
-    printer.space();
-    if let Some(token_id) = in_token {
-        printer.push_token_id(token_id);
-    } else {
-        printer.push_keyword_span(in_span);
+    // The loop variable and its IN or AS, where written (Databricks' `FOR
+    // query DO` writes none).
+    if let Some(loop_var_span) = loop_var_span {
+        // Use push_identifier_span to emit trivia attached to loop variable
+        printer.push_identifier_span(loop_var_span);
+        printer.space();
+        if let Some(token_id) = in_token {
+            printer.push_token_id(token_id);
+        } else if let Some(in_span) = in_span {
+            printer.push_keyword_span(in_span);
+        }
+        printer.space();
     }
-    printer.space();
     // range_span now starts at the first real token after IN (parser fixed to exclude trivia)
     // Use push_span to emit leading trivia (IN's trailing trivia) and the range content
     printer.push_span(range_span);
@@ -2698,7 +2720,42 @@ fn format_execute_immediate(
     // Format the SQL expression
     format_expression(printer, sql_expr)?;
 
-    // USING clause
+    // USING and INTO, in the order written (Databricks writes INTO first).
+    let into_first = match (into_span, using_span) {
+        (Some(into), Some(using)) => into.start < using.start,
+        (Some(_) | None, None) | (None, Some(_)) => false,
+    };
+    if into_first {
+        format_execute_into(printer, into_span, into_strict_span, into_vars);
+        format_execute_using(
+            printer,
+            using_span,
+            using_args,
+            using_lparen_span,
+            using_rparen_span,
+        )?;
+    } else {
+        format_execute_using(
+            printer,
+            using_span,
+            using_args,
+            using_lparen_span,
+            using_rparen_span,
+        )?;
+        format_execute_into(printer, into_span, into_strict_span, into_vars);
+    }
+
+    Ok(())
+}
+
+/// The `USING` clause of `EXECUTE [IMMEDIATE]`, when it has arguments.
+fn format_execute_using(
+    printer: &mut Printer,
+    using_span: Option<Span>,
+    using_args: &[AstExecuteUsingArg],
+    using_lparen_span: Option<Span>,
+    using_rparen_span: Option<Span>,
+) -> Result<(), FormatterError> {
     if !using_args.is_empty() {
         printer.space();
         if let Some(using_kw_span) = using_span {
@@ -2732,7 +2789,16 @@ fn format_execute_immediate(
         }
     }
 
-    // INTO clause
+    Ok(())
+}
+
+/// The `INTO` clause of `EXECUTE [IMMEDIATE]`, when it names targets.
+fn format_execute_into(
+    printer: &mut Printer,
+    into_span: Option<Span>,
+    into_strict_span: Option<Span>,
+    into_vars: &[Span],
+) {
     if !into_vars.is_empty() {
         printer.space();
         if let Some(into_kw_span) = into_span {
@@ -2756,8 +2822,6 @@ fn format_execute_immediate(
             printer.push_span(*var_span);
         }
     }
-
-    Ok(())
 }
 
 /// Format expression (delegates to select formatter for now)

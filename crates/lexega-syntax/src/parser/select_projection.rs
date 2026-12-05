@@ -13,13 +13,13 @@
 //! Reference: <https://docs.snowflake.com/en/sql-reference/sql/select>
 
 use crate::ast::{
-    AstIdentifier, AstIdentifierWithAs, AstProjection, AstSelectItem, AstStarProjection,
+    AstIdentifier, AstIdentifierWithAs, AstProjection, AstSelectAlias, AstSelectAliasName,
+    AstSelectItem, AstStarProjection,
 };
 use crate::dialect::LabelPosition;
 use crate::error::{ExpectInvariant, ParseError};
-use crate::lexer::{Keyword, LiteralKind, Span, TokenKind};
+use crate::lexer::{Keyword, Punctuation, Span, TokenKind};
 use crate::parser::core::Parser;
-use crate::parser::scripting::expr_span_end;
 use crate::parser::select::consume_adjacent_jinja_exprs;
 use crate::parser::select::InlineFragmentCollection;
 
@@ -36,11 +36,12 @@ impl<'a> Parser<'a> {
     /// an alias so and the item starts with a name and an `=` (not `=>`),
     /// the alias and the `=`, consumed. T-SQL has no truth value in a
     /// select list, so the `=` is no comparison.
-    fn try_parse_alias_first(&mut self) -> Option<(AstIdentifier, Span)> {
+    fn try_parse_alias_first(&mut self) -> Option<(AstSelectAliasName, Span)> {
         if !self.dialect.select_alias_first() {
             return None;
         }
         let first = self.peek()?;
+        let string = first.kind.is_string_literal();
         let named = if let TokenKind::Identifier { kind, .. } = first.kind {
             !matches!(
                 kind,
@@ -48,6 +49,9 @@ impl<'a> Parser<'a> {
                     | crate::lexer::IdentifierKind::TempTable
                     | crate::lexer::IdentifierKind::DollarQuoteDelimiter
             )
+        } else if string {
+            // `'Customer Name' = name`: a string the dialect takes as an alias.
+            self.dialect.string_column_alias()
         } else {
             matches!(first.kind, TokenKind::Keyword(_)) && self.can_be_identifier_token(first)
         };
@@ -65,15 +69,17 @@ impl<'a> Parser<'a> {
         let (name_span, eq_span) = (first.span, eq.span);
         self.advance();
         self.advance();
-        Some((
-            AstIdentifier {
-                node_id: self.id_gen.next(),
-                span: name_span,
-                kind: crate::ast::AstIdentifierKind::Name,
-                templated: None,
-            },
-            eq_span,
-        ))
+        let ident = AstIdentifier {
+            node_id: self.id_gen.next(),
+            span: name_span,
+            kind: crate::ast::AstIdentifierKind::Name,
+            templated: None,
+        };
+        let name = match string {
+            true => AstSelectAliasName::String(ident),
+            false => AstSelectAliasName::Name(ident),
+        };
+        Some((name, eq_span))
     }
 
     fn try_parse_tsql_assignment_target_lifted(
@@ -206,7 +212,7 @@ impl<'a> Parser<'a> {
                     node_id: self.id_gen.next(),
                     span: ident_span,
                     parts: None, // single-identifier projection qualifier; span IS the part
-                    identifier_arg: None,
+                    identifier: None,
                 };
                 star = AstStarProjection {
                     node_id: self.id_gen.next(),
@@ -229,10 +235,7 @@ impl<'a> Parser<'a> {
                     self.advance(); // consume ILIKE
 
                     if let Some(pat_tok) = self.peek() {
-                        if matches!(
-                            pat_tok.kind,
-                            TokenKind::Literal(crate::lexer::LiteralKind::String)
-                        ) {
+                        if pat_tok.kind.is_string_literal() {
                             let pattern_span = pat_tok.span;
                             self.advance(); // consume pattern
                             star.ilike = Some(AstIlikeFilter {
@@ -326,7 +329,7 @@ impl<'a> Parser<'a> {
                                                     node_id: self.id_gen.next(),
                                                     span: first_tok.span,
                                                     parts: None, // column qualifier; see AstObjectRef::parts
-                                                    identifier_arg: None,
+                                                    identifier: None,
                                                 });
                                                 name_span = second_tok.span;
                                                 end_span = second_tok.span.end;
@@ -776,12 +779,18 @@ impl<'a> Parser<'a> {
                 crate::ast::ProjectionItemKind::SelectItem(item) => item.span,
                 crate::ast::ProjectionItemKind::JinjaBlock(block) => block.span,
             };
+            // A comma after the last item is the list's.
+            let comma = self.tokens[..self.idx]
+                .iter()
+                .rev()
+                .take_while(|t| last.has_trailing_comma && t.span.start >= last_span.end)
+                .find(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::Comma)));
             Span {
                 start: first_span.start,
-                end: last_span.end,
+                end: comma.map_or(last_span.end, |t| t.span.end),
             }
         } else {
-            // Empty projection shouldn't happen, but handle gracefully
+            // A list with no items (PostgreSQL's `SELECT FROM t`, `SELECT ;`)
             Span { start: 0, end: 0 }
         };
         // Projection-level trailing `EXCLUDE (cols)` (e.g.
@@ -813,7 +822,7 @@ impl<'a> Parser<'a> {
         }))
     }
     /// Parse a list of projection items, handling both regular columns and Jinja control blocks
-    fn parse_projection_items(
+    pub(crate) fn parse_projection_items(
         &mut self,
     ) -> crate::error::ParseResult<Option<Vec<crate::ast::ProjectionItem>>> {
         use crate::ast::{JinjaBlockKind, ProjectionItem};
@@ -831,7 +840,9 @@ impl<'a> Parser<'a> {
                 TokenKind::Keyword(Keyword::From)
                 | TokenKind::Keyword(Keyword::Where)
                 | TokenKind::Operator(crate::lexer::Operator::Pipe)
-                | TokenKind::Punctuation(crate::lexer::Punctuation::RParen) => true,
+                | TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
+                | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
+                | TokenKind::Eof => true,
                 TokenKind::Keyword(Keyword::Group) | TokenKind::Keyword(Keyword::Order) => self
                     .peek_ahead(1)
                     .is_some_and(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::By))),
@@ -934,7 +945,9 @@ impl<'a> Parser<'a> {
                 TokenKind::Keyword(Keyword::From)
                 | TokenKind::Keyword(Keyword::Where)
                 | TokenKind::Operator(crate::lexer::Operator::Pipe)
-                | TokenKind::Punctuation(crate::lexer::Punctuation::RParen) => true,
+                | TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
+                | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
+                | TokenKind::Eof => true,
                 TokenKind::Keyword(Keyword::Group) | TokenKind::Keyword(Keyword::Order) => self
                     .peek_ahead(1)
                     .is_some_and(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::By))),
@@ -968,13 +981,11 @@ impl<'a> Parser<'a> {
                 self.record_assigned_secret(assigned.target.span, &expr);
             }
 
-            // Calculate span using expr_span_start and expr_span_end helpers
             let mut span = Span {
-                start: alias_first.as_ref().map_or_else(
-                    || crate::parser::scripting::expr_span_start(&expr),
-                    |(alias, _)| alias.span.start,
-                ),
-                end: expr_span_end(&expr),
+                start: alias_first
+                    .as_ref()
+                    .map_or_else(|| expr.span().start, |(alias, _)| alias.ident().span.start),
+                end: expr.span().end,
             };
 
             // Collect any Jinja inline comments between expression and alias
@@ -994,222 +1005,10 @@ impl<'a> Parser<'a> {
                 }
             }
 
-            // Parse optional alias (AS or bare identifier), where none is
-            // written first.
-            let alias_first_span = alias_first.as_ref().map(|(_, eq)| *eq);
-            let mut alias: Option<AstIdentifierWithAs> =
-                alias_first.map(|(ident, _)| AstIdentifierWithAs {
-                    node_id: self.id_gen.next(),
-                    as_span: None,
-                    ident,
-                });
-            if let Some(next) = self.peek().filter(|_| alias.is_none()) {
-                match next.kind {
-                    TokenKind::Keyword(Keyword::As) => {
-                        let as_tok = self
-                            .advance()
-                            .expect_invariant("AS keyword confirmed by peek");
-
-                        // Check if alias is a Jinja expression {{ ... }} or control block {% if %}...{% endif %}
-                        if let Some(aid) = self
-                            .parse_templated_identifier()
-                            .or_else(|| self.parse_string_alias())
-                        {
-                            span.end = aid.span.end;
-                            alias = Some(AstIdentifierWithAs {
-                                node_id: self.id_gen.next(),
-                                as_span: Some(as_tok.span),
-                                ident: aid,
-                            });
-                        } else if let Some(alias_tok) = self.peek() {
-                            if matches!(alias_tok.kind, TokenKind::JinjaExprOpen) {
-                                // Consume the Jinja expression tokens directly without parsing
-                                let start_span = alias_tok.span.start;
-                                self.advance(); // consume {{
-
-                                // Consume all tokens until }}
-                                let mut end_span = start_span;
-                                while let Some(tok) = self.peek() {
-                                    if matches!(tok.kind, TokenKind::JinjaExprClose) {
-                                        end_span = tok.span.end;
-                                        self.advance(); // consume }}
-                                        break;
-                                    }
-                                    end_span = tok.span.end;
-                                    self.advance();
-                                }
-
-                                let alias_span = Span {
-                                    start: start_span,
-                                    end: end_span,
-                                };
-                                let aid = AstIdentifier {
-                                    node_id: self.id_gen.next(),
-                                    span: alias_span,
-                                    kind: crate::ast::AstIdentifierKind::Name,
-                                    templated: None,
-                                };
-                                alias = Some(AstIdentifierWithAs {
-                                    node_id: self.id_gen.next(),
-                                    as_span: Some(as_tok.span),
-                                    ident: aid,
-                                });
-                                span.end = alias_span.end;
-                            } else if matches!(alias_tok.kind, TokenKind::JinjaStmtOpen) {
-                                // Handle Jinja control block: AS {% if %}...{% else %}...{% endif %}
-                                let start_span = alias_tok.span.start;
-                                self.advance(); // consume {%
-
-                                // Track nesting depth to handle nested if blocks
-                                let mut depth = 1;
-                                let mut end_span = start_span;
-
-                                while let Some(tok) = self.peek() {
-                                    // Track opening of nested blocks
-                                    if matches!(tok.kind, TokenKind::JinjaStmtOpen) {
-                                        // Look ahead to see if it's an if/for (opening) or endif/endfor (closing)
-                                        if let Some(next_tok) = self.peek_ahead(1) {
-                                            if matches!(
-                                                next_tok.kind,
-                                                TokenKind::JinjaIf | TokenKind::JinjaFor
-                                            ) {
-                                                depth += 1;
-                                            } else if matches!(
-                                                next_tok.kind,
-                                                TokenKind::JinjaEndIf | TokenKind::JinjaEndFor
-                                            ) {
-                                                depth -= 1;
-                                            }
-                                        }
-                                    }
-
-                                    end_span = tok.span.end;
-                                    self.advance();
-
-                                    // Check if we just consumed the closing %}
-                                    if matches!(tok.kind, TokenKind::JinjaStmtClose) && depth == 0 {
-                                        break;
-                                    }
-                                }
-
-                                let alias_span = Span {
-                                    start: start_span,
-                                    end: end_span,
-                                };
-                                let aid = AstIdentifier {
-                                    node_id: self.id_gen.next(),
-                                    span: alias_span,
-                                    kind: crate::ast::AstIdentifierKind::Name,
-                                    templated: None,
-                                };
-                                alias = Some(AstIdentifierWithAs {
-                                    node_id: self.id_gen.next(),
-                                    as_span: Some(as_tok.span),
-                                    ident: aid,
-                                });
-                                span.end = alias_span.end;
-                            } else if let Some(alias_tok) = self.peek() {
-                                let named = self.can_be_label(
-                                    self.idx,
-                                    LabelPosition::ColumnLabel { after_as: true },
-                                );
-                                self.advance();
-                                if named {
-                                    // A template expression after the alias is taken into it.
-                                    let alias_end =
-                                        consume_adjacent_jinja_exprs(self, alias_tok.span.end);
-                                    let alias_span = Span {
-                                        start: alias_tok.span.start,
-                                        end: alias_end,
-                                    };
-                                    let aid = AstIdentifier {
-                                        node_id: self.id_gen.next(),
-                                        span: alias_span,
-                                        kind: crate::ast::AstIdentifierKind::Name,
-                                        templated: None,
-                                    };
-                                    alias = Some(AstIdentifierWithAs {
-                                        node_id: self.id_gen.next(),
-                                        as_span: Some(as_tok.span),
-                                        ident: aid,
-                                    });
-                                    span.end = alias_span.end;
-                                } else {
-                                    // Reserved keyword cannot be used as column alias
-                                    return Err(ParseError::unexpected_token(
-                                        alias_tok.span,
-                                        vec!["identifier".to_string()],
-                                        Parser::token_description(alias_tok, self.source),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    TokenKind::JinjaExprOpen => {
-                        if let Some(aid) = self.parse_template_led_alias() {
-                            span.end = aid.span.end;
-                            alias = Some(AstIdentifierWithAs {
-                                node_id: self.id_gen.next(),
-                                as_span: None,
-                                ident: aid,
-                            });
-                        }
-                    }
-                    TokenKind::Literal(LiteralKind::String) => {
-                        if let Some(aid) = self.parse_string_alias() {
-                            span.end = aid.span.end;
-                            alias = Some(AstIdentifierWithAs {
-                                node_id: self.id_gen.next(),
-                                as_span: None,
-                                ident: aid,
-                            });
-                        }
-                    }
-                    // A word is a bare column alias where the dialect takes it as
-                    // a bare column label; a clause keyword, a word the dialect
-                    // needs `AS` before, or the next statement's first word ends
-                    // the item.
-                    TokenKind::Identifier { .. } | TokenKind::Keyword(_)
-                        if self.can_be_label(
-                            self.idx,
-                            LabelPosition::ColumnLabel { after_as: false },
-                        ) =>
-                    {
-                        let aid = match self.parse_templated_identifier() {
-                            Some(aid) => aid,
-                            None => {
-                                let alias_tok = self
-                                    .advance()
-                                    .expect_invariant("word confirmed by peek for bare alias");
-                                // A template expression after the alias is taken into it.
-                                let alias_end =
-                                    consume_adjacent_jinja_exprs(self, alias_tok.span.end);
-                                AstIdentifier {
-                                    node_id: self.id_gen.next(),
-                                    span: Span {
-                                        start: alias_tok.span.start,
-                                        end: alias_end,
-                                    },
-                                    kind: crate::ast::AstIdentifierKind::Name,
-                                    templated: None,
-                                }
-                            }
-                        };
-                        span.end = aid.span.end;
-                        alias = Some(AstIdentifierWithAs {
-                            node_id: self.id_gen.next(),
-                            as_span: None,
-                            ident: aid,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-
+            let alias = self.parse_select_alias(alias_first, &mut span)?;
             let mut select_item =
                 crate::parser::sql_stmt::build_select_item(self.id_gen.next(), expr, alias, span);
             select_item.assign_target = assign_target_lifted;
-            select_item.alias_first = alias_first_span;
 
             // Collect inline Jinja statements/comments after this item (e.g., {% if not loop.last %},{% endif %})
             // These are distinct from block-level Jinja ({% for %}...{% endfor %}) which wrap multiple items
@@ -1268,6 +1067,202 @@ impl<'a> Parser<'a> {
         }
         Ok(Some(items))
     }
+
+    /// A select item's alias column list after the `AS` at `as_span`,
+    /// `( name [, name]… )`, where the dialect writes one; consumed.
+    /// `None`, consuming nothing, otherwise.
+    fn take_select_alias_list(
+        &mut self,
+        as_span: Span,
+    ) -> Option<Box<crate::ast::AstSelectAliasList>> {
+        if !self.dialect.select_item_alias_lists() {
+            return None;
+        }
+        let start = self.peek()?.span.start;
+        let list = self.alias_column_list()?;
+        Some(Box::new(crate::ast::AstSelectAliasList {
+            as_span,
+            columns: list.columns,
+            span: Span {
+                start,
+                end: list.end,
+            },
+        }))
+    }
+
+    /// A select item's alias at the current token, after its expression,
+    /// consumed, `span` extended over it; `first`, the alias written before
+    /// the expression (T-SQL `name = expr`), where one is. After the
+    /// expression: `AS ( name, … )` where the dialect writes a list, `AS`
+    /// and a name, a string or a template; a bare name or one a template
+    /// writes some of, where the dialect takes it as a bare column label; a
+    /// bare string the dialect takes as an alias. `None`, consuming nothing,
+    /// where no alias is written.
+    pub(crate) fn parse_select_alias(
+        &mut self,
+        first: Option<(AstSelectAliasName, Span)>,
+        span: &mut Span,
+    ) -> crate::error::ParseResult<Option<AstSelectAlias>> {
+        if let Some((name, eq_span)) = first {
+            return Ok(Some(AstSelectAlias::First { name, eq_span }));
+        }
+        let Some(next) = self.peek() else {
+            return Ok(None);
+        };
+        let alias = if matches!(next.kind, TokenKind::Keyword(Keyword::As)) {
+            let as_span = self
+                .advance()
+                .expect_invariant("AS keyword confirmed by peek")
+                .span;
+            // A column list, where the dialect writes one.
+            match self.take_select_alias_list(as_span) {
+                Some(list) => Some(AstSelectAlias::List(list)),
+                None => self
+                    .select_alias_name_after_as()?
+                    .map(|name| AstSelectAlias::As { as_span, name }),
+            }
+        } else if matches!(next.kind, TokenKind::JinjaExprOpen) {
+            self.parse_template_led_alias()
+                .map(|aid| AstSelectAlias::Bare(AstSelectAliasName::Name(aid)))
+        } else if next.kind.is_string_literal() {
+            self.parse_string_alias()
+                .map(|aid| AstSelectAlias::Bare(AstSelectAliasName::String(aid)))
+        } else if matches!(
+            next.kind,
+            TokenKind::Identifier { .. } | TokenKind::Keyword(_)
+        ) && self.can_be_label(self.idx, LabelPosition::ColumnLabel { after_as: false })
+        {
+            // A word is a bare column alias where the dialect takes it as a
+            // bare column label; a clause keyword, a word the dialect needs
+            // `AS` before, or the next statement's first word ends the item.
+            let aid = match self.parse_templated_identifier() {
+                Some(aid) => aid,
+                None => {
+                    let alias_tok = self
+                        .advance()
+                        .expect_invariant("word confirmed by peek for bare alias");
+                    // A template expression after the alias is taken into it.
+                    let alias_end = consume_adjacent_jinja_exprs(self, alias_tok.span.end);
+                    AstIdentifier {
+                        node_id: self.id_gen.next(),
+                        span: Span {
+                            start: alias_tok.span.start,
+                            end: alias_end,
+                        },
+                        kind: crate::ast::AstIdentifierKind::Name,
+                        templated: None,
+                    }
+                }
+            };
+            Some(AstSelectAlias::Bare(AstSelectAliasName::Name(aid)))
+        } else {
+            None
+        };
+        if let Some(alias) = &alias {
+            span.end = alias.span().end;
+        }
+        Ok(alias)
+    }
+
+    /// The name after a select item's `AS`, consumed: a name a template
+    /// writes some of, a string the dialect takes as an alias, a template
+    /// expression or `{% … %}` block read whole, or a word the dialect takes
+    /// as a column label after `AS`. An error for any other word; `None`
+    /// where the input ends.
+    fn select_alias_name_after_as(
+        &mut self,
+    ) -> crate::error::ParseResult<Option<AstSelectAliasName>> {
+        if let Some(aid) = self.parse_templated_identifier() {
+            return Ok(Some(AstSelectAliasName::Name(aid)));
+        }
+        if let Some(aid) = self.parse_string_alias() {
+            return Ok(Some(AstSelectAliasName::String(aid)));
+        }
+        let Some(alias_tok) = self.peek() else {
+            return Ok(None);
+        };
+        let alias_span = if matches!(alias_tok.kind, TokenKind::JinjaExprOpen) {
+            // Consume the Jinja expression tokens directly without parsing
+            let start_span = alias_tok.span.start;
+            self.advance(); // consume {{
+
+            // Consume all tokens until }}
+            let mut end_span = start_span;
+            while let Some(tok) = self.peek() {
+                if matches!(tok.kind, TokenKind::JinjaExprClose) {
+                    end_span = tok.span.end;
+                    self.advance(); // consume }}
+                    break;
+                }
+                end_span = tok.span.end;
+                self.advance();
+            }
+            Span {
+                start: start_span,
+                end: end_span,
+            }
+        } else if matches!(alias_tok.kind, TokenKind::JinjaStmtOpen) {
+            // Handle Jinja control block: AS {% if %}...{% else %}...{% endif %}
+            let start_span = alias_tok.span.start;
+            self.advance(); // consume {%
+
+            // Track nesting depth to handle nested if blocks
+            let mut depth = 1;
+            let mut end_span = start_span;
+
+            while let Some(tok) = self.peek() {
+                // Track opening of nested blocks
+                if matches!(tok.kind, TokenKind::JinjaStmtOpen) {
+                    // Look ahead to see if it's an if/for (opening) or endif/endfor (closing)
+                    if let Some(next_tok) = self.peek_ahead(1) {
+                        if matches!(next_tok.kind, TokenKind::JinjaIf | TokenKind::JinjaFor) {
+                            depth += 1;
+                        } else if matches!(
+                            next_tok.kind,
+                            TokenKind::JinjaEndIf | TokenKind::JinjaEndFor
+                        ) {
+                            depth -= 1;
+                        }
+                    }
+                }
+
+                end_span = tok.span.end;
+                self.advance();
+
+                // Check if we just consumed the closing %}
+                if matches!(tok.kind, TokenKind::JinjaStmtClose) && depth == 0 {
+                    break;
+                }
+            }
+            Span {
+                start: start_span,
+                end: end_span,
+            }
+        } else {
+            let named = self.can_be_label(self.idx, LabelPosition::ColumnLabel { after_as: true });
+            self.advance();
+            if !named {
+                // Reserved keyword cannot be used as column alias
+                return Err(ParseError::unexpected_token(
+                    alias_tok.span,
+                    vec!["identifier".to_string()],
+                    Parser::token_description(alias_tok, self.source),
+                ));
+            }
+            // A template expression after the alias is taken into it.
+            Span {
+                start: alias_tok.span.start,
+                end: consume_adjacent_jinja_exprs(self, alias_tok.span.end),
+            }
+        };
+        Ok(Some(AstSelectAliasName::Name(AstIdentifier {
+            node_id: self.id_gen.next(),
+            span: alias_span,
+            kind: crate::ast::AstIdentifierKind::Name,
+            templated: None,
+        })))
+    }
+
     /// Parse projection items until we hit one of the specified Jinja delimiters
     /// Returns the items parsed, leaving the delimiter as the next token
     pub(crate) fn parse_projection_items_until_delimiter(
@@ -1420,160 +1415,18 @@ impl<'a> Parser<'a> {
             self.record_assigned_secret(assigned.target.span, &expr);
         }
         let mut span = Span {
-            start: alias_first.as_ref().map_or_else(
-                || crate::parser::scripting::expr_span_start(&expr),
-                |(alias, _)| alias.span.start,
-            ),
-            end: expr_span_end(&expr),
+            start: alias_first
+                .as_ref()
+                .map_or_else(|| expr.span().start, |(alias, _)| alias.ident().span.start),
+            end: expr.span().end,
         };
 
-        // Parse optional alias, where none is written first.
-        let alias_first_span = alias_first.as_ref().map(|(_, eq)| *eq);
-        let mut alias: Option<AstIdentifierWithAs> =
-            alias_first.map(|(ident, _)| AstIdentifierWithAs {
-                node_id: self.id_gen.next(),
-                as_span: None,
-                ident,
-            });
-        if let Some(next) = self.peek().filter(|_| alias.is_none()) {
-            match next.kind {
-                TokenKind::Keyword(Keyword::As) => {
-                    let as_tok = match self.advance() {
-                        Some(t) => t,
-                        None => return Ok(None),
-                    };
-
-                    // Check if alias is a Jinja expression {{ ... }}
-                    if let Some(aid) = self
-                        .parse_templated_identifier()
-                        .or_else(|| self.parse_string_alias())
-                    {
-                        span.end = aid.span.end;
-                        alias = Some(AstIdentifierWithAs {
-                            node_id: self.id_gen.next(),
-                            as_span: Some(as_tok.span),
-                            ident: aid,
-                        });
-                    } else if let Some(alias_tok) = self.peek() {
-                        if matches!(alias_tok.kind, TokenKind::JinjaExprOpen) {
-                            // Parse the Jinja expression as the alias
-                            let alias_expr = self.parse_expr_with_recovery()?;
-                            let alias_span = Span {
-                                start: crate::parser::scripting::expr_span_start(&alias_expr),
-                                end: expr_span_end(&alias_expr),
-                            };
-
-                            let aid = AstIdentifier {
-                                node_id: self.id_gen.next(),
-                                span: alias_span,
-                                kind: crate::ast::AstIdentifierKind::Name,
-                                templated: None,
-                            };
-                            alias = Some(AstIdentifierWithAs {
-                                node_id: self.id_gen.next(),
-                                as_span: Some(as_tok.span),
-                                ident: aid,
-                            });
-                            span.end = alias_span.end;
-                        } else if let Some(alias_tok) = self.peek() {
-                            let named = self.can_be_label(
-                                self.idx,
-                                LabelPosition::ColumnLabel { after_as: true },
-                            );
-                            self.advance();
-                            if named {
-                                let mut alias_span = alias_tok.span;
-
-                                // Check for immediately adjacent tokens
-                                while let Some(next_tok) = self.peek() {
-                                    if next_tok.span.start == alias_span.end
-                                        && matches!(next_tok.kind, TokenKind::Identifier { .. })
-                                    {
-                                        self.advance();
-                                        alias_span.end = next_tok.span.end;
-                                    } else {
-                                        break;
-                                    }
-                                }
-
-                                let aid = AstIdentifier {
-                                    node_id: self.id_gen.next(),
-                                    span: alias_span,
-                                    kind: crate::ast::AstIdentifierKind::Name,
-                                    templated: None,
-                                };
-                                alias = Some(AstIdentifierWithAs {
-                                    node_id: self.id_gen.next(),
-                                    as_span: Some(as_tok.span),
-                                    ident: aid,
-                                });
-                                span.end = alias_span.end;
-                            } else {
-                                // Reserved keyword cannot be used as column alias
-                                return Err(ParseError::unexpected_token(
-                                    alias_tok.span,
-                                    vec!["identifier".to_string()],
-                                    Parser::token_description(alias_tok, self.source),
-                                ));
-                            }
-                        }
-                    }
-                }
-                TokenKind::Identifier { .. } => {
-                    let aid = match self.parse_templated_identifier() {
-                        Some(aid) => aid,
-                        None => {
-                            let alias_tok = match self.advance() {
-                                Some(t) => t,
-                                None => return Ok(None),
-                            };
-                            let mut alias_span = alias_tok.span;
-
-                            while let Some(next_tok) = self.peek() {
-                                if next_tok.span.start == alias_span.end
-                                    && matches!(next_tok.kind, TokenKind::Identifier { .. })
-                                {
-                                    self.advance();
-                                    alias_span.end = next_tok.span.end;
-                                } else {
-                                    break;
-                                }
-                            }
-                            AstIdentifier {
-                                node_id: self.id_gen.next(),
-                                span: alias_span,
-                                kind: crate::ast::AstIdentifierKind::Name,
-                                templated: None,
-                            }
-                        }
-                    };
-                    span.end = aid.span.end;
-                    alias = Some(AstIdentifierWithAs {
-                        node_id: self.id_gen.next(),
-                        as_span: None,
-                        ident: aid,
-                    });
-                }
-                TokenKind::Literal(LiteralKind::String) => {
-                    if let Some(aid) = self.parse_string_alias() {
-                        span.end = aid.span.end;
-                        alias = Some(AstIdentifierWithAs {
-                            node_id: self.id_gen.next(),
-                            as_span: None,
-                            ident: aid,
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-
+        let alias = self.parse_select_alias(alias_first, &mut span)?;
         let select_item = AstSelectItem {
             node_id: self.id_gen.next(),
             expr,
             alias,
             assign_target: assign_target_lifted,
-            alias_first: alias_first_span,
             span,
         };
 
@@ -1708,9 +1561,7 @@ impl<'a> Parser<'a> {
         if !self.dialect.string_column_alias() {
             return None;
         }
-        let tok = self
-            .peek()
-            .filter(|t| matches!(t.kind, TokenKind::Literal(LiteralKind::String)))?;
+        let tok = self.peek().filter(|t| t.kind.is_string_literal())?;
         self.advance();
         Some(AstIdentifier {
             node_id: self.id_gen.next(),

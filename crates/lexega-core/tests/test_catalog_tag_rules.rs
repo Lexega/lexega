@@ -90,6 +90,7 @@ fn make_catalog_with_pii_tags() -> CatalogIndex {
                             tag_name: "DATA_CLASSIFICATION".to_string(),
                             tag_value: Some("CONFIDENTIAL".to_string()),
                         }],
+                        columns_in_order: true,
                     },
                     // Untagged.
                     CatalogTable {
@@ -122,6 +123,7 @@ fn make_catalog_with_pii_tags() -> CatalogIndex {
                         constraints: vec![],
                         comment: None,
                         tags: vec![],
+                        columns_in_order: true,
                     },
                 ],
             }],
@@ -846,6 +848,7 @@ fn snapshot_of(schemas: &[(&str, &[&str])]) -> CatalogSnapshot {
         constraints: vec![],
         comment: None,
         tags: vec![],
+        columns_in_order: true,
     };
     CatalogSnapshot {
         schema_version: CATALOG_SCHEMA_VERSION,
@@ -1038,6 +1041,198 @@ fn a_star_over_a_table_of_tagged_columns_holds_any_name() {
     ] {
         assert_eq!(unknowns(sql, &catalog), (vec![], vec![]), "{sql}");
     }
+}
+
+// A star over a join that merges columns lists every column of the join
+// wherever the run knows which columns it merges, whether or not it knows
+// their order: a bare name beside a table that lacks it, which the star
+// does not list either, is no column the catalog has. Where a side's
+// columns are not all known, the star may hold the name.
+#[test]
+fn a_name_a_star_over_a_merging_join_does_not_list_is_reported_unknown() {
+    let _folding = lexega_core::set_normalization_dialect("databricks");
+    let catalog = |in_order: bool| {
+        let snapshot: CatalogSnapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": CATALOG_SCHEMA_VERSION,
+            "databases": [{ "name": "ANALYTICS", "schemas": [{ "name": "PUBLIC", "tables": [
+                { "name": "USERS", "kind": "Table", "columns_in_order": in_order,
+                  "columns": [{ "name": "ID" }, { "name": "EMAIL" }, { "name": "NAME" }] },
+                { "name": "ARCHIVE", "kind": "Table", "columns_in_order": in_order,
+                  "columns": [{ "name": "ID" }, { "name": "NAME" }] }
+            ]}]}]
+        }))
+        .expect("snapshot parses");
+        CatalogIndex::from_snapshot(snapshot).expect("valid snapshot")
+    };
+    let config = AnalysisConfig {
+        dialect: Some(lexega_core::dialect::databricks()),
+        ..Default::default()
+    };
+    let unknown_column = |sql: &str, catalog: &CatalogIndex| {
+        analyze_risk_with_policy_config_and_catalog_index(sql, &config, catalog)
+            .expect("analyze")
+            .entries()
+            .any(|finding| finding.rule_id() == Some("CAT-COL-UNKNOWN"))
+    };
+    let users = "analytics.public.users u";
+    let archive = "analytics.public.archive a";
+    let beside = "analytics.public.archive k";
+    for in_order in [true, false] {
+        let catalog = catalog(in_order);
+        // Written in the left side's order, in another order, and the
+        // names both sides hold.
+        for join in [
+            format!("{users} JOIN {archive} USING (id, name)"),
+            format!("{users} JOIN {archive} USING (name, id)"),
+            format!("{users} NATURAL JOIN {archive}"),
+        ] {
+            for sql in [
+                format!("WITH c AS (SELECT * FROM {join}) SELECT nosuch FROM c, {beside}"),
+                format!("SELECT nosuch FROM (SELECT * FROM {join}) s, {beside}"),
+            ] {
+                assert!(unknown_column(&sql, &catalog), "{in_order} {sql}");
+            }
+            let listed = format!("WITH c AS (SELECT * FROM {join}) SELECT email FROM c, {beside}");
+            assert!(!unknown_column(&listed, &catalog), "{in_order} {listed}");
+        }
+        let open = format!(
+            "WITH c AS (SELECT * FROM {users} NATURAL JOIN analytics.public.elsewhere e) \
+             SELECT nosuch FROM c, {beside}"
+        );
+        assert!(!unknown_column(&open, &catalog), "{in_order} {open}");
+    }
+}
+
+// A name read through a reference whose body lists every column, a name
+// the body does not have, is no column the catalog has where each table
+// under the body is one the catalog, or a statement of the script, lists
+// every column of: alone in its block or qualified, through a CTE, a
+// derived table, a reference in a body, and over a table or a view the
+// script makes from a star over a join or a reference. Where the body is
+// open, reads a table the catalog does not list, or reads no table, or no
+// catalog is attached, nothing is said.
+#[test]
+fn a_name_a_body_that_lists_every_column_does_not_have_is_reported_unknown() {
+    let _folding = lexega_core::set_normalization_dialect("databricks");
+    let catalog = |in_order: bool| {
+        let snapshot: CatalogSnapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": CATALOG_SCHEMA_VERSION,
+            "databases": [{ "name": "ANALYTICS", "schemas": [{ "name": "PUBLIC", "tables": [
+                { "name": "USERS", "kind": "Table", "columns_in_order": in_order,
+                  "columns": [{ "name": "ID" }, { "name": "EMAIL" }, { "name": "NAME" }] },
+                { "name": "ARCHIVE", "kind": "Table", "columns_in_order": in_order,
+                  "columns": [{ "name": "ID" }, { "name": "NAME" }] }
+            ]}]}]
+        }))
+        .expect("snapshot parses");
+        CatalogIndex::from_snapshot(snapshot).expect("valid snapshot")
+    };
+    let config = AnalysisConfig {
+        dialect: Some(lexega_core::dialect::databricks()),
+        ..Default::default()
+    };
+    let unknown_columns = |sql: &str, catalog: &CatalogIndex| -> Vec<String> {
+        analyze_risk_with_policy_config_and_catalog_index(sql, &config, catalog)
+            .expect("analyze")
+            .entries()
+            .filter(|finding| finding.rule_id() == Some("CAT-COL-UNKNOWN"))
+            .map(|finding| finding.message().to_string())
+            .collect()
+    };
+    let users = "analytics.public.users u";
+    let archive = "analytics.public.archive a";
+    let made = "analytics.public.made";
+    for in_order in [true, false] {
+        let catalog = catalog(in_order);
+        for join in [
+            format!("{users} JOIN {archive} USING (id, name)"),
+            format!("{users} NATURAL JOIN {archive}"),
+        ] {
+            for sql in [
+                format!("WITH c AS (SELECT * FROM {join}) SELECT nosuch FROM c"),
+                format!("WITH c AS (SELECT * FROM {join}) SELECT c.nosuch FROM c"),
+                format!("SELECT nosuch FROM (SELECT * FROM {join}) s"),
+                format!("SELECT s.nosuch FROM (SELECT * FROM {join}) s"),
+                format!("CREATE TABLE {made} AS SELECT * FROM {join}; SELECT nosuch FROM {made}"),
+                format!("CREATE VIEW {made} AS SELECT * FROM {join}; SELECT nosuch FROM {made}"),
+            ] {
+                let found = unknown_columns(&sql, &catalog);
+                let [message] = found.as_slice() else {
+                    panic!("{in_order} {sql}: expected one finding, got {found:?}");
+                };
+                assert!(
+                    message.starts_with("Query references column nosuch, which no source"),
+                    "{in_order} {sql}: {message}"
+                );
+            }
+            for sql in [
+                format!("WITH c AS (SELECT * FROM {join}) SELECT email, c.id FROM c"),
+                format!("SELECT s.name FROM (SELECT * FROM {join}) s"),
+                format!(
+                    "CREATE TABLE {made} AS SELECT * FROM {join}; SELECT id, email FROM {made}"
+                ),
+            ] {
+                assert_eq!(
+                    unknown_columns(&sql, &catalog),
+                    Vec::<String>::new(),
+                    "{sql}"
+                );
+            }
+        }
+        for sql in [
+            // A column of the table the body leaves out.
+            format!("WITH c AS (SELECT id FROM {users}) SELECT email FROM c"),
+            format!("SELECT s.nosuch FROM (SELECT id, 1 AS k FROM {users}) s"),
+            format!(
+                "WITH c AS (SELECT id FROM {users}), d AS (SELECT id FROM c) SELECT nosuch FROM d"
+            ),
+            format!(
+                "CREATE TABLE {made} AS WITH c AS (SELECT id FROM {users}) SELECT * FROM c; \
+                 SELECT nosuch FROM {made}"
+            ),
+            format!(
+                "CREATE TABLE {made} AS SELECT * FROM (SELECT id, 1 AS k FROM {users}) s; \
+                 SELECT k, nosuch FROM {made}"
+            ),
+            format!(
+                "CREATE TABLE {made} (p INT, q INT); \
+                 WITH c AS (SELECT p FROM {made}) SELECT nosuch FROM c"
+            ),
+        ] {
+            assert_eq!(unknown_columns(&sql, &catalog).len(), 1, "{in_order} {sql}");
+        }
+        for sql in [
+            // The body may hold the name.
+            format!(
+                "WITH c AS (SELECT * FROM {users} NATURAL JOIN analytics.public.elsewhere e) \
+                 SELECT nosuch FROM c"
+            ),
+            // A table the catalog does not list.
+            "WITH c AS (SELECT id FROM analytics.public.elsewhere) SELECT nosuch FROM c"
+                .to_string(),
+            format!(
+                "WITH c AS (SELECT u.id FROM {users} JOIN analytics.public.elsewhere e ON true) \
+                 SELECT nosuch FROM c"
+            ),
+            // No table.
+            "WITH c AS (SELECT 1 AS id) SELECT nosuch FROM c".to_string(),
+            "SELECT nosuch FROM (VALUES (1)) AS s(id)".to_string(),
+        ] {
+            assert_eq!(
+                unknown_columns(&sql, &catalog),
+                Vec::<String>::new(),
+                "{in_order} {sql}"
+            );
+        }
+    }
+    let without_catalog = analyze_risk_with_policy_config(
+        &format!("WITH c AS (SELECT id FROM {users}) SELECT nosuch FROM c"),
+        &config,
+    )
+    .expect("analyze");
+    assert!(!without_catalog
+        .entries()
+        .any(|finding| finding.rule_id() == Some("CAT-COL-UNKNOWN")));
 }
 
 /// The catalog of [`quoted_name_snapshot`], indexed under `dialect`'s folding.
@@ -1353,7 +1548,7 @@ fn a_tsql_security_or_maintenance_statement_without_a_semicolon_leaves_the_next_
         ("CREATE SCHEMA zz_s AUTHORIZATION dbo", "INFO-SCHEMA-NEW"),
         ("ALTER SCHEMA zz_s TRANSFER dbo.zz_t", "SCHEMA-PROPS-CHG"),
         ("ALTER DATABASE zz_db SET RECOVERY SIMPLE", "DB-PROPS-CHG"),
-        ("ALTER DATABASE zz_db MODIFY NAME = zz_db2", "DB-PROPS-CHG"),
+        ("ALTER DATABASE zz_db MODIFY NAME = zz_db2", "DB-NAME-CHG"),
         (
             "BACKUP DATABASE zz_db TO DISK = 'c:\\x.bak' WITH INIT",
             "INFO-MSSQL-BACKUP",
@@ -3172,8 +3367,8 @@ fn a_create_table_query_written_without_as_reads_its_tables() {
 fn column_unknown_under(sql: &str, dialect_name: &str) -> bool {
     let snapshot: CatalogSnapshot = serde_json::from_str(
         r#"{"schema_version": 2, "databases": [{"name": "ANALYTICS", "schemas": [{"name": "PUBLIC", "tables": [
-            {"name": "ACCOUNTS", "kind": "Table", "columns": [{"name": "ID"}, {"name": "OWNER"}]},
-            {"name": "STAMPED", "kind": "Table", "columns": [{"name": "ID"}, {"name": "CURRENT_DATE"}]}
+            {"name": "ACCOUNTS", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "OWNER"}]},
+            {"name": "STAMPED", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "CURRENT_DATE"}]}
         ]}]}]}"#,
     )
     .expect("snapshot");
@@ -3547,4 +3742,57 @@ fn a_relation_a_routine_creates_is_known_in_its_body_only() {
         findings(&["CAT-TBL-UNKNOWN"], &["s.zz_in"]),
         "{read_after}"
     );
+}
+
+/// `analytics.public.people (ssn PII, name)`, its columns listed in their
+/// declared order where `in_order`.
+fn people_catalog(in_order: bool) -> CatalogIndex {
+    let snapshot: CatalogSnapshot = serde_json::from_value(serde_json::json!({
+        "schema_version": CATALOG_SCHEMA_VERSION,
+        "databases": [{
+            "name": "ANALYTICS",
+            "schemas": [{
+                "name": "PUBLIC",
+                "tables": [{
+                    "name": "PEOPLE",
+                    "columns_in_order": in_order,
+                    "columns": [
+                        { "name": "SSN", "tags": [{ "tag_name": "PII" }] },
+                        { "name": "NAME" }
+                    ]
+                }]
+            }]
+        }]
+    }))
+    .expect("snapshot parses");
+    CatalogIndex::from_snapshot(snapshot).expect("catalog builds")
+}
+
+// A column an alias's list names by position is the column the catalog
+// declares there where it lists the table's columns in order; where it
+// does not, it is the table's column at that position, `$n`.
+#[test]
+fn an_alias_list_reads_the_catalogs_column_at_its_position() {
+    let projected = |sql: &str, catalog: &CatalogIndex| -> String {
+        let config = AnalysisConfig {
+            trace_mode: true,
+            ..Default::default()
+        };
+        let report = analyze_risk_with_policy_config_and_catalog_index(sql, &config, catalog)
+            .expect("analyze");
+        let query = report
+            .statement_traces
+            .iter()
+            .find_map(|trace| trace.facts.as_ref()?.query.clone())
+            .expect("query facts");
+        let Some(lexega_core::facts::Expr::Column { column }) =
+            query.scopes[0].projections.first().map(|p| &p.expr)
+        else {
+            panic!("{sql}: a column: {:?}", query.scopes[0].projections);
+        };
+        column.name.normalized.clone()
+    };
+    let sql = "SELECT p.a, p.b FROM analytics.public.people AS p(a, b);";
+    assert_eq!(projected(sql, &people_catalog(true)), "SSN");
+    assert_eq!(projected(sql, &people_catalog(false)), "$1");
 }

@@ -408,24 +408,11 @@ impl<'a> Parser<'a> {
         let where_tok = self
             .advance()
             .ok_or_eof(self.current_span(), vec!["WHERE".to_string()])?;
-        let start = where_tok.span.start;
-        let mut end = where_tok.span.end;
-
-        // Consume everything until semicolon or EOF
-        while let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi))
-                || matches!(tok.kind, TokenKind::Eof)
-            {
-                break;
-            }
-            // Stop if we hit another top-level keyword that starts a new statement
-            // In practice, WHERE consumes everything until ';' or EOF
-            let t = self
-                .advance()
-                .ok_or_eof(self.current_span(), vec!["condition".to_string()])?;
-            end = t.span.end;
-        }
-
-        Ok(Some(Span { start, end }))
+        // The condition runs to the statement end.
+        let condition = self.consume_to_statement_end(where_tok.span.end);
+        Ok(Some(Span {
+            start: where_tok.span.start,
+            end: condition.end,
+        }))
     }
 }

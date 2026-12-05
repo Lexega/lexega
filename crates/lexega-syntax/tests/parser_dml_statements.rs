@@ -922,9 +922,14 @@ fn a_table_reference_says_what_kind_of_name_it_is() {
         let ast::FromItemKind::TableRef(table) = &select.from[0].kind else {
             panic!("{src}: not a table");
         };
+        let name = if let ast::AstTableSource::Stage(stage) = &table.source {
+            &stage.name
+        } else {
+            table.source.named().expect("a table")
+        };
         (
-            src[table.name.span.start as usize..table.name.span.end as usize].to_string(),
-            table.name.name_kind,
+            src[name.span.start as usize..name.span.end as usize].to_string(),
+            name.name_kind,
         )
     };
     let mssql = mssql();
@@ -1085,7 +1090,9 @@ fn a_dashed_project_name_is_one_part_of_a_table_name() {
 
     fn parts(src: &str, table: &ast::AstTableRef) -> Vec<String> {
         table
-            .name
+            .source
+            .named()
+            .expect("a table")
             .parts
             .as_ref()
             .expect("a dotted name has parts")
@@ -1204,7 +1211,10 @@ fn a_dashed_name_takes_number_and_keyword_segments() {
             panic!("expected DELETE: {src}");
         };
         let target = delete.target_table.as_ref().expect("target table");
-        assert_eq!(parts(src, &target.name), ["proj-123", "ds", "t"]);
+        assert_eq!(
+            parts(src, target.source.named().expect("a table")),
+            ["proj-123", "ds", "t"]
+        );
         assert!(delete.where_clause.is_some(), "{src}");
 
         for (src, first) in [
@@ -1215,7 +1225,10 @@ fn a_dashed_name_takes_number_and_keyword_segments() {
             let ast::AstStmt::Select(select) = parse_one(src, &*dialect) else {
                 panic!("expected SELECT: {src}");
             };
-            assert_eq!(parts(src, &select.from[0].name), [first, "ds", "t"]);
+            assert_eq!(
+                parts(src, select.from[0].source.named().expect("a table")),
+                [first, "ds", "t"]
+            );
         }
 
         let src = "INSERT INTO proj-123.ds.t SELECT 1";
@@ -1254,7 +1267,11 @@ fn a_dashed_name_takes_number_and_keyword_segments() {
                 panic!("expected DELETE: {src}");
             };
             let target = delete.target_table.as_ref().expect("target table");
-            assert_eq!(parts(src, &target.name), [first, "ds", "t"], "{src}");
+            assert_eq!(
+                parts(src, target.source.named().expect("a table")),
+                [first, "ds", "t"],
+                "{src}"
+            );
             assert!(delete.where_clause.is_some(), "{src}");
             let config = FormatterConfig {
                 dialect: dialect.clone(),
@@ -1505,16 +1522,34 @@ fn an_overwrite_naming_its_table_and_an_insert_of_the_source_row_parse() {
             .unwrap_or_else(|e| panic!("{src} -> {formatted}: {e}"));
     }
 
-    // A write of files names no table.
-    for src in [
-        "INSERT OVERWRITE DIRECTORY '/p' USING parquet SELECT 1",
-        "INSERT OVERWRITE LOCAL DIRECTORY '/p' STORED AS parquet SELECT 1",
+    // A write of files names no table: it is a command of its own, whose
+    // query is its body.
+    for (src, local) in [
+        (
+            "INSERT OVERWRITE DIRECTORY '/p' USING parquet SELECT 1",
+            false,
+        ),
+        (
+            "INSERT OVERWRITE LOCAL DIRECTORY '/p' STORED AS parquet SELECT 1",
+            true,
+        ),
     ] {
         let script = parse_sql_with_dialect(src, &*dialect).expect("parses");
-        let named = script.stmts.iter().any(
-            |stmt| matches!(stmt, ast::AstStmt::Insert(insert) if insert.target_table.is_some()),
-        );
-        assert!(!named, "{src}: {:?}", script.stmts);
+        let [ast::AstStmt::DbxCommand(command)] = script.stmts.as_slice() else {
+            panic!("{src}: {:?}", script.stmts);
+        };
+        let ast::AstDbxCommandKind::InsertDirectory {
+            local: read_local,
+            path,
+            source,
+            ..
+        } = &command.kind
+        else {
+            panic!("{src}: {:?}", command.kind);
+        };
+        assert_eq!(*read_local, local, "{src}");
+        assert!(path.is_some() && source.is_some(), "{src}");
+        assert_eq!(script.stmts[0].bodies().len(), 1, "{src}");
     }
 
     let dialect = bigquery();
@@ -1621,4 +1656,261 @@ fn delete_without_from_is_read_only_where_the_dialect_allows_it() {
     assert!(!is_delete("DELETE t WHERE a = 1", &*postgres()));
     assert!(is_delete("DELETE ds.t x WHERE x.a = 1", &*bigquery()));
     assert!(is_delete("DELETE t WHERE a = 1", &*mssql()));
+}
+
+#[test]
+fn an_insert_replace_where_is_read_apart_from_its_target() {
+    use lexega_syntax::dialect::databricks;
+    let text = |sql: &'static str, span: lexega_syntax::lexer::Span| {
+        &sql[span.start as usize..span.end as usize]
+    };
+    for (sql, target, columns, condition) in [
+        (
+            "INSERT INTO main.sales.daily REPLACE WHERE ds = '2026-01-01' SELECT * FROM staged",
+            "main.sales.daily",
+            None,
+            "ds = '2026-01-01'",
+        ),
+        (
+            "INSERT INTO sales (amount, tx_date) REPLACE WHERE tx_date BETWEEN '2022-10-01' AND \
+             '2022-10-31' SELECT amount, tx_date FROM staged",
+            "sales",
+            Some("(amount, tx_date)"),
+            "tx_date BETWEEN '2022-10-01' AND '2022-10-31'",
+        ),
+        (
+            "INSERT INTO TABLE sales REPLACE WHERE region IN ('us', 'eu') AND NOT archived \
+             VALUES (1, 'us')",
+            "sales",
+            None,
+            "region IN ('us', 'eu') AND NOT archived",
+        ),
+    ] {
+        let script = parse_sql_with_dialect(sql, &*databricks()).expect("parses");
+        let [ast::AstStmt::Insert(insert)] = script.stmts.as_slice() else {
+            panic!("{sql}: {:?}", script.stmts);
+        };
+        let Some(ast::AstInsertReplace::Where {
+            span,
+            condition: read,
+        }) = &insert.replace
+        else {
+            panic!("{sql}: {:?}", insert.replace);
+        };
+        assert_eq!(text(sql, read.span()), condition, "{sql}");
+        assert_eq!(
+            text(sql, *span),
+            format!("REPLACE WHERE {condition}"),
+            "{sql}"
+        );
+        let named = insert.target_table.as_ref().expect("a target");
+        assert_eq!(text(sql, named.span), target, "{sql}");
+        assert!(named.parts.is_some(), "{sql}: the target is one name");
+        assert_eq!(insert.columns_span.map(|s| text(sql, s)), columns, "{sql}");
+        assert!(
+            insert.query.is_some() || !insert.values_rows.is_empty(),
+            "{sql}: the source is read"
+        );
+        let formatted = lexega_syntax::format_sql_with_config(
+            sql,
+            &lexega_syntax::FormatterConfig {
+                dialect: databricks(),
+                ..Default::default()
+            },
+        )
+        .expect("formats");
+        assert!(
+            formatted.contains(&format!("REPLACE WHERE {condition}")),
+            "{formatted}"
+        );
+    }
+
+    // `BY NAME` stays with the target; the clause is still its own.
+    let sql = "INSERT INTO sales BY NAME REPLACE WHERE ds = '2026-01-01' SELECT ds FROM staged";
+    let script = parse_sql_with_dialect(sql, &*databricks()).expect("parses");
+    let [ast::AstStmt::Insert(insert)] = script.stmts.as_slice() else {
+        panic!("{:?}", script.stmts);
+    };
+    let Some(ast::AstInsertReplace::Where { condition, .. }) = &insert.replace else {
+        panic!("{sql}: {:?}", insert.replace);
+    };
+    assert_eq!(text(sql, condition.span()), "ds = '2026-01-01'");
+    assert!(insert.query.is_some());
+
+    // An insert without the clause has none.
+    let sql = "INSERT INTO sales SELECT * FROM staged";
+    let script = parse_sql_with_dialect(sql, &*databricks()).expect("parses");
+    let [ast::AstStmt::Insert(insert)] = script.stmts.as_slice() else {
+        panic!("{:?}", script.stmts);
+    };
+    assert!(insert.replace.is_none());
+}
+
+#[test]
+fn an_insert_replace_using_or_on_is_read_apart_from_its_target_and_source() {
+    use lexega_syntax::dialect::databricks;
+    let text = |sql: &'static str, span: lexega_syntax::lexer::Span| {
+        &sql[span.start as usize..span.end as usize]
+    };
+    let insert_of = |sql: &'static str| {
+        let script = parse_sql_with_dialect(sql, &*databricks()).expect("parses");
+        let [ast::AstStmt::Insert(insert)] = script.stmts.as_slice() else {
+            panic!("{sql}: {:?}", script.stmts);
+        };
+        let formatted = lexega_syntax::format_sql_with_config(
+            sql,
+            &lexega_syntax::FormatterConfig {
+                dialect: databricks(),
+                ..Default::default()
+            },
+        )
+        .expect("formats");
+        lexega_syntax::verify_formatting_safe_with_dialect(sql, &formatted, &*databricks())
+            .unwrap_or_else(|e| panic!("{sql}: {e}\n{formatted}"));
+        (**insert).clone()
+    };
+
+    let sql =
+        "INSERT INTO TABLE students REPLACE USING (country, region) SELECT * FROM new_students";
+    let insert = insert_of(sql);
+    let Some(ast::AstInsertReplace::Using { span, columns, .. }) = &insert.replace else {
+        panic!("{sql}: {:?}", insert.replace);
+    };
+    assert_eq!(text(sql, *span), "REPLACE USING (country, region)");
+    assert_eq!(columns.len(), 2);
+    assert_eq!(
+        insert.target_table.as_ref().map(|t| text(sql, t.span)),
+        Some("students")
+    );
+    assert!(
+        insert.columns_span.is_none(),
+        "the list is the clause's, not the insert's"
+    );
+    assert!(insert.query.is_some());
+
+    // A parenthesized query written after the condition is the source,
+    // and the alias after it is the source's.
+    let sql =
+        "INSERT INTO TABLE students AS t REPLACE ON t.name <=> s.name (SELECT * FROM people) AS s";
+    let insert = insert_of(sql);
+    let Some(ast::AstInsertReplace::On { span, condition }) = &insert.replace else {
+        panic!("{sql}: {:?}", insert.replace);
+    };
+    assert_eq!(text(sql, *span), "REPLACE ON t.name <=> s.name");
+    assert_eq!(text(sql, condition.span()), "t.name <=> s.name");
+    assert_eq!(insert.target_alias_span.map(|s| text(sql, s)), Some("t"));
+    assert_eq!(insert.source_alias_span.map(|s| text(sql, s)), Some("AS s"));
+    assert!(insert.query.is_some());
+    assert_eq!(text(sql, insert.span), sql);
+
+    // A subquery after an operator belongs to the condition.
+    let sql =
+        "INSERT INTO students AS t REPLACE ON t.id = s.id AND t.grade IN (SELECT g FROM grades) \
+               SELECT * FROM people AS s";
+    let insert = insert_of(sql);
+    let Some(ast::AstInsertReplace::On { condition, .. }) = &insert.replace else {
+        panic!("{sql}: {:?}", insert.replace);
+    };
+    assert_eq!(
+        text(sql, condition.span()),
+        "t.id = s.id AND t.grade IN (SELECT g FROM grades)"
+    );
+    assert!(insert.source_alias_span.is_none());
+
+    // A call whose argument is a subquery belongs to the condition.
+    let sql = "INSERT INTO t REPLACE ON t.k = coalesce((SELECT max(k) FROM x), 0) \
+               SELECT * FROM people";
+    let insert = insert_of(sql);
+    let Some(ast::AstInsertReplace::On { condition, .. }) = &insert.replace else {
+        panic!("{sql}: {:?}", insert.replace);
+    };
+    assert_eq!(
+        text(sql, condition.span()),
+        "t.k = coalesce((SELECT max(k) FROM x), 0)"
+    );
+    assert!(insert.query.is_some());
+    assert_eq!(text(sql, insert.span), sql);
+
+    let sql = "INSERT WITH SCHEMA EVOLUTION INTO TABLE students SELECT * FROM new_students";
+    let insert = insert_of(sql);
+    assert_eq!(
+        insert.with_schema_evolution_span.map(|s| text(sql, s)),
+        Some("WITH SCHEMA EVOLUTION")
+    );
+    assert_eq!(
+        insert.target_table.as_ref().map(|t| text(sql, t.span)),
+        Some("students")
+    );
+}
+
+#[test]
+fn a_merge_star_action_keeps_its_except_list_and_the_clauses_after_it() {
+    use lexega_syntax::dialect::databricks;
+    let sql = "MERGE INTO main.sales.targets t USING main.sales.source s ON t.id = s.id \
+               WHEN MATCHED THEN UPDATE SET * EXCEPT (created_at) \
+               WHEN NOT MATCHED THEN INSERT * EXCEPT (created_at, loaded_by) \
+               WHEN NOT MATCHED BY SOURCE THEN DELETE";
+    let script = parse_sql_with_dialect(sql, &*databricks()).expect("parses");
+    let [ast::AstStmt::Merge(merge)] = script.stmts.as_slice() else {
+        panic!("{sql}: {:?}", script.stmts);
+    };
+    let names = |spans: &[lexega_syntax::lexer::Span]| -> Vec<&str> {
+        spans
+            .iter()
+            .map(|span| &sql[span.start as usize..span.end as usize])
+            .collect()
+    };
+    let [update, insert, delete] = merge.clauses.as_slice() else {
+        panic!("{sql}: {:?}", merge.clauses);
+    };
+    let ast::AstMergeActionKind::UpdateSetStar {
+        update_span,
+        except,
+    } = &update.action
+    else {
+        panic!("{sql}: {:?}", update.action);
+    };
+    assert_eq!(names(except), ["created_at"]);
+    assert_eq!(names(&[*update_span]), ["UPDATE SET * EXCEPT (created_at)"]);
+    let ast::AstMergeActionKind::InsertStar { except, .. } = &insert.action else {
+        panic!("{sql}: {:?}", insert.action);
+    };
+    assert_eq!(names(except), ["created_at", "loaded_by"]);
+    assert!(matches!(
+        delete.action,
+        ast::AstMergeActionKind::Delete { .. }
+    ));
+}
+
+#[test]
+fn exists_over_an_array_is_a_function_call() {
+    use lexega_syntax::dialect::databricks;
+    let sql = "DELETE FROM main.sales.orders WHERE exists(tags, t -> t = 'purge')";
+    let script = parse_sql_with_dialect(sql, &*databricks()).expect("parses");
+    let [ast::AstStmt::Delete(delete)] = script.stmts.as_slice() else {
+        panic!("{sql}: {:?}", script.stmts);
+    };
+    assert!(
+        matches!(
+            delete.where_clause.as_deref(),
+            Some(ast::AstExpr::FunctionCall { .. })
+        ),
+        "{sql}: {:?}",
+        delete.where_clause
+    );
+    // The predicate over a query is still the predicate.
+    let sql =
+        "DELETE FROM orders WHERE NOT EXISTS (SELECT 1 FROM items WHERE items.oid = orders.id)";
+    let script = parse_sql_with_dialect(sql, &*databricks()).expect("parses");
+    let [ast::AstStmt::Delete(delete)] = script.stmts.as_slice() else {
+        panic!("{sql}: {:?}", script.stmts);
+    };
+    assert!(
+        matches!(
+            delete.where_clause.as_deref(),
+            Some(ast::AstExpr::ExistsSubquery { negated: true, .. })
+        ),
+        "{sql}: {:?}",
+        delete.where_clause
+    );
 }

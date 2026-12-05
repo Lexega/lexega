@@ -9,8 +9,10 @@
 //!
 //! Reference: <https://docs.snowflake.com/en/sql-reference/sql/copy-into-table>
 
-use crate::ast::{AstCopyOption, AstStageCredentialOption};
-use crate::lexer::{decode_string_literal, Keyword, LiteralKind, Operator, Punctuation, TokenKind};
+use crate::ast::{
+    AstCopyOption, AstSettingValueKind, AstStageCredentialOption, AstStageCredentialOptionValue,
+};
+use crate::lexer::{decode_string_literal, Keyword, Operator, Punctuation, TokenKind};
 use crate::parser::core::{NamePosition, Parser};
 use crate::parser::create_stage::try_parse_credential_option;
 use crate::parser::set_operations::star_over_table;
@@ -89,22 +91,43 @@ fn parse_copy_into_table(
 ) -> crate::error::ParseResult<crate::ast::AstStmt> {
     use crate::error::{ExpectInvariant, ParseError};
 
-    // Parse table name
+    // The statement's `FROM`, outside parentheses. With none, the statement
+    // loads the table's own stage, and the table is its name with an
+    // optional column list.
     let table_start_idx = p.idx;
-    while let Some(tok) = p.peek_non_trivia() {
-        if tok.lexeme(p.source).eq_ignore_ascii_case("FROM") {
-            break;
-        }
-        match tok.kind {
-            crate::lexer::TokenKind::Eof
-            | crate::lexer::TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-            | crate::lexer::TokenKind::Operator(crate::lexer::Operator::Pipe) => break,
-            _ => {
-                let _ = p.advance();
+    let from_at = {
+        let mut depth = 0usize;
+        let mut at = table_start_idx;
+        loop {
+            let Some(tok) = p.tokens.get(at) else {
+                break None;
+            };
+            if matches!(
+                tok.kind,
+                TokenKind::Eof
+                    | TokenKind::Punctuation(Punctuation::Semi)
+                    | TokenKind::Operator(Operator::Pipe)
+            ) {
+                break None;
             }
+            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
+                depth += 1;
+            } else if matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen)) {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && tok.lexeme(p.source).eq_ignore_ascii_case("FROM") {
+                break Some(at);
+            }
+            at += 1;
         }
-    }
-    let table_end_idx = p.idx;
+    };
+    let table_end_idx = match from_at {
+        Some(at) => at,
+        None => p
+            .object_name_end(table_start_idx)
+            .map(|name_end| p.parens_end(name_end).unwrap_or(name_end))
+            .unwrap_or(table_start_idx),
+    };
+    p.idx = table_end_idx;
 
     let table_name = if table_end_idx > table_start_idx {
         let node_id = p.id_gen.next();
@@ -123,47 +146,26 @@ fn parse_copy_into_table(
         ));
     };
 
-    // Expect FROM keyword
-    let from_tok = p.peek_non_trivia().ok_or_else(|| {
-        ParseError::new(
-            p.current_span(),
-            crate::error::ParseErrorKind::InvalidSyntax {
-                message: "COPY INTO <table> requires FROM clause".to_string(),
-            },
-        )
-    })?;
-
-    if !from_tok.lexeme(p.source).eq_ignore_ascii_case("FROM") {
-        return Err(ParseError::new(
-            from_tok.span,
-            crate::error::ParseErrorKind::InvalidSyntax {
-                message: format!(
-                    "Expected FROM after table name, found '{}'",
-                    from_tok.lexeme(p.source)
-                ),
-            },
-        ));
-    }
-
-    let from_tok = p
-        .advance()
-        .expect_invariant("FROM keyword confirmed by prior validation");
-    let from_start = from_tok.span.start;
+    let from_keyword = from_at.map(|_| {
+        p.advance()
+            .expect_invariant("FROM found by the scan above")
+            .span
+    });
 
     // Capture the load source URL if the first non-trivia token after FROM
     // is a string literal (COPY INTO t FROM 's3://…' — external location).
     let (from_location_url, from_location_url_span) = match p.peek_non_trivia() {
-        Some(tok) if matches!(tok.kind, TokenKind::Literal(LiteralKind::String)) => (
+        Some(tok) if from_keyword.is_some() && tok.kind.is_string_literal() => (
             decode_string_literal(tok.lexeme(p.source), p.dialect).map(|d| d.value),
             Some(tok.span),
         ),
-        _ => (None, None),
+        Some(_) | None => (None, None),
     };
 
     // Parse FROM clause (stage/location and all options)
     // This includes: stage/location, FILES, PATTERN, FILE_FORMAT, copy options, VALIDATION_MODE
     let from_start_idx = p.idx;
-    let from_stage = p.stage_ref_at(from_start_idx);
+    let from_stage = from_keyword.and_then(|_| p.stage_ref_at(from_start_idx));
     let mut file_format_name = None;
     let mut credentials: Vec<AstStageCredentialOption> = Vec::new();
     let mut copy_options: Vec<AstCopyOption> = Vec::new();
@@ -178,6 +180,25 @@ fn parse_copy_into_table(
             .any(|w| tok.lexeme(p.source).eq_ignore_ascii_case(w))
         {
             p.record_option_list_secrets(p.idx + 1);
+        }
+        // Databricks `WITH (CREDENTIAL (AWS_ACCESS_KEY = '…', …))`: the
+        // temporary credentials the source is read with.
+        if tok.lexeme(p.source).eq_ignore_ascii_case("CREDENTIAL") {
+            if let Some(entries) = databricks_temporary_credentials(p) {
+                credentials.extend(entries);
+                continue;
+            }
+        }
+        // Databricks `COPY_OPTIONS ('force' = 'true', …)`: each entry is a
+        // copy option.
+        if depth == 0 && tok.lexeme(p.source).eq_ignore_ascii_case("COPY_OPTIONS") {
+            if let Some(entries) = databricks_copy_options(p) {
+                copy_options.extend(entries);
+                continue;
+            }
+        }
+        if tok.lexeme(p.source).eq_ignore_ascii_case("ENCRYPTION") {
+            credentials.extend(encryption_credentials(p));
         }
         match tok.kind {
             TokenKind::Eof
@@ -211,25 +232,23 @@ fn parse_copy_into_table(
         }
     }
     let from_end_idx = p.idx;
-
-    let (from_span, span) = if from_end_idx > from_start_idx {
-        let last = &p.tokens[from_end_idx - 1];
-        let last_span_end = last.span.end;
-        (
-            crate::lexer::Span {
-                start: from_start,
-                end: last_span_end,
-            },
-            build_copy_into_span(_keyword_span, last_span_end),
-        )
-    } else {
+    if from_keyword.is_some() && from_end_idx == from_start_idx {
         return Err(ParseError::new(
             p.current_span(),
             crate::error::ParseErrorKind::InvalidSyntax {
                 message: "COPY INTO <table> FROM requires a stage or location".to_string(),
             },
         ));
-    };
+    }
+    // From `FROM`, or the first option where none is written, to the end.
+    let from_span = from_keyword
+        .map(|keyword| keyword.start)
+        .or_else(|| (from_end_idx > from_start_idx).then(|| p.tokens[from_start_idx].span.start))
+        .map(|start| crate::lexer::Span {
+            start,
+            end: p.tokens[from_end_idx - 1].span.end,
+        });
+    let span = build_copy_into_span(_keyword_span, p.tokens[from_end_idx - 1].span.end);
 
     // The opaque `from_span` preserves the full FROM clause byte-for-byte;
     // `copy_options` carries the typed `NAME = VALUE` settings extracted above.
@@ -239,6 +258,7 @@ fn parse_copy_into_table(
         node_id: p.id_gen.next(),
         span,
         table_name,
+        from_keyword,
         from_span,
         options_span,
         copy_options,
@@ -280,7 +300,7 @@ fn parse_copy_into_location(
     // Capture the location URL if the first non-trivia token after INTO
     // is a string literal (e.g. COPY INTO 's3://bucket/...').
     let (location_url, location_url_span) = match p.peek_non_trivia() {
-        Some(tok) if matches!(tok.kind, TokenKind::Literal(LiteralKind::String)) => (
+        Some(tok) if tok.kind.is_string_literal() => (
             decode_string_literal(tok.lexeme(p.source), p.dialect).map(|d| d.value),
             Some(tok.span),
         ),
@@ -371,6 +391,9 @@ fn parse_copy_into_location(
     while let Some(tok) = p.peek_non_trivia() {
         if depth == 0 && file_format_name.is_none() {
             file_format_name = file_format_name_at(p, p.idx);
+        }
+        if tok.lexeme(p.source).eq_ignore_ascii_case("ENCRYPTION") {
+            credentials.extend(encryption_credentials(p));
         }
         match tok.kind {
             TokenKind::Eof
@@ -465,14 +488,7 @@ fn parse_unload_source(p: &mut Parser<'_>) -> Option<crate::ast::AstUnloadSource
         let table = Box::new(build_table_ref(
             p.id_gen.next(),
             name_span,
-            name,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            crate::ast::AstTableSource::Named(Box::new(name)),
             None,
             None,
             None,
@@ -520,6 +536,44 @@ fn parse_unload_source(p: &mut Parser<'_>) -> Option<crate::ast::AstUnloadSource
             query: Box::new(crate::ast::AstStmt::Select(Box::new(query))),
         })
     }
+}
+
+/// The credentials of an `ENCRYPTION [=] ( KEY = VALUE … )` at the current
+/// token (Snowflake's `ENCRYPTION = (…)`, Databricks' `WITH (ENCRYPTION
+/// (…))`), read without consuming it: each entry a credential property
+/// names (`MASTER_KEY`, a master key the files are encrypted with) as a
+/// credential setting, read as a `CREDENTIALS` entry is; `TYPE` and
+/// `KMS_KEY_ID` are not credentials. The caller reads the clause as it did.
+fn encryption_credentials(p: &mut Parser<'_>) -> Vec<AstStageCredentialOption> {
+    let start = p.idx;
+    let open = match p.tokens.get(start + 1).map(|t| &t.kind) {
+        Some(TokenKind::Operator(Operator::Eq)) => start + 2,
+        Some(_) | None => start + 1,
+    };
+    let opens =
+        p.tokens.get(open).map(|t| &t.kind) == Some(&TokenKind::Punctuation(Punctuation::LParen));
+    let Some(close) = opens.then(|| p.closing_paren_index(open)).flatten() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    p.idx = open + 1;
+    while p.idx < close {
+        let names_credential = p.tokens.get(p.idx).is_some_and(|t| {
+            crate::parser::core::is_credential_value_property(
+                &t.lexeme(p.source).to_ascii_uppercase(),
+            )
+        });
+        let entry = p.idx;
+        match names_credential
+            .then(|| try_parse_credential_option(p))
+            .flatten()
+        {
+            Some(option) => found.push(option),
+            None => p.idx = entry + 1,
+        }
+    }
+    p.idx = start;
+    found
 }
 
 /// Walk a `CREDENTIALS = ( KEY = VALUE … )` block at the current token
@@ -593,6 +647,75 @@ fn extract_inline_credentials(p: &mut Parser<'_>, out: &mut Vec<AstStageCredenti
     }
 }
 
+/// The entries of a Databricks `COPY_OPTIONS (<key> [=] <value>, …)` at the
+/// current token, read as a property list ([`Parser::property_list_items`])
+/// and consumed through its `)`; `None`, consuming nothing, where no list
+/// follows the word or an entry has no value. A value's kind is its one
+/// token's, `List` for a parenthesised value, and `Other` for any other.
+fn databricks_copy_options(p: &mut Parser<'_>) -> Option<Vec<AstCopyOption>> {
+    let (items, past) = p.property_list_items(p.idx + 1)?;
+    let options = items
+        .iter()
+        .map(|item| {
+            let value_span = p.tokens_span(item.value_at, item.end)?;
+            let value_kind = if item.end == item.value_at + 1 {
+                super::alter_session::setting_value_kind(&p.tokens[item.value_at].kind)
+            } else if p.parens_end(item.value_at) == Some(item.end) {
+                AstSettingValueKind::List
+            } else {
+                AstSettingValueKind::Other
+            };
+            Some(AstCopyOption {
+                node_id: p.id_gen.next(),
+                span: p.tokens_span(item.first, item.end)?,
+                name_span: p.tokens_span(item.first, item.key_end)?,
+                value_span,
+                value_kind,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    p.idx = past;
+    Some(options)
+}
+
+/// The entries of a Databricks `CREDENTIAL (<key> = <value>, …)` at the
+/// current token, read as a property list ([`Parser::property_list_items`])
+/// and consumed through its `)`; `None`, consuming nothing, where no list
+/// follows the word (a named credential) or an entry has no value. A value
+/// written as one string is its text, a rendered placeholder or any other
+/// value is not; the values were recorded for masking as the list was met.
+fn databricks_temporary_credentials(p: &mut Parser<'_>) -> Option<Vec<AstStageCredentialOption>> {
+    let (items, past) = p.property_list_items(p.idx + 1)?;
+    let options = items
+        .iter()
+        .map(|item| {
+            let span = p.tokens_span(item.first, item.end)?;
+            let name_span = p.tokens_span(item.first, item.key_end)?;
+            let value_span = p.tokens_span(item.value_at, item.end)?;
+            let one_string =
+                item.end == item.value_at + 1 && p.tokens[item.value_at].kind.is_string_literal();
+            let value = if one_string && !p.span_overlaps_placeholder(value_span) {
+                let written = p.tokens[item.value_at].lexeme(p.source);
+                AstStageCredentialOptionValue::StringLiteral {
+                    span: value_span,
+                    text: decode_string_literal(written, p.dialect)
+                        .map_or_else(|| written.to_string(), |d| d.value),
+                }
+            } else {
+                AstStageCredentialOptionValue::Other { span: value_span }
+            };
+            Some(AstStageCredentialOption {
+                node_id: p.id_gen.next(),
+                span,
+                name_span,
+                value,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    p.idx = past;
+    Some(options)
+}
+
 /// Try to parse a `NAME = VALUE` copy option at the current position.
 ///
 /// On success, consumes through the value (a scalar token, or a full
@@ -627,11 +750,12 @@ fn try_parse_copy_option(p: &mut Parser<'_>) -> Option<AstCopyOption> {
     }
 
     // Value: a parenthesized block or a single scalar token.
-    let (value_start, first_end, is_lparen) = match p.peek_non_trivia() {
+    let (value_start, first_end, is_lparen, first_kind) = match p.peek_non_trivia() {
         Some(t) => (
             t.span.start,
             t.span.end,
             matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)),
+            super::alter_session::setting_value_kind(&t.kind),
         ),
         None => {
             p.idx = saved;
@@ -676,6 +800,10 @@ fn try_parse_copy_option(p: &mut Parser<'_>) -> Option<AstCopyOption> {
         value_span: crate::lexer::Span {
             start: value_start,
             end: value_end,
+        },
+        value_kind: match is_lparen {
+            true => AstSettingValueKind::List,
+            false => first_kind,
         },
     })
 }

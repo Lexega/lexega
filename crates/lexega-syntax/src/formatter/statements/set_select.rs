@@ -49,7 +49,7 @@ pub fn format_set_select(
     let body_end = set_select.right.span().end;
     if let Some(ref order_by) = set_select.order_by {
         printer.newline();
-        super::select::format_order_by_clause_tracked(printer, order_by, body_end)?;
+        super::select::format_order_by_clause_tracked(printer, order_by, order_by.span.start)?;
     }
     let limit_prev_end = set_select
         .order_by
@@ -81,39 +81,69 @@ pub fn format_set_select(
     Ok(())
 }
 
+/// The set operator `syntax_id` names, from its tokens: the mode, the
+/// operator, `ALL` or `DISTINCT`, and how it pairs columns, as written.
+/// `false`, emitting nothing, where the printer has no such node.
+fn format_set_operator_syntax(
+    printer: &mut Printer,
+    syntax_id: crate::syntax::SyntaxSetOperatorId,
+) -> bool {
+    let Some(syntax) = printer.get_set_operator(syntax_id) else {
+        return false;
+    };
+    if let Some(mode) = syntax.mode {
+        printer.push_span(mode);
+        printer.space();
+    }
+    printer.push_token_id(syntax.op_keyword);
+    if let Some(mod_token) = syntax.modifier_keyword {
+        printer.space();
+        printer.push_token_id(mod_token);
+    }
+    if let Some(pairing) = syntax.pairing {
+        printer.space();
+        printer.push_span(pairing);
+    }
+    true
+}
+
 /// Format the set operator keyword(s) using CST token IDs when available,
 /// falling back to keyword synthesis only when no syntax node exists.
 fn format_set_operator(
     printer: &mut Printer,
     set_select: &AstSetSelect,
 ) -> Result<(), FormatterError> {
-    // Try to emit from CST tokens first (preferred path)
-    if let Some(syntax_id) = set_select.set_op_syntax_id {
-        if let Some(syntax) = printer.get_set_operator(syntax_id) {
-            // Emit the operator keyword token (UNION/INTERSECT/EXCEPT/MINUS)
-            printer.push_token_id(syntax.op_keyword);
+    format_set_operator_of(
+        printer,
+        set_select.set_op_syntax_id,
+        &set_select.op,
+        set_select.modifier,
+    );
+    Ok(())
+}
 
-            // Emit the optional modifier token (ALL/DISTINCT)
-            if let Some(mod_token) = syntax.modifier_keyword {
-                printer.space();
-                printer.push_token_id(mod_token);
-            }
-
-            return Ok(());
+/// The set operator `op` with `modifier`, from the tokens of its syntax
+/// node `syntax_id` where the printer has it; else its keywords
+/// synthesized, for an AST built without a syntax arena.
+pub(crate) fn format_set_operator_of(
+    printer: &mut Printer,
+    syntax_id: Option<crate::syntax::SyntaxSetOperatorId>,
+    op: &AstSetOpKind,
+    modifier: AstSetModifier,
+) {
+    if let Some(syntax_id) = syntax_id {
+        if format_set_operator_syntax(printer, syntax_id) {
+            return;
         }
     }
-
-    // Fallback: synthesize keywords (for programmatically-constructed ASTs
-    // without a syntax arena, e.g. from tests or transformations)
-    let op_keyword = match set_select.op {
+    let op_keyword = match op {
         AstSetOpKind::Union => "UNION",
         AstSetOpKind::Intersect => "INTERSECT",
         AstSetOpKind::Except => "EXCEPT",
         AstSetOpKind::Minus => "MINUS",
     };
     printer.push_keyword(op_keyword);
-
-    match set_select.modifier {
+    match modifier {
         AstSetModifier::All => {
             printer.space();
             printer.push_keyword("ALL");
@@ -124,6 +154,4 @@ fn format_set_operator(
         }
         AstSetModifier::None => {}
     }
-
-    Ok(())
 }

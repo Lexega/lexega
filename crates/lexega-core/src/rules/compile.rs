@@ -66,6 +66,16 @@ pub enum CompileError {
         kind: String,
         suggestion: Option<String>,
     },
+    /// A comparison names a value its field never holds: the field holds
+    /// only the values of the closed set `set` (a type of the published
+    /// schema), and `value` is none of them. `suggestion` is the nearest
+    /// value there is.
+    ValueNotInSet {
+        path: String,
+        value: String,
+        set: String,
+        suggestion: Option<String>,
+    },
 }
 
 impl std::fmt::Display for CompileError {
@@ -106,6 +116,21 @@ impl std::fmt::Display for CompileError {
                 write!(f, "unknown statement kind '{}'", kind)?;
                 match suggestion {
                     Some(nearest) => write!(f, "; did you mean '{}'?", nearest),
+                    None => Ok(()),
+                }
+            }
+            Self::ValueNotInSet {
+                path,
+                value,
+                set,
+                suggestion,
+            } => {
+                write!(
+                    f,
+                    "path '{path}' never holds '{value}': its values are those of {set}"
+                )?;
+                match suggestion {
+                    Some(nearest) => write!(f, "; did you mean '{nearest}'?"),
                     None => Ok(()),
                 }
             }
@@ -154,8 +179,9 @@ pub struct CompiledPredicate {
 ///
 /// Carries the same `(path, value)` pair as the public
 /// [`FactWitness`] plus a `from_each` tag that distinguishes
-/// outermost-`each:` quantifier matches (the per-witness emission
-/// driver) from intermediate `exists:` matches. The flag never
+/// `each:` quantifier matches (the per-witness emission driver, whose
+/// innermost matches become findings) from intermediate `exists:`
+/// matches. The flag never
 /// crosses the rules-engine API boundary: `emit_for_match` reads it
 /// to decide emission cardinality, then constructs `FactWitness`
 /// values for the customer-facing `Finding.evidence`. Keeping the
@@ -179,7 +205,7 @@ pub(crate) enum EvalResult<'v> {
     NoMatch,
     /// Predicate matched. `witnesses` carries every relational-quantifier
     /// witness gathered along the way; `from_each` distinguishes
-    /// outermost-`each:` matches from intermediate `exists:` matches
+    /// `each:` matches from intermediate `exists:` matches
     /// so the engine's `emit_for_match` can apply per-witness
     /// emission semantics without the flag leaking onto the public
     /// `Finding.evidence` surface.
@@ -725,11 +751,9 @@ pub(crate) fn facts_present_mask(facts_value: &Value) -> u32 {
 // every arm constrains kind; one unbounded arm → Any). The inversion is
 // load-bearing — getting it backwards silently drops findings.
 //
-// `resolve_alias` (`any_dml`, …) is NOT wired into the evaluator, so an
-// alias literal fails to parse as a `StatementKind` and widens to `Any`.
-// If aliases are ever wired into `match_eq`, this gate MUST resolve them
-// identically; the kind-gate parity test guards against a tightening that
-// would false-skip.
+// A kind alias (`any_dml`, …) is written as its kinds when the rule loads
+// (`aliases::expand_kind_aliases`), so the gate sees only kind names; the
+// kind-gate parity test guards against a tightening that would false-skip.
 // ─────────────────────────────────────────────────────────────────────
 
 /// Bitset capacity over `StatementKind` discriminants. `StatementKind`
@@ -801,7 +825,7 @@ fn kind_literal_bit(lit: &PredicateLiteral) -> Option<usize> {
 /// True iff the path is exactly the top-level scalar `kind` field — the
 /// statement-kind discriminant. A path like `privilege.target.kind` is
 /// the kind of a *grant target*, not the statement, and must not gate.
-fn is_statement_kind_path(path: &FieldPath) -> bool {
+pub(crate) fn is_statement_kind_path(path: &FieldPath) -> bool {
     matches!(path.segments.as_slice(), [FieldName::Named(name)] if name == "kind")
 }
 
@@ -909,7 +933,9 @@ fn validate_root_field_paths(p: &Predicate) -> Result<(), CompileError> {
 /// Every fact path a rule may name, as `generate_schema` writes them from
 /// the facts types: a block per root (`@StatementFacts`, then each list's
 /// element type) and a line per path, ending ` >Type` for a list of
-/// objects and ` *` where the fields below are not known.
+/// objects, ` *` where the fields below are not known and ` =Type` for a
+/// value, or a list of values, of a closed set; then a block per closed
+/// set (`%Type`) listing its values, one per line.
 const FACT_PATHS: &str = include_str!("fact_paths.txt");
 
 /// The root of a statement's facts in [`FACT_PATHS`].
@@ -920,6 +946,8 @@ const FACTS_ROOT: &str = "StatementFacts";
 enum PathTo {
     /// A value with no fields of its own: a scalar, a list of scalars.
     Value,
+    /// A value, or a list of values, each one of the named closed set's.
+    OneOf(&'static str),
     /// A list of objects, each read under the named root.
     Elements(&'static str),
     /// Something whose fields are not known.
@@ -957,33 +985,56 @@ impl RootPaths {
     }
 }
 
-fn fact_paths() -> &'static std::collections::HashMap<&'static str, RootPaths> {
-    static TABLE: std::sync::OnceLock<std::collections::HashMap<&'static str, RootPaths>> =
-        std::sync::OnceLock::new();
+/// [`FACT_PATHS`], read: each root's paths, and each closed set's values.
+#[derive(Default)]
+struct FactTable {
+    roots: std::collections::HashMap<&'static str, RootPaths>,
+    sets: std::collections::HashMap<&'static str, Vec<&'static str>>,
+}
+
+/// The block of [`FACT_PATHS`] a line is read in.
+#[derive(Clone, Copy)]
+enum Block {
+    Root(&'static str),
+    Set(&'static str),
+}
+
+fn fact_paths() -> &'static FactTable {
+    static TABLE: std::sync::OnceLock<FactTable> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut table: std::collections::HashMap<&'static str, RootPaths> =
-            std::collections::HashMap::new();
-        let mut root: Option<&'static str> = None;
+        let mut table = FactTable::default();
+        let mut block: Option<Block> = None;
         for line in FACT_PATHS.lines() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             if let Some(name) = line.strip_prefix('@') {
-                root = Some(name);
-                table.entry(name).or_default();
+                block = Some(Block::Root(name));
+                table.roots.entry(name).or_default();
                 continue;
             }
-            let Some(root) = root else {
+            if let Some(name) = line.strip_prefix('%') {
+                block = Some(Block::Set(name));
+                table.sets.entry(name).or_default();
                 continue;
+            }
+            let root = match block {
+                Some(Block::Root(root)) => root,
+                Some(Block::Set(set)) => {
+                    table.sets.entry(set).or_default().push(line);
+                    continue;
+                }
+                None => continue,
             };
             let (path, to) = match line.split_once(' ') {
-                Some((path, end)) => match end.strip_prefix('>') {
-                    Some(element) => (path, PathTo::Elements(element)),
-                    None => (path, PathTo::Open),
+                Some((path, end)) => match (end.strip_prefix('>'), end.strip_prefix('=')) {
+                    (Some(element), _) => (path, PathTo::Elements(element)),
+                    (None, Some(set)) => (path, PathTo::OneOf(set)),
+                    (None, None) => (path, PathTo::Open),
                 },
                 None => (line, PathTo::Value),
             };
-            let entry = table.entry(root).or_default();
+            let entry = table.roots.entry(root).or_default();
             for (at, _) in path.match_indices('.') {
                 entry.inner.insert(&path[..at]);
             }
@@ -1010,9 +1061,10 @@ pub enum PathProblem {
 }
 
 /// Where a valid path leads: the root a quantifier's body is read under,
-/// or nothing a body could be read under.
+/// the closed set its values are of, or neither.
 enum PathEnd {
     Elements(&'static str),
+    OneOf(&'static str),
     Other,
 }
 
@@ -1023,7 +1075,7 @@ fn resolve_fact_path(
     path: &FieldPath,
     shown: &str,
 ) -> Result<PathEnd, PathProblem> {
-    let table = fact_paths();
+    let table = &fact_paths().roots;
     let mut root = root;
     let mut at = String::new();
     let mut walked = shown.to_string();
@@ -1040,7 +1092,7 @@ fn resolve_fact_path(
                         at.clear();
                     }
                     Some(PathTo::Open) => return Ok(PathEnd::Other),
-                    Some(PathTo::Value) | None => {}
+                    Some(PathTo::Value) | Some(PathTo::OneOf(_)) | None => {}
                 }
                 if !walked.is_empty() {
                     walked.push('.');
@@ -1053,7 +1105,7 @@ fn resolve_fact_path(
                     Some(PathTo::Elements(_)) => {
                         return Err(PathProblem::ThroughList { list: walked });
                     }
-                    Some(PathTo::Value) | None => {}
+                    Some(PathTo::Value) | Some(PathTo::OneOf(_)) | None => {}
                 }
                 let candidate = match at.is_empty() {
                     true => name.clone(),
@@ -1080,20 +1132,66 @@ fn resolve_fact_path(
         .and_then(|paths| paths.paths.get(at.as_str()).copied());
     Ok(match end {
         Some(PathTo::Elements(element)) => PathEnd::Elements(element),
+        Some(PathTo::OneOf(set)) => PathEnd::OneOf(set),
         Some(PathTo::Value) | Some(PathTo::Open) | None => PathEnd::Other,
     })
+}
+
+/// Refuse a value `op` compares a field of the closed set `set` with that
+/// is none of the set's values: the comparison could never hold (or,
+/// negated, always would). `path` is the field as the rule names it.
+fn check_closed_set_values(path: String, op: &ScalarOp, set: &str) -> Result<(), CompileError> {
+    let Some(values) = fact_paths().sets.get(set) else {
+        return Ok(());
+    };
+    let literals: &[PredicateLiteral] = match op {
+        ScalarOp::Eq(lit)
+        | ScalarOp::EqExplicit(lit)
+        | ScalarOp::Neq(lit)
+        | ScalarOp::Contains(lit) => std::slice::from_ref(lit),
+        ScalarOp::In(lits)
+        | ScalarOp::NotIn(lits)
+        | ScalarOp::ContainsAny(lits)
+        | ScalarOp::ContainsAll(lits) => lits,
+        ScalarOp::Gt(_)
+        | ScalarOp::Lt(_)
+        | ScalarOp::Gte(_)
+        | ScalarOp::Lte(_)
+        | ScalarOp::Matches(_)
+        | ScalarOp::InList(_)
+        | ScalarOp::NotInList(_)
+        | ScalarOp::AllInField(_)
+        | ScalarOp::Exists(_)
+        | ScalarOp::IsNull(_)
+        | ScalarOp::Range { .. } => return Ok(()),
+    };
+    for literal in literals {
+        let PredicateLiteral::String(value) = literal else {
+            continue;
+        };
+        if !values.contains(&value.as_str()) {
+            return Err(CompileError::ValueNotInSet {
+                path,
+                value: value.clone(),
+                set: set.to_string(),
+                suggestion: nearest_name(value, values).map(str::to_string),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a path, anywhere in `p`, that names no fact: read under `root`,
 /// whose path within the statement's facts is `shown`. A quantifier's body
 /// is read under the list's element type.
 fn validate_fact_paths(p: &Predicate, root: &'static str, shown: &str) -> Result<(), CompileError> {
+    let named = |path: &FieldPath| match shown.is_empty() {
+        true => path.render(),
+        false => format!("{shown}.{}", path.render()),
+    };
     let check = |path: &FieldPath| {
         resolve_fact_path(root, path, shown).map_err(|problem| CompileError::UnknownFactPath {
-            path: match shown.is_empty() {
-                true => path.render(),
-                false => format!("{shown}.{}", path.render()),
-            },
+            path: named(path),
             problem,
         })
     };
@@ -1106,7 +1204,10 @@ fn validate_fact_paths(p: &Predicate, root: &'static str, shown: &str) -> Result
         }
         Predicate::Not(inner) => validate_fact_paths(inner, root, shown),
         Predicate::Scalar(s) => {
-            check(&s.path)?;
+            match check(&s.path)? {
+                PathEnd::OneOf(set) => check_closed_set_values(named(&s.path), &s.op, set)?,
+                PathEnd::Elements(_) | PathEnd::Other => {}
+            }
             s.op.compared_field()
                 .map_or(Ok(()), |field| check(field).map(|_| ()))
         }
@@ -1120,14 +1221,8 @@ fn validate_fact_paths(p: &Predicate, root: &'static str, shown: &str) -> Result
                 Quantifier::Count(_) => return Ok(()),
             };
             match end {
-                PathEnd::Elements(element) => {
-                    let inner = match shown.is_empty() {
-                        true => r.path.render(),
-                        false => format!("{shown}.{}", r.path.render()),
-                    };
-                    validate_fact_paths(body, element, &inner)
-                }
-                PathEnd::Other => Ok(()),
+                PathEnd::Elements(element) => validate_fact_paths(body, element, &named(&r.path)),
+                PathEnd::OneOf(_) | PathEnd::Other => Ok(()),
             }
         }
     }
@@ -2991,6 +3086,108 @@ any_of:
             let parsed = parse_yaml(yaml).expect("predicate parses");
             assert!(compile(&parsed).is_ok(), "{yaml}");
         }
+    }
+
+    #[test]
+    fn a_value_a_closed_field_never_holds_is_refused_with_the_nearest_value() {
+        for (yaml, path, value, set, suggestion) in [
+            (
+                "privilege.target.kind: {not_in: [role, database_role]}",
+                "privilege.target.kind",
+                "database_role",
+                "ObjectKind",
+                None,
+            ),
+            (
+                "privilege.target.kind: {in: [table, viw]}",
+                "privilege.target.kind",
+                "viw",
+                "ObjectKind",
+                Some("view"),
+            ),
+            (
+                "privilege.target.kind: databse",
+                "privilege.target.kind",
+                "databse",
+                "ObjectKind",
+                Some("database"),
+            ),
+            (
+                "query.scopes: {exists: {joins: {each: {kind: {eq: lefft}}}}}",
+                "query.scopes.joins.kind",
+                "lefft",
+                "JoinKind",
+                Some("left"),
+            ),
+            (
+                "query.scopes: {exists: {joins: {exists: {kind: {neq: outer}}}}}",
+                "query.scopes.joins.kind",
+                "outer",
+                "JoinKind",
+                None,
+            ),
+            (
+                "query.scopes: {exists: {where_predicates: {exists: {root.logical_chain.op: andd}}}}",
+                "query.scopes.where_predicates.root.logical_chain.op",
+                "andd",
+                "LogicalChainOp",
+                Some("and"),
+            ),
+            (
+                "ddl.function.body.statement_kinds: {contains_any: [execute_immediate, execute]}",
+                "ddl.function.body.statement_kinds",
+                "execute",
+                "FunctionBodyStatementType",
+                None,
+            ),
+            (
+                "ddl.function.body.statement_kinds: {contains: execute_immediat}",
+                "ddl.function.body.statement_kinds",
+                "execute_immediat",
+                "FunctionBodyStatementType",
+                Some("execute_immediate"),
+            ),
+        ] {
+            let parsed = parse_yaml(yaml).expect("predicate parses");
+            assert_eq!(
+                compile(&parsed).err(),
+                Some(CompileError::ValueNotInSet {
+                    path: path.to_string(),
+                    value: value.to_string(),
+                    set: set.to_string(),
+                    suggestion: suggestion.map(str::to_string),
+                }),
+                "{yaml}"
+            );
+        }
+        for yaml in [
+            "privilege.target.kind: {in: [role, table]}",
+            "privilege.target.kind: {not_in: [role]}",
+            "privilege.target.kind: {matches: \"data*\"}",
+            "privilege.target.kind: {exists: false}",
+            // A literal that is not a string is no value of the set's.
+            "privilege.target.kind: null",
+            "query.scopes: {exists: {joins: {all: {kind: {in: [left, full_outer]}}}}}",
+            "ddl.function.body.statement_kinds: {contains_all: [execute_immediate]}",
+            // A free string is no closed set.
+            "ddl.network_rule.mode: anything",
+            // Nor is a type with a data variant: `and` and a named operator.
+            "query.scopes: {exists: {where_predicates: {exists: {root.binary_op.op: {in: [and, \"@>\"]}}}}}",
+        ] {
+            let parsed = parse_yaml(yaml).expect("predicate parses");
+            assert!(compile(&parsed).is_ok(), "{yaml}");
+        }
+    }
+
+    #[test]
+    fn a_closed_field_value_error_names_the_path_the_value_and_the_set() {
+        let parsed =
+            parse_yaml("privilege.target.kind: {in: [table, viw]}").expect("predicate parses");
+        let message = compile(&parsed).expect_err("refused").to_string();
+        assert_eq!(
+            message,
+            "path 'privilege.target.kind' never holds 'viw': its values are those of ObjectKind; did you mean 'view'?"
+        );
     }
 
     #[test]

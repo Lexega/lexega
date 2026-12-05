@@ -284,3 +284,76 @@ fn test_collate_not_null_comments() {
     verify_formatting_safe(&sql, &formatted)
         .expect("test_collate_not_null_comments.sql formatting should be safe");
 }
+
+// ============================================================================
+// Comments in a T-SQL procedure's head and body
+// ============================================================================
+
+/// `sql` formatted in the mssql dialect, its tokens and comments checked.
+fn format_mssql(sql: &str) -> String {
+    let config = FormatterConfig {
+        dialect: lexega_syntax::dialect::mssql(),
+        ..Default::default()
+    };
+    let formatted = format_sql_with_config(sql, &config)
+        .unwrap_or_else(|e| panic!("Format failed: {e}\nSQL: {sql}"));
+    lexega_syntax::verify_formatting_safe_with_dialect(sql, &formatted, config.dialect.as_ref())
+        .unwrap_or_else(|e| panic!("Verification failed: {e}\nSQL: {sql}\nFormatted: {formatted}"));
+    formatted
+}
+
+/// A comment between a procedure's name and its body's first statement,
+/// before, among or after its parameters, is written once.
+#[test]
+fn test_tsql_procedure_comment_before_its_parameters_is_written_once() {
+    for sql in [
+        "CREATE PROCEDURE dbo.p /* c1 */ @x INT AS BEGIN SET NOCOUNT ON END",
+        "CREATE PROCEDURE dbo.p\n    /* c1 */ @x INT /* c2 */,\n    -- c3\n    @y INT\nAS\nBEGIN\n    SET NOCOUNT ON;\nEND;\n",
+        "CREATE OR ALTER PROCEDURE [dbo].[p] /* c1 */ @x INT = 1 OUTPUT AS SET NOCOUNT ON;",
+        "CREATE PROCEDURE dbo.p /* c1 */ AS BEGIN SET NOCOUNT ON END",
+        "CREATE PROCEDURE dbo.p @since DATETIME2 /* c1 */ AS /* c2 */ BEGIN /* c3 */ SET NOCOUNT ON END",
+        "CREATE PROCEDURE dbo.p (@x INT) /* c1 */ AS -- c3\nSET NOCOUNT ON;",
+    ] {
+        let formatted = format_mssql(sql);
+        for comment in ["/* c1 */", "/* c2 */", "-- c3"] {
+            assert_eq!(
+                formatted.matches(comment).count(),
+                sql.matches(comment).count(),
+                "{comment}: {formatted}"
+            );
+        }
+    }
+}
+
+/// A comment before a procedure's first parameter leaves the parameter in
+/// the procedure's parameter list.
+#[test]
+fn test_tsql_procedure_parameter_after_a_comment_is_read() {
+    let mssql = lexega_syntax::dialect::mssql();
+    for sql in [
+        "CREATE PROCEDURE dbo.p /* c1 */ @x INT AS BEGIN SET NOCOUNT ON END",
+        "CREATE PROCEDURE dbo.p -- c1\n    @x INT\nAS\nBEGIN\n    SET NOCOUNT ON;\nEND;\n",
+    ] {
+        let script = lexega_syntax::parse_sql_with_dialect(sql, mssql.as_ref())
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let Some(lexega_syntax::AstStmt::CreateProcedure(procedure)) = script.stmts.first() else {
+            panic!("{sql}: {:?}", script.stmts);
+        };
+        let names: Vec<&str> = procedure
+            .params
+            .iter()
+            .filter_map(|param| param.name_span)
+            .map(|span| &sql[span.start as usize..span.end as usize])
+            .collect();
+        assert_eq!(names, ["@x"], "{sql}");
+    }
+}
+
+/// A comment written after a procedure body's `BEGIN` stays after it.
+#[test]
+fn test_tsql_procedure_comment_after_begin_stays_after_it() {
+    let formatted = format_mssql("CREATE PROCEDURE dbo.p AS BEGIN /* c */ SET NOCOUNT ON END");
+    let begin = formatted.find("BEGIN").expect("BEGIN");
+    let comment = formatted.find("/* c */").expect("comment");
+    assert!(begin < comment, "{formatted}");
+}

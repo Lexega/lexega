@@ -100,6 +100,7 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::Perform(_)
         | AstStmt::SetSelect(_)
         | AstStmt::ValuesQuery(_)
+        | AstStmt::PipeQuery(_)
         | AstStmt::Insert(_)
         | AstStmt::ReplaceInto(_)
         | AstStmt::MultiInsert(_)
@@ -133,6 +134,12 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         // A view, a materialized view and a dynamic table hold their
         // query; `CREATE TABLE` holds one only as `CREATE TABLE … AS`.
         AstStmt::CreateView(_) | AstStmt::CreateDynamicTable(_) => StatementRoute::Relational,
+        // `ALTER VIEW … AS query` restates the view: it lowers as one where
+        // its query parsed. Any other `ALTER VIEW` is DDL.
+        AstStmt::AlterView(v) => match v.parsed_definition() {
+            Some(_) => StatementRoute::Relational,
+            None => StatementRoute::Ddl,
+        },
         AstStmt::CreateTable(ct) => match ct.variant {
             crate::ast::AstCreateTableVariant::Ctas => StatementRoute::Relational,
             crate::ast::AstCreateTableVariant::Plain
@@ -151,6 +158,18 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         AstStmt::LetCursor { parsed_query, .. } => match parsed_query {
             Some(_) => StatementRoute::Relational,
             None => StatementRoute::Ddl,
+        },
+
+        // A `RETURN` of a value and a `SET` of variables lower as the one
+        // row their expressions make, so what the expressions call and
+        // read is read as a query's is. A `RETURN` of nothing has none.
+        AstStmt::Return { expr, .. } => match expr {
+            Some(_) => StatementRoute::Relational,
+            None => StatementRoute::Ddl,
+        },
+        AstStmt::SetVariable { values, .. } => match values.is_empty() {
+            false => StatementRoute::Relational,
+            true => StatementRoute::Ddl,
         },
 
         AstStmt::OpaqueContent { .. }
@@ -182,6 +201,10 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::AlterDatashare(_)
         | AstStmt::CreateSecurityIntegration(_)
         | AstStmt::AlterSecurityIntegration(_)
+        | AstStmt::CreateCatalogIntegration(_)
+        | AstStmt::AlterCatalogIntegration(_)
+        | AstStmt::CreateMcpServer(_)
+        | AstStmt::CreateExternalMcpServer(_)
         | AstStmt::AlterReplicationGroup(_)
         | AstStmt::AlterFailoverGroup(_)
         | AstStmt::AlterAuthenticationPolicy(_)
@@ -214,7 +237,6 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::AlterTask(_)
         | AstStmt::AlterType(_)
         | AstStmt::AlterUser(_)
-        | AstStmt::AlterView(_)
         | AstStmt::AlterVolume(_)
         | AstStmt::AlterWarehouse(_)
         | AstStmt::AnalyzeStmt(_)
@@ -233,6 +255,7 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::BqDropSearchIndex(_)
         | AstStmt::BqDropSnapshotTable(_)
         | AstStmt::BqDropVectorIndex(_)
+        | AstStmt::DbxCommand(_)
         | AstStmt::BqExportData(_)
         | AstStmt::BqExportModel(_)
         | AstStmt::BqLoadData(_)
@@ -310,6 +333,7 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::MssqlExecuteAs(_)
         | AstStmt::MssqlRevert { .. }
         | AstStmt::MssqlAuditDdl(_)
+        | AstStmt::MssqlEventDdl(_)
         | AstStmt::MssqlSecurityObjectDdl(_)
         | AstStmt::Describe(_)
         | AstStmt::DescribeHistory(_)
@@ -420,7 +444,7 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::PgNotify(_)
         | AstStmt::PgPublication(_)
         | AstStmt::PgReassignOwned(_)
-        | AstStmt::PgRefreshMatview(_)
+        | AstStmt::Refresh(_)
         | AstStmt::PgSet(_)
         | AstStmt::PgSubscription(_)
         | AstStmt::PgUnlisten(_)
@@ -433,11 +457,9 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::Repeat(_)
         | AstStmt::Resignal { .. }
         | AstStmt::Restore(_)
-        | AstStmt::Return { .. }
         | AstStmt::Revoke(_)
         | AstStmt::Rollback { .. }
         | AstStmt::Savepoint(_)
-        | AstStmt::SetVariable { .. }
         | AstStmt::Show(_)
         | AstStmt::Signal { .. }
         | AstStmt::Truncate(_)
@@ -469,6 +491,10 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::CreateService(_)
         | AstStmt::AlterService(_)
         | AstStmt::CreateNotebook(_)
+        | AstStmt::CreateSnapshot(_)
+        | AstStmt::AlterSnapshot(_)
+        | AstStmt::CreateContact(_)
+        | AstStmt::AlterContact(_)
         | AstStmt::AlterNotebook(_)
         | AstStmt::CreateSemanticView(_)
         | AstStmt::AlterSemanticView(_)
@@ -505,7 +531,10 @@ fn lower_via_rel(stmt: &AstStmt, inputs: &IrLowerInputs) -> Result<LoweredStatem
         inputs.session,
         inputs.catalog,
         inputs.model_catalog,
-        AroundStatement::under(inputs.meaning),
+        AroundStatement {
+            holes: inputs.holes,
+            ..AroundStatement::under(inputs.meaning)
+        },
     )?;
     Ok(LoweredStatement::Rel {
         plan,
@@ -516,13 +545,46 @@ fn lower_via_rel(stmt: &AstStmt, inputs: &IrLowerInputs) -> Result<LoweredStatem
     })
 }
 
-/// Place the name of the relation `plan` acts on in `session`, as the
-/// relational lowering places every relation it names, so a statement is
-/// named alike whichever arm lowers it. Other objects keep the name as
+/// Place the name of the object `plan` acts on in `session` where its kind
+/// is placed there ([`placed_in_session`]), as the relational lowering
+/// places every relation it names, so a statement is named alike whichever
+/// arm lowers it. Other objects, and a name the
+/// statement computes when it runs (`IDENTIFIER(:t)`), keep the name as
 /// written.
-fn place_relation_target(plan: &mut crate::ir::ddl_plan::DdlPlan, session: &SessionContext) {
+fn place_relation_target(
+    plan: &mut crate::ir::ddl_plan::DdlPlan,
+    session: &SessionContext,
+    source: &str,
+) {
+    if !placed_in_session(plan.object_kind) {
+        return;
+    }
+    if let Some(target) = plan.target.as_mut() {
+        let at_run_time = crate::ir::utils::slice_span(source, target.span)
+            .is_some_and(crate::ir::utils::written_at_run_time);
+        if !at_run_time {
+            session.place(&mut target.db, &mut target.schema);
+        }
+    }
+}
+
+/// Whether an object of `kind` named without its catalog and schema is the
+/// one of that name in the session's: a relation, or a function or
+/// procedure, which Databricks and Snowflake create in the current schema.
+pub(crate) fn placed_in_session(kind: crate::facts::identity::ObjectKind) -> bool {
     use crate::facts::identity::ObjectKind;
-    let relation = match plan.object_kind {
+    names_a_relation(kind)
+        || matches!(
+            kind,
+            ObjectKind::Function | ObjectKind::Procedure | ObjectKind::Routine
+        )
+}
+
+/// Whether an object of `kind` is a relation: a table or a view of any
+/// sort.
+pub(crate) fn names_a_relation(kind: crate::facts::identity::ObjectKind) -> bool {
+    use crate::facts::identity::ObjectKind;
+    match kind {
         ObjectKind::Table
         | ObjectKind::View
         | ObjectKind::MaterializedView
@@ -533,16 +595,19 @@ fn place_relation_target(plan: &mut crate::ir::ddl_plan::DdlPlan, session: &Sess
         | ObjectKind::Tag
         | ObjectKind::Procedure
         | ObjectKind::Function
+        | ObjectKind::Routine
         | ObjectKind::Trigger
         | ObjectKind::Stage
         | ObjectKind::FileFormat
         | ObjectKind::Pipe
+        | ObjectKind::Flow
         | ObjectKind::Stream
         | ObjectKind::ApiIntegration
         | ObjectKind::StorageIntegration
         | ObjectKind::ExternalAccessIntegration
         | ObjectKind::NotificationIntegration
         | ObjectKind::SecurityIntegration
+        | ObjectKind::CatalogIntegration
         | ObjectKind::Warehouse
         | ObjectKind::Task
         | ObjectKind::Alert
@@ -553,6 +618,9 @@ fn place_relation_target(plan: &mut crate::ir::ddl_plan::DdlPlan, session: &Sess
         | ObjectKind::Role
         | ObjectKind::User
         | ObjectKind::Share
+        | ObjectKind::Recipient
+        | ObjectKind::Provider
+        | ObjectKind::AccessPolicy
         | ObjectKind::Account
         | ObjectKind::Session
         | ObjectKind::MaskingPolicy
@@ -576,18 +644,56 @@ fn place_relation_target(plan: &mut crate::ir::ddl_plan::DdlPlan, session: &Sess
         | ObjectKind::Catalog
         | ObjectKind::Volume
         | ObjectKind::ExternalLocation
+        | ObjectKind::ServiceCredential
         | ObjectKind::StorageCredential
         | ObjectKind::Metastore
+        | ObjectKind::AnyFile
+        | ObjectKind::AnonymousFunction
         | ObjectKind::Datashare
         | ObjectKind::Index
         | ObjectKind::Group
         | ObjectKind::ExternalSchema
         | ObjectKind::FailoverGroup
         | ObjectKind::Synonym
+        | ObjectKind::Listing
+        | ObjectKind::Notebook
+        | ObjectKind::Workspace
+        | ObjectKind::Agent
+        | ObjectKind::CortexExtension
+        | ObjectKind::CortexSearchService
+        | ObjectKind::Dataset
+        | ObjectKind::DbtProject
+        | ObjectKind::DcmProject
+        | ObjectKind::Experiment
+        | ObjectKind::Gateway
+        | ObjectKind::GitRepository
+        | ObjectKind::ImageRepository
+        | ObjectKind::MaintenancePolicy
+        | ObjectKind::McpServer
+        | ObjectKind::ExternalMcpServer
+        | ObjectKind::Model
+        | ObjectKind::ModelMonitor
+        | ObjectKind::PackagesPolicy
+        | ObjectKind::PrivacyPolicy
+        | ObjectKind::RestrictedSessionScope
+        | ObjectKind::Snapshot
+        | ObjectKind::SnapshotPolicy
+        | ObjectKind::SnapshotSet
+        | ObjectKind::StorageLifecyclePolicy
+        | ObjectKind::ApplicationService
+        | ObjectKind::ArtifactRepository
+        | ObjectKind::Contact
+        | ObjectKind::OrganizationProfile
+        | ObjectKind::Application
+        | ObjectKind::ApplicationPackage
+        | ObjectKind::ComputePool
+        | ObjectKind::ExternalVolume
+        | ObjectKind::Connection
+        | ObjectKind::Service
+        | ObjectKind::Streamlit
+        | ObjectKind::SemanticView
+        | ObjectKind::Integration
         | ObjectKind::Generic => false,
-    };
-    if let (true, Some(target)) = (relation, plan.target.as_mut()) {
-        session.place(&mut target.db, &mut target.schema);
     }
 }
 
@@ -603,10 +709,14 @@ fn place_relation_target(plan: &mut crate::ir::ddl_plan::DdlPlan, session: &Sess
 fn lower_via_ddl(stmt: &AstStmt, inputs: &IrLowerInputs) -> Result<LoweredStatement, LowerError> {
     match lower_ddl_stmt(stmt, inputs) {
         Some(mut plan) => {
-            place_relation_target(&mut plan, inputs.session);
+            place_relation_target(&mut plan, inputs.session, inputs.source);
             let privilege_plan = match stmt {
                 AstStmt::Grant(g) => Some(super::lower_grant_to_privilege_plan(g)),
                 AstStmt::Revoke(r) => Some(super::lower_revoke_to_privilege_plan(r)),
+                AstStmt::Deny(d) => Some(super::lower_deny_to_privilege_plan(d)),
+                AstStmt::AlterAuthorization(a) => {
+                    Some(super::lower_alter_authorization_to_privilege_plan(a))
+                }
                 _ => None,
             };
             Ok(LoweredStatement::Ddl {

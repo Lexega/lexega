@@ -369,6 +369,7 @@ impl Formatter {
             | AstStmt::MssqlExecuteAs(_)
             | AstStmt::MssqlRevert { .. }
             | AstStmt::MssqlAuditDdl(_)
+            | AstStmt::MssqlEventDdl(_)
             | AstStmt::MssqlSecurityObjectDdl(_)
             | AstStmt::PgDropExtension(_)
             | AstStmt::AlterView(_)
@@ -382,6 +383,7 @@ impl Formatter {
             | AstStmt::PgDropIndex(_)
             | AstStmt::PgCreateTablespace(_)
             | AstStmt::PgDropTablespace(_)
+            | AstStmt::DbxCommand(_)
             | AstStmt::BqExportData(_)
             | AstStmt::BqLoadData(_)
             | AstStmt::MysqlLoadData(_)
@@ -477,6 +479,10 @@ impl Formatter {
             | AstStmt::AlterDatashare(_)
             | AstStmt::CreateSecurityIntegration(_)
             | AstStmt::AlterSecurityIntegration(_)
+            | AstStmt::CreateCatalogIntegration(_)
+            | AstStmt::AlterCatalogIntegration(_)
+            | AstStmt::CreateMcpServer(_)
+            | AstStmt::CreateExternalMcpServer(_)
             | AstStmt::AlterReplicationGroup(_)
             | AstStmt::AlterFailoverGroup(_)
             | AstStmt::CreateTag(_)
@@ -502,6 +508,10 @@ impl Formatter {
             | AstStmt::CreateService(_)
             | AstStmt::AlterService(_)
             | AstStmt::CreateNotebook(_)
+            | AstStmt::CreateSnapshot(_)
+            | AstStmt::AlterSnapshot(_)
+            | AstStmt::CreateContact(_)
+            | AstStmt::AlterContact(_)
             | AstStmt::AlterNotebook(_)
             | AstStmt::CreateSemanticView(_)
             | AstStmt::AlterSemanticView(_)
@@ -559,6 +569,7 @@ impl Formatter {
             // (MySQL `TABLE tbl ...` is handled inside format_select, the
             // single chokepoint for every SELECT-formatting path.)
             AstStmt::Select(_) | AstStmt::SetSelect(_) => statements::format_select(printer, stmt),
+            AstStmt::PipeQuery(pipe) => statements::select::format_pipe_query(printer, pipe),
             AstStmt::Insert(s) => statements::format_insert(printer, s),
             AstStmt::MultiInsert(s) => statements::format_multi_insert(printer, s),
             AstStmt::Update(s) => statements::format_update(printer, s),
@@ -685,49 +696,15 @@ impl Formatter {
             } => statements::format_cancel(printer, *span, *job_id_expr_span),
 
             // ─── Format-function delegations: procedure/function DDL ───
-            AstStmt::CreateProcedure(s) => statements::format_create_procedure(
-                printer,
-                s.span,
-                s.create_span,
-                s.or_replace_span,
-                s.or_alter_span,
-                s.definer.as_ref().map(|d| d.span),
-                s.procedure_keyword_span,
-                s.name_span,
-                s.params_span,
-                s.returns_span,
-                &s.language,
-                s.body_span,
-                s.body_stmt.as_deref(),
-                s.opening_delimiter_token,
-                s.closing_delimiter_token,
-            ),
+            AstStmt::CreateProcedure(s) => statements::format_create_procedure(printer, s),
 
-            AstStmt::CreateFunction(s) => statements::format_create_function(
-                printer,
-                s.span,
-                s.create_span,
-                s.or_replace_span,
-                s.or_alter_span,
-                s.definer.as_ref().map(|d| d.span),
-                s.temp_keyword_span,
-                s.aggregate_keyword_span,
-                s.function_keyword_span,
-                s.if_not_exists_span,
-                s.name_span,
-                s.params_span,
-                s.returns,
-                s.body_span,
-                s.body_stmt.as_deref(),
-                s.opening_delimiter_token,
-                s.closing_delimiter_token,
-            ),
+            AstStmt::CreateFunction(s) => statements::format_create_function(printer, s),
 
             AstStmt::CreateTableFunction(s) => statements::format_create_table_function(
                 printer,
                 s.span,
                 s.create_span,
-                s.or_replace_span,
+                s.or_clause.map(|clause| clause.span),
                 s.temp_keyword_span,
                 s.table_keyword_span,
                 s.function_keyword_span,
@@ -738,14 +715,16 @@ impl Formatter {
 
             // ─── Format-function delegations: data loading ───
             AstStmt::CopyIntoTable {
+                span,
                 table_name,
                 from_span,
                 options_span,
                 ..
             } => {
                 // The target with the column list written after it.
+                let target_end = from_span.map_or(span.end, |from| from.start);
                 let target = printer
-                    .tokens_span_within(table_name.span.start, from_span.start)
+                    .tokens_span_within(table_name.span.start, target_end)
                     .unwrap_or(table_name.span);
                 statements::format_copy_into_table(printer, target, *from_span, *options_span)
             }
@@ -861,7 +840,7 @@ impl Formatter {
             AstStmt::PgExecute(s) => statements::format_pg_execute(printer, s),
             AstStmt::PgDeallocate(s) => statements::format_pg_deallocate(printer, s),
             AstStmt::PgCopy(s) => statements::format_pg_copy(printer, s),
-            AstStmt::PgRefreshMatview(s) => statements::format_pg_refresh_matview(printer, s),
+            AstStmt::Refresh(s) => statements::format_refresh(printer, s),
 
             // ─── Scripting fallback (not handled by format_scripting_statement) ───
             AstStmt::Block { .. }
@@ -1035,21 +1014,23 @@ impl Formatter {
                     printer.push(" ");
                     format_expression(printer, expr)?;
                 }
-                crate::ast::AstJoinConstraint::Using(columns) => {
+                crate::ast::AstJoinConstraint::Using(using) => {
                     printer.push(" ");
                     printer.push_keyword("USING");
                     printer.push(" ");
-                    printer.push("(");
-                    for (i, col) in columns.iter().enumerate() {
-                        if i > 0 {
-                            printer.push_comma();
+                    printer.push_span(using.lparen_span);
+                    let mut prev_end: Option<u32> = None;
+                    for col in &using.columns {
+                        if let Some(end) = prev_end {
+                            printer.push_comma_from_source(end, col.span.start);
                             if printer.config().space_after_comma {
                                 printer.space();
                             }
                         }
                         printer.push_span(col.span);
+                        prev_end = Some(col.span.end);
                     }
-                    printer.push(")");
+                    printer.push_span(using.rparen_span);
                 }
                 crate::ast::AstJoinConstraint::None => {}
             }
@@ -1127,9 +1108,6 @@ mod inline_tests {
             template_blocks: vec![],
             comment_spans: vec![],
             read_bodies: vec![],
-            setting_values: vec![],
-            bulk_options: vec![],
-            held_names: vec![],
             cut_statements: vec![],
         };
 

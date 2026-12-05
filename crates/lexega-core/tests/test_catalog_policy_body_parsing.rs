@@ -18,6 +18,17 @@ fn test_extract_tables_from_exists_subquery() {
     assert_eq!(tables[0].schema.name, "security");
 }
 
+// A `ROWS FROM` names no table; the tables its functions read are found.
+#[test]
+fn test_extract_tables_from_rows_from() {
+    let body =
+        "EXISTS (SELECT 1 FROM ROWS FROM (unnest((SELECT ids FROM security.grants))) AS r(id) \
+                WHERE r.id = 1)";
+    let tables = extract_tables_from_policy_body(body);
+    let names: Vec<&str> = tables.iter().map(|t| t.name.name.as_str()).collect();
+    assert_eq!(names, ["grants"], "{tables:?}");
+}
+
 #[test]
 fn test_extract_tables_from_case_with_exists() {
     // Typical masking policy body

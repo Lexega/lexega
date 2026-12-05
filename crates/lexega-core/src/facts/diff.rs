@@ -31,7 +31,7 @@ use crate::lexer::token::Span;
 use super::catalog::CatalogTag;
 use super::ddl::DdlAction;
 use super::expr::{FuncCallExpr, WindowFunctionName};
-use super::identity::{ColumnRef, IdentName, ObjectRef, PrincipalRef, TableRef};
+use super::identity::{ColumnRef, IdentName, ObjectRef, PrincipalRef, TableRef, TextOrigin};
 use super::literal::{DataType, LiteralValue};
 use super::policy::PolicyBodySemantics;
 use super::privilege::Privilege;
@@ -91,6 +91,11 @@ pub enum DiffEvent {
     TableRemoved {
         table: TableRef,
     },
+    /// The head reads tables of two or more schemas, one of which the
+    /// baseline reads no table of. `schemas` are the head's schemas, in
+    /// the order it first reads them. A table named without a schema or
+    /// database is in none; one named with a database and no schema is in
+    /// that database's default schema, written `db..`.
     CrossSchemaIntroduced {
         schemas: Vec<IdentName>,
     },
@@ -144,8 +149,31 @@ pub enum DiffEvent {
         direction: WriteBoundedness,
         tables: Vec<TableRef>,
     },
+    // ───────────── MERGE ─────────────
+    /// A `MERGE`'s `ON` condition changed: which target rows match which
+    /// source rows.
+    MergeConditionChanged {
+        table: TableRef,
+    },
+    /// A `MERGE` branch the head has and the baseline did not.
+    MergeBranchAdded {
+        table: TableRef,
+        when: super::query::MergeBranchKind,
+        action: super::query::MergeActionFacts,
+    },
+    /// A `MERGE` branch the baseline had and the head does not.
+    MergeBranchRemoved {
+        table: TableRef,
+        when: super::query::MergeBranchKind,
+        action: super::query::MergeActionFacts,
+    },
 
     // ───────────── JOIN ─────────────
+    /// A join between two relations (tables, views, CTEs, models) the
+    /// head has and the baseline does not. A table function in the FROM
+    /// (`LATERAL FLATTEN(…)`) joins no relation: it is
+    /// `TableFunctionAdded`, and a join written past it is between the
+    /// relations on either side.
     JoinAdded {
         left: TableRef,
         right: TableRef,
@@ -154,6 +182,9 @@ pub enum DiffEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_span: Option<Span>,
     },
+    /// A join between two relations the baseline has and the head does
+    /// not. A table function removed from the FROM is
+    /// `TableFunctionRemoved`.
     JoinRemoved {
         left: TableRef,
         right: TableRef,
@@ -265,24 +296,40 @@ pub enum DiffEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         within: Option<QueryBlock>,
     },
+    /// `GROUP BY` keys the head groups by and the baseline does not (all
+    /// of them where the baseline has no `GROUP BY`): one column per key,
+    /// a key that is an expression named by its text as written.
     GroupByAdded {
         columns: Vec<ColumnRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         within: Option<QueryBlock>,
     },
+    /// `GROUP BY` keys the baseline groups by and the head does not.
     GroupByRemoved {
         columns: Vec<ColumnRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         within: Option<QueryBlock>,
     },
+    /// `ORDER BY` keys the head sorts by and the baseline does not: one
+    /// column per key, a key no column is named by its text as written.
+    /// Where the same keys are written in another order, every key of
+    /// each side is removed and added.
     OrderByAdded {
         columns: Vec<ColumnRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        within: Option<QueryBlock>,
     },
+    /// `ORDER BY` keys the baseline sorts by and the head does not.
     OrderByRemoved {
         columns: Vec<ColumnRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        within: Option<QueryBlock>,
     },
+    /// An `ORDER BY` key both sides sort by, in the other direction.
     OrderByDirectionChanged {
         column: ColumnRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        within: Option<QueryBlock>,
     },
 
     // ───────────── Set operations ─────────────
@@ -416,11 +463,20 @@ pub enum DiffEvent {
     },
 
     // ───────────── Privilege ─────────────
+    /// A privilege on an object the head's `GRANT` gives a grantee and the
+    /// baseline's does not: one event per privilege, object and grantee,
+    /// each object compared by its kind and name, each grantee by its kind
+    /// and name, as the dialect folds names. A grant moved from one
+    /// grantee to another is the new grantee's `privilege_granted` and the
+    /// old one's `privilege_revoked`.
     PrivilegeGranted {
         privilege: Privilege,
         target: ObjectRef,
         grantee: PrincipalRef,
     },
+    /// A privilege on an object the baseline's `GRANT` gives a grantee and
+    /// the head does not grant: the head's `GRANT` leaves it out, or the
+    /// head is no `GRANT` (a `REVOKE`, a `DENY`).
     PrivilegeRevoked {
         privilege: Privilege,
         target: ObjectRef,
@@ -479,6 +535,45 @@ pub enum DiffEvent {
         head: ConstraintFactSet,
     },
 
+    // ───────────── Pipeline expectations ─────────────
+    /// A pipeline expectation both sides declare that acts less on a row
+    /// failing it at the head: `FAIL UPDATE` became `DROP ROW` or no action
+    /// (the row is kept), or `DROP ROW` became no action.
+    ExpectationRelaxed {
+        name: IdentName,
+        baseline: super::ddl::ExpectationAction,
+        head: super::ddl::ExpectationAction,
+        /// The head's expectation, from `CONSTRAINT` to its last word.
+        source_span: Option<Span>,
+    },
+    /// A pipeline expectation the baseline declares and the head does not.
+    ExpectationRemoved {
+        name: IdentName,
+        /// What the baseline did with a row that failed it.
+        on_violation: super::ddl::ExpectationAction,
+    },
+
+    // ───────────── Pipeline flows ─────────────
+    /// A pipeline flow both sides define that reads another source at the
+    /// head: the relation its change flow's `FROM` names (`ddl.flow.source`),
+    /// absent on a side whose flow reads a table function or a snapshot
+    /// query. A flow writing another table is `write_target_changed`.
+    FlowSourceChanged {
+        /// The flow's name; absent for a streaming table's `FLOW` clause.
+        name: Option<TableRef>,
+        /// The table the head's flow writes.
+        target: Option<TableRef>,
+        baseline: Option<TableRef>,
+        head: Option<TableRef>,
+    },
+    /// A statement both sides hold whose flow the head no longer defines:
+    /// a streaming table's `FLOW` clause removed. A `CREATE FLOW` the head
+    /// no longer holds is the baseline's `statement_removed`.
+    FlowRemoved {
+        /// The table the baseline's flow wrote.
+        target: Option<TableRef>,
+    },
+
     // ───────────── Model configuration ─────────────
     /// A configuration value of the model a file defines (a dbt model's
     /// `materialized`, `incremental_strategy`, `unique_key`, …) that
@@ -489,8 +584,25 @@ pub enum DiffEvent {
         head: Option<String>,
     },
 
-    /// The object a write, a load or a `CREATE … AS` writes or defines is
-    /// another one.
+    /// The relation the model a file defines builds as, which differs
+    /// between the sides (its schema, database or alias moved), each as a
+    /// `ref` of it renders.
+    ModelRelationChanged {
+        baseline: String,
+        head: String,
+    },
+
+    /// A source table the model reads (`source`, its source and table
+    /// joined by a dot) that the sides declare in different relations,
+    /// each as `source()` renders it: the model reads other rows.
+    SourceRelationChanged {
+        source: String,
+        baseline: String,
+        head: String,
+    },
+
+    /// The object a write, a load, a pipeline flow or a `CREATE … AS`
+    /// writes or defines is another one.
     WriteTargetChanged {
         baseline: TableRef,
         head: TableRef,
@@ -528,6 +640,9 @@ impl DiffEvent {
             | DiffEvent::HavingChanged { within }
             | DiffEvent::GroupByAdded { within, .. }
             | DiffEvent::GroupByRemoved { within, .. }
+            | DiffEvent::OrderByAdded { within, .. }
+            | DiffEvent::OrderByRemoved { within, .. }
+            | DiffEvent::OrderByDirectionChanged { within, .. }
             | DiffEvent::LimitAdded { within, .. }
             | DiffEvent::LimitRemoved { within }
             | DiffEvent::LimitValueChanged { within, .. }
@@ -541,6 +656,9 @@ impl DiffEvent {
             | DiffEvent::TableFunctionAdded { .. }
             | DiffEvent::TableFunctionRemoved { .. }
             | DiffEvent::TableFunctionArgumentChanged { .. }
+            | DiffEvent::MergeConditionChanged { .. }
+            | DiffEvent::MergeBranchAdded { .. }
+            | DiffEvent::MergeBranchRemoved { .. }
             | DiffEvent::WriteBoundednessChanged { .. }
             | DiffEvent::JoinAdded { .. }
             | DiffEvent::JoinRemoved { .. }
@@ -555,9 +673,6 @@ impl DiffEvent {
             | DiffEvent::CteRemoved { .. }
             | DiffEvent::SampleAdded { .. }
             | DiffEvent::SampleRemoved { .. }
-            | DiffEvent::OrderByAdded { .. }
-            | DiffEvent::OrderByRemoved { .. }
-            | DiffEvent::OrderByDirectionChanged { .. }
             | DiffEvent::SetOperationAdded { .. }
             | DiffEvent::SetOperationRemoved { .. }
             | DiffEvent::SetOperationChanged { .. }
@@ -589,7 +704,13 @@ impl DiffEvent {
             | DiffEvent::LineageChanged { .. }
             | DiffEvent::TaintChanged { .. }
             | DiffEvent::ConstraintChanged { .. }
+            | DiffEvent::ExpectationRelaxed { .. }
+            | DiffEvent::ExpectationRemoved { .. }
+            | DiffEvent::FlowSourceChanged { .. }
+            | DiffEvent::FlowRemoved { .. }
             | DiffEvent::ModelConfigChanged { .. }
+            | DiffEvent::ModelRelationChanged { .. }
+            | DiffEvent::SourceRelationChanged { .. }
             | DiffEvent::WriteTargetChanged { .. }
             | DiffEvent::Opaque { .. } => None,
         }
@@ -624,6 +745,8 @@ impl DiffEvent {
                 right, source_span, ..
             } => right.source_span.or(*source_span),
             DiffEvent::TableAdded { table } => table.source_span,
+            DiffEvent::PrivilegeGranted { grantee, .. } => grantee.source_span,
+            DiffEvent::ExpectationRelaxed { source_span, .. } => *source_span,
             DiffEvent::WriteTargetChanged { head, .. } => head.source_span,
             DiffEvent::WindowFunctionAdded { source_span, .. }
             | DiffEvent::WindowPartitionChanged { source_span, .. }
@@ -646,6 +769,9 @@ impl DiffEvent {
             | DiffEvent::WhereAdded { .. }
             | DiffEvent::WhereRemoved { .. }
             | DiffEvent::WhereConditionChanged { .. }
+            | DiffEvent::MergeConditionChanged { .. }
+            | DiffEvent::MergeBranchAdded { .. }
+            | DiffEvent::MergeBranchRemoved { .. }
             | DiffEvent::WriteBoundednessChanged { .. }
             | DiffEvent::JoinRemoved { .. }
             | DiffEvent::ColumnUnprojected { .. }
@@ -683,7 +809,6 @@ impl DiffEvent {
             | DiffEvent::TableDdlRemoved { .. }
             | DiffEvent::DdlColumnAdded { .. }
             | DiffEvent::DdlColumnRemoved { .. }
-            | DiffEvent::PrivilegeGranted { .. }
             | DiffEvent::PrivilegeRevoked { .. }
             | DiffEvent::PolicyAttached { .. }
             | DiffEvent::PolicyDetached { .. }
@@ -691,7 +816,14 @@ impl DiffEvent {
             | DiffEvent::CatalogTagAdded { .. }
             | DiffEvent::CatalogTagRemoved { .. }
             | DiffEvent::ModelConfigChanged { .. }
+            | DiffEvent::ModelRelationChanged { .. }
+            | DiffEvent::SourceRelationChanged { .. }
+            | DiffEvent::ExpectationRemoved { .. }
+            | DiffEvent::FlowRemoved { .. }
             | DiffEvent::Opaque { .. } => None,
+            DiffEvent::FlowSourceChanged { head, .. } => {
+                head.as_ref().and_then(|head| head.source_span)
+            }
         }
     }
 }
@@ -1201,36 +1333,70 @@ pub enum ConstraintFactArm {
     Opaque,
 }
 
+impl ConstraintFactArm {
+    /// This arm as a report prints it, `print` giving how a text of a
+    /// value prints ([`LiteralValue::printed`]).
+    fn printed(&self, print: &dyn Fn(&str) -> Option<String>) -> ConstraintFactArm {
+        let one = |value: &LiteralValue| value.printed(print).unwrap_or_else(|| value.clone());
+        match self {
+            ConstraintFactArm::Eq { literal } => ConstraintFactArm::Eq {
+                literal: one(literal),
+            },
+            ConstraintFactArm::Range { low, high } => ConstraintFactArm::Range {
+                low: low.as_ref().map(one),
+                high: high.as_ref().map(one),
+            },
+            ConstraintFactArm::InSet { values } => ConstraintFactArm::InSet {
+                values: values.iter().map(one).collect(),
+            },
+            ConstraintFactArm::IsNotNull => ConstraintFactArm::IsNotNull,
+            ConstraintFactArm::Unique => ConstraintFactArm::Unique,
+            ConstraintFactArm::Opaque => ConstraintFactArm::Opaque,
+        }
+    }
+}
+
 /// Set of typed constraint arms for one column. Empty `arms` means
 /// no structural constraint was derived for the column.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct ConstraintFactSet {
     pub arms: Vec<ConstraintFactArm>,
+    /// The text the arms' values are read from ([`TextOrigin`]).
+    #[serde(skip, default = "TextOrigin::printed")]
+    pub(crate) origin: TextOrigin,
+}
+
+impl Default for ConstraintFactSet {
+    /// No arms, made of no text.
+    fn default() -> Self {
+        Self {
+            arms: Vec::new(),
+            origin: TextOrigin::Plain,
+        }
+    }
+}
+
+/// A constraint set as it serializes: each secret its values hold masked
+/// where a report prints it (`TextOrigin::printed_text`).
+impl Serialize for ConstraintFactSet {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Printed<'a> {
+            arms: std::borrow::Cow<'a, [ConstraintFactArm]>,
+        }
+        let print = |text: &str| self.origin.printed_text(text);
+        let arms: std::borrow::Cow<'_, [ConstraintFactArm]> =
+            std::borrow::Cow::Owned(self.arms.iter().map(|arm| arm.printed(&print)).collect());
+        Printed { arms }.serialize(serializer)
+    }
 }
 
 impl ConstraintFactSet {
-    /// Visit the text of each value an arm holds.
-    pub(crate) fn for_each_literal_text_mut(&mut self, f: &mut dyn FnMut(&mut String)) {
-        for arm in &mut self.arms {
-            match arm {
-                ConstraintFactArm::Eq { literal } => literal.for_each_written_text_mut(f),
-                ConstraintFactArm::Range { low, high } => {
-                    for bound in [low, high].into_iter().flatten() {
-                        bound.for_each_written_text_mut(f);
-                    }
-                }
-                ConstraintFactArm::InSet { values } => {
-                    for value in values {
-                        value.for_each_written_text_mut(f);
-                    }
-                }
-                ConstraintFactArm::IsNotNull
-                | ConstraintFactArm::Unique
-                | ConstraintFactArm::Opaque => {}
-            }
-        }
+    /// `arms`, their values read from `origin`.
+    pub(crate) fn new(arms: Vec<ConstraintFactArm>, origin: TextOrigin) -> Self {
+        Self { arms, origin }
     }
 
     /// True iff this set contributes no structural arms.

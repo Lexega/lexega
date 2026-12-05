@@ -10,6 +10,7 @@
 //! - resolve_default_catalog_sidecar
 //! - maybe_rebuild_go_sidecar
 
+use lexega_core::error::ExpectInvariant;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,8 +18,72 @@ use std::process::{self, Command};
 
 use lexega_core::catalog;
 
-use super::io::load_catalog_index_from_uri;
+use super::cmd_analyze::missing_provider;
+use super::io::{load_catalog_index_from_uri, CATALOG_PROVIDERS};
+use super::options::{
+    refuse, split_at_end_of_options, Arg, Declaration, Grammar, Missing, Parser, HELP,
+};
 use super::usage::print_catalog_usage;
+use crate::extension::Extension;
+use crate::option_table;
+
+/// An option of `catalog`, `catalog inspect` or `catalog diff`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogArg {
+    Help,
+}
+
+option_table! {
+    /// The options of `catalog`, `catalog inspect` and `catalog diff`.
+    pub enum CatalogOption for CatalogArg in CATALOG_OPTIONS {
+        Help = HELP,
+    }
+}
+
+fn provider_help(_: &dyn Extension) -> Vec<String> {
+    vec![
+        format!(
+            "Catalog provider for pull: {} (default snowflake)",
+            CATALOG_PROVIDERS.listed().join("|")
+        ),
+        format!(
+            "Extractors are bundled for {}; any other provider needs --sidecar <PATH>",
+            BUNDLED_PULL_PROVIDERS.join(", ")
+        ),
+    ]
+}
+
+/// An option of `catalog pull`, with its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogPullArg {
+    Out(String),
+    Sidecar(String),
+    Provider(String),
+    Help,
+}
+
+option_table! {
+    /// The options of `catalog pull`; every other argument goes to the
+    /// extractor.
+    pub enum CatalogPullOption for CatalogPullArg in CATALOG_PULL_OPTIONS {
+        Out(text) = Declaration::text("--out", "<FILE>", Missing::Says("--out requires a file path"))
+            .help(&["Where pull writes the snapshot (local, s3://, gs://, az://)"]),
+        Sidecar(text) = Declaration::text(
+            "--sidecar",
+            "<PATH>",
+            Missing::Says("--sidecar requires a command path"),
+        )
+        .help(&["The extractor pull runs, in place of the bundled one"]),
+        Provider(text) = Declaration::one_of(
+            "--provider",
+            "<NAME>",
+            &CATALOG_PROVIDERS,
+            Missing::Composed(missing_provider),
+        )
+        .help_composed(provider_help),
+        Help = HELP,
+    }
+}
 
 fn resolve_default_catalog_sidecar(provider_name: Option<&str>) -> String {
     let base_name = provider_name
@@ -209,15 +274,17 @@ fn maybe_rebuild_go_sidecar(sidecar: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn handle_catalog_command(args: &[String]) {
+pub fn handle_catalog_command(args: &[String], ext: &dyn Extension) {
     // Check for help flag first
-    if args.len() >= 3 && matches!(args[2].as_str(), "-h" | "--help" | "help") {
-        print_catalog_usage(&args[0]);
+    if args.len() >= 3
+        && (CATALOG_OPTIONS.mentions(&args[2..3], CatalogOption::Help) || args[2] == "help")
+    {
+        print_catalog_usage(&args[0], ext);
         return;
     }
 
     if args.len() < 3 {
-        print_catalog_usage(&args[0]);
+        print_catalog_usage(&args[0], ext);
         process::exit(1);
     }
 
@@ -232,23 +299,22 @@ pub fn handle_catalog_command(args: &[String]) {
 
     // Help for a subcommand never runs it. A pull passes everything after
     // `--` to the extractor, so only what precedes `--` is read.
-    let asks_for_help = args[3..]
-        .iter()
-        .take_while(|a| *a != "--")
-        .any(|a| a == "-h" || a == "--help");
-    if asks_for_help && matches!(args[2].as_str(), "inspect" | "diff" | "pull") {
-        print_catalog_usage(&args[0]);
+    let (before_end, _) = split_at_end_of_options(&args[3..]);
+    let asks_for_help = match args[2].as_str() {
+        "inspect" | "diff" => CATALOG_OPTIONS.mentions(before_end, CatalogOption::Help),
+        "pull" => CATALOG_PULL_OPTIONS.mentions(before_end, CatalogPullOption::Help),
+        _ => false,
+    };
+    if asks_for_help {
+        print_catalog_usage(&args[0], ext);
         return;
     }
 
     match args[2].as_str() {
-        "-h" | "--help" | "help" => {
-            print_catalog_usage(&args[0]);
-        }
         "inspect" => {
             if args.len() < 4 {
                 eprintln!("Error: catalog inspect requires a file path or URI");
-                print_catalog_usage(&args[0]);
+                print_catalog_usage(&args[0], ext);
                 process::exit(1);
             }
 
@@ -305,7 +371,7 @@ pub fn handle_catalog_command(args: &[String]) {
         "diff" => {
             if args.len() < 5 {
                 eprintln!("Error: catalog diff requires <old> and <new> file paths or URIs");
-                print_catalog_usage(&args[0]);
+                print_catalog_usage(&args[0], ext);
                 process::exit(1);
             }
             let old_uri = &args[3];
@@ -420,63 +486,46 @@ pub fn handle_catalog_command(args: &[String]) {
             let mut provider_name: Option<String> = None;
             let mut pass_through: Vec<String> = Vec::new();
 
-            let mut i = 3; // start after "catalog pull"
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--out" => {
-                        if i + 1 >= args.len() {
-                            eprintln!("Error: --out requires a file path");
+            // After `catalog pull`.
+            let mut parser = Parser::new(args, 3, Grammar::PASS_UNKNOWN, |arg| {
+                CATALOG_PULL_OPTIONS.find(arg)
+            });
+            for arg in parser.by_ref() {
+                let arg = match arg {
+                    Ok(Arg::Positional(arg)) => {
+                        pass_through.push(arg.to_string());
+                        continue;
+                    }
+                    Ok(Arg::Option(arg)) => arg,
+                    Err(error) => refuse(&error, || print_catalog_usage(&args[0], ext)),
+                };
+                match arg {
+                    CatalogPullArg::Out(value) => out = Some(value),
+                    CatalogPullArg::Sidecar(value) => sidecar = Some(value),
+                    CatalogPullArg::Provider(value) => {
+                        if CATALOG_PROVIDERS.read(&value).is_none() {
+                            let valid = CATALOG_PROVIDERS.listed().join(", ");
+                            eprintln!(
+                                "Error: Unknown catalog provider '{}'. Valid: {}",
+                                value, valid
+                            );
                             process::exit(1);
                         }
-                        out = Some(args[i + 1].clone());
-                        i += 2;
+                        provider_name = Some(value);
                     }
-                    "--sidecar" => {
-                        if i + 1 >= args.len() {
-                            eprintln!("Error: --sidecar requires a command path");
-                            process::exit(1);
-                        }
-                        sidecar = Some(args[i + 1].clone());
-                        i += 2;
-                    }
-                    "--provider" => {
-                        if i + 1 >= args.len() {
-                            let valid = lexega_core::builtin_catalog_provider_names().join(", ");
-                            eprintln!("Error: --provider requires a value ({})", valid);
-                            process::exit(1);
-                        }
-                        let pname = args[i + 1].clone();
-                        // Validate provider name and resolve sidecar binary
-                        match lexega_core::catalog_provider_by_name(&pname) {
-                            Some(_) => provider_name = Some(pname),
-                            None => {
-                                let valid =
-                                    lexega_core::builtin_catalog_provider_names().join(", ");
-                                eprintln!(
-                                    "Error: Unknown catalog provider '{}'. Valid: {}",
-                                    pname, valid
-                                );
-                                process::exit(1);
-                            }
-                        }
-                        i += 2;
-                    }
-                    "--" => {
-                        pass_through.extend_from_slice(&args[(i + 1)..]);
-                        break;
-                    }
-                    other => {
-                        pass_through.push(other.to_string());
-                        i += 1;
+                    CatalogPullArg::Help => {
+                        print_catalog_usage(&args[0], ext);
+                        return;
                     }
                 }
             }
+            pass_through.extend_from_slice(parser.rest());
 
             let out = match out {
                 Some(v) => v,
                 None => {
                     eprintln!("Error: catalog pull requires --out <file>");
-                    print_catalog_usage(&args[0]);
+                    print_catalog_usage(&args[0], ext);
                     process::exit(1);
                 }
             };
@@ -654,7 +703,11 @@ pub fn handle_catalog_command(args: &[String]) {
                 // Spawn upload command with stdin from sidecar stdout
                 let upload_child = Command::new(upload_cmd)
                     .args(&upload_args)
-                    .stdin(sidecar_child.stdout.unwrap())
+                    .stdin(
+                        sidecar_child
+                            .stdout
+                            .expect_invariant("stdout is piped above"),
+                    )
                     .stdout(std::process::Stdio::inherit())
                     .stderr(std::process::Stdio::inherit())
                     .spawn();
@@ -722,7 +775,7 @@ pub fn handle_catalog_command(args: &[String]) {
         }
         other => {
             eprintln!("Error: unknown catalog subcommand '{other}'");
-            print_catalog_usage(&args[0]);
+            print_catalog_usage(&args[0], ext);
             process::exit(1);
         }
     }

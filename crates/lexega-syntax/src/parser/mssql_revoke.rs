@@ -18,7 +18,7 @@
 //! yield an empty `objects` vec), `<class>::securable` qualifiers, and
 //! multi-principal lists. T-SQL admits both `TO` and `FROM` before the
 //! principal list. The trailing `AS <principal>` delegation clause is kept
-//! as [`AstDenyAs`], as `mssql_grant.rs` keeps it.
+//! as [`AstGrantor`], as `mssql_grant.rs` keeps it.
 //!
 //! ## Failure semantics
 //!
@@ -26,17 +26,17 @@
 //! consumes to the next semicolon, and emits `AstRevokeShape::Unparsed`.
 
 use crate::ast::{
-    AstCascadeMode, AstDenyAs, AstPrivilegeRevokeBody, AstRevoke, AstRevokeShape, AstStmt,
+    AstCascadeMode, AstGrantor, AstPrivilegeRevokeBody, AstRevoke, AstRevokeShape, AstStmt,
 };
 use crate::error::{ExpectInvariant, ParseResult, ParseResultExt};
 use crate::lexer::token::{Span, TokenKind};
 use crate::lexer::{Keyword, Punctuation};
 use crate::parser::core::Parser;
 use crate::parser::grant::{
-    body_start_pos_after, consume_cascade_mode, consume_grant_option_for, consume_to_terminator,
-    current_position, expect_keyword, parse_grantee, parse_privilege_list,
+    body_start_pos_after, consume_cascade_mode, consume_grant_option_for, current_position,
+    expect_keyword, parse_grantee, parse_privilege_list,
 };
-use crate::parser::mssql_grant::parse_mssql_grant_object;
+use crate::parser::mssql_grant::{implied_securable, parse_mssql_grant_object};
 
 /// Parse a T-SQL `REVOKE ...` statement. Always succeeds: typed-parse
 /// failure degrades the body to `AstRevokeShape::Unparsed`.
@@ -48,10 +48,10 @@ pub(crate) fn parse_revoke_mssql(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     let keyword_span = revoke_kw.span;
 
     // Optional `GRANT OPTION FOR` prefix (revokes only the grant-option).
-    let grant_option_for = consume_grant_option_for(p);
+    let option_for = consume_grant_option_for(p);
 
     let body_start_idx = p.idx;
-    let body_start_pos = if grant_option_for.is_some() {
+    let body_start_pos = if option_for.is_some() {
         current_position(p)
     } else {
         body_start_pos_after(revoke_kw)
@@ -61,12 +61,16 @@ pub(crate) fn parse_revoke_mssql(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         Ok((body, cascade)) => (AstRevokeShape::Privilege(body), cascade),
         Err(_) => {
             p.idx = body_start_idx;
-            let body_end = consume_to_terminator(p);
+            let body_end = p
+                .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                .end;
             (
                 AstRevokeShape::Unparsed {
-                    body_span: Span {
-                        start: body_start_pos,
-                        end: body_end,
+                    body: crate::ast::UnreadText {
+                        span: Span {
+                            start: body_start_pos,
+                            end: body_end,
+                        },
                     },
                 },
                 None,
@@ -83,7 +87,7 @@ pub(crate) fn parse_revoke_mssql(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
             end: span_end,
         },
         keyword_span,
-        grant_option_for,
+        option_for,
         shape,
         cascade_mode,
         semicolon_token: None,
@@ -99,13 +103,13 @@ fn try_parse_privilege_body(
 ) -> ParseResult<(AstPrivilegeRevokeBody, Option<AstCascadeMode>)> {
     let privileges = parse_privilege_list(p)?;
 
-    // Server/account-tier permissions omit the ON clause (mirrors
-    // `mssql_grant.rs`).
-    let objects = if peek_token_kind(p, TokenKind::Keyword(Keyword::On)) {
+    // A permission written with no ON is on the securable its names imply
+    // (mirrors `mssql_grant.rs`).
+    let (objects, implied) = if peek_token_kind(p, TokenKind::Keyword(Keyword::On)) {
         let _on = p.advance().expect_invariant("ON token");
-        vec![parse_mssql_grant_object(p)?]
+        (vec![parse_mssql_grant_object(p)?], None)
     } else {
-        Vec::new()
+        (Vec::new(), Some(implied_securable(&privileges)))
     };
 
     // T-SQL REVOKE accepts both `TO` and `FROM` before the principals.
@@ -125,12 +129,12 @@ fn try_parse_privilege_body(
     let cascade_mode = consume_cascade_mode(p);
 
     // Optional trailing `AS <principal>`.
-    let as_principal = if peek_token_kind(p, TokenKind::Keyword(Keyword::As)) {
+    let grantor = if peek_token_kind(p, TokenKind::Keyword(Keyword::As)) {
         let as_tok = p
             .advance()
             .ok_or_eof(p.current_span(), vec!["AS".to_string()])?;
-        let principal_name_span = p.parse_qualified_name_span()?;
-        Some(AstDenyAs {
+        let principal_name_span = p.parse_principal_span()?;
+        Some(AstGrantor {
             keyword_span: as_tok.span,
             principal_name_span,
         })
@@ -142,8 +146,10 @@ fn try_parse_privilege_body(
         AstPrivilegeRevokeBody {
             privileges,
             objects,
+            implied_securable: implied,
             grantees,
-            as_principal,
+            grantor,
+            for_operations: None,
         },
         cascade_mode,
     ))

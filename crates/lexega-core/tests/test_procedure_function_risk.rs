@@ -1031,6 +1031,53 @@ fn a_dynamic_sql_call_in_a_body_is_reported_once() {
     }
 }
 
+/// The values a T-SQL pass-through `EXEC (…) AT srv` writes after its text
+/// bind to the text's `?` markers: the call is parameterized, and the text
+/// is classified as it is with no value after it.
+#[test]
+fn a_pass_through_exec_with_values_is_parameterized() {
+    use lexega_core::dialect::mssql;
+
+    let unknown = "DECLARE @s NVARCHAR(MAX);\nSELECT @s = cmd FROM dbo.jobs;\n";
+    let proc_local = "CREATE PROCEDURE dbo.p @n INT AS\nBEGIN\n  DECLARE @sql NVARCHAR(MAX);\n  \
+                      SELECT @sql = cmd FROM dbo.jobs WHERE id = @n;\n  {exec}\nEND;";
+    let cases: Vec<(String, Vec<(&str, usize)>)> = vec![
+        (format!("{unknown}EXEC (@s, 42) AT srv;"), vec![]),
+        (format!("{unknown}EXEC (@s) AT srv;"), vec![("DYNSQL", 1)]),
+        (
+            proc_local.replace("{exec}", "EXEC (@sql, @n) AT srv;"),
+            vec![],
+        ),
+        (
+            proc_local.replace("{exec}", "EXEC (@sql) AT srv;"),
+            vec![("PROC-DYNSQL", 1)],
+        ),
+        (
+            "CREATE PROCEDURE dbo.p @sql NVARCHAR(MAX), @id INT AS\nBEGIN\n  \
+             EXEC (@sql, @id OUTPUT) AT srv;\nEND;"
+                .to_string(),
+            vec![("DYNSQL-PARAM-TEXT", 1)],
+        ),
+        (
+            "CREATE PROCEDURE dbo.p @t NVARCHAR(100) AS\nBEGIN\n  \
+             EXEC ('SELECT * FROM ' + @t + ' WHERE id = ?', 1) AT srv;\nEND;"
+                .to_string(),
+            vec![("DYNSQL-CONCAT", 1)],
+        ),
+        (
+            "EXEC ('SELECT * FROM t WHERE id = ?', 42) AT srv;".to_string(),
+            vec![],
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(
+            dynamic_sql_findings(mssql(), &sql),
+            counts(&expected),
+            "{sql}"
+        );
+    }
+}
+
 /// A routine that runs one of its parameters, written alone, as SQL raises
 /// `DYNSQL-PARAM-TEXT` at its CREATE in every dialect, and no other
 /// dynamic-SQL rule for that call.

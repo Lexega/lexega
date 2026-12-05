@@ -104,6 +104,9 @@ type CatalogTable struct {
 	Name    CatalogIdent    `json:"name"`
 	Kind    string          `json:"kind,omitempty"`
 	Columns []CatalogColumn `json:"columns,omitempty"`
+	// ColumnsInOrder says Columns lists the table's columns in the order
+	// the table declares them.
+	ColumnsInOrder bool `json:"columns_in_order,omitempty"`
 
 	RowCountEstimate *uint64 `json:"row_count_estimate,omitempty"`
 	BytesEstimate    *uint64 `json:"bytes_estimate,omitempty"`
@@ -563,6 +566,8 @@ type dbxColumn struct {
 	TypeName string          `json:"type_name"`
 	Nullable *bool           `json:"nullable"`
 	Mask     *dbxFunctionRef `json:"mask"`
+	// Position is the column's place in its table, from 0.
+	Position *int `json:"position"`
 }
 
 // dbxFunctionRef names the function a row filter or a column mask applies.
@@ -747,7 +752,9 @@ func databricksPullCatalog(
 				}
 			}
 
-			cols := make([]CatalogColumn, 0, len(t.Columns))
+			// Each column with its place in the table, from 1, where the
+			// API gives it.
+			ordered := make([]orderedColumn, 0, len(t.Columns))
 			for _, c := range t.Columns {
 				colName := strings.TrimSpace(c.Name)
 				if colName == "" {
@@ -761,15 +768,20 @@ func databricksPullCatalog(
 				if tt != "" {
 					dataType = &tt
 				}
-				cols = append(cols, CatalogColumn{
-					Name:     databricksIdent(colName),
-					DataType: dataType,
-					Nullable: c.Nullable,
+				position := 0
+				if c.Position != nil && *c.Position >= 0 {
+					position = *c.Position + 1
+				}
+				ordered = append(ordered, orderedColumn{
+					position: position,
+					column: CatalogColumn{
+						Name:     databricksIdent(colName),
+						DataType: dataType,
+						Nullable: c.Nullable,
+					},
 				})
 			}
-			sort.Slice(cols, func(i, j int) bool {
-				return strings.ToUpper(cols[i].Name.Name) < strings.ToUpper(cols[j].Name.Name)
-			})
+			cols, inOrder := inDeclaredOrder(ordered)
 
 			// Extract row count and size from Delta table properties.
 			var rowCountPtr *uint64
@@ -789,6 +801,7 @@ func databricksPullCatalog(
 				Name:             databricksIdent(tableName),
 				Kind:             mapDatabricksTableKind(t.TableType),
 				Columns:          cols,
+				ColumnsInOrder:   inOrder,
 				Constraints:      extractDatabricksConstraints(t.TableConstraints),
 				RowCountEstimate: rowCountPtr,
 				BytesEstimate:    bytesPtr,
@@ -1305,4 +1318,39 @@ func matches_any_ident_filter(candidate string, filters []string) bool {
 // Therefore case_sensitive is always false regardless of casing in the name.
 func databricksIdent(name string) CatalogIdent {
 	return CatalogIdent{Name: name, CaseSensitive: false}
+}
+
+// orderedColumn is a column with the position its table declares it at,
+// from 1; 0 where the catalog did not say.
+type orderedColumn struct {
+	position int
+	column   CatalogColumn
+}
+
+// inDeclaredOrder lists columns in the order their table declares them,
+// and says whether every one had its position; a column with none comes
+// after those with one, by name.
+func inDeclaredOrder(columns []orderedColumn) ([]CatalogColumn, bool) {
+	sorted := append([]orderedColumn(nil), columns...)
+	inOrder := len(sorted) > 0
+	for _, c := range sorted {
+		if c.position <= 0 {
+			inOrder = false
+		}
+	}
+	sort.SliceStable(sorted, func(i, j int) bool {
+		a, b := sorted[i], sorted[j]
+		if (a.position > 0) != (b.position > 0) {
+			return a.position > 0
+		}
+		if a.position != b.position {
+			return a.position < b.position
+		}
+		return strings.ToUpper(a.column.Name.Name) < strings.ToUpper(b.column.Name.Name)
+	})
+	out := make([]CatalogColumn, 0, len(sorted))
+	for _, c := range sorted {
+		out = append(out, c.column)
+	}
+	return out, inOrder
 }

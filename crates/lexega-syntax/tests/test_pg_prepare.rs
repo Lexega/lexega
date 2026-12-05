@@ -214,6 +214,46 @@ fn test_execute_with_expression_args() {
     format_and_verify(sql);
 }
 
+#[test]
+fn an_execute_whose_argument_does_not_parse_holds_its_argument_list_unread() {
+    for (sql, list) in [
+        ("EXECUTE q (password = 'x', 1 + );", "password = 'x', 1 +"),
+        ("EXECUTE q ( /* c */ (1, 2), 1 + )", "(1, 2), 1 +"),
+    ] {
+        let script = parse_sql_with_dialect(sql, &PostgresDialect)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let [stmt @ AstStmt::PgExecute(execute)] = script.stmts.as_slice() else {
+            panic!("{sql}: expected one EXECUTE, got {:?}", script.stmts);
+        };
+        let Err(text) = &execute.args else {
+            panic!(
+                "{sql}: expected its arguments unread, got {:?}",
+                execute.args
+            );
+        };
+        assert_eq!(
+            &sql[text.span.start as usize..text.span.end as usize],
+            list,
+            "{sql}"
+        );
+        assert_eq!(stmt.unread(), [text.span], "{sql}");
+        format_and_verify(sql);
+    }
+    for (sql, count) in [
+        ("EXECUTE q (1, 'a');", 2),
+        ("EXECUTE q ();", 0),
+        ("EXECUTE q", 0),
+    ] {
+        let script = parse_sql_with_dialect(sql, &PostgresDialect)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let [stmt @ AstStmt::PgExecute(execute)] = script.stmts.as_slice() else {
+            panic!("{sql}: expected one EXECUTE, got {:?}", script.stmts);
+        };
+        assert_eq!(execute.args.as_ref().map(Vec::len), Ok(count), "{sql}");
+        assert!(stmt.unread().is_empty(), "{sql}");
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // EXECUTE — case variants
 // ═══════════════════════════════════════════════════════════════════════════

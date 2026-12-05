@@ -13,11 +13,12 @@
 //! - Property names (SESSION_IDLE_TIMEOUT_MINS, etc.) are Identifiers
 //! - Must use lexeme matching with eq_ignore_ascii_case()
 
+use crate::ast::AstOrWord;
 use crate::ast::AstStmt;
 use crate::ast::{
     AstAlterSessionPolicy, AstAlterSessionPolicyAction, AstAlterSessionPolicyActionKind,
-    AstCreateSessionPolicy, AstDropSessionPolicy, AstUnknownClause,
-    CreatePolicyProperty as AstCreatePolicyProperty, UnknownKind,
+    AstCreateSessionPolicy, AstDropSessionPolicy, AstSessionPolicyMinutes, AstSessionPolicySetting,
+    AstUnknownClause, CreatePolicyProperty as AstCreatePolicyProperty, UnknownKind,
 };
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Operator, Punctuation, Span, TokenKind};
@@ -48,43 +49,9 @@ impl<'a> Parser<'a> {
         let create_span = create_tok.span;
         let create_token_id = self.last_token_id();
 
-        // Optional OR REPLACE
-        let (or_replace_span, or_token_id, replace_token_id) =
-            if let Some(tok) = self.peek_non_trivia() {
-                if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                    let or_tok = self.advance().expect_invariant(
-                        "OR keyword available after peek in create_session_policy",
-                    );
-                    let or_token_id = self.last_token_id();
-
-                    let replace_tok = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["REPLACE".to_string()])?;
-                    if !matches!(replace_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                        return Err(ParseError::new(
-                            replace_tok.span,
-                            ParseErrorKind::InvalidStatement {
-                                message: "Expected REPLACE after OR".to_string(),
-                            },
-                        ));
-                    }
-                    let replace_token_id = self.last_token_id();
-
-                    let or_replace_span = Span {
-                        start: or_tok.span.start,
-                        end: replace_tok.span.end,
-                    };
-                    (
-                        Some(or_replace_span),
-                        Some(or_token_id),
-                        Some(replace_token_id),
-                    )
-                } else {
-                    (None, None, None)
-                }
-            } else {
-                (None, None, None)
-            };
+        // Optional OR REPLACE or OR ALTER
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
+        let (or_token_id, replace_token_id) = or_clause.replace_tokens();
 
         // SESSION (Identifier, NOT Keyword!)
         let session_tok = self
@@ -177,6 +144,9 @@ impl<'a> Parser<'a> {
         let policy_name_span = self.parse_qualified_name_span()?;
         let mut properties: Vec<AstCreatePolicyProperty> = Vec::new();
         let mut extras = Vec::new();
+        let mut allowed_secondary_roles = None;
+        let mut blocked_secondary_roles = None;
+        let mut agent_restricted_session_scope = None;
 
         while let Some(tok) = self.peek_non_trivia() {
             // Check if we've reached end of statement
@@ -191,7 +161,10 @@ impl<'a> Parser<'a> {
                 TokenKind::Identifier { .. } => {
                     let lexeme_upper = tok.lexeme(self.source).to_uppercase();
                     match lexeme_upper.as_str() {
-                        "SESSION_IDLE_TIMEOUT_MINS" | "SESSION_UI_IDLE_TIMEOUT_MINS" => {
+                        "SESSION_IDLE_TIMEOUT_MINS"
+                        | "SESSION_UI_IDLE_TIMEOUT_MINS"
+                        | "SESSION_MAX_LIFESPAN_MINS"
+                        | "SESSION_UI_MAX_LIFESPAN_MINS" => {
                             let name_tok = self
                                 .advance()
                                 .expect_invariant("property name available after peek");
@@ -221,6 +194,11 @@ impl<'a> Parser<'a> {
                                 .advance()
                                 .ok_or_eof(self.current_span(), vec!["=".to_string()])?;
                             let roles_spec = self.parse_role_list()?;
+                            if lexeme_upper == "ALLOWED_SECONDARY_ROLES" {
+                                allowed_secondary_roles = Some(roles_spec.values.clone());
+                            } else {
+                                blocked_secondary_roles = Some(roles_spec.values.clone());
+                            }
                             properties.push(AstCreatePolicyProperty {
                                 name_span,
                                 eq_span: eq_tok.span,
@@ -228,6 +206,26 @@ impl<'a> Parser<'a> {
                                 full_span: Span {
                                     start: prop_start,
                                     end: roles_spec.span.end,
+                                },
+                            });
+                        }
+                        "AGENT_RESTRICTED_SESSION_SCOPE" => {
+                            let name_span = self
+                                .advance()
+                                .expect_invariant("property name available after peek")
+                                .span;
+                            let eq_tok = self
+                                .advance()
+                                .ok_or_eof(self.current_span(), vec!["=".to_string()])?;
+                            let (value_span, value) = self.session_policy_string()?;
+                            agent_restricted_session_scope = value;
+                            properties.push(AstCreatePolicyProperty {
+                                name_span,
+                                eq_span: eq_tok.span,
+                                value_span,
+                                full_span: Span {
+                                    start: prop_start,
+                                    end: value_span.end,
                                 },
                             });
                         }
@@ -239,15 +237,13 @@ impl<'a> Parser<'a> {
                                 if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
                                     break;
                                 }
-                                if matches!(tok.kind, TokenKind::Identifier { .. }) {
-                                    let lex_up = tok.lexeme(self.source).to_uppercase();
-                                    if lex_up == "SESSION_IDLE_TIMEOUT_MINS"
-                                        || lex_up == "SESSION_UI_IDLE_TIMEOUT_MINS"
-                                        || lex_up == "ALLOWED_SECONDARY_ROLES"
-                                        || lex_up == "BLOCKED_SECONDARY_ROLES"
-                                    {
-                                        break;
-                                    }
+                                if matches!(tok.kind, TokenKind::Identifier { .. })
+                                    && AstSessionPolicySetting::from_name(
+                                        &tok.lexeme(self.source).to_uppercase(),
+                                    )
+                                    .is_some()
+                                {
+                                    break;
                                 }
                                 if matches!(tok.kind, TokenKind::Keyword(Keyword::Comment)) {
                                     break;
@@ -257,9 +253,11 @@ impl<'a> Parser<'a> {
                             let end_pos = self.current_span().start;
                             extras.push(AstUnknownClause {
                                 introducer: Some(unknown_tok.span),
-                                span: Span {
-                                    start: prop_start,
-                                    end: end_pos,
+                                text: crate::ast::UnreadText {
+                                    span: Span {
+                                        start: prop_start,
+                                        end: end_pos,
+                                    },
                                 },
                                 kind: UnknownKind::Property,
                                 node_id: self.id_gen.next(),
@@ -299,9 +297,10 @@ impl<'a> Parser<'a> {
         let stmt_span = Span {
             start: create_span.start,
             end: properties
-                .last()
+                .iter()
                 .map(|p| p.full_span.end)
-                .or(extras.last().map(|e| e.span.end))
+                .chain(extras.iter().map(|e| e.text.span.end))
+                .max()
                 .unwrap_or(policy_name_span.end),
         };
 
@@ -328,12 +327,15 @@ impl<'a> Parser<'a> {
             span: stmt_span,
             syntax_id: Some(syntax_id),
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             session_span,
             policy_span,
             policy_name_span,
             properties,
+            allowed_secondary_roles,
+            blocked_secondary_roles,
+            agent_restricted_session_scope,
             extras,
         };
         Ok(AstStmt::CreateSessionPolicy(Box::new(ast)))
@@ -793,30 +795,31 @@ impl<'a> Parser<'a> {
                         None
                     };
 
-                    match lexeme_upper.as_str() {
-                        "SESSION_IDLE_TIMEOUT_MINS" => {
+                    let minutes = AstSessionPolicyMinutes::from_name(&lexeme_upper);
+                    match (minutes, lexeme_upper.as_str()) {
+                        (Some(minutes), _) => {
                             let value_tok = self
                                 .advance()
                                 .ok_or_eof(self.current_span(), vec!["number".to_string()])?;
-                            AstAlterSessionPolicyActionKind::SetSessionIdleTimeoutMins {
+                            AstAlterSessionPolicyActionKind::SetMinutes {
+                                minutes,
                                 set_span,
                                 property_span,
                                 eq_span,
                                 value_span: value_tok.span,
                             }
                         }
-                        "SESSION_UI_IDLE_TIMEOUT_MINS" => {
-                            let value_tok = self
-                                .advance()
-                                .ok_or_eof(self.current_span(), vec!["number".to_string()])?;
-                            AstAlterSessionPolicyActionKind::SetSessionUiIdleTimeoutMins {
+                        (None, "AGENT_RESTRICTED_SESSION_SCOPE") => {
+                            let (value_span, value) = self.session_policy_string()?;
+                            AstAlterSessionPolicyActionKind::SetAgentRestrictedSessionScope {
                                 set_span,
                                 property_span,
                                 eq_span,
-                                value_span: value_tok.span,
+                                value_span,
+                                value,
                             }
                         }
-                        "ALLOWED_SECONDARY_ROLES" => {
+                        (None, "ALLOWED_SECONDARY_ROLES") => {
                             let RoleListSpec {
                                 span: roles_spec_span,
                                 lparen_token,
@@ -833,7 +836,7 @@ impl<'a> Parser<'a> {
                                 values,
                             }
                         }
-                        "BLOCKED_SECONDARY_ROLES" => {
+                        (None, "BLOCKED_SECONDARY_ROLES") => {
                             let RoleListSpec {
                                 span: roles_spec_span,
                                 lparen_token,
@@ -850,7 +853,7 @@ impl<'a> Parser<'a> {
                                 values,
                             }
                         }
-                        _ => {
+                        (None, _) => {
                             return Err(ParseError::new(
                                 property_span,
                                 ParseErrorKind::InvalidStatement {
@@ -875,11 +878,10 @@ impl<'a> Parser<'a> {
             };
 
             let end = match &kind {
-                AstAlterSessionPolicyActionKind::SetSessionIdleTimeoutMins {
-                    value_span, ..
-                }
-                | AstAlterSessionPolicyActionKind::SetSessionUiIdleTimeoutMins {
-                    value_span, ..
+                AstAlterSessionPolicyActionKind::SetMinutes { value_span, .. }
+                | AstAlterSessionPolicyActionKind::SetAgentRestrictedSessionScope {
+                    value_span,
+                    ..
                 } => value_span.end,
                 AstAlterSessionPolicyActionKind::SetAllowedSecondaryRoles {
                     roles_spec_span,
@@ -892,7 +894,11 @@ impl<'a> Parser<'a> {
                 AstAlterSessionPolicyActionKind::SetComment {
                     comment_value_span, ..
                 } => comment_value_span.end,
-                _ => self.current_span().start,
+                AstAlterSessionPolicyActionKind::RenameTo { .. }
+                | AstAlterSessionPolicyActionKind::SetTag { .. }
+                | AstAlterSessionPolicyActionKind::UnsetSetting { .. }
+                | AstAlterSessionPolicyActionKind::UnsetComment { .. }
+                | AstAlterSessionPolicyActionKind::UnsetTag { .. } => self.current_span().start,
             };
 
             actions.push(AstAlterSessionPolicyAction {
@@ -950,32 +956,13 @@ impl<'a> Parser<'a> {
                     let property_span = property_tok.span;
                     let lexeme_upper = property_tok.lexeme(self.source).to_uppercase();
 
-                    match lexeme_upper.as_str() {
-                        "SESSION_IDLE_TIMEOUT_MINS" => {
-                            AstAlterSessionPolicyActionKind::UnsetSessionIdleTimeoutMins {
-                                unset_span,
-                                property_span,
-                            }
-                        }
-                        "SESSION_UI_IDLE_TIMEOUT_MINS" => {
-                            AstAlterSessionPolicyActionKind::UnsetSessionUiIdleTimeoutMins {
-                                unset_span,
-                                property_span,
-                            }
-                        }
-                        "ALLOWED_SECONDARY_ROLES" => {
-                            AstAlterSessionPolicyActionKind::UnsetAllowedSecondaryRoles {
-                                unset_span,
-                                property_span,
-                            }
-                        }
-                        "BLOCKED_SECONDARY_ROLES" => {
-                            AstAlterSessionPolicyActionKind::UnsetBlockedSecondaryRoles {
-                                unset_span,
-                                property_span,
-                            }
-                        }
-                        _ => {
+                    match AstSessionPolicySetting::from_name(&lexeme_upper) {
+                        Some(setting) => AstAlterSessionPolicyActionKind::UnsetSetting {
+                            setting,
+                            unset_span,
+                            property_span,
+                        },
+                        None => {
                             return Err(ParseError::new(
                                 property_span,
                                 ParseErrorKind::InvalidStatement {
@@ -1000,26 +987,20 @@ impl<'a> Parser<'a> {
             };
 
             let end = match &kind {
-                AstAlterSessionPolicyActionKind::UnsetSessionIdleTimeoutMins {
-                    property_span,
-                    ..
+                AstAlterSessionPolicyActionKind::UnsetSetting { property_span, .. } => {
+                    property_span.end
                 }
-                | AstAlterSessionPolicyActionKind::UnsetSessionUiIdleTimeoutMins {
-                    property_span,
-                    ..
-                }
-                | AstAlterSessionPolicyActionKind::UnsetAllowedSecondaryRoles {
-                    property_span,
-                    ..
-                }
-                | AstAlterSessionPolicyActionKind::UnsetBlockedSecondaryRoles {
-                    property_span,
-                    ..
-                } => property_span.end,
                 AstAlterSessionPolicyActionKind::UnsetComment { comment_span, .. } => comment_span
                     .map(|s| s.end)
                     .unwrap_or(self.current_span().start),
-                _ => self.current_span().start,
+                AstAlterSessionPolicyActionKind::RenameTo { .. }
+                | AstAlterSessionPolicyActionKind::SetMinutes { .. }
+                | AstAlterSessionPolicyActionKind::SetAgentRestrictedSessionScope { .. }
+                | AstAlterSessionPolicyActionKind::SetAllowedSecondaryRoles { .. }
+                | AstAlterSessionPolicyActionKind::SetBlockedSecondaryRoles { .. }
+                | AstAlterSessionPolicyActionKind::SetComment { .. }
+                | AstAlterSessionPolicyActionKind::SetTag { .. }
+                | AstAlterSessionPolicyActionKind::UnsetTag { .. } => self.current_span().start,
             };
 
             actions.push(AstAlterSessionPolicyAction {
@@ -1045,6 +1026,30 @@ impl<'a> Parser<'a> {
     fn is_alter_session_policy_action_boundary(&self, tok: &crate::lexer::Token) -> bool {
         matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi))
             || self.is_statement_keyword(tok)
+    }
+
+    /// A string value: its span, quotes included, and its text with the
+    /// quoting removed.
+    fn session_policy_string(&mut self) -> ParseResult<(Span, Option<String>)> {
+        let Some(literal) = self.literal_at(self.idx) else {
+            return Err(ParseError::new(
+                self.current_span(),
+                ParseErrorKind::InvalidStatement {
+                    message: "Expected a string".to_string(),
+                },
+            ));
+        };
+        let span = Span {
+            start: self.tokens[literal.first].span.start,
+            end: self.tokens[literal.past - 1].span.end,
+        };
+        self.idx = literal.past;
+        let value = self
+            .source
+            .get(span.start as usize..span.end as usize)
+            .and_then(|text| crate::lexer::decode_string_literal(text, self.dialect))
+            .map(|decoded| decoded.value);
+        Ok((span, value))
     }
 
     /// Parse role list: ( role1, role2, ... ) or () or ('ALL')

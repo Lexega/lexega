@@ -84,6 +84,7 @@ pub fn analyze_risk_with_source_map(
     catalog_index: Option<&CatalogIndex>,
     source_file: Option<&str>,
 ) -> Result<AnalysisReport, RiskError> {
+    let _jinja = crate::ir::normalize::read_jinja_as(render.jinja_delimiters);
     Engine::recognition().analyze_risk_with_source_map(
         render,
         policy_config,

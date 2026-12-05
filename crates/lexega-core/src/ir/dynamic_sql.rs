@@ -81,8 +81,8 @@ pub struct ExecuteImmediateFromIr {
     pub location_kind: EifLocationKindIr,
     /// The file-location text: the `@…` stage path, or the dequoted relative
     /// path. Case preserved (paths are case-sensitive; the stage name segment
-    /// is what callers may match against).
-    pub location: Option<String>,
+    /// is what callers may match against), and where it is written.
+    pub location: Option<(String, Span)>,
     /// Whether the statement executes (recognition: `DRY_RUN` is not `TRUE`).
     /// `DRY_RUN = TRUE` renders the template without running it.
     pub executes: bool,
@@ -116,10 +116,11 @@ pub fn lower_execute_immediate_from(
     let location = crate::ir::utils::slice_span(source, s.location_span).map(|t| {
         // A relative path is a string literal (`'…'` / `$$…$$`); a stage
         // path is bare.
-        match location_kind {
+        let text = match location_kind {
             EifLocationKindIr::RelativePath => crate::ir::span_extract::literal_value_or_text(t),
             EifLocationKindIr::StagePath => t.trim().to_string(),
-        }
+        };
+        (text, s.location_span)
     });
     let using_keys = s
         .using_keys
@@ -206,6 +207,14 @@ pub enum DynamicSqlSurfaceIr {
     /// psql's `\gexec`: each value the query before it returns runs as a
     /// statement, text the script does not hold.
     PsqlGexec,
+    /// An argument a routine the dialect defines runs as SQL text in the
+    /// session, as the dialect's table of its routines says: T-SQL's
+    /// `sp_prepare`, `sp_cursoropen` and `sp_execute_external_script`'s
+    /// `@input_data_1`, PostgreSQL's `query_to_xml`.
+    RoutineArgument,
+    /// SQL text a job runs later, in a session of its own: a SQL Server
+    /// Agent job step's T-SQL `@command`.
+    JobStep,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -256,13 +265,15 @@ pub enum DynamicSqlParameterizationIr {
     /// executed as-built.
     None,
     /// Positional `USING (a, b, c)` clause (Snowflake / BigQuery /
-    /// Databricks / MySQL `EXECUTE … USING`).
+    /// Databricks / MySQL `EXECUTE … USING`), or the values T-SQL's
+    /// `EXEC ('… ?', a, b) AT srv` binds to the text's `?` markers.
     PositionalUsing,
     /// `sp_executesql @sql, N'@p type', @p = expr` — declared
     /// named parameter list.
     NamedParams,
     /// Surface does not expose a parameter-binding mechanism.
-    /// Applies to bare MSSQL `EXEC(@sql)` and `dblink_exec`.
+    /// Applies to bare MSSQL `EXEC(@sql)`, with no value after the text,
+    /// and `dblink_exec`.
     NotApplicable,
 }
 
@@ -519,8 +530,9 @@ fn classify_arg_in(
         | AstExpr::DbtThis { .. }
         | AstExpr::PositionRef { .. }
         | AstExpr::InList { .. }
-        | AstExpr::InListOpaque { .. }
-        | AstExpr::ExplSnowIdent { .. }
+        | AstExpr::InUnnest { .. }
+        | AstExpr::GraphMatch { .. }
+        | AstExpr::IdentifierName { .. }
         | AstExpr::InSubquery { .. }
         | AstExpr::ExistsSubquery { .. }
         | AstExpr::Spread { .. }
@@ -530,6 +542,7 @@ fn classify_arg_in(
         | AstExpr::WindowExpr { .. }
         | AstExpr::TvfWithSchema { .. }
         | AstExpr::QuantifiedSubquery { .. }
+        | AstExpr::QuantifiedArray { .. }
         | AstExpr::QualifiedStar { .. }
         | AstExpr::UnqualifiedStar { .. }
         | AstExpr::Prior { .. }
@@ -642,6 +655,20 @@ pub fn classify_sp_executesql_parameterization(
     }
 }
 
+/// Classify the parameterization mode of T-SQL's dynamic `EXEC (…)` from
+/// its structured argument list: values written after the text (a
+/// pass-through command's, `EXEC ('… ?', @v) AT srv`) bind in order to its
+/// `?` markers; the text alone binds nothing.
+pub fn classify_exec_dynamic_parameterization(
+    args: &[crate::ast::AstCallArg],
+) -> DynamicSqlParameterizationIr {
+    if args.len() >= 2 {
+        DynamicSqlParameterizationIr::PositionalUsing
+    } else {
+        DynamicSqlParameterizationIr::NotApplicable
+    }
+}
+
 /// Is this `EXEC` invoking a system procedure that runs its first argument
 /// as SQL text (`sp_executesql`), as T-SQL's table of its system routines
 /// says ([`crate::dialect::Dialect::system_routine`])? A name qualified by
@@ -687,11 +714,12 @@ pub struct SqlRun<'a> {
 }
 
 /// The SQL text `stmt` runs, where it runs some: `EXECUTE IMMEDIATE <expr>`
-/// (and PL/pgSQL's `EXECUTE <expr>`), T-SQL's `EXEC (<expr>)` and `EXEC
-/// sp_executesql <expr>`, and MySQL's `PREPARE name FROM <expr>`. `None`
-/// for any other statement: an `EXEC` of another procedure is a call, a
-/// PostgreSQL `PREPARE name AS <statement>` prepares a statement written in
-/// place.
+/// (and PL/pgSQL's `EXECUTE <expr>`), T-SQL's `EXEC (<expr>)`, `EXEC
+/// sp_executesql <expr>` and an `EXEC` of another procedure T-SQL defines
+/// that runs an argument as SQL text (`sp_add_jobstep … @command = …`,
+/// `routine_run`), and MySQL's `PREPARE name FROM <expr>`. `None` for any
+/// other statement: an `EXEC` of another procedure is a call, a PostgreSQL
+/// `PREPARE name AS <statement>` prepares a statement written in place.
 pub fn sql_run<'a>(stmt: &'a crate::ast::AstStmt, source: &str) -> Option<SqlRun<'a>> {
     use crate::ast::AstStmt;
     if let AstStmt::ExecuteImmediate {
@@ -730,20 +758,31 @@ pub fn sql_run<'a>(stmt: &'a crate::ast::AstStmt, source: &str) -> Option<SqlRun
             span: gexec.span,
         })
     } else if let AstStmt::MssqlExec(e) = stmt {
+        // Text not read has no typed argument: the SQL it runs is unknown.
+        let args = e.args.as_deref().unwrap_or_default();
         let (surface, parameterization) = match e.procedure_name_span {
             None => (
                 DynamicSqlSurfaceIr::MssqlExecDynamic,
-                DynamicSqlParameterizationIr::NotApplicable,
+                classify_exec_dynamic_parameterization(args),
             ),
             Some(_) if is_sp_executesql(e, source) => (
                 DynamicSqlSurfaceIr::MssqlSpExecutesql,
-                classify_sp_executesql_parameterization(&e.args),
+                classify_sp_executesql_parameterization(args),
             ),
-            Some(_) => return None,
+            Some(name) => {
+                return routine_run(
+                    &crate::dialect::MsSqlDialect,
+                    name,
+                    args,
+                    source,
+                    e.node_id,
+                    e.span,
+                )
+            }
         };
         Some(SqlRun {
             surface,
-            sql: e.args.first().map(|arg| &arg.value),
+            sql: args.first().map(|arg| &arg.value),
             parameterization,
             argument_span: e.args_span,
             node_id: e.node_id,
@@ -752,6 +791,65 @@ pub fn sql_run<'a>(stmt: &'a crate::ast::AstStmt, source: &str) -> Option<SqlRun
     } else {
         None
     }
+}
+
+/// The SQL text a call of a routine `dialect` defines, named at `name`,
+/// with `args`, runs: the first argument the forms the call fits run as SQL
+/// text, as the dialect's table of its routines says. `None` for a routine
+/// it does not define, or a call it runs no argument of.
+fn routine_run<'a>(
+    dialect: &dyn crate::dialect::Dialect,
+    name: Span,
+    args: &'a [crate::ast::AstCallArg],
+    source: &str,
+    node_id: NodeId,
+    span: Span,
+) -> Option<SqlRun<'a>> {
+    use crate::dialect::{ArgumentUse, WrittenArgument, WrittenValue};
+    let text_at = |at: Span| source.get(at.start as usize..at.end as usize);
+    let parts = crate::ir::lower::routine_name(text_at(name)?);
+    let parts: Vec<&str> = parts.iter().map(IdentKey::as_str).collect();
+    let routine = dialect.system_routine(&parts)?;
+    let texts: Vec<Option<String>> = args
+        .iter()
+        .map(|arg| {
+            text_at(arg.value.span()).and_then(crate::ir::span_extract::string_literal_value)
+        })
+        .collect();
+    let written: Vec<WrittenArgument<'_>> = args
+        .iter()
+        .zip(&texts)
+        .map(|(arg, text)| WrittenArgument {
+            name: arg.name.as_ref().and_then(|name| text_at(name.span)),
+            value: WrittenValue::of(&arg.value),
+            text: text.as_deref(),
+        })
+        .collect();
+    let (position, reads) = routine
+        .argument_uses(&written)
+        .into_iter()
+        .enumerate()
+        .find_map(|(position, reads)| Some((position, reads.filter(|reads| reads.runs_sql())?)))?;
+    let surface = match reads {
+        ArgumentUse::RunsSql => DynamicSqlSurfaceIr::RoutineArgument,
+        ArgumentUse::RunsSqlInJob => DynamicSqlSurfaceIr::JobStep,
+        ArgumentUse::RunsSqlRemotely => DynamicSqlSurfaceIr::DblinkExec,
+        ArgumentUse::Value
+        | ArgumentUse::Name
+        | ArgumentUse::Flag
+        | ArgumentUse::Command
+        | ArgumentUse::Credential
+        | ArgumentUse::ConnectionString => return None,
+    };
+    let sql = &args.get(position)?.value;
+    Some(SqlRun {
+        surface,
+        sql: Some(sql),
+        parameterization: DynamicSqlParameterizationIr::NotApplicable,
+        argument_span: Some(sql.span()),
+        node_id,
+        span,
+    })
 }
 
 /// The dynamic-SQL call `run` is, its argument classified by `classifier`;
@@ -1045,14 +1143,19 @@ impl TextExpr for AstExpr {
                     session: false,
                 }
             }
+            // A query reading no table that selects one value yields it.
+            AstExpr::ScalarSubquery { subquery, .. } => match selected_value(subquery) {
+                Some(value) => TextNode::Choice(vec![value]),
+                None => TextNode::Other,
+            },
             AstExpr::Ident { .. }
             | AstExpr::BinaryOp { .. }
             | AstExpr::LogicalChain { .. }
-            | AstExpr::ScalarSubquery { .. }
             | AstExpr::SubqueryArg { .. }
             | AstExpr::ExistsSubquery { .. }
             | AstExpr::InSubquery { .. }
             | AstExpr::QuantifiedSubquery { .. }
+            | AstExpr::QuantifiedArray { .. }
             | AstExpr::MatchAgainst { .. }
             | AstExpr::Spread { .. }
             | AstExpr::InList { .. }
@@ -1073,8 +1176,9 @@ impl TextExpr for AstExpr {
             | AstExpr::DbtConfig { .. }
             | AstExpr::DbtThis { .. }
             | AstExpr::PositionRef { .. }
-            | AstExpr::InListOpaque { .. }
-            | AstExpr::ExplSnowIdent { .. }
+            | AstExpr::InUnnest { .. }
+            | AstExpr::GraphMatch { .. }
+            | AstExpr::IdentifierName { .. }
             | AstExpr::Object { .. }
             | AstExpr::WindowFn { .. }
             | AstExpr::WindowExpr { .. }
@@ -1097,6 +1201,27 @@ impl TextExpr for AstExpr {
             | AstExpr::TypedStringLiteral { .. }
             | AstExpr::Error { .. } => TextNode::Other,
         }
+    }
+}
+
+/// The one value `query` selects where it reads no table (`SELECT 'x'`).
+fn selected_value(query: &crate::ast::AstStmt) -> Option<&AstExpr> {
+    use crate::ast::{AstProjectionKind, ProjectionItemKind};
+    let crate::ast::AstStmt::Select(select) = query else {
+        return None;
+    };
+    if !select.from.is_empty() {
+        return None;
+    }
+    match &select.projection.kind {
+        AstProjectionKind::Columns(items) => match items.as_slice() {
+            [item] => match &item.kind {
+                ProjectionItemKind::SelectItem(selected) => Some(&selected.expr),
+                ProjectionItemKind::JinjaBlock(_) => None,
+            },
+            [..] => None,
+        },
+        AstProjectionKind::Star(_) => None,
     }
 }
 
@@ -1668,6 +1793,16 @@ pub(crate) struct RunPart {
     pub(crate) quoted: bool,
 }
 
+/// The start of a [`hole_marker`].
+pub const HOLE_MARKER_PREFIX: &str = "__lxg_hole_";
+
+/// The word written for the `index`th value of built SQL text whose text is
+/// not known, so the text stays parseable and the value's place can be
+/// found: one identifier, findable inside a string literal's text too.
+pub fn hole_marker(index: usize) -> String {
+    format!("{HOLE_MARKER_PREFIX}{index}__")
+}
+
 /// A piece of the text an expression builds ([`text_pieces`]), in the
 /// order its text is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2057,9 +2192,12 @@ pub(crate) fn run_part(piece: &TextPiece) -> Option<RunPart> {
 
 /// The key the variable written `written` is known by: its name as the
 /// dialect of the analysis running on the thread folds it, the `:` of a
-/// bind reference (`:q` names `q`) no part of it.
+/// bind reference (`:q` names `q`) no part of it. A variable written
+/// `IDENTIFIER('r')` (Databricks) is the one its text names.
 pub fn variable_key(written: &str) -> IdentKey {
     let written = written.trim();
+    let named = crate::ir::utils::identifier_string_name(written);
+    let written = named.as_deref().unwrap_or(written);
     IdentKey::new(written.strip_prefix(':').unwrap_or(written))
 }
 
@@ -2137,9 +2275,10 @@ pub(crate) struct ExecutedVariable {
 
 /// Which of a dialect's variables outlive the routine or batch that sets
 /// them: every statement of the script reads them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum SessionVariables {
     /// None the syntax tree tells from a local one.
+    #[default]
     Unmarked,
     /// MySQL's user variables, written `@name` (`@@name` is a system
     /// variable).
@@ -2158,6 +2297,28 @@ impl SessionVariables {
             D::Default | D::BigQuery | D::PostgreSql | D::Databricks | D::MsSql | D::Redshift => {
                 Self::Unmarked
             }
+        }
+    }
+
+    /// The name of the session variable `written` reads where it is a
+    /// Snowflake reference to one (`$name` reads `name`); `$1` is a column
+    /// by position.
+    pub(crate) fn session_reference(self, written: &str) -> Option<&str> {
+        match self {
+            Self::SetAndDollar => written
+                .strip_prefix('$')
+                .filter(|name| !name.is_empty() && !name.bytes().all(|b| b.is_ascii_digit())),
+            Self::Unmarked | Self::AtNamed => None,
+        }
+    }
+
+    /// Whether a function's call may set them. Snowflake's are set by
+    /// `SET`, which a function cannot run (a UDF runs queries only): only a
+    /// procedure's call may. MySQL's are read as set by any call.
+    pub(crate) fn set_by_functions(self) -> bool {
+        match self {
+            Self::AtNamed => true,
+            Self::Unmarked | Self::SetAndDollar => false,
         }
     }
 
@@ -2407,9 +2568,9 @@ pub(crate) struct CreatedRoutine<'a> {
 /// The routine a statement creates, where it is a procedure's or a
 /// function's definition.
 pub(crate) fn created_routine_parts(stmt: &crate::ast::AstStmt) -> Option<CreatedRoutine<'_>> {
-    use crate::ast::{AstDefinitionVerb, AstStmt};
-    let replaces = |or_replace: Option<Span>, verb: AstDefinitionVerb| {
-        or_replace.is_some()
+    use crate::ast::{AstDefinitionVerb, AstOrClause, AstOrWord, AstStmt};
+    let replaces = |or_clause: Option<AstOrClause>, verb: AstDefinitionVerb| {
+        or_clause.is_some_and(|clause| clause.word == AstOrWord::Replace)
             || match verb {
                 AstDefinitionVerb::Create => false,
                 AstDefinitionVerb::Alter | AstDefinitionVerb::CreateOrAlter => true,
@@ -2419,13 +2580,13 @@ pub(crate) fn created_routine_parts(stmt: &crate::ast::AstStmt) -> Option<Create
         Some(CreatedRoutine {
             name: p.name_span,
             params: &p.params,
-            replaces: replaces(p.or_replace_span, p.verb),
+            replaces: replaces(p.or_clause, p.verb),
         })
     } else if let AstStmt::CreateFunction(f) = stmt {
         Some(CreatedRoutine {
             name: f.name_span,
-            params: &f.params,
-            replaces: replaces(f.or_replace_span, f.verb),
+            params: f.params(),
+            replaces: replaces(f.or_clause, f.verb),
         })
     } else {
         None
@@ -2454,8 +2615,11 @@ pub(crate) fn routine_calls<'a>(
     source: &str,
 ) -> Vec<RoutineCall<'a>> {
     use crate::ast::{AstFunctionArg, AstStmt};
-    let call_args = |args: &'a [crate::ast::AstCallArg]| {
-        args.iter()
+    // An argument list not read has no typed argument.
+    let call_args = |args: &'a Result<Vec<crate::ast::AstCallArg>, crate::ast::UnreadText>| {
+        args.as_deref()
+            .unwrap_or_default()
+            .iter()
             .map(|arg| (arg.name.as_ref().map(|name| name.span), Some(&arg.value)))
             .collect()
     };
@@ -2582,10 +2746,11 @@ pub fn assigned_values<'a>(
     } else if let AstStmt::MssqlExec(exec) = stmt {
         // An argument written with a modifier after its value (`OUTPUT`,
         // `OUT`; `READONLY` passes a table, never text) holds a variable
-        // the procedure may write.
+        // the procedure may write. Text not read holds none.
+        let args = exec.args.as_deref().unwrap_or_default();
         exec.return_var_span
             .into_iter()
-            .chain(exec.args.iter().filter_map(|arg| {
+            .chain(args.iter().filter_map(|arg| {
                 if arg.span.end <= arg.value.span().end {
                     return None;
                 }
@@ -2607,7 +2772,10 @@ pub fn assigned_values<'a>(
             .map(|name| (name, None))
             .collect()
     } else if let AstStmt::For(stmt) = stmt {
-        vec![(stmt.loop_var_span, None)]
+        stmt.loop_var_span
+            .map(|span| (span, None))
+            .into_iter()
+            .collect()
     } else if let AstStmt::ForEach(stmt) = stmt {
         vec![(stmt.loop_var_span, None)]
     } else if let AstStmt::MysqlSet(set) = stmt {
@@ -2682,6 +2850,39 @@ fn select_assigned_values(select: &crate::ast::AstSelect) -> Vec<(Span, &AstExpr
     out
 }
 
+/// Each variable a `SELECT` assigns a selected value to, by the span of
+/// its name, with the place of that value in the select list
+/// ([`select_assigned_values`]).
+pub(crate) fn selected_into(stmt: &crate::ast::AstStmt) -> Vec<(Span, usize)> {
+    use crate::ast::{AstProjectionKind, AstSelectIntoTarget, ProjectionItemKind};
+    let crate::ast::AstStmt::Select(select) = stmt else {
+        return Vec::new();
+    };
+    let items: Vec<Option<&crate::ast::AstSelectItem>> = match &select.projection.kind {
+        AstProjectionKind::Columns(items) => items
+            .iter()
+            .map(|item| match &item.kind {
+                ProjectionItemKind::SelectItem(si) => Some(si),
+                ProjectionItemKind::JinjaBlock(_) => None,
+            })
+            .collect(),
+        AstProjectionKind::Star(_) => Vec::new(),
+    };
+    let mut out: Vec<(Span, usize)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(at, si)| Some(((*si)?.assign_target.as_ref()?.target.span, at)))
+        .collect();
+    let targets: &[Span] = match select.into_target.as_deref() {
+        Some(AstSelectIntoTarget::ScriptingVars { vars, .. }) => vars,
+        Some(AstSelectIntoTarget::NewTable(_) | AstSelectIntoTarget::OutFile(_)) | None => &[],
+    };
+    if !targets.is_empty() && targets.len() == items.len() {
+        out.extend(targets.iter().copied().zip(0..));
+    }
+    out
+}
+
 /// Walk an [`AstExpr`] collecting any embedded statement-position
 /// nodes reachable via the parenthesized / subquery family.
 ///
@@ -2698,9 +2899,95 @@ pub fn collect_inner_stmts_from_expr<'a>(expr: &'a AstExpr) -> Vec<&'a crate::as
     let mut out: Vec<&'a crate::ast::AstStmt> = Vec::new();
     walk_expr_parts(expr, &mut |part| match part {
         ExprPart::Statement(stmt) => out.push(stmt),
-        ExprPart::Call(_) => {}
+        ExprPart::Call(_) | ExprPart::Column(_) | ExprPart::Unread(_) | ExprPart::Identifier(_) => {
+        }
     });
     out
+}
+
+/// Every column `expr` reads by name, in written order, the columns the
+/// queries it holds read by name included.
+pub(crate) fn expr_column_reads<'a>(
+    expr: &'a AstExpr,
+    meet: &mut dyn FnMut(&'a crate::ast::AstColumnRef),
+) {
+    walk_expr_parts(expr, &mut |part| match part {
+        ExprPart::Column(column) => meet(column),
+        ExprPart::Statement(stmt) => statement_column_reads(stmt, &mut *meet),
+        ExprPart::Call(_) | ExprPart::Unread(_) | ExprPart::Identifier(_) => {}
+    });
+}
+
+/// The text of each expression of `stmt`, and of the queries it runs, the
+/// parser could not read ([`AstExpr::Error`]), in written order. The
+/// statements of a body answer for their own.
+pub(crate) fn statement_unread_expressions(
+    stmt: &crate::ast::AstStmt,
+    source: &str,
+    values: &dyn Fn() -> crate::ir::statement_values::StatementValues,
+    out: &mut Vec<crate::lexer::token::Span>,
+) {
+    // A query nested deeper than the stack lets the analyzer walk is not
+    // read, and the statement is reported for that on its own.
+    let Some(_frame) = crate::ir::lower::enter_nested() else {
+        return;
+    };
+    statement_parts(stmt, &mut |part| match part {
+        StatementPart::Expr(expr) | StatementPart::Table(expr) => {
+            walk_expr_parts(expr, &mut |part| match part {
+                ExprPart::Unread(span) => out.push(span),
+                ExprPart::Statement(query) => {
+                    statement_unread_expressions(query, source, values, &mut *out)
+                }
+                // A name written with `IDENTIFIER(…)` whose text is not
+                // known at the statement is not read.
+                ExprPart::Identifier(name) => {
+                    let _values = values();
+                    if crate::ir::utils::identifier_name_parts(source, name).is_none() {
+                        out.extend(name.parts.iter().filter_map(|part| match part {
+                            crate::ast::AstWrittenPart::Identifier { span, .. } => Some(*span),
+                            crate::ast::AstWrittenPart::Name(_) => None,
+                        }));
+                    }
+                }
+                // A call of a function whose name, written with
+                // `IDENTIFIER(…)`, is not known at the statement.
+                ExprPart::Call(AstExpr::FunctionCall { func_name, .. }) => {
+                    let named = crate::ir::utils::slice_span(source, func_name.span)
+                        .filter(|named| crate::ir::utils::written_with_identifier(named));
+                    if let Some(named) = named {
+                        let _values = values();
+                        if crate::ir::utils::written_at_run_time(named) {
+                            out.push(func_name.span);
+                        }
+                    }
+                }
+                ExprPart::Call(_) | ExprPart::Column(_) => {}
+            })
+        }
+        StatementPart::Query(query) => {
+            statement_unread_expressions(query, source, values, &mut *out)
+        }
+    });
+}
+
+/// Every column the expressions of `stmt` and of the queries it runs read
+/// by name, in written order.
+fn statement_column_reads<'a>(
+    stmt: &'a crate::ast::AstStmt,
+    meet: &mut dyn FnMut(&'a crate::ast::AstColumnRef),
+) {
+    // A query nested deeper than the stack lets the analyzer walk is not
+    // read.
+    let Some(_frame) = crate::ir::lower::enter_nested() else {
+        return;
+    };
+    statement_parts(stmt, &mut |part| match part {
+        StatementPart::Expr(expr) | StatementPart::Table(expr) => {
+            expr_column_reads(expr, &mut *meet)
+        }
+        StatementPart::Query(query) => statement_column_reads(query, &mut *meet),
+    });
 }
 
 /// What [`walk_expr_parts`] meets in an expression.
@@ -2708,9 +2995,17 @@ enum ExprPart<'a> {
     /// A call of a named function ([`AstExpr::FunctionCall`]); its
     /// arguments are walked.
     Call(&'a AstExpr),
+    /// A column the expression reads by name ([`AstExpr::Ident`]).
+    Column(&'a crate::ast::AstColumnRef),
     /// A statement the expression holds: a subquery, or a statement
     /// written as an argument (`TABLE(EXECUTE IMMEDIATE …)`). Not walked.
     Statement(&'a crate::ast::AstStmt),
+    /// Text the parser could not read as an expression
+    /// ([`AstExpr::Error`]).
+    Unread(crate::lexer::token::Span),
+    /// A name one or more of whose parts is `IDENTIFIER(…)`
+    /// ([`AstExpr::IdentifierName`]); its calls' arguments are walked.
+    Identifier(&'a crate::ast::AstIdentifierName),
 }
 
 /// Every [`ExprPart`] of `expr`, its sub-expressions at any depth
@@ -2733,6 +3028,13 @@ fn walk_expr_parts<'a>(expr: &'a AstExpr, meet: &mut dyn FnMut(ExprPart<'a>)) {
         E::QuantifiedSubquery { left, subquery, .. } => {
             walk_expr_parts(left, meet);
             meet(ExprPart::Statement(subquery));
+        }
+        E::QuantifiedArray { left, array, .. }
+        | E::InUnnest {
+            expr: left, array, ..
+        } => {
+            walk_expr_parts(left, meet);
+            walk_expr_parts(array, meet);
         }
         E::FunctionCall {
             args,
@@ -2785,7 +3087,6 @@ fn walk_expr_parts<'a>(expr: &'a AstExpr, meet: &mut dyn FnMut(ExprPart<'a>)) {
         }
         E::Parenthesized { expr, .. }
         | E::Spread { expr, .. }
-        | E::InListOpaque { expr, .. }
         | E::Prior { expr, .. }
         | E::ConnectByRoot { expr, .. }
         | E::IsNull { expr, .. }
@@ -2796,7 +3097,19 @@ fn walk_expr_parts<'a>(expr: &'a AstExpr, meet: &mut dyn FnMut(ExprPart<'a>)) {
         | E::TypeCast { expr, .. }
         | E::Extract { expr, .. }
         | E::Collate { expr, .. } => walk_expr_parts(expr, meet),
-        E::ExplSnowIdent { arg, .. } => walk_expr_parts(arg, meet),
+        E::IdentifierName { name, .. } => {
+            meet(ExprPart::Identifier(name));
+            for part in &name.parts {
+                match part {
+                    crate::ast::AstWrittenPart::Identifier {
+                        argument: Some(argument),
+                        ..
+                    } => walk_expr_parts(argument, meet),
+                    crate::ast::AstWrittenPart::Identifier { argument: None, .. }
+                    | crate::ast::AstWrittenPart::Name(_) => {}
+                }
+            }
+        }
         E::TvfWithSchema { func_call, .. } => walk_expr_parts(func_call, meet),
         E::ObjectFieldColon { base, .. }
         | E::ObjectFieldDot { base, .. }
@@ -2917,9 +3230,9 @@ fn walk_expr_parts<'a>(expr: &'a AstExpr, meet: &mut dyn FnMut(ExprPart<'a>)) {
                 walk_expr_parts(&item.expr, meet);
             }
         }
+        E::Ident { column_ref, .. } => meet(ExprPart::Column(column_ref)),
         // Leaves: no expression or statement inside.
-        E::Ident { .. }
-        | E::Literal { .. }
+        E::Literal { .. }
         | E::Placeholder { .. }
         | E::JinjaPlaceholder { .. }
         | E::JinjaConditional { .. }
@@ -2929,10 +3242,11 @@ fn walk_expr_parts<'a>(expr: &'a AstExpr, meet: &mut dyn FnMut(ExprPart<'a>)) {
         | E::DbtConfig { .. }
         | E::DbtThis { .. }
         | E::PositionRef { .. }
+        | E::GraphMatch { .. }
         | E::ScriptingVarRef { .. }
         | E::SessionVarRef { .. }
-        | E::TypedStringLiteral { .. }
-        | E::Error { .. } => {}
+        | E::TypedStringLiteral { .. } => {}
+        E::Error { span, .. } => meet(ExprPart::Unread(*span)),
     }
 }
 
@@ -3027,6 +3341,7 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
                 meet(StatementPart::Expr(expr));
             }
         }
+        S::PipeQuery(pipe) => pipe_parts(pipe, meet),
         S::ValuesQuery(values) => {
             for expr in values.values.rows.iter().flatten() {
                 meet(StatementPart::Expr(expr));
@@ -3038,6 +3353,18 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
         }
         S::Insert(insert) => {
             with_parts(insert.with_clause.as_ref(), meet);
+            match &insert.replace {
+                Some(
+                    crate::ast::AstInsertReplace::Where { condition, .. }
+                    | crate::ast::AstInsertReplace::On { condition, .. },
+                ) => meet(StatementPart::Expr(condition)),
+                Some(crate::ast::AstInsertReplace::Using { columns, .. }) => {
+                    for column in columns {
+                        meet(StatementPart::Expr(column));
+                    }
+                }
+                None => {}
+            }
             for expr in insert.values_rows.iter().flatten() {
                 meet(StatementPart::Expr(expr));
             }
@@ -3260,13 +3587,14 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
             AstForIterable::Expr(expr) => meet(StatementPart::Expr(expr)),
             AstForIterable::Query(_) => {}
         },
+        // Text not read holds no expression.
         S::Call { args, .. } => {
-            for arg in args {
+            for arg in args.as_deref().unwrap_or_default() {
                 meet(StatementPart::Expr(&arg.value));
             }
         }
         S::MssqlExec(exec) => {
-            for arg in &exec.args {
+            for arg in exec.args.as_deref().unwrap_or_default() {
                 meet(StatementPart::Expr(&arg.value));
             }
         }
@@ -3334,6 +3662,8 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
             Some(crate::ast::AstUnloadSource::Table { .. }) | None => {}
         },
         S::BqExportData(export) => meet(StatementPart::Query(&export.query)),
+        // The query a Databricks command runs is a body.
+        S::DbxCommand(_) => {}
         S::BqCreateModel(model) => {
             if let Some(query) = &model.query {
                 meet(StatementPart::Query(query));
@@ -3357,6 +3687,10 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
                 }
             }
             crate::ast::AstCreateDatabaseVariant::Standard
+            | crate::ast::AstCreateDatabaseVariant::Attach { .. }
+            | crate::ast::AstCreateDatabaseVariant::Snapshot { .. }
+            | crate::ast::AstCreateDatabaseVariant::Copy { .. }
+            | crate::ast::AstCreateDatabaseVariant::FromDatashare { .. }
             | crate::ast::AstCreateDatabaseVariant::FromShare { .. }
             | crate::ast::AstCreateDatabaseVariant::FromListing { .. }
             | crate::ast::AstCreateDatabaseVariant::AsReplica { .. }
@@ -3371,7 +3705,13 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
             crate::ast::AstCreateSchemaVariant::Standard => {}
         },
         // A task's body is a statement of its own.
-        S::CreateTask(_) => {}
+        S::CreateTask(create) => expr_parts(
+            create
+                .when
+                .as_ref()
+                .and_then(|condition| condition.as_deref().ok()),
+            meet,
+        ),
         S::PipeChain { stmts, .. } => {
             for stmt in stmts {
                 meet(StatementPart::Query(stmt));
@@ -3413,15 +3753,26 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
         // when created too), a policy's body when it applies, a default when
         // it is taken, an index's predicate on each row it indexes, an
         // alert's or a task's statement when it fires.
-        S::CreateView(create) => query_parts(create.query.as_deref(), meet),
-        S::CreateDynamicTable(create) => query_parts(create.query.as_deref(), meet),
+        S::CreateView(create) => {
+            if let Some(query) = &create.query {
+                query_parts(query.as_deref(), meet);
+            }
+        }
+        S::CreateDynamicTable(create) => {
+            if let Some(query) = &create.query {
+                query_parts(query.as_deref(), meet);
+            }
+            if let Some(clause) = &create.clone_time_travel {
+                time_travel_parts(clause, meet);
+            }
+        }
         S::PgPrepare(prepare) => {
             meet(StatementPart::Query(&prepare.body));
             if let Some(text) = &prepare.from_expr {
                 meet(StatementPart::Expr(text));
             }
         }
-        S::CreateFunction(create) => param_default_parts(&create.params, meet),
+        S::CreateFunction(create) => param_default_parts(create.params(), meet),
         S::CreateProcedure(create) => param_default_parts(&create.params, meet),
         S::CreateTableFunction(create) => param_default_parts(&create.params, meet),
         S::CreateIndex(create) => {
@@ -3563,7 +3914,9 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
             }
         }
         S::CreateAlert(create) => {
-            expr_parts(create.condition.as_deref(), meet);
+            if let Some(condition) = &create.condition {
+                query_parts(condition.as_deref(), meet);
+            }
             if let Some(action) = &create.action {
                 query_parts(action.as_deref(), meet);
             }
@@ -3571,7 +3924,7 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
         S::AlterAlert(alter) => {
             use crate::ast::AstAlterAlertActionKind as K;
             match &alter.action.kind {
-                K::ModifyCondition { condition, .. } => expr_parts(condition.as_deref(), meet),
+                K::ModifyCondition { condition, .. } => query_parts(condition.as_deref(), meet),
                 K::ModifyAction { body, .. } => query_parts(body.as_deref(), meet),
                 K::Resume { .. } | K::Suspend { .. } | K::Set { .. } | K::Unset { .. } => {}
             }
@@ -3581,7 +3934,8 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
             use crate::ast::AstAlterTaskActionKind as K;
             match &alter.action.kind {
                 K::ModifyAs { body, .. } => query_parts(body.as_deref(), meet),
-                K::ModifyWhen { .. } => {}
+                K::ModifyWhen { condition, .. } => expr_parts(condition.as_deref().ok(), meet),
+                K::Unknown { .. } => {}
                 K::Resume { .. }
                 | K::Suspend { .. }
                 | K::AddAfter { .. }
@@ -3614,6 +3968,10 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
         | S::AlterDatashare(_)
         | S::CreateSecurityIntegration(_)
         | S::AlterSecurityIntegration(_)
+        | S::CreateCatalogIntegration(_)
+        | S::AlterCatalogIntegration(_)
+        | S::CreateMcpServer(_)
+        | S::CreateExternalMcpServer(_)
         | S::AlterReplicationGroup(_)
         | S::AlterFailoverGroup(_)
         | S::AlterAuthenticationPolicy(_)
@@ -3714,6 +4072,7 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
         | S::MssqlExecuteAs(_)
         | S::MssqlRevert { .. }
         | S::MssqlAuditDdl(_)
+        | S::MssqlEventDdl(_)
         | S::MssqlSecurityObjectDdl(_)
         | S::Describe(_)
         | S::DescribeHistory(_)
@@ -3806,7 +4165,7 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
         | S::PgNotify(_)
         | S::PgPublication(_)
         | S::PgReassignOwned(_)
-        | S::PgRefreshMatview(_)
+        | S::Refresh(_)
         | S::PgSet(_)
         | S::PgSubscription(_)
         | S::PgUnlisten(_)
@@ -3849,6 +4208,10 @@ fn statement_parts<'a>(stmt: &'a crate::ast::AstStmt, meet: &mut dyn FnMut(State
         | S::CreateService(_)
         | S::AlterService(_)
         | S::CreateNotebook(_)
+        | S::CreateSnapshot(_)
+        | S::AlterSnapshot(_)
+        | S::CreateContact(_)
+        | S::AlterContact(_)
         | S::AlterNotebook(_)
         | S::CreateSemanticView(_)
         | S::AlterSemanticView(_)
@@ -3990,6 +4353,13 @@ fn alter_table_action_parts<'a>(
             | N::RowLevelSecurity
             | N::KeysState
             | N::DropFeature
+            | N::SetLocation
+            | N::ReplaceColumns
+            | N::RefreshSchedule
+            | N::RefreshFiles
+            | N::AddFiles
+            | N::RemoveFiles
+            | N::AppendFrom
             | N::PredictiveOptimization => {}
         },
         // An option list the parser reads as names and values, a secret's
@@ -4018,6 +4388,7 @@ fn alter_table_action_parts<'a>(
         | K::SetColumnMaskingPolicy(_)
         | K::UnsetColumnMaskingPolicy { .. }
         | K::SetColumnMask { .. }
+        | K::AddColumnMasked { .. }
         | K::DropColumnMask { .. }
         | K::SetColumnProjectionPolicy(_)
         | K::UnsetColumnProjectionPolicy { .. }
@@ -4058,7 +4429,7 @@ fn expr_parts<'a>(expr: Option<&'a AstExpr>, meet: &mut dyn FnMut(StatementPart<
 
 /// The query a statement runs, where it was read ([`statement_parts`]).
 fn query_parts<'a>(
-    query: Result<&'a crate::ast::AstStmt, &Span>,
+    query: Result<&'a crate::ast::AstStmt, &crate::ast::UnreadText>,
     meet: &mut dyn FnMut(StatementPart<'a>),
 ) {
     if let Ok(query) = query {
@@ -4090,7 +4461,7 @@ fn domain_constraint_parts<'a>(
 
 /// The parts of a `SELECT` ([`statement_parts`]).
 fn select_parts<'a>(select: &'a crate::ast::AstSelect, meet: &mut dyn FnMut(StatementPart<'a>)) {
-    use crate::ast::{AstProjectionKind, ProjectionItemKind};
+    use crate::ast::AstProjectionKind;
     with_parts(select.with_clause.as_deref(), meet);
     match select.set_quantifier.as_deref() {
         Some(crate::ast::AstSetQuantifier::DistinctOn { exprs, .. }) => {
@@ -4106,12 +4477,7 @@ fn select_parts<'a>(select: &'a crate::ast::AstSelect, meet: &mut dyn FnMut(Stat
     }
     match &select.projection.kind {
         AstProjectionKind::Columns(items) => {
-            for item in items {
-                match &item.kind {
-                    ProjectionItemKind::SelectItem(item) => meet(StatementPart::Expr(&item.expr)),
-                    ProjectionItemKind::JinjaBlock(_) => {}
-                }
-            }
+            projection_item_parts(items.iter().map(|item| item.as_ref()), meet)
         }
         AstProjectionKind::Star(star) => {
             for item in star.replace.iter().flat_map(|replace| &replace.items) {
@@ -4149,11 +4515,30 @@ fn select_parts<'a>(select: &'a crate::ast::AstSelect, meet: &mut dyn FnMut(Stat
     for expr in [&select.limit, &select.offset].into_iter().flatten() {
         meet(StatementPart::Expr(expr));
     }
-    for definition in select
-        .window_clause
-        .iter()
-        .flat_map(|clause| &clause.definitions)
-    {
+    window_clause_parts(select.window_clause.as_deref(), meet);
+}
+
+/// The parts of the items of a select list ([`statement_parts`]).
+fn projection_item_parts<'a>(
+    items: impl Iterator<Item = &'a crate::ast::ProjectionItem>,
+    meet: &mut dyn FnMut(StatementPart<'a>),
+) {
+    use crate::ast::ProjectionItemKind;
+    for item in items {
+        match &item.kind {
+            ProjectionItemKind::SelectItem(item) => meet(StatementPart::Expr(&item.expr)),
+            ProjectionItemKind::JinjaBlock(_) => {}
+        }
+    }
+}
+
+/// The parts of the window definitions of a `WINDOW` clause
+/// ([`statement_parts`]).
+fn window_clause_parts<'a>(
+    clause: Option<&'a crate::ast::AstWindowClause>,
+    meet: &mut dyn FnMut(StatementPart<'a>),
+) {
+    for definition in clause.iter().flat_map(|clause| &clause.definitions) {
         let spec = &definition.window_spec;
         for expr in &spec.partition_by {
             meet(StatementPart::Expr(expr));
@@ -4215,31 +4600,34 @@ fn table_ref_parts<'a>(
     table: &'a crate::ast::AstTableRef,
     meet: &mut dyn FnMut(StatementPart<'a>),
 ) {
-    use crate::ast::{AstPivotInValues, AstSampleSize};
     // Joins nested deeper than the stack lets the analyzer walk are not
     // read.
     let Some(_frame) = crate::ir::lower::enter_nested() else {
         return;
     };
-    if let Some(query) = &table.subquery {
-        meet(StatementPart::Query(query));
-    }
-    for expr in table
-        .values
-        .iter()
-        .flat_map(|values| values.rows.iter().flatten())
-    {
-        meet(StatementPart::Expr(expr));
-    }
-    match &table.table_function {
-        Some(function) => meet(StatementPart::Table(function)),
-        // A call in `TABLE(…)` the parser read no call of is held as its
-        // text, in the name's place.
-        None if table.subquery.is_none()
-            && table.values.is_none()
-            && table.name.parts.is_none()
-            && table.name.identifier_arg.is_none() => {}
-        None => {}
+    match &table.source {
+        crate::ast::AstTableSource::Subquery(subquery) => {
+            meet(StatementPart::Query(&subquery.query));
+        }
+        crate::ast::AstTableSource::Values(values) => {
+            for expr in values.values.rows.iter().flatten() {
+                meet(StatementPart::Expr(expr));
+            }
+        }
+        crate::ast::AstTableSource::TableFunction(function) => {
+            // A call in `TABLE(…)` the parser read no call of is held as
+            // its text.
+            if let Some(call) = &function.call {
+                meet(StatementPart::Table(call));
+            }
+        }
+        crate::ast::AstTableSource::RowsFrom(rows_from) => {
+            for function in &rows_from.rows_from.functions {
+                meet(StatementPart::Table(&function.call));
+            }
+        }
+        crate::ast::AstTableSource::Named(_) | crate::ast::AstTableSource::Stage(_) => {}
+        crate::ast::AstTableSource::Joined(joined) => table_ref_parts(&joined.table, meet),
     }
     if let Some(clause) = table.time_travel.as_deref() {
         time_travel_parts(clause, meet);
@@ -4253,52 +4641,167 @@ fn table_ref_parts<'a>(
         }
     }
     if let Some(sample) = &table.sample {
-        match &sample.size {
-            AstSampleSize::Probability(expr) | AstSampleSize::Rows(expr) => {
-                meet(StatementPart::Expr(expr))
-            }
-        }
-        if let Some(seed) = &sample.seed {
-            meet(StatementPart::Expr(seed));
-        }
+        sample_parts(sample, meet);
     }
     if let Some(pivot) = &table.pivot {
-        for aggregate in &pivot.aggregates {
-            meet(StatementPart::Expr(&aggregate.expr));
-        }
-        meet(StatementPart::Expr(&pivot.for_column));
-        match &pivot.in_values {
-            AstPivotInValues::ValueList(values) => {
-                for value in values {
-                    meet(StatementPart::Expr(&value.value));
-                }
-            }
-            AstPivotInValues::Any(order) => {
-                for item in order.iter().flatten() {
-                    meet(StatementPart::Expr(&item.expr));
-                }
-            }
-            AstPivotInValues::Subquery(query) => meet(StatementPart::Query(query)),
-            AstPivotInValues::OpaqueList(_) => {}
-        }
-        if let Some(default) = &pivot.default_on_null {
-            meet(StatementPart::Expr(default));
-        }
+        pivot_parts(pivot, meet);
     }
     if let Some(recognize) = &table.match_recognize {
-        for expr in recognize.partition_by.iter().flatten() {
-            meet(StatementPart::Expr(expr));
-        }
-        order_by_parts(recognize.order_by.as_ref(), meet);
-        for measure in &recognize.measures {
-            meet(StatementPart::Expr(&measure.expr));
-        }
-        for symbol in &recognize.define {
-            meet(StatementPart::Expr(&symbol.expr));
-        }
+        match_recognize_parts(recognize, meet);
     }
     for join in table.joins.iter() {
         join_parts(join, meet);
+    }
+}
+
+/// The parts of a sample clause ([`statement_parts`]).
+fn sample_parts<'a>(
+    sample: &'a crate::ast::AstSampleClause,
+    meet: &mut dyn FnMut(StatementPart<'a>),
+) {
+    use crate::ast::AstSampleSize;
+    match &sample.size {
+        AstSampleSize::Probability(expr) | AstSampleSize::Rows(expr) => {
+            meet(StatementPart::Expr(expr))
+        }
+        AstSampleSize::Bucket { bucket, buckets } => {
+            meet(StatementPart::Expr(bucket));
+            meet(StatementPart::Expr(buckets));
+        }
+    }
+    if let Some(seed) = &sample.seed {
+        meet(StatementPart::Expr(seed));
+    }
+}
+
+/// The parts of a `PIVOT` clause ([`statement_parts`]).
+fn pivot_parts<'a>(pivot: &'a crate::ast::AstPivotClause, meet: &mut dyn FnMut(StatementPart<'a>)) {
+    use crate::ast::AstPivotInValues;
+    for aggregate in &pivot.aggregates {
+        meet(StatementPart::Expr(&aggregate.expr));
+    }
+    meet(StatementPart::Expr(&pivot.for_column));
+    match &pivot.in_values {
+        AstPivotInValues::ValueList(values) => {
+            for value in values {
+                meet(StatementPart::Expr(&value.value));
+            }
+        }
+        AstPivotInValues::Any(order) => {
+            for item in order.iter().flatten() {
+                meet(StatementPart::Expr(&item.expr));
+            }
+        }
+        AstPivotInValues::Subquery(query) => meet(StatementPart::Query(query)),
+        AstPivotInValues::OpaqueList(_) => {}
+    }
+    if let Some(default) = &pivot.default_on_null {
+        meet(StatementPart::Expr(default));
+    }
+}
+
+/// The parts of a `MATCH_RECOGNIZE` clause ([`statement_parts`]).
+fn match_recognize_parts<'a>(
+    recognize: &'a crate::ast::AstMatchRecognize,
+    meet: &mut dyn FnMut(StatementPart<'a>),
+) {
+    for expr in recognize.partition_by.iter().flatten() {
+        meet(StatementPart::Expr(expr));
+    }
+    order_by_parts(recognize.order_by.as_ref(), meet);
+    for measure in &recognize.measures {
+        meet(StatementPart::Expr(&measure.expr));
+    }
+    for symbol in &recognize.define {
+        meet(StatementPart::Expr(&symbol.expr));
+    }
+}
+
+/// The parts of a pipe query: its `WITH`, its input, and what each operator
+/// evaluates or reads, in written order ([`statement_parts`]).
+fn pipe_parts<'a>(pipe: &'a crate::ast::AstPipeQuery, meet: &mut dyn FnMut(StatementPart<'a>)) {
+    use crate::ast::{AstPipeGrouping, AstPipeInput, AstPipeLimit, AstPipeOperatorKind};
+    with_parts(pipe.with_clause.as_deref(), meet);
+    match &pipe.input {
+        AstPipeInput::From { items, .. } => {
+            for item in items {
+                match &item.kind {
+                    crate::ast::FromItemKind::TableRef(table) => table_ref_parts(table, meet),
+                    crate::ast::FromItemKind::JinjaBlock(_)
+                    | crate::ast::FromItemKind::JinjaTableName(_) => {}
+                }
+            }
+        }
+        AstPipeInput::Query(query) => meet(StatementPart::Query(query)),
+    }
+    let grouping_parts = |grouping: Option<&'a AstPipeGrouping>,
+                          meet: &mut dyn FnMut(StatementPart<'a>)| {
+        match grouping {
+            Some(AstPipeGrouping::Keys { keys, .. }) => {
+                for key in keys {
+                    meet(StatementPart::Expr(&key.expr));
+                }
+            }
+            Some(AstPipeGrouping::Shared { group_by, .. }) => group_by_parts(group_by, meet),
+            None => {}
+        }
+    };
+    for operator in &pipe.operators {
+        match &operator.kind {
+            AstPipeOperatorKind::Select(select) => {
+                projection_item_parts(select.items.iter(), meet);
+                grouping_parts(select.group_by.as_ref(), meet);
+                window_clause_parts(select.window.as_ref(), meet);
+            }
+            AstPipeOperatorKind::Extend(extend) => {
+                projection_item_parts(extend.items.iter(), meet);
+                window_clause_parts(extend.window.as_ref(), meet);
+            }
+            AstPipeOperatorKind::Set { assignments, .. } => {
+                for assignment in assignments {
+                    meet(StatementPart::Expr(&assignment.value));
+                }
+            }
+            AstPipeOperatorKind::Drop { .. }
+            | AstPipeOperatorKind::Rename { .. }
+            | AstPipeOperatorKind::As { .. }
+            | AstPipeOperatorKind::Distinct { .. } => {}
+            AstPipeOperatorKind::Where { predicate, .. } => meet(StatementPart::Expr(predicate)),
+            AstPipeOperatorKind::Limit(AstPipeLimit::Limit { count, offset, .. }) => {
+                meet(StatementPart::Expr(count));
+                if let Some(offset) = offset {
+                    meet(StatementPart::Expr(&offset.skip));
+                }
+            }
+            AstPipeOperatorKind::Limit(AstPipeLimit::Offset(offset)) => {
+                meet(StatementPart::Expr(&offset.skip));
+            }
+            AstPipeOperatorKind::Aggregate(aggregate) => {
+                for item in &aggregate.items {
+                    meet(StatementPart::Expr(&item.expr));
+                }
+                grouping_parts(aggregate.grouping.as_ref(), meet);
+            }
+            AstPipeOperatorKind::OrderBy(order_by) => order_by_parts(Some(order_by), meet),
+            AstPipeOperatorKind::Join(joins) => {
+                for join in joins {
+                    join_parts(join, meet);
+                }
+            }
+            AstPipeOperatorKind::SetOperation(set) => {
+                for query in &set.queries {
+                    meet(StatementPart::Query(query));
+                }
+            }
+            AstPipeOperatorKind::Call { call, .. } => meet(StatementPart::Table(call)),
+            AstPipeOperatorKind::TableSample(sample) => sample_parts(sample, meet),
+            AstPipeOperatorKind::With(with) => with_parts(Some(with), meet),
+            AstPipeOperatorKind::Pivot { pivot, .. } => pivot_parts(pivot, meet),
+            AstPipeOperatorKind::Unpivot { .. } => {}
+            AstPipeOperatorKind::MatchRecognize(recognize) => {
+                match_recognize_parts(recognize, meet)
+            }
+        }
     }
 }
 
@@ -4396,18 +4899,20 @@ fn statement_calls<'a>(stmt: &'a crate::ast::AstStmt, calls: &mut Vec<(&'a AstEx
         walk_expr_parts(expr, &mut |part| match part {
             ExprPart::Call(call) => calls.push((call, table == Some(call.node_id()))),
             ExprPart::Statement(inner) => statement_calls(inner, calls),
+            ExprPart::Column(_) | ExprPart::Unread(_) | ExprPart::Identifier(_) => {}
         })
     });
 }
 
-/// Walk a [`RelPlan`] looking for `dblink_exec` / `dblink` /
-/// `OPENQUERY` -style cross-server dynamic-SQL function-call surfaces
-/// in scalar expressions. Each hit produces a [`DynamicSqlCallIr`]
-/// with `surface = DblinkExec`. Used by lib-level dispatch for
-/// top-level query statements (SELECT / INSERT / UPDATE / DELETE /
-/// MERGE) where the dynamic-SQL surface is an expression, not a
-/// dedicated statement type.
-pub fn collect_cross_server_dynamic_sql_calls(
+/// Walk a [`RelPlan`] for function calls that run an argument as SQL text,
+/// as the dialect's table of its routines says (`function_run`):
+/// `dblink_exec` and `OPENQUERY` on another server (`DblinkExec`),
+/// PostgreSQL's `query_to_xml` in the session (`RoutineArgument`). Each
+/// produces a [`DynamicSqlCallIr`]. Used by lib-level dispatch for
+/// top-level query statements (SELECT / INSERT / UPDATE / DELETE / MERGE)
+/// where the dynamic-SQL surface is an expression, not a dedicated
+/// statement type.
+pub fn collect_function_dynamic_sql_calls(
     plan: &RelPlan,
     classifier: &dyn crate::facts::reasoning::DynamicSqlClassifier,
 ) -> Vec<DynamicSqlCallIr> {
@@ -4437,13 +4942,13 @@ impl<'a> RelPlanVisitor<'a> for CrossServerCallCollector<'_> {
             ..
         } = expr
         {
-            if let Some(run) = remote_run(raw_name, args) {
+            if let Some((surface, run)) = function_run(raw_name, args) {
                 let run = run.and_then(|position| args.get(position));
                 let argument = run
                     .map(|a| self.classifier.classify_scalar_arg(a))
                     .unwrap_or(DynamicSqlArgIr::Unknown);
                 self.out.push(DynamicSqlCallIr {
-                    surface: DynamicSqlSurfaceIr::DblinkExec,
+                    surface,
                     argument,
                     // Cross-server scalar surface: splice recovery deferred.
                     splices: Vec::new(),
@@ -4463,25 +4968,22 @@ impl<'a> RelPlanVisitor<'a> for CrossServerCallCollector<'_> {
     }
 }
 
-/// Where a call of the function named `raw_name` with `args` sends SQL
-/// text to another server to run: the call names a routine of the dialect
-/// in force and fits a form of it that does
-/// ([`crate::dialect::Dialect::system_routine`]), with the position of the
-/// argument it sends, where the call decides it.
-fn remote_run(raw_name: &str, args: &[ScalarExpr]) -> Option<Option<usize>> {
+/// Where a call of the function named `raw_name` with `args` runs SQL
+/// text: the call names a routine of the dialect in force and fits a form
+/// of it that runs an argument as SQL text
+/// ([`crate::dialect::Dialect::system_routine`]), on another server first;
+/// with the surface of the run, and the position of the argument it runs,
+/// where the call decides it.
+fn function_run(
+    raw_name: &str,
+    args: &[ScalarExpr],
+) -> Option<(DynamicSqlSurfaceIr, Option<usize>)> {
     use crate::dialect::{ArgumentUse, WrittenArgument, WrittenValue};
     let dialect = crate::ir::normalize::dialect_in_force();
     let name = crate::ir::lower::routine_name(raw_name);
     let parts: Vec<&str> = name.iter().map(IdentKey::as_str).collect();
     let routine = dialect.system_routine(&parts)?;
-    let remote = routine.forms.iter().any(|form| {
-        form.parameters
-            .iter()
-            .map(|parameter| parameter.reads)
-            .chain(form.rest)
-            .any(|reads| reads == ArgumentUse::RunsSqlRemotely)
-    });
-    if !remote {
+    if !routine.runs_sql() {
         return None;
     }
     // A string, a concatenation, or a call that builds text (`format(…)`)
@@ -4490,6 +4992,8 @@ fn remote_run(raw_name: &str, args: &[ScalarExpr]) -> Option<Option<usize>> {
         .iter()
         .map(|arg| WrittenArgument {
             name: None,
+            // No function's use of an argument is chosen by another's text.
+            text: None,
             value: if let ScalarExpr::Lit {
                 value: crate::ir::scalar::Lit::Str(_),
                 ..
@@ -4523,15 +5027,25 @@ fn remote_run(raw_name: &str, args: &[ScalarExpr]) -> Option<Option<usize>> {
         .collect();
     // A call no such form fits is another form of the routine:
     // `OPENROWSET(BULK '<file>', …)` reads a file.
-    if !routine.fits_reading(&written, ArgumentUse::RunsSqlRemotely) {
-        return None;
-    }
-    Some(
-        routine
-            .argument_uses(&written)
-            .iter()
-            .position(|reads| *reads == Some(ArgumentUse::RunsSqlRemotely)),
-    )
+    [
+        (
+            ArgumentUse::RunsSqlRemotely,
+            DynamicSqlSurfaceIr::DblinkExec,
+        ),
+        (ArgumentUse::RunsSql, DynamicSqlSurfaceIr::RoutineArgument),
+        (ArgumentUse::RunsSqlInJob, DynamicSqlSurfaceIr::JobStep),
+    ]
+    .into_iter()
+    .find(|(reads, _)| routine.fits_reading(&written, *reads))
+    .map(|(reads, surface)| {
+        (
+            surface,
+            routine
+                .argument_uses(&written)
+                .iter()
+                .position(|used| *used == Some(reads)),
+        )
+    })
 }
 
 /// Walk a [`RelPlan`] for T-SQL `OPENROWSET(...)` call sites and

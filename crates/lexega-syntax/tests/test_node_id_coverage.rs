@@ -306,9 +306,9 @@ impl NodeIdCollector {
         self.collect_node_id(table_ref.node_id, "AstTableRef");
 
         // Visit subquery if present
-        if let Some(ref subquery) = table_ref.subquery {
+        if let Some(subquery) = table_ref.source.subquery() {
             self.push_context("Subquery");
-            if let AstStmt::Select(select) = subquery.as_ref() {
+            if let AstStmt::Select(select) = subquery {
                 self.visit_select(select);
             } else {
                 self.visit_stmt(subquery);

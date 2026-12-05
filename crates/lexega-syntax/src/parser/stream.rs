@@ -54,6 +54,7 @@
 //! | COPY | Keyword(Copy) | IS a keyword |
 //! | GRANTS | Keyword(Grants) | IS a keyword |
 
+use crate::ast::AstOrWord;
 use crate::ast::{
     AstAlterStream, AstAlterStreamAction, AstAlterStreamActionKind, AstCreateStream, AstDropStream,
     AstStmt, StreamSourceType, TimeTravelKind, TimeTravelOption,
@@ -84,29 +85,10 @@ pub(crate) fn try_parse_create_stream(p: &mut Parser<'_>) -> ParseResult<AstStmt
     let mut span = create_span;
 
     // Optional OR REPLACE
-    let mut or_replace_span: Option<Span> = None;
-    let mut or_token_id: Option<TokenId> = None;
-    let mut replace_token_id: Option<TokenId> = None;
-    if let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-            let or_tok = p
-                .advance()
-                .expect_invariant("OR keyword consumed after match");
-            or_token_id = Some(p.last_token_id());
-            if let Some(next) = p.peek_non_trivia() {
-                if matches!(next.kind, TokenKind::Keyword(Keyword::Replace)) {
-                    let replace = p
-                        .advance()
-                        .expect_invariant("REPLACE keyword consumed after peek");
-                    replace_token_id = Some(p.last_token_id());
-                    or_replace_span = Some(Span {
-                        start: or_tok.span.start,
-                        end: replace.span.end,
-                    });
-                    span.end = replace.span.end;
-                }
-            }
-        }
+    let or_clause = p.parse_or_clause(&[AstOrWord::Replace])?;
+    let (or_token_id, replace_token_id) = or_clause.replace_tokens();
+    if let Some(clause) = or_clause.span {
+        span.end = clause.end;
     }
 
     // STREAM identifier (NOT a keyword)
@@ -238,7 +220,7 @@ pub(crate) fn try_parse_create_stream(p: &mut Parser<'_>) -> ParseResult<AstStmt
                 syntax_id: Some(syntax_id),
                 span,
                 create_span,
-                or_replace_span,
+                or_clause: or_clause.clause(),
                 stream_span,
                 if_not_exists_span,
                 name_span,
@@ -539,7 +521,7 @@ pub(crate) fn try_parse_create_stream(p: &mut Parser<'_>) -> ParseResult<AstStmt
         syntax_id: Some(syntax_id),
         span,
         create_span,
-        or_replace_span,
+        or_clause: or_clause.clause(),
         stream_span,
         if_not_exists_span,
         name_span,

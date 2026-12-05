@@ -23,7 +23,7 @@
 //!     triggers:
 //!       <predicate>
 //!     enabled: true        # optional; default true
-//!     emission: once       # optional; default derived from triggers
+//!     emission: once       # optional; default per_witness where triggers use each:, else once
 //!
 //!   # Partial override — `triggers` absent. Must match a built-in `id`
 //!   # at merge time. May set any of `risk_level` / `message` / `enabled`.
@@ -47,7 +47,7 @@ use super::engine::{MessageTemplate, Rule, TriggersDigest};
 use super::finding::EmissionMode;
 use super::lists::{apply_file_lists, define_builtin_lists, ListChanges, ValueLists};
 use super::predicate::{names_a_list, parse_predicate, Predicate, Quantifier, RelationalMatch};
-use super::schema::{MaskingPolicy, V1ListEntry, V1Lists, V1RuleEntry, V1RulesFile};
+use super::schema::{V1ListEntry, V1Lists, V1RuleEntry, V1RulesFile};
 
 /// Typed error for v1 rule-file load failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,7 +325,8 @@ pub struct LoadedRuleset {
     lists: ValueLists,
     list_changes: ListChanges,
     former_id_overrides: Vec<FormerIdOverride>,
-    masking: MaskingPolicy,
+    /// Whether the file sets `masking:` ([`Self::sets_masking`]).
+    sets_masking: bool,
 }
 
 impl LoadedRuleset {
@@ -366,9 +367,10 @@ impl LoadedRuleset {
         &self.former_id_overrides
     }
 
-    /// The file's masking policy; empty where it states none.
-    pub fn masking(&self) -> &MaskingPolicy {
-        &self.masking
+    /// Whether the file sets `masking:`, which does nothing: a report masks
+    /// only a value with evidence that it is a secret.
+    pub fn sets_masking(&self) -> bool {
+        self.sets_masking
     }
 
     pub fn entries(&self) -> &[LoadedEntry] {
@@ -496,19 +498,12 @@ fn parse_toml_file(text: &str) -> Result<V1RulesFile, LoadError> {
     toml::from_str(text).map_err(|e| LoadError::Toml(e.to_string()))
 }
 
-/// The file's rule entries, its list entries by name, and its masking
-/// policy.
+/// The file's rule entries, its list entries by name, and whether it sets
+/// `masking:`.
 #[allow(clippy::type_complexity)] // the three parts a rule file holds
 fn file_parts(
     file: V1RulesFile,
-) -> Result<
-    (
-        Vec<V1RuleEntry>,
-        BTreeMap<String, V1ListEntry>,
-        MaskingPolicy,
-    ),
-    LoadError,
-> {
+) -> Result<(Vec<V1RuleEntry>, BTreeMap<String, V1ListEntry>, bool), LoadError> {
     let V1RulesFile {
         lists,
         rules,
@@ -521,7 +516,7 @@ fn file_parts(
     Ok((
         rules.unwrap_or_default(),
         lists.unwrap_or_default(),
-        masking.unwrap_or_default(),
+        masking.is_some(),
     ))
 }
 
@@ -544,7 +539,7 @@ fn load_builtin_file(file: V1RulesFile) -> Result<BuiltinCorpus, LoadError> {
 /// A customer file: the built-in lists, then the file's definitions,
 /// extensions and replacements; its rules resolve against the result.
 fn build_ruleset_from_file(file: V1RulesFile) -> Result<LoadedRuleset, LoadError> {
-    let (rules, lists, masking) = file_parts(file)?;
+    let (rules, lists, sets_masking) = file_parts(file)?;
     let builtin = builtin_lists().map_err(|e| LoadError::BuiltinCorpus(Box::new(e)))?;
     let (lists, list_changes) = apply_file_lists(builtin, lists)?;
     let entries = classify_rules(rules, &lists)?.entries;
@@ -554,7 +549,7 @@ fn build_ruleset_from_file(file: V1RulesFile) -> Result<LoadedRuleset, LoadError
         lists,
         list_changes,
         former_id_overrides,
-        masking,
+        sets_masking,
     })
 }
 
@@ -660,10 +655,12 @@ fn classify_full(
         missing_field: "message",
     })?;
 
-    let parsed = parse_predicate(&triggers).map_err(|e| LoadError::PredicateParse {
-        rule_id: id.clone(),
-        message: format!("{}", e),
-    })?;
+    let parsed = parse_predicate(&triggers)
+        .map(super::aliases::expand_kind_aliases)
+        .map_err(|e| LoadError::PredicateParse {
+            rule_id: id.clone(),
+            message: format!("{}", e),
+        })?;
     let compiled = compile_with_lists(&parsed, lists).map_err(|e| match e {
         CompileError::UnknownList { list } => LoadError::UnknownList {
             rule_id: id.clone(),
@@ -673,7 +670,8 @@ fn classify_full(
         | CompileError::Internal(_)
         | CompileError::UnknownRootField { .. }
         | CompileError::UnknownFactPath { .. }
-        | CompileError::UnknownStatementKind { .. } => LoadError::PredicateCompile {
+        | CompileError::UnknownStatementKind { .. }
+        | CompileError::ValueNotInSet { .. } => LoadError::PredicateCompile {
             rule_id: id.clone(),
             message: format!("{}", e),
         },
@@ -927,6 +925,37 @@ rules:
                 rule_id: "TEST-LIST".to_string(),
                 list: "nope".to_string()
             }
+        );
+    }
+
+    #[test]
+    fn a_value_a_closed_field_never_holds_stops_a_builtin_or_custom_file() {
+        let yaml = r#"
+rules:
+  - id: TEST-DB-ROLE
+    risk_level: low
+    message: "m"
+    triggers:
+      all_of:
+        - kind: grant
+        - not:
+            privilege.target.kind: { in: [role, database_role] }
+"#;
+        let expected = LoadError::PredicateCompile {
+            rule_id: "TEST-DB-ROLE".to_string(),
+            message: "path 'privilege.target.kind' never holds 'database_role': its values are those of ObjectKind".to_string(),
+        };
+        assert_eq!(
+            load_v1_rules(yaml).expect_err("custom file refused"),
+            expected
+        );
+        assert_eq!(
+            load_builtin_rules_yaml(yaml).expect_err("built-in file refused"),
+            expected
+        );
+        assert_eq!(
+            expected.to_string(),
+            "rule 'TEST-DB-ROLE': triggers predicate compile error: path 'privilege.target.kind' never holds 'database_role': its values are those of ObjectKind"
         );
     }
 

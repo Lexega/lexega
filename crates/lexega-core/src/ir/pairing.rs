@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use super::column::ColumnId;
-use super::plan::{CteBinding, CteBody, DemandedColumn, ProjectItem, RelPlan};
+use super::plan::{CteBinding, CteBody, DemandedColumn, ProjectItem, RelPlan, SlotColumn};
 use super::scalar::{ScalarExpr, ScopeId};
 use super::schema::{ColumnPositions, Position};
 use super::visitor::{walk_rel_plan, RelPlanVisitor};
@@ -42,6 +42,7 @@ pub fn cte_slots(reference: &RelPlan) -> impl Iterator<Item = (usize, ColumnId)>
         | RelPlan::WithScope { .. }
         | RelPlan::DerivedTable { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::Unnest { .. }
         | RelPlan::Pivot { .. }
         | RelPlan::Unpivot { .. }
@@ -64,7 +65,7 @@ pub fn cte_slots(reference: &RelPlan) -> impl Iterator<Item = (usize, ColumnId)>
 pub(crate) fn derived_table_pairs(
     reference: &RelPlan,
 ) -> impl Iterator<Item = (ColumnId, ColumnId)> + '_ {
-    let (columns, body_columns): (&[ColumnId], &[Option<ColumnId>]) = match reference {
+    let (columns, body_columns): (&[ColumnId], &[SlotColumn]) = match reference {
         RelPlan::DerivedTable {
             columns,
             body_columns,
@@ -92,6 +93,7 @@ pub(crate) fn derived_table_pairs(
         | RelPlan::CreateTableForm { .. }
         | RelPlan::WithScope { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::Unnest { .. }
         | RelPlan::Pivot { .. }
         | RelPlan::Unpivot { .. }
@@ -105,7 +107,7 @@ pub(crate) fn derived_table_pairs(
     columns
         .iter()
         .zip(body_columns)
-        .filter_map(|(column, body)| body.map(|body| (*column, body)))
+        .filter_map(|(column, body)| body.column().map(|body| (*column, body)))
 }
 
 /// The body column a column listed by `reference` is, if the plan knows.
@@ -138,9 +140,10 @@ impl Pairing {
         binding: impl FnOnce(ScopeId) -> Option<&'b CteBinding>,
     ) -> Option<ColumnId> {
         match self {
-            Pairing::Slot { scope, slot } => {
-                binding(scope)?.slot_columns.get(slot).copied().flatten()
-            }
+            Pairing::Slot { scope, slot } => binding(scope)?
+                .slot_columns
+                .get(slot)
+                .and_then(|slot| slot.column()),
             Pairing::Body(body) => body,
         }
     }
@@ -175,6 +178,7 @@ fn pairings(reference: &RelPlan) -> impl Iterator<Item = (ColumnId, Pairing)> + 
         | RelPlan::CreateTableForm { .. }
         | RelPlan::WithScope { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::Unnest { .. }
         | RelPlan::Pivot { .. }
         | RelPlan::Unpivot { .. }
@@ -270,9 +274,9 @@ impl SlotIndex {
         if let RelPlan::WithScope { ctes, .. } = plan {
             for binding in ctes {
                 for (slot, column) in binding.slot_columns.iter().enumerate() {
-                    if let Some(column) = column {
+                    if let Some(column) = column.column() {
                         self.binding_slots
-                            .entry((binding.scope, *column))
+                            .entry((binding.scope, column))
                             .or_insert(slot);
                     }
                 }
@@ -306,8 +310,9 @@ pub(crate) fn step_columns(binding: &CteBinding) -> Vec<Option<ColumnId>> {
 /// What the step of a recursive binding says of each slot: for a slot
 /// that is a position of the body, the step's column there, a column the
 /// step does not know, or none where the step lists every column and has
-/// none there; none for a slot whose column the anchor does not place.
-/// Empty for a binding that does not recur.
+/// none there; a column not known for a slot paired with a column the
+/// anchor lists without placing, and none for one paired with no column
+/// the anchor lists. Empty for a binding that does not recur.
 pub fn step_positions(binding: &CteBinding) -> Vec<Position> {
     match &binding.body {
         CteBody::Recursive { anchor, step, .. } => recursive_step_positions(
@@ -326,12 +331,12 @@ pub fn step_positions(binding: &CteBinding) -> Vec<Position> {
 /// declared name, with no declared list each column the anchor places,
 /// and a later slot paired with a column the anchor places. A slot
 /// paired with a column the anchor lists without placing, or with none,
-/// has no position.
+/// has no column known.
 pub(crate) fn recursive_step_columns(
     declared: Option<usize>,
     anchor: &RelPlan,
     step: &RelPlan,
-    slot_columns: &[Option<ColumnId>],
+    slot_columns: &[SlotColumn],
 ) -> Vec<Option<ColumnId>> {
     recursive_step_positions(declared, anchor, step, slot_columns)
         .into_iter()
@@ -345,7 +350,7 @@ fn recursive_step_positions(
     declared: Option<usize>,
     anchor: &RelPlan,
     step: &RelPlan,
-    slot_columns: &[Option<ColumnId>],
+    slot_columns: &[SlotColumn],
 ) -> Vec<Position> {
     let anchor = anchor.positional_columns();
     let placed = recursive_placed_slots(declared, &anchor);
@@ -354,13 +359,23 @@ fn recursive_step_positions(
         .iter()
         .enumerate()
         .map(|(slot, column)| {
-            let position = match slot < placed {
-                true => Some(slot),
-                false => {
-                    column.and_then(|column| anchor.known.iter().position(|known| *known == column))
+            if slot < placed {
+                return step.at(slot);
+            }
+            // A column the anchor lists without placing is at a position
+            // of the step the plan does not know.
+            match column {
+                SlotColumn::Column(column) => {
+                    match anchor.known.iter().position(|known| known == column) {
+                        Some(position) => step.at(position),
+                        None if anchor.columns().any(|listed| listed == *column) => {
+                            Position::Unknown
+                        }
+                        None => Position::Absent,
+                    }
                 }
-            };
-            position.map_or(Position::Absent, |position| step.at(position))
+                SlotColumn::Unknown | SlotColumn::Absent => Position::Absent,
+            }
         })
         .collect()
 }
@@ -387,28 +402,16 @@ pub(crate) fn placed_slots(binding: &CteBinding) -> usize {
     }
 }
 
-/// What each slot of `binding` is in its body: the column it is paired
-/// with; a column the plan does not know, where the slot is a position
-/// past the columns an open body places; or none, where the body lists
-/// every column and has none there, or lists no column of a demanded
-/// name.
+/// What each slot of `binding` is in its body, as the slot says: the
+/// column it is paired with; a column the plan does not know; or none.
 pub fn slot_positions(binding: &CteBinding) -> Vec<Position> {
-    let body = match &binding.body {
-        CteBody::NonRecursive(body) => body.positional_columns(),
-        CteBody::Recursive { anchor, .. } => anchor.positional_columns(),
-    };
-    let placed = placed_slots(binding);
     binding
         .slot_columns
         .iter()
-        .enumerate()
-        .map(|(slot, column)| match column {
-            Some(column) => Position::Column(*column),
-            None if slot < placed => match body.at(slot) {
-                Position::Unknown => Position::Unknown,
-                Position::Column(_) | Position::Absent => Position::Absent,
-            },
-            None => Position::Absent,
+        .map(|slot| match slot {
+            SlotColumn::Column(column) => Position::Column(*column),
+            SlotColumn::Unknown => Position::Unknown,
+            SlotColumn::Absent => Position::Absent,
         })
         .collect()
 }
@@ -531,6 +534,7 @@ impl<'p> RelPlanVisitor<'p> for PairingSteps<'p> {
             | RelPlan::CreateAsQuery { .. }
             | RelPlan::CreateTableForm { .. }
             | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
             | RelPlan::Unnest { .. }
             | RelPlan::Pivot { .. }
             | RelPlan::Unpivot { .. }
@@ -674,7 +678,7 @@ mod tests {
         }
         let binding = found.bindings[0];
         for (slot, column) in binding.slot_columns.iter().enumerate() {
-            let column = column.expect("each slot of the binding is paired");
+            let column = column.column().expect("each slot of the binding is paired");
             assert_eq!(index.binding_slot(binding.scope, column), Some(slot));
         }
     }

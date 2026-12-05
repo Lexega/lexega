@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! Parser for the T-SQL `ALTER SERVICE MASTER KEY` statement:
-//! `ALTER SERVICE MASTER KEY { [FORCE] REGENERATE | WITH { OLD_ACCOUNT = '…'
-//! OLD_PASSWORD = '…' | NEW_ACCOUNT = '…' NEW_PASSWORD = '…' } }`.
+//! `ALTER SERVICE MASTER KEY { [FORCE] REGENERATE | WITH { OLD_ACCOUNT = '…',
+//! OLD_PASSWORD = '…' | NEW_ACCOUNT = '…', NEW_PASSWORD = '…' } }`.
 //!
 //! The Service Master Key (SMK) is the root of the SQL Server encryption
 //! hierarchy. `REGENERATE` re-keys it (and re-encrypts everything below);
@@ -12,15 +12,16 @@
 //! form rotates the Windows service-account credentials that protect the SMK.
 //!
 //! Recognition captures the operation, whether it is forced, and each inline
-//! password literal. The account-name operands carry nothing a rule reads and
-//! are scanned past; each password's content is recorded as a redaction span.
+//! password literal. The account-name operands carry nothing a rule reads:
+//! they are read and not kept. Each password's content is recorded as a
+//! redaction span.
 //!
 //! `SERVICE` / `MASTER` / `REGENERATE` / `FORCE` / `OLD_PASSWORD` /
 //! `NEW_PASSWORD` are Identifiers in our lexer.
 
 use crate::ast::types::{AstMssqlAlterServiceMasterKey, AstStmt, ServiceMasterKeyOperation};
 use crate::error::{ParseResult, ParseResultExt};
-use crate::lexer::{Punctuation, Span, TokenKind};
+use crate::lexer::Span;
 use crate::parser::core::Parser;
 
 impl<'a> Parser<'a> {
@@ -35,23 +36,15 @@ impl<'a> Parser<'a> {
         let start = alter_tok.span.start;
         let mut end = alter_tok.span.end;
 
-        // Scan from SERVICE to the depth-0 terminator. The `SERVICE MASTER KEY`
-        // prefix, the account names, and other operands are scanned uniformly;
-        // we capture only the governance-bearing primitives.
+        // Only the governance-bearing primitives are kept of what is written.
+        self.skip_trivia();
+        let past = self.service_master_key_end(self.idx);
         let mut regenerate = false;
         let mut force = false;
         let mut account_change = false;
         let mut password_literal_spans = Vec::new();
-        let mut depth: u32 = 0;
-        while self.idx < self.tokens.len() {
+        while self.idx < past {
             let tok = &self.tokens[self.idx];
-            match tok.kind {
-                TokenKind::Eof => break,
-                TokenKind::Punctuation(Punctuation::Semi) if depth == 0 => break,
-                TokenKind::Punctuation(Punctuation::LParen) => depth += 1,
-                TokenKind::Punctuation(Punctuation::RParen) => depth = depth.saturating_sub(1),
-                _ => {}
-            }
             let lx = tok.lexeme(self.source);
             if lx.eq_ignore_ascii_case("REGENERATE") {
                 regenerate = true;
@@ -90,5 +83,23 @@ impl<'a> Parser<'a> {
             password_literal_spans,
         };
         Ok(AstStmt::MssqlAlterServiceMasterKey(Box::new(ast)))
+    }
+
+    /// The index past `SERVICE MASTER KEY` at `i` and what follows it:
+    /// `[FORCE] REGENERATE`, or `WITH option = value [, option = value]*`.
+    fn service_master_key_end(&self, i: usize) -> usize {
+        const OPTIONS: &[&[&str]] = &[
+            &["OLD_ACCOUNT"],
+            &["OLD_PASSWORD"],
+            &["NEW_ACCOUNT"],
+            &["NEW_PASSWORD"],
+        ];
+        let Some(key) = self.words_end(i, &["SERVICE", "MASTER", "KEY"]) else {
+            return i;
+        };
+        let option = |at: usize| self.eq_value_end(self.any_words_end(at, OPTIONS)?);
+        self.any_words_end(key, &[&["REGENERATE"], &["FORCE", "REGENERATE"]])
+            .or_else(|| self.with_list_end(key, option))
+            .unwrap_or(key)
     }
 }

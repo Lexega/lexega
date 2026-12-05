@@ -26,10 +26,107 @@ use crate::ast::types::{
     PgAlterTriggerAction, PgCascadeRestrict, PgDeferrableMode, PgForEachMode, PgReferencingEntry,
     PgTriggerEvent, PgTriggerEventKind, PgTriggerTiming,
 };
+use crate::ast::AstOrWord;
 use crate::cst::TokenId;
 use crate::error::{ParseError, ParseErrorKind, ParseResult, ParseResultExt};
-use crate::lexer::{Keyword, LiteralKind, Punctuation, Span, TokenKind};
-use crate::parser::core::{split_last_part, NamePosition, Parser};
+use crate::lexer::{Keyword, LiteralKind, Operator, Punctuation, Span, TokenKind};
+use crate::parser::core::{split_last_part, NamePosition, Parser, StatementContext};
+use crate::parser::principal::{is_bind_reference, is_placeholder_token, LiteralSpelling};
+
+/// How `COMMENT ON` writes an object after its kind.
+#[derive(Debug, Clone, Copy)]
+enum CommentForm {
+    /// `<name>`
+    Name,
+    /// `<type>`
+    Type,
+    /// `<name> [(<argument types>)]`
+    Routine,
+    /// `<name> ON [DOMAIN] <name>`
+    OnObject,
+    /// `<name> USING <index method>`
+    UsingMethod,
+    /// `[<schema>.]<operator> (<type>, <type>)`
+    Operator,
+    /// `(<type> AS <type>)`
+    Cast,
+    /// `[-]<number>`
+    Number,
+    /// `<type> LANGUAGE <name>`
+    Transform,
+}
+
+/// The kinds of a `COMMENT ON` whose object is not a name alone, each with
+/// how it is written. A kind whose first words are another's comes first.
+const COMMENT_KINDS: &[(&[&str], CommentForm)] = &[
+    (&["AGGREGATE"], CommentForm::Routine),
+    (&["FUNCTION"], CommentForm::Routine),
+    (&["PROCEDURE"], CommentForm::Routine),
+    (&["ROUTINE"], CommentForm::Routine),
+    (&["CONSTRAINT"], CommentForm::OnObject),
+    (&["POLICY"], CommentForm::OnObject),
+    (&["RULE"], CommentForm::OnObject),
+    (&["TRIGGER"], CommentForm::OnObject),
+    (&["OPERATOR", "CLASS"], CommentForm::UsingMethod),
+    (&["OPERATOR", "FAMILY"], CommentForm::UsingMethod),
+    (&["OPERATOR"], CommentForm::Operator),
+    (&["CAST"], CommentForm::Cast),
+    (&["LARGE", "OBJECT"], CommentForm::Number),
+    (&["TRANSFORM", "FOR"], CommentForm::Transform),
+    (&["DOMAIN"], CommentForm::Type),
+    (&["TYPE"], CommentForm::Type),
+];
+
+/// The kinds of a `COMMENT ON` no word of a longer kind follows
+/// (`FOREIGN TABLE` ends at `TABLE`).
+const WHOLE_COMMENT_KINDS: &[&str] = &[
+    "ALERT",
+    "COLLATION",
+    "COLUMN",
+    "CONNECTION",
+    "CONVERSION",
+    "EXTENSION",
+    "INDEX",
+    "LANGUAGE",
+    "NOTEBOOK",
+    "PIPE",
+    "PROVIDER",
+    "PUBLICATION",
+    "RECIPIENT",
+    "ROLE",
+    "SCHEMA",
+    "SEQUENCE",
+    "SERVER",
+    "SHARE",
+    "STAGE",
+    "STATISTICS",
+    "STREAM",
+    "STREAMLIT",
+    "SUBSCRIPTION",
+    "TABLE",
+    "TABLESPACE",
+    "TAG",
+    "TASK",
+    "TRIGGER",
+    "USER",
+    "VIEW",
+    "VOLUME",
+    "WAREHOUSE",
+];
+
+/// The object of a `COMMENT ON`, as token indexes.
+struct CommentObject {
+    /// Its first token.
+    at: usize,
+    /// Past its name, or past the text in place of one.
+    name_end: usize,
+    /// Whether that text is a name.
+    named: bool,
+    /// Past the `(…)` after it, where one is written.
+    signature_end: Option<usize>,
+    /// Past all of it: its `IS`.
+    past: usize,
+}
 
 impl<'a> Parser<'a> {
     // -----------------------------------------------------------------------
@@ -48,6 +145,13 @@ impl<'a> Parser<'a> {
         let create_keyword = self.last_token_id();
         let start = create_tok.span.start;
         let mut end = create_tok.span.end;
+
+        // Optional: OR REPLACE (Snowflake hybrid tables)
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
+        let or_replace_span = or_clause.or_replace();
+        if let Some(span) = or_replace_span {
+            end = span.end;
+        }
 
         // Optional: UNIQUE
         let mut unique = false;
@@ -246,6 +350,8 @@ impl<'a> Parser<'a> {
                     .advance()
                     .ok_or_eof(self.current_span(), vec!["(".to_string()])?;
                 columns_l_paren = self.last_token_id();
+                // The list closes before its statement or batch ends.
+                self.closing_paren_or_err(self.idx - 1)?;
                 let col_start = lp.span.start;
                 end = lp.span.end;
                 let columns_from = self.idx;
@@ -352,6 +458,8 @@ impl<'a> Parser<'a> {
                             .advance()
                             .ok_or_eof(self.current_span(), vec!["(".to_string()])?;
                         include_l_paren = Some(self.last_token_id());
+                        // The list closes before its statement or batch ends.
+                        self.closing_paren_or_err(self.idx - 1)?;
                         end = lp.span.end;
 
                         let mut depth = 1u32;
@@ -411,7 +519,7 @@ impl<'a> Parser<'a> {
                 end = w.span.end;
                 // Delegate to the existing expression parser (same as UPDATE/DELETE WHERE)
                 if let Ok(expr) = self.parse_expr() {
-                    end = crate::parser::scripting::expr_span_end(&expr);
+                    end = expr.span().end;
                     where_predicate = Some(Box::new(expr));
                 }
             }
@@ -495,6 +603,7 @@ impl<'a> Parser<'a> {
             self.syntax_arena
                 .alloc_create_index_stmt(crate::syntax::SyntaxCreateIndexStmt {
                     create_keyword,
+                    or_replace_span,
                     unique_keyword,
                     clustered_keyword,
                     columnstore_keyword,
@@ -521,6 +630,7 @@ impl<'a> Parser<'a> {
             node_id: self.id_gen.next(),
             span: stmt_span,
             syntax_id: Some(syntax_id),
+            or_clause: or_clause.clause(),
             unique,
             clustered,
             columnstore,
@@ -625,242 +735,235 @@ impl<'a> Parser<'a> {
     }
 
     // -----------------------------------------------------------------------
-    // COMMENT ON {TABLE|COLUMN|INDEX|...} name IS 'text'
+    // COMMENT [IF EXISTS] ON {TABLE|COLUMN|INDEX|...} name IS 'text'
     // -----------------------------------------------------------------------
 
+    /// `COMMENT [IF EXISTS] ON` written from `i`: the index past it.
+    pub(crate) fn comment_on_end(&self, i: usize) -> Option<usize> {
+        self.any_words_end(i, &[&["COMMENT", "ON"], &["COMMENT", "IF", "EXISTS", "ON"]])
+    }
+
+    /// The `COMMENT ON` at the current token. None of it is consumed unless
+    /// all of it is read.
     pub(crate) fn try_parse_comment_on_stmt(&mut self) -> ParseResult<AstStmt> {
         let _depth = self.track_depth("comment_on")?;
-        let start_span = self.current_span();
-
-        // COMMENT keyword
-        let comment_tok = self
-            .advance()
-            .ok_or_eof(start_span, vec!["COMMENT".to_string()])?;
-        let comment_keyword = self.last_token_id();
-        let start = comment_tok.span.start;
-        let mut end = comment_tok.span.end;
-
-        // ON keyword
-        let mut on_keyword = comment_keyword; // fallback
-        if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::On)) {
-                let t = self
-                    .advance()
-                    .ok_or_eof(self.current_span(), vec!["ON".to_string()])?;
-                on_keyword = self.last_token_id();
-                end = t.span.end;
-            }
-        }
-
-        // Object kind — consume tokens until we see an identifier that looks
-        // like the start of the object name. Object kinds can be multi-word
-        // (e.g., FOREIGN TABLE, LARGE OBJECT, OPERATOR CLASS, etc.).
-        // Strategy: consume identifiers/keywords until we hit a token that
-        // is followed by IS or a dot-qualified name pattern.
-        let kind_start = if let Some(tok) = self.peek_non_trivia() {
-            tok.span.start
-        } else {
-            end
+        self.skip_trivia();
+        let first = self.idx;
+        let unread = ParseError::new(
+            self.current_span(),
+            ParseErrorKind::InvalidStatement {
+                message: "Expected COMMENT [IF EXISTS] ON <kind> <object> IS <comment>".to_string(),
+            },
+        );
+        let Some(kind_at) = self.comment_on_end(first) else {
+            return Err(unread);
         };
-        let mut kind_end = kind_start;
-
-        // We need at least one word for the object kind
-        let mut object_kind_tokens = Vec::new();
-        while let Some(tok) = self.peek_non_trivia() {
-            match tok.kind {
-                TokenKind::Identifier { .. } | TokenKind::Keyword(_) => {
-                    // Check if this could be the start of the object name.
-                    // The object kind consists of SQL keywords (TABLE, COLUMN, etc.)
-                    // while the object name is typically an identifier possibly
-                    // followed by dots. We use a heuristic: if we've consumed at
-                    // least one kind token and the next-next token is IS or a dot,
-                    // then the current token is the start of the object name.
-                    if !object_kind_tokens.is_empty() {
-                        // Peek further to see if this is object name
-                        let saved = self.idx;
-                        let candidate = self
-                            .advance()
-                            .ok_or_eof(self.current_span(), vec!["identifier".to_string()])?;
-                        let _candidate_end = candidate.span.end;
-
-                        // Check what follows: IS, dot, lparen (function sig), or another name part
-                        let is_object_name = if let Some(next) = self.peek_non_trivia() {
-                            matches!(next.kind, TokenKind::Keyword(Keyword::Is))
-                                || matches!(next.kind, TokenKind::Punctuation(Punctuation::Dot))
-                                || matches!(next.kind, TokenKind::Punctuation(Punctuation::LParen))
-                        } else {
-                            true // end of tokens, treat as name
-                        };
-
-                        // Restore position — we'll re-parse the name properly below
-                        self.idx = saved;
-
-                        if is_object_name {
-                            break;
-                        }
-                    }
-                    let t = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["object kind".to_string()])?;
-                    object_kind_tokens.push(self.last_token_id());
-                    kind_end = t.span.end;
-                    end = t.span.end;
-                }
-                _ => break,
-            }
-        }
-        let object_kind = Span {
-            start: kind_start,
-            end: kind_end,
+        let Some(object) = self.comment_object_at(kind_at) else {
+            return Err(unread);
         };
-
-        // Object name (qualified), possibly followed by a parenthesized
-        // signature for FUNCTION/PROCEDURE/AGGREGATE types, e.g. my_func(integer)
-        let mut signature_l_paren: Option<crate::cst::TokenId> = None;
-        let mut signature_r_paren: Option<crate::cst::TokenId> = None;
-        let object_name = if let Some(tok) = self.peek_non_trivia() {
-            if matches!(
-                tok.kind,
-                TokenKind::Identifier { .. } | TokenKind::Keyword(_) | TokenKind::JinjaExprOpen
-            ) {
-                let name = self.parse_qualified_name_span()?;
-                end = name.end;
-
-                // Check for parenthesized signature: func_name(arg_types)
-                if let Some(paren_tok) = self.peek_non_trivia() {
-                    if matches!(paren_tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-                        let lp = self
-                            .advance()
-                            .ok_or_eof(self.current_span(), vec!["(".to_string()])?;
-                        signature_l_paren = Some(self.last_token_id());
-                        end = lp.span.end;
-                        let mut depth = 1u32;
-                        while depth > 0 {
-                            if let Some(inner) = self.peek_non_trivia() {
-                                match inner.kind {
-                                    TokenKind::Punctuation(Punctuation::RParen) => {
-                                        let t = self.advance().ok_or_eof(
-                                            self.current_span(),
-                                            vec![")".to_string()],
-                                        )?;
-                                        end = t.span.end;
-                                        depth -= 1;
-                                        if depth == 0 {
-                                            signature_r_paren = Some(self.last_token_id());
-                                        }
-                                    }
-                                    TokenKind::Punctuation(Punctuation::LParen) => {
-                                        let t = self.advance().ok_or_eof(
-                                            self.current_span(),
-                                            vec!["(".to_string()],
-                                        )?;
-                                        end = t.span.end;
-                                        depth += 1;
-                                    }
-                                    TokenKind::Eof => break,
-                                    _ => {
-                                        let t = self.advance().ok_or_eof(
-                                            self.current_span(),
-                                            vec!["token".to_string()],
-                                        )?;
-                                        end = t.span.end;
-                                    }
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-                name
-            } else {
-                Span { start: end, end }
-            }
-        } else {
-            Span { start: end, end }
+        let value_at = object.past + 1;
+        let Some(past) = self.comment_value_end(value_at) else {
+            return Err(unread);
         };
-
-        // IS keyword
-        let mut is_keyword = comment_keyword; // fallback
-        if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Is)) {
-                let t = self
-                    .advance()
-                    .ok_or_eof(self.current_span(), vec!["IS".to_string()])?;
-                is_keyword = self.last_token_id();
-                end = t.span.end;
-            }
-        }
-
-        // Comment value (string literal, dollar-quoted string, or NULL)
-        let value_start = if let Some(tok) = self.peek_non_trivia() {
-            tok.span.start
-        } else {
-            end
+        let (
+            Some(object_kind),
+            Some(written),
+            Some(object_name_span),
+            Some(comment_value),
+            Some(span),
+        ) = (
+            self.tokens_span(kind_at, object.at),
+            self.tokens_span(object.at, object.past),
+            self.tokens_span(object.at, object.name_end),
+            self.tokens_span(value_at, past),
+            self.tokens_span(first, past),
+        )
+        else {
+            return Err(unread);
         };
-        let mut value_end = value_start;
-        // A PG/Redshift dollar-quoted value (`$$ … $$` / `$tag$ … $tag$`) is lexed
-        // under the dollar-quote dialect gate as opener + inner SQL tokens +
-        // closer; reassemble the whole run into one value span (shared with the
-        // expression parser) so the inner tokens are not mis-parsed as a fresh
-        // statement and dropped to OpaqueContent.
-        // A `$$` string Snowflake writes as words is read by the literal
-        // reader, up to its closing `$$`.
-        let is_dollar_value = self
-            .peek_non_trivia()
-            .is_some_and(|t| crate::parser::core::is_dollar_quote_delimiter(&t.kind));
-        let dollar_words_value =
-            if is_dollar_value && self.dialect.dollar_strings_written_as_words() {
-                self.one_literal_at(self.idx).filter(|literal| {
-                    literal.spelling == crate::parser::principal::LiteralSpelling::DollarQuoted
-                })
-            } else {
-                None
-            };
-        if let Some(literal) = dollar_words_value {
-            let last = self.tokens[literal.past - 1].span.end;
-            self.idx = literal.past;
-            value_end = last;
-            end = last;
-        } else if is_dollar_value && self.dialect.supports_dollar_quoted_strings() {
-            let span = self.reassemble_dollar_quoted_span();
-            value_end = span.end;
-            end = span.end;
-        } else if self.peek_non_trivia().is_some() {
-            let t = self
-                .advance()
-                .ok_or_eof(self.current_span(), vec!["comment value".to_string()])?;
-            value_end = t.span.end;
-            end = t.span.end;
-        }
-        let comment_value = Span {
-            start: value_start,
-            end: value_end,
-        };
-
-        let stmt_span = Span { start, end };
-
         let syntax_id =
             self.syntax_arena
                 .alloc_comment_on_stmt(crate::syntax::SyntaxCommentOnStmt {
-                    comment_keyword,
-                    on_keyword,
+                    comment_keyword: self.token_id_at(first),
+                    if_exists_span: self.tokens_span(first + 1, kind_at - 1),
+                    on_keyword: self.token_id_at(kind_at - 1),
                     object_kind_span: object_kind,
-                    object_name_span: object_name,
-                    signature_l_paren,
-                    signature_r_paren,
-                    is_keyword,
+                    object_name_span,
+                    signature_l_paren: object
+                        .signature_end
+                        .map(|_| self.token_id_at(object.name_end)),
+                    signature_r_paren: object.signature_end.map(|end| self.token_id_at(end - 1)),
+                    qualifier_span: self
+                        .tokens_span(object.signature_end.unwrap_or(object.name_end), object.past),
+                    is_keyword: self.token_id_at(object.past),
                     comment_value_span: comment_value,
-                    span: stmt_span,
+                    span,
                 });
+        self.idx = past;
         Ok(AstStmt::CommentOn(Box::new(AstCommentOn {
             node_id: self.id_gen.next(),
-            span: stmt_span,
+            span,
             syntax_id: Some(syntax_id),
+            if_exists: kind_at - first > 2,
             object_kind,
-            object_name,
+            object: written,
+            object_name: object.named.then_some(object_name_span),
             comment_value,
         })))
+    }
+
+    /// The object of a `COMMENT ON` whose kind starts at `kind_at`, where
+    /// `IS` follows it; nothing is consumed. A kind [`COMMENT_KINDS`] lists
+    /// is written as it says. Any other is one to three words, none of them
+    /// starting a statement, or a Snowflake class's dotted name; the kinds
+    /// [`WHOLE_COMMENT_KINDS`] lists end it.
+    fn comment_object_at(&mut self, kind_at: usize) -> Option<CommentObject> {
+        let listed = COMMENT_KINDS
+            .iter()
+            .find_map(|(words, form)| Some((self.words_end(kind_at, words)?, *form)));
+        if let Some((at, form)) = listed {
+            return self.comment_object_after(at, form);
+        }
+        if self.starts_statement(kind_at, StatementContext::Recovery) {
+            return None;
+        }
+        // A reserved word (`TABLE`) is a kind and no name.
+        let mut at = self
+            .object_name_end(kind_at)
+            .or_else(|| self.is_word_at(kind_at).then_some(kind_at + 1))?;
+        for _ in 0..2 {
+            let object = self.comment_object_after(at, CommentForm::Name);
+            let whole = WHOLE_COMMENT_KINDS
+                .iter()
+                .any(|word| self.word_at(at - 1, word));
+            let ends = whole
+                || !self.is_word_at(at)
+                || self.starts_statement(at, StatementContext::Recovery);
+            if object.is_some() || ends {
+                return object;
+            }
+            at += 1;
+        }
+        self.comment_object_after(at, CommentForm::Name)
+    }
+
+    /// The object written at `at` in `form`, where `IS` follows it; nothing
+    /// is consumed.
+    fn comment_object_after(&mut self, at: usize, form: CommentForm) -> Option<CommentObject> {
+        let name_end = match form {
+            CommentForm::Name
+            | CommentForm::Routine
+            | CommentForm::OnObject
+            | CommentForm::UsingMethod => self.object_name_end(at)?,
+            CommentForm::Type | CommentForm::Transform => self.data_type_end(at)?,
+            CommentForm::Operator => self.operator_name_end(at)?,
+            CommentForm::Cast => self.cast_types_end(at)?,
+            CommentForm::Number => self.number_end(at)?,
+        };
+        let named = match form {
+            CommentForm::Name
+            | CommentForm::Routine
+            | CommentForm::OnObject
+            | CommentForm::UsingMethod => true,
+            CommentForm::Type => self.object_name_end(at) == Some(name_end),
+            CommentForm::Transform
+            | CommentForm::Operator
+            | CommentForm::Cast
+            | CommentForm::Number => false,
+        };
+        let signature_end = match form {
+            CommentForm::Routine => self.parens_end(name_end),
+            CommentForm::Operator => Some(self.parens_end(name_end)?),
+            CommentForm::Name
+            | CommentForm::OnObject
+            | CommentForm::UsingMethod
+            | CommentForm::Type
+            | CommentForm::Transform
+            | CommentForm::Cast
+            | CommentForm::Number => None,
+        };
+        let past = match form {
+            CommentForm::OnObject => {
+                let on = self.words_end(name_end, &["ON"])?;
+                let named = |i: usize| {
+                    self.object_name_end(i)
+                        .filter(|&end| self.word_at(end, "IS"))
+                };
+                named(on).or_else(|| named(self.words_end(on, &["DOMAIN"])?))?
+            }
+            CommentForm::UsingMethod => {
+                self.object_name_end(self.words_end(name_end, &["USING"])?)?
+            }
+            CommentForm::Transform => {
+                self.object_name_end(self.words_end(name_end, &["LANGUAGE"])?)?
+            }
+            CommentForm::Name
+            | CommentForm::Routine
+            | CommentForm::Type
+            | CommentForm::Operator
+            | CommentForm::Cast
+            | CommentForm::Number => signature_end.unwrap_or(name_end),
+        };
+        self.word_at(past, "IS").then_some(CommentObject {
+            at,
+            name_end,
+            named,
+            signature_end,
+            past,
+        })
+    }
+
+    /// The index past the comment at `i`: a string, `NULL`, or the
+    /// placeholder, bind variable or template in its place.
+    fn comment_value_end(&self, i: usize) -> Option<usize> {
+        if let Some(end) = self.words_end(i, &["NULL"]) {
+            return Some(end);
+        }
+        if let Some(literal) = self.literal_at(i) {
+            let string = literal.spelling != LiteralSpelling::Number && self.literal_ends(&literal);
+            return string.then_some(literal.past);
+        }
+        let first = self.tokens.get(i)?;
+        if is_placeholder_token(first) {
+            return Some(i + 1);
+        }
+        let bound = self
+            .tokens
+            .get(i + 1)
+            .is_some_and(|name| is_bind_reference(first, name));
+        if bound {
+            return Some(i + 2);
+        }
+        self.template_word_end(i)
+    }
+
+    /// The index past the `(<type> AS <type>)` at `i`.
+    fn cast_types_end(&mut self, i: usize) -> Option<usize> {
+        let past = self.parens_end(i)?;
+        let source_end = self.data_type_end(i + 1)?;
+        let target_end = self.data_type_end(self.words_end(source_end, &["AS"])?)?;
+        (target_end + 1 == past).then_some(past)
+    }
+
+    /// The index past PostgreSQL's `[<schema>.]<operator>` at `i`. An
+    /// operator is a run of its characters, in however many tokens written
+    /// against each other.
+    fn operator_name_end(&self, i: usize) -> Option<usize> {
+        let first = self.operator_schema_end(i);
+        let mut past = first;
+        let mut end = None;
+        while let Some(tok) = self.tokens.get(past) {
+            let symbol = tok.lexeme(self.source);
+            if symbol.is_empty()
+                || !symbol.chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c))
+                || end.is_some_and(|end| end != tok.span.start)
+            {
+                break;
+            }
+            end = Some(tok.span.end);
+            past += 1;
+        }
+        (past > first).then_some(past)
     }
 
     // -----------------------------------------------------------------------
@@ -944,7 +1047,10 @@ impl<'a> Parser<'a> {
         let mut body_token = do_keyword; // fallback
         let mut body_span = Span { start: end, end };
         let mut body_stmt: Option<Box<AstStmt>> = None;
+        let mut body_unread = None;
+        let mut statements_at = None;
         let mut dollar_body = false;
+        let mut quoted_at = None;
         if let Some(tok) = self.peek_non_trivia() {
             if self.delimits_dollar_quote(tok) {
                 dollar_body = true;
@@ -963,6 +1069,8 @@ impl<'a> Parser<'a> {
                     body_content_start,
                 );
                 body_stmt = parsed.body_stmt;
+                body_unread = parsed.unread;
+                statements_at = parsed.statements_at;
                 end = parsed.delimiter_end.max(parsed.body_end);
                 body_span = Span {
                     start: open_start,
@@ -970,6 +1078,7 @@ impl<'a> Parser<'a> {
                 };
             } else {
                 // Not a dollar-quote — consume single token as body (e.g. a string literal)
+                self.skip_trivia();
                 let from = self.idx;
                 let t = self
                     .advance()
@@ -978,6 +1087,9 @@ impl<'a> Parser<'a> {
                 body_span = t.span;
                 end = t.span.end;
                 self.record_string_body_secrets(from, self.idx);
+                // A string body is read in place once its language is known.
+                quoted_at = (t.kind == TokenKind::Literal(crate::lexer::LiteralKind::String))
+                    .then_some(from);
             }
         }
 
@@ -1009,7 +1121,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        if dollar_body {
+        if dollar_body || quoted_at.is_some() {
             // The block's language: PL/pgSQL where none is written.
             let language = match language {
                 Some(name) => {
@@ -1025,7 +1137,39 @@ impl<'a> Parser<'a> {
                 }
                 None => crate::ast::AstRoutineLanguage::Sql,
             };
-            self.note_routine_body(body_span, &language, body_stmt.as_deref());
+            // A body with no block runs no statement: it is not parsed.
+            if let Some((first, closer)) =
+                statements_at.filter(|_| language == crate::ast::AstRoutineLanguage::Sql)
+            {
+                body_stmt = Some(Box::new(crate::parser::scripting::failed_dollar_body(
+                    self, first, closer,
+                )));
+            }
+            // A quoted SQL body is read in place, as a dollar-quoted one is.
+            let quoted = quoted_at
+                .filter(|_| language == crate::ast::AstRoutineLanguage::Sql)
+                .and_then(|at| {
+                    crate::parser::scripting::read_quoted_body(self, at, |reader| {
+                        let parsed =
+                            crate::parser::scripting::read_opened_dollar_block_body(reader)?;
+                        let not_block = parsed.statements_at.map(|(first, closer)| {
+                            crate::parser::scripting::failed_dollar_body(reader, first, closer)
+                        });
+                        Some((parsed, not_block))
+                    })
+                    .flatten()
+                });
+            if let Some((parsed, not_block)) = quoted {
+                body_stmt = parsed.body_stmt.or(not_block.map(Box::new));
+                body_unread = parsed.unread;
+            }
+            if dollar_body {
+                self.note_routine_body(body_span, &language, body_stmt.as_deref());
+            }
+            // A body in another language holds no SQL to leave unread.
+            if language != crate::ast::AstRoutineLanguage::Sql {
+                body_unread = None;
+            }
         }
         let stmt_span = Span { start, end };
 
@@ -1045,6 +1189,7 @@ impl<'a> Parser<'a> {
             language,
             body_span,
             body_stmt,
+            unread: body_unread,
         })))
     }
 
@@ -1606,24 +1751,6 @@ impl<'a> Parser<'a> {
         let start = create_tok.span.start;
         let mut end = create_tok.span.end;
 
-        // Skip optional OR REPLACE
-        if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                let t = self
-                    .advance()
-                    .ok_or_eof(self.current_span(), vec!["OR".to_string()])?;
-                end = t.span.end;
-                if let Some(rep_tok) = self.peek_non_trivia() {
-                    if matches!(rep_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                        let t = self
-                            .advance()
-                            .ok_or_eof(self.current_span(), vec!["REPLACE".to_string()])?;
-                        end = t.span.end;
-                    }
-                }
-            }
-        }
-
         // TYPE keyword
         let mut type_keyword = create_keyword; // fallback
         if let Some(tok) = self.peek_non_trivia() {
@@ -1716,6 +1843,8 @@ impl<'a> Parser<'a> {
                             .advance()
                             .ok_or_eof(self.current_span(), vec!["(".to_string()])?;
                         body_l_paren = Some(self.last_token_id());
+                        // The body closes before its statement or batch ends.
+                        self.closing_paren_or_err(self.idx - 1)?;
                         let inner_start = lp.span.end;
                         end = lp.span.end;
 
@@ -1783,6 +1912,9 @@ impl<'a> Parser<'a> {
                                     .advance()
                                     .ok_or_eof(self.current_span(), vec!["(".to_string()])?;
                                 body_l_paren = Some(self.last_token_id());
+                                // The body closes before its statement or
+                                // batch ends.
+                                self.closing_paren_or_err(self.idx - 1)?;
                                 let inner_start = lp.span.end;
                                 end = lp.span.end;
 
@@ -1840,23 +1972,29 @@ impl<'a> Parser<'a> {
             }
         }
 
+        // T-SQL alias type: FROM <base type> [NULL | NOT NULL]
+        let alias = if as_keyword.is_none() {
+            self.type_alias_at(self.idx)
+        } else {
+            None
+        };
+        if let Some((next, alias)) = alias {
+            self.idx = next;
+            end = alias
+                .nullability
+                .map_or(alias.base_type_span.end, |nullability| nullability.span.end);
+            trailing_span = Some(Span {
+                start: alias.from_span.start,
+                end,
+            });
+        }
+        let alias = alias.map(|(_, alias)| alias);
+
         // Optional trailing clause: COMMENT = '...' (Snowflake)
         if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Comment)) {
+            if alias.is_none() && matches!(tok.kind, TokenKind::Keyword(Keyword::Comment)) {
                 let trailing_start = tok.span.start;
-                // Consume until semicolon
-                while let Some(t) = self.peek_non_trivia() {
-                    if matches!(
-                        t.kind,
-                        TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
-                    ) {
-                        break;
-                    }
-                    let consumed = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["token".to_string()])?;
-                    end = consumed.span.end;
-                }
+                end = self.consume_to_statement_end(end).end;
                 trailing_span = Some(Span {
                     start: trailing_start,
                     end,
@@ -1886,7 +2024,51 @@ impl<'a> Parser<'a> {
             syntax_id: Some(syntax_id),
             type_name,
             body_inner_span,
+            alias,
         })))
+    }
+
+    /// The `FROM <base type> [NULL | NOT NULL]` of a T-SQL alias type at
+    /// token `i`, and the index past it; `None` where none is written.
+    fn type_alias_at(&self, i: usize) -> Option<(usize, crate::ast::AstTypeAlias)> {
+        let from = self
+            .tokens
+            .get(i)
+            .filter(|t| matches!(t.kind, TokenKind::Keyword(Keyword::From)))?;
+        let base_type_span = self.data_type_span_at(i + 1)?;
+        let type_end = self
+            .tokens
+            .iter()
+            .skip(i + 1)
+            .position(|t| t.span.start >= base_type_span.end)
+            .map_or(self.tokens.len(), |past| i + 1 + past);
+        let null_at = self.words_end(type_end, &["NOT"]).unwrap_or(type_end);
+        let nullability = self
+            .tokens
+            .get(null_at)
+            .filter(|_| self.word_at(null_at, "NULL"))
+            .and_then(|null| {
+                Some(crate::ast::AstTypeAliasNullability {
+                    not_null: null_at > type_end,
+                    span: Span {
+                        start: self.tokens.get(type_end)?.span.start,
+                        end: null.span.end,
+                    },
+                })
+            });
+        let next = if nullability.is_some() {
+            null_at + 1
+        } else {
+            type_end
+        };
+        Some((
+            next,
+            crate::ast::AstTypeAlias {
+                from_span: from.span,
+                base_type_span,
+                nullability,
+            },
+        ))
     }
 
     // -----------------------------------------------------------------------
@@ -1975,7 +2157,8 @@ impl<'a> Parser<'a> {
         let mut action_position_value_span: Option<Span> = None; // Value after BEFORE/AFTER
         let mut action_to_keyword: Option<crate::cst::TokenId> = None;
         let mut action_target_span: Option<Span> = None; // Target name (RENAME TO x, etc.)
-                                                         // Extra tokens for ADD ATTRIBUTE (data type, COLLATE, CASCADE/RESTRICT)
+        let mut new_owner: Option<Span> = None; // OWNER TO x
+                                                // Extra tokens for ADD ATTRIBUTE (data type, COLLATE, CASCADE/RESTRICT)
         let mut action_extra_span: Option<Span> = None;
 
         if let Some(tok) = self.peek_non_trivia() {
@@ -2094,18 +2277,7 @@ impl<'a> Parser<'a> {
                         }
                         // data_type + any trailing tokens (COLLATE, CASCADE, RESTRICT)
                         let extra_start = end;
-                        while let Some(extra_tok) = self.peek_non_trivia() {
-                            if matches!(
-                                extra_tok.kind,
-                                TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
-                            ) {
-                                break;
-                            }
-                            let et = self
-                                .advance()
-                                .ok_or_eof(self.current_span(), vec!["token".to_string()])?;
-                            end = et.span.end;
-                        }
+                        end = self.consume_to_statement_end(end).end;
                         if end > extra_start {
                             action_extra_span = Some(Span {
                                 start: extra_start,
@@ -2233,18 +2405,7 @@ impl<'a> Parser<'a> {
                         end = ct.span.end;
                         // Capture = 'value' as action_extra_span
                         let extra_start = end;
-                        while let Some(rest) = self.peek_non_trivia() {
-                            if matches!(
-                                rest.kind,
-                                TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
-                            ) {
-                                break;
-                            }
-                            let rt = self
-                                .advance()
-                                .ok_or_eof(self.current_span(), vec!["token".to_string()])?;
-                            end = rt.span.end;
-                        }
+                        end = self.consume_to_statement_end(end).end;
                         if end > extra_start {
                             action_extra_span = Some(Span {
                                 start: extra_start,
@@ -2282,25 +2443,14 @@ impl<'a> Parser<'a> {
 
                 if let Some(next) = self.peek_non_trivia() {
                     if matches!(next.kind, TokenKind::Keyword(Keyword::To)) {
-                        let tt = self
-                            .advance()
+                        self.advance()
                             .ok_or_eof(self.current_span(), vec!["TO".to_string()])?;
                         action_to_keyword = Some(self.last_token_id());
-                        end = tt.span.end;
-                        // new_owner
-                        if let Some(name_tok) = self.peek_non_trivia() {
-                            if matches!(
-                                name_tok.kind,
-                                TokenKind::Identifier { .. } | TokenKind::Keyword(_)
-                            ) {
-                                let nt = self.advance().ok_or_eof(
-                                    self.current_span(),
-                                    vec!["owner name".to_string()],
-                                )?;
-                                action_target_span = Some(nt.span);
-                                end = nt.span.end;
-                            }
-                        }
+                        // new_owner | CURRENT_ROLE | CURRENT_USER | SESSION_USER
+                        let owner = self.parse_owner_span()?;
+                        action_target_span = Some(owner);
+                        new_owner = Some(owner);
+                        end = owner.end;
                     }
                 }
             }
@@ -2332,6 +2482,7 @@ impl<'a> Parser<'a> {
             span: stmt_span,
             syntax_id: Some(syntax_id),
             type_name,
+            owner: new_owner,
         })))
     }
 
@@ -2588,22 +2739,8 @@ impl<'a> Parser<'a> {
         // Optional: OR REPLACE (Snowflake). Dialect-neutral recognition — the
         // dispatcher already routed here; the PG-shaped body just never
         // consumed it, so CREATE OR REPLACE SEQUENCE went opaque.
-        let mut or_replace = false;
-        let mut or_keyword: Option<crate::cst::TokenId> = None;
-        let mut replace_keyword: Option<crate::cst::TokenId> = None;
-        if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                self.advance(); // OR
-                or_keyword = Some(self.last_token_id());
-                if let Some(tok2) = self.peek_non_trivia() {
-                    if matches!(tok2.kind, TokenKind::Keyword(Keyword::Replace)) {
-                        self.advance(); // REPLACE
-                        replace_keyword = Some(self.last_token_id());
-                        or_replace = true;
-                    }
-                }
-            }
-        }
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
+        let (or_keyword, replace_keyword) = or_clause.replace_tokens();
 
         // Optional: TEMPORARY | TEMP | UNLOGGED
         let mut temporary = false;
@@ -2673,9 +2810,8 @@ impl<'a> Parser<'a> {
         let name = self.parse_object_name_span()?;
         let name_end = name.end;
 
-        // Consume remaining options until semicolon or EOF
         let options_from = self.idx;
-        let options_span = self.consume_sequence_options()?;
+        let options_span = self.consume_sequence_options();
         let (owned_by_table, owned_by_column) = self.sequence_owner(options_from, self.idx);
 
         let end = options_span.map(|s| s.end).unwrap_or(name_end);
@@ -2701,7 +2837,7 @@ impl<'a> Parser<'a> {
             node_id: self.id_gen.next(),
             span: stmt_span,
             syntax_id: Some(syntax_id),
-            or_replace,
+            or_clause: or_clause.clause(),
             temporary,
             unlogged,
             if_not_exists,
@@ -2790,9 +2926,8 @@ impl<'a> Parser<'a> {
         let name = self.parse_object_name_span()?;
         let name_end = name.end;
 
-        // Consume remaining options/clauses until semicolon or EOF
         let options_from = self.idx;
-        let options_span = self.consume_sequence_options()?;
+        let options_span = self.consume_sequence_options();
         let rename_to = self.sequence_rename(options_from, self.idx);
 
         let end = options_span.map(|s| s.end).unwrap_or(name_end);
@@ -2820,45 +2955,90 @@ impl<'a> Parser<'a> {
         })))
     }
 
-    // -----------------------------------------------------------------------
-    // Shared helper: consume sequence options as a single span.
-    //
-    // Options are a flat list of KEY [VALUE] pairs. No parenthesized
-    // sub-expressions except OWNED BY table.column, which is just
-    // identifiers and dots. We consume everything until semicolon/EOF.
-    // -----------------------------------------------------------------------
-    fn consume_sequence_options(&mut self) -> ParseResult<Option<Span>> {
+    /// Consumes a sequence's options ([`Self::sequence_options_end`]) and
+    /// returns their span; `None` where none is written.
+    fn consume_sequence_options(&mut self) -> Option<Span> {
+        self.skip_trivia();
         let from = self.idx;
-        let mut end: Option<u32> = None;
-        let mut start: Option<u32> = None;
-
-        while let Some(tok) = self.peek_non_trivia() {
-            // Stop at semicolon or EOF
-            if matches!(
-                tok.kind,
-                TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
-            ) {
-                break;
-            }
-            // Stop at any statement-starting keyword that isn't a sequence option
-            if self.is_statement_keyword(tok) {
-                break;
-            }
-            let consumed = self
-                .advance()
-                .ok_or_eof(self.current_span(), vec!["option".to_string()])?;
-            if start.is_none() {
-                start = Some(consumed.span.start);
-            }
-            end = Some(consumed.span.end);
-        }
-
-        // The text is not read: its secrets are recorded as unparsed text's are.
+        self.idx = self.sequence_options_end(from);
+        // The options are kept as one text: its secrets are recorded as
+        // unparsed text's are.
         self.record_unparsed_secrets(from, self.idx);
-        match (start, end) {
-            (Some(s), Some(e)) => Ok(Some(Span { start: s, end: e })),
-            _ => Ok(None),
+        self.tokens_span(from, self.idx)
+    }
+
+    /// The index past a sequence's options at `i`, in any order, after an
+    /// optional `WITH` (Snowflake's `CREATE`); `i` where none is written.
+    fn sequence_options_end(&self, i: usize) -> usize {
+        let option = |at: usize| self.sequence_option_end(at);
+        let mut end = self.words_end(i, &["WITH"]).and_then(option).unwrap_or(i);
+        while let Some(next) = option(end) {
+            end = next;
         }
+        end
+    }
+
+    /// The index past one option of a PostgreSQL, T-SQL or Snowflake
+    /// sequence at `i`.
+    pub(crate) fn sequence_option_end(&self, i: usize) -> Option<usize> {
+        const WHOLE: &[&[&str]] = &[
+            &["NO", "MINVALUE"],
+            &["NO", "MAXVALUE"],
+            &["NO", "CYCLE"],
+            &["NO", "CACHE"],
+            &["CYCLE"],
+            &["OWNED", "BY", "NONE"],
+            &["SET", "LOGGED"],
+            &["SET", "UNLOGGED"],
+            &["SET", "ORDER"],
+            &["SET", "NOORDER"],
+            &["ORDER"],
+            &["NOORDER"],
+            &["UNSET", "COMMENT"],
+        ];
+        const NUMBERED: &[&[&str]] = &[
+            &["START", "WITH"],
+            &["START"],
+            &["INCREMENT", "BY"],
+            &["INCREMENT"],
+            &["SET", "INCREMENT", "BY"],
+            &["SET", "INCREMENT"],
+        ];
+        const MAYBE_NUMBERED: &[&[&str]] = &[
+            &["MINVALUE"],
+            &["MAXVALUE"],
+            &["CACHE"],
+            &["RESTART", "WITH"],
+            &["RESTART"],
+        ];
+        const NAMED: &[&[&str]] = &[&["OWNED", "BY"], &["RENAME", "TO"], &["SET", "SCHEMA"]];
+        let past_eq = |at: usize| {
+            let eq = self
+                .tokens
+                .get(at)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Operator(Operator::Eq)));
+            at + usize::from(eq)
+        };
+        if let Some(end) = self.any_words_end(i, WHOLE) {
+            return Some(end);
+        }
+        if let Some(at) = self.any_words_end(i, NUMBERED) {
+            return self.number_end(past_eq(at));
+        }
+        if let Some(at) = self.any_words_end(i, MAYBE_NUMBERED) {
+            return Some(self.number_end(at).unwrap_or(at));
+        }
+        if let Some(at) = self.any_words_end(i, NAMED) {
+            return self.object_name_end(at);
+        }
+        if let Some(at) = self.words_end(i, &["AS"]) {
+            let end = self.option_value_end(at)?;
+            return Some(self.parens_end(end).unwrap_or(end));
+        }
+        if let Some(at) = self.any_words_end(i, &[&["COMMENT"], &["SET", "COMMENT"]]) {
+            return self.literal_end(past_eq(at));
+        }
+        self.owner_to_at(i).map(|(end, _)| end)
     }
 
     // -----------------------------------------------------------------------
@@ -2885,22 +3065,8 @@ impl<'a> Parser<'a> {
         let start = create_tok.span.start;
 
         // Optional: OR REPLACE
-        let mut or_replace = false;
-        let mut or_keyword = None;
-        let mut replace_keyword = None;
-        if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                self.advance(); // OR
-                or_keyword = Some(self.last_token_id());
-                if let Some(tok2) = self.peek_non_trivia() {
-                    if matches!(tok2.kind, TokenKind::Keyword(Keyword::Replace)) {
-                        self.advance(); // REPLACE
-                        replace_keyword = Some(self.last_token_id());
-                        or_replace = true;
-                    }
-                }
-            }
-        }
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
+        let (or_keyword, replace_keyword) = or_clause.replace_tokens();
 
         // Optional: CONSTRAINT
         let mut is_constraint = false;
@@ -3022,7 +3188,7 @@ impl<'a> Parser<'a> {
             node_id: self.id_gen.next(),
             span: stmt_span,
             syntax_id: Some(syntax_id),
-            or_replace,
+            or_clause: or_clause.clause(),
             is_constraint,
             trigger_name,
             timing,

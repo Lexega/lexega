@@ -1,15 +1,64 @@
-core.rs::identifier_argument_at	the shared reader: the argument of an IDENTIFIER(…) name its caller reads
+alter_table.rs::added_index_end	the index's name, read only to bound the ADD INDEX; the action is kept as text
+alter_table.rs::column_operation_end	a column's, a storage's, a compression method's or a mask function's name, read only to bound the operation; the operation is kept as text
+alter_table.rs::constraint_body_end	an index's, a DEFAULT's column's, a NOT NULL's column's or an EXCLUDE's method's name, read only to bound the constraint; parse_constraint_details reads the names kept
+alter_table.rs::data_type_span_at	a data type's name, read only to bound the type an ALTER COLUMN gives; the type is kept as text
+alter_table.rs::exclusion_element_end	an EXCLUDE element's collation's and operator class's names, read only to bound the element; constraint_expressions reads its expression
+alter_table.rs::filegroup_end	a filegroup's or partition scheme's name, read only to bound its ON; the clause is kept as text
+alter_table.rs::index_options_end	a full-text parser's name, read only to bound the index's options; the options are kept as text
+alter_table.rs::index_parameters_end	a tablespace's name, read only to bound the index's parameters; the parameters are kept as text
+alter_table.rs::key_constraint_end	an index's name, read only to bound the key; parse_constraint_details reads the names kept
+alter_table.rs::named_action_end	the names an action kept as text writes, read only to bound the action; dropped_object_name_at and inherited_table_at read the names kept
+alter_table.rs::parse_dropped_columns	a dropped column's name, read only to bound the DROP COLUMN; dropped_columns_at reads the names kept
+alter_table.rs::partition_maintenance_end	partition names and the table a partition is exchanged with, read only to bound the action; the action is kept as text
+alter_table.rs::set_parameters_end	a property's, a tablespace's, an access method's, a file format's or a contact's name, read only to bound the SET; its text is kept
+alter_table.rs::stored_table_option_end	a tablespace's name, read only to bound the option; the option is kept as text
+alter_table.rs::table_constraint_end	the constraint's name, read only to bound the constraint; parse_constraint_details reads it
+alter_table.rs::table_option_end	an index's, a type's, a column's or a tablespace's name, read only to bound the option; the option is kept as text
+alter_table.rs::unset_parameters_end	a property's or a contact purpose's name, read only to bound the UNSET; its text is kept
+alter_view.rs::metric_functions_end	a metric function's, an expectation's, a role's or a property's name, read only to bound the action; the action is kept as text
+alter_view.rs::one_view_action_end	a view's, a column's, a policy's, a schema's, an index's, a tablespace's, an access method's, a constraint's or an extension's name, read only to bound the action; the action's own reader reads the names kept
+alter_view.rs::set_view_policy_end	the policy's name, read only to bound the action; masking_policy_at and projection_policy_at read the names kept
+alter_view.rs::view_column_change_at	a lookahead for the next column of a list; view_column_end bounds it
+alter_view.rs::view_column_end	the column's name, read only to bound the action; parse_alter_view_alter_column_action reads the first column's
+alter_view.rs::view_relationship_end	a constraint's, a view's or its alias's name, read only to bound the action; the action is kept as text
+assembly.rs::assembly_end	the owner's name, read only to bound the assembly statement; no name of it is kept
+assembly.rs::parse_assembly_tail	the assembly's name, read only to bound the statement; no name of it is kept
+core.rs::identifier_arguments_at	the shared reader: the arguments of the IDENTIFIER(…) parts of a name its caller reads
 core.rs::name_span_at	the shared reader: a name's span without consuming it
 core.rs::object_name_end	the shared reader: where a name ends
 core.rs::object_ref_at	the shared reader: a name and its parts without consuming them
 core.rs::object_ref_of_range	the shared reader: the parts of a name region its caller bounds
+core.rs::optional_name_end	the shared reader: where a name ends, written where a statement need name nothing
 core.rs::parse_object_name_span	the shared reader: an object name's span, consumed
 core.rs::parse_object_ref	the shared reader: a name and its parts, consumed
+core.rs::parse_principal_span	the shared reader: a principal's name, or the string standing for it where the dialect names principals with strings, consumed
 core.rs::parse_qualified_name_span	the shared reader: a name, or the string standing for it, consumed
 core.rs::parse_required_object_ref	the shared reader: a name and its parts, consumed, where one is required
+core.rs::principal_span_at	the shared reader: a principal's name's span without consuming it
 core.rs::read_object_name	the shared reader itself
+core.rs::spark_external_table_at	a lookahead that tells Spark's CREATE EXTERNAL TABLE … USING from the other external-table forms; try_parse_create_table_stmt reads the name
 core.rs::take_name_or_token_span	the shared reader: a name's span, or the single reserved word standing for it, consumed
 core.rs::take_name_span	the shared reader: a name's span, consumed where one starts
+create_table.rs::assigned_option_end	an option's value where it is a name, read only to bound the option; the option is kept as text
+create_table.rs::column_option_end	a constraint's, a collation's, an index's or a filegroup's name, read only to bound the column option; build_create_table_item reads the names kept
+create_table.rs::column_type_end	the type's name, read only to bound the type; build_create_table_item keeps its text
+create_table.rs::created_policy_end	the policy's name, read only to bound its clause; policy_clause_at reads it
+create_table.rs::archive_clause_end	the archived table's name and its alias, read only to bound the clause; the clause is kept as text
+create_table.rs::backup_set_clause_end	the backup set's name, read only to bound the clause; the clause is kept as text
+create_table.rs::hive_format_end	the file format's name, read only to bound the option; the option is kept as text
+create_table.rs::layout_key_end	a clustering or partition key's column or function, read only to bound the key; parse_cluster_by_expressions and partition_keys_at read the keys
+create_table.rs::named_column_end	the column's name, read only to bound its definition; build_create_table_item and parse_listed_column read it
+create_table.rs::placed_column_end	the column a new one is placed after, read only to bound the definition; column_placement_in reads it
+create_table.rs::table_index_end	a filegroup's name, read only to bound the index; the item is kept as text
+create_table.rs::written_option_end	a collation's, a filegroup's, a connection's, a type's or a data source's name, read only to bound the option; read_unopened_table_option reads the data source's
+mssql_audit.rs::event_session_clauses_end	an event's or target's package-qualified name, read only to bound the clause it is in; the clauses are kept as text
+mysql_load_data.rs::load_assignments_end	an assigned column's name, read only to bound its assignment; the assignments are kept as text
+mysql_load_data.rs::load_clause_end	partition, character set and column names, read only to bound the clause each is in; the clauses are kept as text
+pg_admin.rs::aggregate_end	the aggregate's, its return type's and its assembly's names, read only to bound the CREATE AGGREGATE; the statement is kept as text
 pg_admin.rs::create_rule_is_condition	a lookahead that tells T-SQL's CREATE RULE from PostgreSQL's; try_parse_mssql_create_rule_stmt reads the name
+pg_admin.rs::lock_end	a table's name, read only to bound the LOCK; lock_tables reads the tables
+pg_utility.rs::sequence_option_end	an owner's, a schema's or a new name, read only to bound the option; sequence_owner and sequence_rename read the names kept
 scripting.rs::loadable_function_at	a lookahead that tells MySQL's loadable function from a CREATE FUNCTION with a body; try_parse_mysql_loadable_function reads the name
-alter_table.rs::data_type_span_at	a data type's name, read only to bound the type an ALTER COLUMN gives; the type is kept as text
+security_policy.rs::security_policy_end	a predicate's function and table names, read only to bound the policy; security_predicate_after reads them
+sql_stmt.rs::describe_end	a schema's, a variable's or a table's name, read only to bound the statement a DESCRIBE explains; the statement is kept as text
+sql_stmt.rs::describe_named_end	the described object's name, read only to bound the DESCRIBE; describe_object reads it

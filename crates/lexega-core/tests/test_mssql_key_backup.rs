@@ -165,7 +165,11 @@ fn test_both_passwords_redacted() {
         "a RESTORE password leaked into the report"
     );
 
-    let display = redact_secrets_for_display(sql, &dialect::mssql());
+    let display = redact_secrets_for_display(
+        sql,
+        &dialect::mssql(),
+        &lexega_core::template::WithheldTexts::default(),
+    );
     assert!(
         !display.contains("decrypt_secret_aa") && !display.contains("encrypt_secret_bb"),
         "a RESTORE password leaked into the display surface: {display}"

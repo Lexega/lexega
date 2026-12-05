@@ -34,12 +34,10 @@ use crate::ast::{
     AstPrivilegeGrantBody, AstPrivilegeKind, AstPrivilegeList, AstStmt,
 };
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult};
-use crate::lexer::token::{LiteralKind, Span, TokenKind};
+use crate::lexer::token::{Span, TokenKind};
 use crate::lexer::{Keyword, Punctuation};
 use crate::parser::core::Parser;
-use crate::parser::grant::{
-    body_start_pos_after, consume_to_terminator, current_position, expect_keyword,
-};
+use crate::parser::grant::{body_start_pos_after, current_position, expect_keyword};
 
 /// Parse a BigQuery `GRANT ...` statement. Always succeeds: typed-parse
 /// failure degrades the body to `AstGrantShape::Unparsed`.
@@ -56,11 +54,15 @@ pub(crate) fn parse_grant_bq(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         Ok(body) => AstGrantShape::Privilege(body),
         Err(_) => {
             p.idx = body_start_idx;
-            let body_end = consume_to_terminator(p);
+            let body_end = p
+                .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                .end;
             AstGrantShape::Unparsed {
-                body_span: Span {
-                    start: body_start_pos,
-                    end: body_end,
+                body: crate::ast::UnreadText {
+                    span: Span {
+                        start: body_start_pos,
+                        end: body_end,
+                    },
                 },
             }
         }
@@ -96,10 +98,12 @@ fn try_parse_privilege_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeGrant
     Ok(AstPrivilegeGrantBody {
         privileges,
         objects: vec![object],
+        implied_securable: None,
         grantees,
         // BigQuery IAM has no WITH GRANT OPTION equivalent.
         with_grant_option: None,
-        as_principal: None,
+        grantor: None,
+        for_operations: None,
     })
 }
 
@@ -166,7 +170,7 @@ fn parse_bq_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGrantObject> {
 
     Ok(AstGrantObject::Single {
         object_kind,
-        kind_span: class_span,
+        kind_span: Some(class_span),
         name_span,
         function_signature: None,
     })
@@ -192,7 +196,7 @@ fn parse_bq_grantee(p: &mut Parser<'_>) -> ParseResult<AstGrantee> {
     let tok = p.peek_non_trivia().ok_or_else(|| eof_err(p))?;
     // BigQuery principals are string literals: "user:...", "group:...",
     // "serviceAccount:...", "domain:...", "allUsers", "allAuthenticatedUsers".
-    let is_string = matches!(tok.kind, TokenKind::Literal(LiteralKind::String));
+    let is_string = tok.kind.is_string_literal();
     if !is_string && !p.can_be_identifier_token(tok) {
         return Err(ParseError::new(
             tok.span,

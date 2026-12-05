@@ -116,7 +116,7 @@ pub fn format_create_projection_policy(
 
         // Extras (unknown properties - preserve as-is, from AST)
         for extra in &stmt.extras {
-            printer.push_span(extra.span);
+            printer.push_span(extra.text.span);
         }
 
         return Ok(());
@@ -124,9 +124,9 @@ pub fn format_create_projection_policy(
 
     // Fallback: span-based
     printer.push_keyword_span(stmt.create_span);
-    if let Some(or_replace_span) = stmt.or_replace_span {
+    if let Some(or_clause) = stmt.or_clause {
         printer.space();
-        printer.push_span(or_replace_span);
+        printer.push_span(or_clause.span);
     }
     printer.space();
     printer.push_span(stmt.projection_span);
@@ -172,7 +172,7 @@ pub fn format_create_projection_policy(
         printer.push_span(comment_span);
     }
     for extra in &stmt.extras {
-        printer.push_span(extra.span);
+        printer.push_span(extra.text.span);
     }
     Ok(())
 }

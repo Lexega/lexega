@@ -29,63 +29,87 @@ use crate::lexer::token::Span;
 /// Over-masking is safe: masking only affects what is displayed, never what
 /// is read.
 pub fn is_secret_name(name: &str) -> bool {
-    let k = name.to_ascii_lowercase();
-    let words = name_words(name);
-    // The last run of letters and digits, and the last word of it.
-    let last_run = k
-        .trim_end_matches(|c: char| !c.is_ascii_alphanumeric())
-        .rsplit(|c: char| !c.is_ascii_alphanumeric())
-        .next();
-    let last_word = words.last().map(String::as_str);
-    // A key that is a table's structure (`partitionKey`, `sort_key`) holds
-    // no secret.
-    let structural_key = last_word == Some("key")
-        && words
-            .len()
-            .checked_sub(2)
-            .and_then(|at| words.get(at))
-            .is_some_and(|before| STRUCTURAL_KEYS.contains(&before.as_str()));
-    // `pass` before `fail` is a result, not a password.
-    let result = |at: usize| {
-        words.get(at).is_some_and(|word| word == "pass")
-            && words.get(at + 1).is_some_and(|next| next == "fail")
-    };
-    words
-        .iter()
-        .enumerate()
-        .any(|(at, word)| credential_word(word) && !result(at))
-        || words
+    let naming = SecretNaming::of(name);
+    naming.credential || naming.key
+}
+
+/// Whether `name` names a secret ([`is_secret_name`]) only by its last word
+/// `key`: nothing else of it names one, so the key may as well be a row's
+/// (`order_line_key`, `customerKey`).
+pub fn is_secret_only_as_key(name: &str) -> bool {
+    let naming = SecretNaming::of(name);
+    naming.key && !naming.credential
+}
+
+/// How a name names a secret ([`is_secret_name`]).
+struct SecretNaming {
+    /// By a word, a fragment or a whole name that names a credential.
+    credential: bool,
+    /// By its last word `key`, not a key of a table's structure.
+    key: bool,
+}
+
+impl SecretNaming {
+    fn of(name: &str) -> Self {
+        let k = name.to_ascii_lowercase();
+        let words = name_words(name);
+        // The last run of letters and digits, and the last word of it.
+        let last_run = k
+            .trim_end_matches(|c: char| !c.is_ascii_alphanumeric())
+            .rsplit(|c: char| !c.is_ascii_alphanumeric())
+            .next();
+        let last_word = words.last().map(String::as_str);
+        // A key that is a table's structure (`partitionKey`, `sort_key`)
+        // holds no secret.
+        let structural_key = last_word == Some("key")
+            && words
+                .len()
+                .checked_sub(2)
+                .and_then(|at| words.get(at))
+                .is_some_and(|before| STRUCTURAL_KEYS.contains(&before.as_str()));
+        // `pass` before `fail` is a result, not a password.
+        let result = |at: usize| {
+            words.get(at).is_some_and(|word| word == "pass")
+                && words.get(at + 1).is_some_and(|next| next == "fail")
+        };
+        let credential = words
             .iter()
-            .any(|word| CREDENTIAL_COMPOUNDS.contains(&word.as_str()))
-        || words
-            .windows(2)
-            .any(|pair| CREDENTIAL_COMPOUNDS.contains(&format!("{}{}", pair[0], pair[1]).as_str()))
-        || crate::parser::core::is_credential_value_property(&k.to_ascii_uppercase())
-        || [
-            "password",
-            "passwd",
-            "passphrase",
-            "secret",
-            "private_key",
-            "privatekey",
-            "token",
-            "access_key",
-            "accesskey",
-            "api_key",
-            "apikey",
-            "connection_string",
-            "connectionstring",
-        ]
-        .iter()
-        .any(|fragment| k.contains(fragment))
-        || k.ends_with("pwd")
-        || matches!(last_word, Some("sig"))
-        || (matches!(last_word, Some("key")) && !structural_key)
-        || matches!(
-            last_run,
-            Some("accountkey" | "sharedaccesskey" | "sharedaccesssignature" | "sig")
-        )
-        || (matches!(last_run, Some("key")) && !structural_key)
+            .enumerate()
+            .any(|(at, word)| credential_word(word) && !result(at))
+            || words
+                .iter()
+                .any(|word| CREDENTIAL_COMPOUNDS.contains(&word.as_str()))
+            || words.windows(2).any(|pair| {
+                CREDENTIAL_COMPOUNDS.contains(&format!("{}{}", pair[0], pair[1]).as_str())
+            })
+            || crate::parser::core::is_credential_value_property(&k.to_ascii_uppercase())
+            || [
+                "password",
+                "passwd",
+                "passphrase",
+                "secret",
+                "private_key",
+                "privatekey",
+                "token",
+                "access_key",
+                "accesskey",
+                "api_key",
+                "apikey",
+                "connection_string",
+                "connectionstring",
+            ]
+            .iter()
+            .any(|fragment| k.contains(fragment))
+            || k.ends_with("pwd")
+            || matches!(last_word, Some("sig"))
+            || matches!(
+                last_run,
+                Some("accountkey" | "sharedaccesskey" | "sharedaccesssignature" | "sig")
+            );
+        let key = (matches!(last_word, Some("key")) || matches!(last_run, Some("key")))
+            && !structural_key;
+        Self { credential, key }
+    }
 }
 
 /// The words that, written before `key`, name a key of a table's
@@ -391,8 +415,9 @@ pub(crate) fn connection_string_secret_values(text: &str) -> Vec<std::ops::Range
 /// delimiters ends its part. A `;`-separated part that writes no entry (a
 /// JDBC URL's `jdbc:sqlserver://h`, a stray word) is read past where every
 /// key is one word; where a key is several, every part writes an entry or
-/// only white space, which SQL text read as entries does not
-/// (`BEGIN SET password = p; END`).
+/// only white space, and no value written without delimiters writes a `=`
+/// past its first word: SQL text read as entries fails one or the other
+/// (`BEGIN SET password = p; END`, `UPDATE t SET password = ? WHERE k = 2`).
 pub(crate) fn written_connection_string_secret_values(text: &str) -> Vec<std::ops::Range<usize>> {
     let entries = connection_string_entries(text);
     let is_word = |word: &str| {
@@ -413,6 +438,16 @@ pub(crate) fn written_connection_string_secret_values(text: &str) -> Vec<std::op
     let one_word_keys = entries
         .iter()
         .all(|entry| !text[entry.key.clone()].contains(' '));
+    let writes_another_entry = |entry: &ConnectionStringEntry| {
+        entry.value.start == entry.written.start
+            && text[entry.value.clone()]
+                .split_whitespace()
+                .skip(1)
+                .any(|word| word.contains('='))
+    };
+    if !one_word_keys && entries.iter().any(writes_another_entry) {
+        return Vec::new();
+    }
     // The text between two entries, before the first or after the last:
     // after an entry, its part ends at the next `;`.
     let reads = |between: &str, after_entry: bool| {
@@ -467,7 +502,7 @@ pub struct ConnectionCallString {
 /// call's `(` and are read up to the `)` that closes it, or to their end;
 /// they hold no comment.
 pub fn connection_call_strings(tokens: &[crate::lexer::Token]) -> Vec<ConnectionCallString> {
-    use crate::lexer::{LiteralKind, Punctuation, TokenKind};
+    use crate::lexer::{Punctuation, TokenKind};
     let mut depth = 0u32;
     let mut run = 0usize;
     let mut strings = Vec::new();
@@ -484,7 +519,7 @@ pub fn connection_call_strings(tokens: &[crate::lexer::Token]) -> Vec<Connection
             continue;
         } else if matches!(kind, TokenKind::Punctuation(Punctuation::Comma)) {
             run = 0;
-        } else if matches!(kind, TokenKind::Literal(LiteralKind::String)) {
+        } else if kind.is_string_literal() {
             let in_run = run > 0
                 || matches!(
                     tokens.get(i + 1).map(|t| &t.kind),
@@ -625,9 +660,11 @@ mod tests {
             written_secrets("BlobEndpoint=https://a/;SharedAccessSignature=sv=1&sig=s"),
             ["sv=1&sig=s"]
         );
-        // SQL text: a part that is no entry beside a key of several words,
-        // a key that is no keyword, a value that is a SQL string.
+        // SQL text: a part that is no entry, or a value that writes another
+        // entry, beside a key of several words; a key that is no keyword; a
+        // value that is a SQL string.
         assert!(written_secrets("BEGIN SET password = p; END").is_empty());
+        assert!(written_secrets("UPDATE t SET password = ? WHERE pin = 2").is_empty());
         assert!(written_secrets("Data Source=h;Password=p;X").is_empty());
         assert!(written_secrets("SELECT 'password=p'").is_empty());
         assert!(written_secrets("PASSWORD = ''p''").is_empty());

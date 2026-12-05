@@ -5,17 +5,21 @@
 //! `{ CREATE | ALTER | DROP } SERVER AUDIT [SPECIFICATION] <name> …`
 //! `{ CREATE | ALTER | DROP } DATABASE AUDIT SPECIFICATION <name> …`
 //!
+//! and T-SQL event DDL:
+//! `{ CREATE | ALTER } EVENT SESSION <name> ON { SERVER | DATABASE } …`
+//! `CREATE EVENT NOTIFICATION <name> ON { SERVER | DATABASE | QUEUE <queue> } …`
+//!
 //! The destination / action-group body (`TO FILE …`, `ADD (…)`,
 //! `WHERE …`) is consumed span-only; `STATE = { ON | OFF }` is lifted
 //! typed because enabling or disabling an audit is the governance event.
 
 use crate::ast::types::{
-    AstMssqlAuditAction, AstMssqlAuditDdl, AstMssqlAuditScope, AstMssqlAuditState, AstObjectRef,
-    AstStmt,
+    AstMssqlAuditAction, AstMssqlAuditDdl, AstMssqlAuditScope, AstMssqlAuditState,
+    AstMssqlEventDdl, AstMssqlEventDdlKind, AstMssqlEventScope, AstObjectRef, AstStmt,
 };
 use crate::error::{ParseError, ParseResult, ParseResultExt};
 use crate::lexer::{Operator, Punctuation, Span, TokenKind};
-use crate::parser::core::Parser;
+use crate::parser::core::{NamePosition, Parser};
 
 impl<'a> Parser<'a> {
     /// Cursor sits on the verb (`CREATE` / `ALTER` / `DROP`); the
@@ -132,6 +136,181 @@ impl<'a> Parser<'a> {
             server_audit,
         };
         Ok(AstStmt::MssqlAuditDdl(Box::new(ast)))
+    }
+
+    /// T-SQL `{ CREATE | ALTER } EVENT SESSION name ON { SERVER | DATABASE }
+    /// …` or `CREATE EVENT NOTIFICATION name ON { SERVER | DATABASE | QUEUE
+    /// queue } …` at the verb, consumed. `None`, and nothing consumed, where
+    /// the verb starts neither: MySQL's `EVENT <name> ON SCHEDULE` writes
+    /// its event's name where these write `SESSION` or `NOTIFICATION`.
+    pub(crate) fn try_parse_mssql_event_ddl(
+        &mut self,
+        action: AstMssqlAuditAction,
+    ) -> ParseResult<Option<AstStmt>> {
+        let verb = self.idx;
+        let session = self.words_end(verb + 1, &["EVENT", "SESSION"]).is_some();
+        let notification = self
+            .words_end(verb + 1, &["EVENT", "NOTIFICATION"])
+            .is_some();
+        let kind = match action {
+            AstMssqlAuditAction::Create if session => AstMssqlEventDdlKind::CreateSession,
+            AstMssqlAuditAction::Create if notification => AstMssqlEventDdlKind::CreateNotification,
+            AstMssqlAuditAction::Alter if session => AstMssqlEventDdlKind::AlterSession,
+            AstMssqlAuditAction::Create
+            | AstMssqlAuditAction::Alter
+            | AstMssqlAuditAction::Drop => return Ok(None),
+        };
+        let Some((on, name_span)) = self
+            .name_span_at(verb + 3, NamePosition::Object)
+            .filter(|&(on, _)| self.word_at(on, "ON"))
+        else {
+            return Ok(None);
+        };
+        let (Some(verb_tok), Some(kind_tok), Some(on_tok)) = (
+            self.tokens.get(verb),
+            self.tokens.get(verb + 2),
+            self.tokens.get(on),
+        ) else {
+            return Ok(None);
+        };
+        let _depth = self.track_depth("mssql_event_ddl")?;
+        let start = verb_tok.span.start;
+        let keyword_span = Span {
+            start,
+            end: kind_tok.span.end,
+        };
+        let on_span = on_tok.span;
+
+        let (scope, scope_end) = if self.word_at(on + 1, "SERVER") {
+            (AstMssqlEventScope::Server, on + 2)
+        } else if self.word_at(on + 1, "DATABASE") {
+            (AstMssqlEventScope::Database, on + 2)
+        } else {
+            let queue = self
+                .words_end(on + 1, &["QUEUE"])
+                .filter(|_| kind == AstMssqlEventDdlKind::CreateNotification)
+                .and_then(|at| self.name_span_at(at, NamePosition::Object));
+            match queue {
+                Some((end, name_span)) => (AstMssqlEventScope::Queue { name_span }, end),
+                None => {
+                    return Err(ParseError::invalid_statement(
+                        on_span,
+                        "expected SERVER, DATABASE or QUEUE <name> after ON".to_string(),
+                    ));
+                }
+            }
+        };
+        let clauses_end = match kind {
+            AstMssqlEventDdlKind::CreateSession | AstMssqlEventDdlKind::AlterSession => {
+                self.event_session_clauses_end(scope_end)
+            }
+            AstMssqlEventDdlKind::CreateNotification => {
+                self.event_notification_clauses_end(scope_end)
+            }
+        };
+        let bound = self.clauses_bound(clauses_end);
+
+        self.idx = scope_end;
+        let mut end = self
+            .tokens
+            .get(scope_end - 1)
+            .map_or(on_span.end, |scope| scope.span.end);
+        let body_start = end;
+        let mut consumed_any = false;
+        while let Some(t) = self.peek_non_trivia().filter(|_| self.idx < bound) {
+            if matches!(
+                t.kind,
+                TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
+            ) {
+                break;
+            }
+            end = t.span.end;
+            consumed_any = true;
+            self.advance();
+        }
+        let trailing_span = consumed_any.then_some(Span {
+            start: body_start,
+            end,
+        });
+        Ok(Some(AstStmt::MssqlEventDdl(Box::new(AstMssqlEventDdl {
+            node_id: self.id_gen.next(),
+            span: Span { start, end },
+            keyword_span,
+            kind,
+            name_span,
+            scope,
+            trailing_span,
+        }))))
+    }
+
+    /// The index past the clauses of an event session statement at `i`:
+    /// `{ ADD | DROP } { EVENT | TARGET } name [(…)]` separated by commas,
+    /// `WITH (…)` and `STATE = { START | STOP }`.
+    fn event_session_clauses_end(&self, mut i: usize) -> usize {
+        loop {
+            let item = if self.is_comma_at(i) { i + 1 } else { i };
+            let changed = self.any_words_end(
+                item,
+                &[
+                    &["ADD", "EVENT"],
+                    &["ADD", "TARGET"],
+                    &["DROP", "EVENT"],
+                    &["DROP", "TARGET"],
+                ],
+            );
+            let next = if let Some(name) = changed {
+                self.object_name_end(name)
+                    .map(|end| self.parens_end(end).unwrap_or(end))
+            } else if let Some(options) = self.words_end(i, &["WITH"]) {
+                self.parens_end(options)
+            } else if let Some(state) = self.words_end(i, &["STATE"]) {
+                self.eq_value_end(state)
+            } else {
+                None
+            };
+            match next {
+                Some(next) => i = next,
+                None => return i,
+            }
+        }
+    }
+
+    /// The index past the clauses of an event notification at `i`:
+    /// `[WITH FAN_IN] FOR event [, …] TO SERVICE 'service', 'instance'`.
+    fn event_notification_clauses_end(&self, i: usize) -> usize {
+        let i = self.words_end(i, &["WITH", "FAN_IN"]).unwrap_or(i);
+        let Some(mut events) = self.words_end(i, &["FOR"]) else {
+            return i;
+        };
+        while self.is_word_at(events) && self.is_comma_at(events + 1) {
+            events += 2;
+        }
+        if !self.is_word_at(events) {
+            return i;
+        }
+        let events_end = events + 1;
+        let literal_at = |k: usize| {
+            self.tokens
+                .get(k)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Literal(_)))
+        };
+        match self.words_end(events_end, &["TO", "SERVICE"]) {
+            Some(service) if literal_at(service) => {
+                if self.is_comma_at(service + 1) && literal_at(service + 2) {
+                    service + 3
+                } else {
+                    service + 1
+                }
+            }
+            Some(_) | None => events_end,
+        }
+    }
+
+    /// Whether the token at `i` is a comma.
+    fn is_comma_at(&self, i: usize) -> bool {
+        self.tokens
+            .get(i)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::Comma)))
     }
 
     /// The index past the clauses of an audit or audit specification

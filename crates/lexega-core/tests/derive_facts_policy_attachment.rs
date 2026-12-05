@@ -5,8 +5,8 @@
 //
 // Exercises the lowering path that the SNW-AUTHPOL-ON / OFF migration
 // rests on, separate from the rule engine. Failures here pinpoint
-// substrate bugs (lowering / projection); failures in
-// `analyze_policy_attachment_facts.rs` pinpoint predicate / corpus bugs.
+// substrate bugs (lowering / projection), apart from predicate / corpus
+// bugs.
 
 use lexega_core::ast::AstStmt;
 use lexega_core::facts::extract::derive_facts_from_policy_attachment_plan;

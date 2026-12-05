@@ -213,7 +213,7 @@ pub fn preprocess<'a>(
     if !(cheap_has_marker(src) || has_ext && src.contains('&')) {
         return SnowsqlPrep::borrowed(src);
     }
-    let lex = crate::lexer::tokenize_with_dialect(src, d);
+    let lex = crate::ir::normalize::tokenize_in_force(src, d);
     let comments = comment_spans(&lex.tokens);
     let strings = string_spans(&lex.tokens);
     if !has_intent(src, &comments, &strings, ext_vars) {

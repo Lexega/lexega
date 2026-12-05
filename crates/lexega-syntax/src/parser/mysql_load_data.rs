@@ -19,8 +19,8 @@
 use crate::ast::types::{AstMysqlLoadData, AstStmt};
 use crate::error::{ParseResult, ParseResultExt};
 use crate::lexer::token::Token;
-use crate::lexer::{Keyword, Punctuation, Span, TokenKind};
-use crate::parser::core::Parser;
+use crate::lexer::{Keyword, LiteralKind, Operator, Punctuation, Span, TokenKind};
+use crate::parser::core::{NamePosition, Parser};
 
 /// Disambiguation guard: a statement-leading `LOAD DATA` is the MySQL `INFILE`
 /// form when an `INFILE` token appears (past the optional `LOW_PRIORITY` /
@@ -112,76 +112,55 @@ impl<'a> Parser<'a> {
         // INFILE '<path>'.
         self.advance()
             .ok_or_eof(self.current_span(), vec!["INFILE".to_string()])?;
+        self.skip_trivia();
+        let path = self.one_literal_at(self.idx);
         let path_tok = self
             .advance()
             .ok_or_eof(self.current_span(), vec!["file path".to_string()])?;
         let infile_path_span = path_tok.span;
-        let mut end = path_tok.span.end;
+        // A string a template writes into is more than one token.
+        self.idx = path.map_or(self.idx, |path| path.past);
 
-        // Scan the remaining clauses to the depth-0 terminator, lifting the
-        // `INTO TABLE <name>` target. REPLACE/IGNORE, PARTITION, CHARACTER SET,
-        // FIELDS/LINES, IGNORE n LINES, (cols), SET … are consumed.
+        // `[COUNT n] [IN PRIMARY KEY ORDER]` (a bulk load), then
+        // `[REPLACE | IGNORE] INTO TABLE <name>`.
+        let count = self.words_end(self.idx, &["COUNT"]);
+        self.idx = count
+            .and_then(|n| self.load_number_end(n))
+            .unwrap_or(self.idx);
+        self.idx = self
+            .words_end(self.idx, &["IN", "PRIMARY", "KEY", "ORDER"])
+            .unwrap_or(self.idx);
+        let duplicates = self
+            .any_words_end(self.idx, &[&["REPLACE"], &["IGNORE"]])
+            .filter(|&into| self.words_end(into, &["INTO", "TABLE"]).is_some());
+        let replace_span = duplicates
+            .filter(|_| self.word_at(self.idx, "REPLACE"))
+            .and_then(|past| self.tokens_span(self.idx, past));
+        self.idx = duplicates.unwrap_or(self.idx);
         let mut target_table_span: Option<Span> = None;
-        // `REPLACE` / `IGNORE` is written before `INTO TABLE`.
-        let mut replace_span: Option<Span> = None;
-        // Where the `SET` clause's assignments start: the clause is last.
-        let mut set_from: Option<u32> = None;
-        let mut depth: u32 = 0;
-        loop {
-            let (is_semi, is_eof, is_lparen, is_rparen, is_into) = match self.peek_non_trivia() {
-                None => break,
-                Some(t) => (
-                    matches!(t.kind, TokenKind::Punctuation(Punctuation::Semi)),
-                    matches!(t.kind, TokenKind::Eof),
-                    matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)),
-                    matches!(t.kind, TokenKind::Punctuation(Punctuation::RParen)),
-                    depth == 0 && matches!(t.kind, TokenKind::Keyword(Keyword::Into)),
-                ),
-            };
-            if target_table_span.is_none()
-                && depth == 0
-                && self
-                    .peek_non_trivia()
-                    .is_some_and(|t| t.lexeme(self.source).eq_ignore_ascii_case("REPLACE"))
-            {
-                replace_span = self.peek_non_trivia().map(|t| t.span);
-            }
-            if is_eof || (is_semi && depth == 0) {
-                break;
-            }
-            if is_lparen {
-                depth += 1;
-            } else if is_rparen {
-                depth = depth.saturating_sub(1);
-            }
-            let tok = self
-                .advance()
-                .ok_or_eof(self.current_span(), vec![";".to_string()])?;
-            end = tok.span.end;
-            if set_from.is_none()
-                && depth == 0
-                && target_table_span.is_some()
-                && matches!(tok.kind, TokenKind::Keyword(Keyword::Set))
-            {
-                set_from = self.peek_non_trivia().map(|t| t.span.start);
-            }
-
-            // INTO TABLE <name> — lift the (optionally qualified) target.
-            if is_into
-                && self
-                    .peek_non_trivia()
-                    .map(|t| matches!(t.kind, TokenKind::Keyword(Keyword::Table)))
-                    .unwrap_or(false)
-            {
-                self.advance(); // TABLE
-                if let Some(table) = self.take_name_span(crate::parser::core::NamePosition::Object)
-                {
-                    end = table.end;
-                    target_table_span = Some(table);
-                }
-            }
+        if let Some(table) = self.words_end(self.idx, &["INTO", "TABLE"]) {
+            self.idx = table;
+            target_table_span = self.take_name_span(NamePosition::Object);
         }
 
+        // Where the `SET` clause's assignments start: the clause is last.
+        let mut set_from: Option<u32> = None;
+        if target_table_span.is_some() {
+            while let Some(past) = self.load_clause_end(self.idx) {
+                self.idx = past;
+            }
+            let set = self.words_end(self.idx, &["SET"]);
+            let set_end = set.and_then(|first| self.load_assignments_end(first));
+            if let (Some(first), Some(end)) = (set, set_end) {
+                set_from = self.tokens.get(first).map(|t| t.span.start);
+                self.idx = end;
+                // The value each assignment writes into a column of the table.
+                self.record_column_assignment_secrets(first, end);
+            }
+        }
+        let end = self
+            .last_consumed_span()
+            .map_or(path_tok.span.end, |last| last.end);
         let span = Span { start, end };
         let ast = AstMysqlLoadData {
             node_id: self.id_gen.next(),
@@ -196,5 +175,123 @@ impl<'a> Parser<'a> {
                 .map(|from| Span { start: from, end }),
         };
         Ok(AstStmt::MysqlLoadData(Box::new(ast)))
+    }
+
+    /// The index past the assignments `col = {expr | DEFAULT}` from token
+    /// `first`, apart by commas, up to the first that does not read; `None`
+    /// where the first does not.
+    fn load_assignments_end(&mut self, first: usize) -> Option<usize> {
+        let punctuated = |p: &Self, at: usize, kind: TokenKind| {
+            p.tokens.get(at).filter(|t| t.kind == kind).map(|_| at + 1)
+        };
+        let mut end = None;
+        let mut at = Some(first);
+        while let Some(column) = at {
+            let eq = TokenKind::Operator(Operator::Eq);
+            let value = self
+                .object_name_end(column)
+                .and_then(|past| punctuated(self, past, eq));
+            let Some(value) = value else {
+                break;
+            };
+            // `DEFAULT(c)` is a call.
+            let default = self
+                .words_end(value, &["DEFAULT"])
+                .filter(|&past| self.parens_end(past).is_none());
+            let read = match default {
+                Some(past) => past,
+                None => match self.read_end(value, |p| p.parse_expr()) {
+                    Some(past) => past,
+                    None => break,
+                },
+            };
+            end = Some(read);
+            at = punctuated(self, read, TokenKind::Punctuation(Punctuation::Comma));
+        }
+        end
+    }
+
+    /// The index past the number at `i`, or the word a template writes for
+    /// one.
+    fn load_number_end(&self, i: usize) -> Option<usize> {
+        let number = self
+            .tokens
+            .get(i)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Literal(LiteralKind::Number)));
+        match number {
+            true => Some(i + 1),
+            false => self.template_word_end(i),
+        }
+    }
+
+    /// The index past the clause at `i` written after a `LOAD DATA` or
+    /// `LOAD XML`'s table, but for `SET`.
+    fn load_clause_end(&self, i: usize) -> Option<usize> {
+        let string = |at: usize| self.literal_end(at);
+        // The last of a run of options `<words> <string>`, at least one.
+        let strings = |from: usize, options: &[&[&str]]| {
+            let option = |at: usize| self.any_words_end(at, options).and_then(string);
+            let mut end = option(from)?;
+            while let Some(next) = option(end) {
+                end = next;
+            }
+            Some(end)
+        };
+        let punctuation = |at: usize, mark: Punctuation| {
+            let is = |t: &Token| t.kind == TokenKind::Punctuation(mark);
+            self.tokens.get(at).filter(|t| is(t)).map(|_| at + 1)
+        };
+        // `(item, …)`, each item read by `item`.
+        let list = |open: usize, item: &dyn Fn(usize) -> Option<usize>| {
+            let first = punctuation(open, Punctuation::LParen)?;
+            punctuation(self.comma_list_end(first, item)?, Punctuation::RParen)
+        };
+        if let Some(open) = self.words_end(i, &["PARTITION"]) {
+            // A bulk load gives each partition its files.
+            return list(open, &|at| {
+                let name = self.object_name_end(at)?;
+                let files = self
+                    .words_end(name, &["FILES"])
+                    .and_then(|n| self.load_number_end(n));
+                let Some(first) = files else {
+                    return Some(name);
+                };
+                let last = self
+                    .words_end(first, &["TO"])
+                    .and_then(|n| self.load_number_end(n));
+                Some(last.unwrap_or(first))
+            });
+        }
+        if let Some(charset) = self.words_end(i, &["CHARACTER", "SET"]) {
+            return string(charset).or_else(|| self.object_name_end(charset));
+        }
+        if let Some(value) = self.any_words_end(
+            i,
+            &[&["COMPRESSION"], &["PARALLEL"], &["MEMORY"], &["ALGORITHM"]],
+        ) {
+            return self.eq_value_end(value);
+        }
+        if let Some(tag) = self.words_end(i, &["ROWS", "IDENTIFIED", "BY"]) {
+            return string(tag);
+        }
+        if let Some(options) = self.any_words_end(i, &[&["FIELDS"], &["COLUMNS"]]) {
+            return strings(
+                options,
+                &[
+                    &["TERMINATED", "BY"],
+                    &["OPTIONALLY", "ENCLOSED", "BY"],
+                    &["ENCLOSED", "BY"],
+                    &["ESCAPED", "BY"],
+                ],
+            );
+        }
+        if let Some(options) = self.words_end(i, &["LINES"]) {
+            return strings(options, &[&["STARTING", "BY"], &["TERMINATED", "BY"]]);
+        }
+        if let Some(count) = self.words_end(i, &["IGNORE"]) {
+            let past = self.load_number_end(count)?;
+            return self.any_words_end(past, &[&["LINES"], &["ROWS"]]);
+        }
+        list(i, &|at| self.object_name_end(at))
     }
 }

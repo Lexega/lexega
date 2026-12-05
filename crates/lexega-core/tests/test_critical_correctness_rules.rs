@@ -4,7 +4,7 @@
 use lexega_core::analyzer::AnalysisConfig;
 use lexega_core::analyzer::RuleMatch;
 use lexega_core::api::{analyze_risk, analyze_risk_with_policy_config};
-use lexega_core::dialect::SnowflakeDialect;
+use lexega_core::dialect::{PostgresDialect, SnowflakeDialect};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -203,7 +203,11 @@ fn test_snw_pwdpol_lockout_unset() {
 fn test_db_drop_postgresql() {
     // Verify DB-DROP fires for all dialects (parser is permissive)
     let sql = "DROP DATABASE my_db;";
-    let report = analyze_sql(sql);
+    let config = AnalysisConfig {
+        dialect: Some(Arc::new(PostgresDialect)),
+        ..Default::default()
+    };
+    let report = analyze_risk_with_policy_config(sql, &config).expect("analysis should succeed");
     assert!(
         has_rule(&report, "DB-DROP"),
         "Expected DB-DROP. Got: {:?}",
@@ -551,6 +555,65 @@ fn removing_sql_server_masking_is_critical() {
     assert!(
         !rules_in("GRANT SELECT ON dbo.Customers TO ReportingRole", mssql()).contains("GRT-UNMASK")
     );
+}
+
+#[test]
+fn adding_sql_server_masking_is_a_column_mask() {
+    use lexega_core::dialect::{mssql, snowflake};
+    for masked in [
+        "ALTER TABLE dbo.Customers ALTER COLUMN SSN ADD MASKED WITH (FUNCTION = 'default()')",
+        "ALTER TABLE dbo.Customers ADD Phone varchar(20) MASKED WITH (FUNCTION = 'partial(0,\"XXX-\",4)') NULL",
+    ] {
+        assert!(rules_in(masked, mssql()).contains("TBL-MASK-ADD"), "{masked}");
+    }
+    let added = rules_in(
+        "ALTER TABLE dbo.Customers ADD Phone varchar(20) MASKED WITH (FUNCTION = 'default()') NULL",
+        mssql(),
+    );
+    assert!(added.contains("TBL-COL-ADD"), "{added:?}");
+    for unmasked in [
+        "ALTER TABLE dbo.Customers ALTER COLUMN SSN char(11) NOT NULL",
+        "ALTER TABLE dbo.Customers ADD Phone varchar(20) NULL",
+    ] {
+        assert!(
+            !rules_in(unmasked, mssql()).contains("TBL-MASK-ADD"),
+            "{unmasked}"
+        );
+    }
+    // A table created with a masked column holds a column mask, as one
+    // created with a masking policy does.
+    let yaml = "rules:\n  \
+        - id: MY-MASKED-AT-CREATE\n    risk_level: low\n    message: masked\n    \
+        triggers:\n      all_of:\n        - kind: create_table\n        \
+        - ddl.table.masking_policy_added: true\n";
+    let loaded = lexega_core::rules::load_v1_rules(yaml).expect("rules load");
+    let custom = |dialect: lexega_core::dialect::DialectRef, sql: &str| {
+        let config = AnalysisConfig {
+            dialect: Some(dialect),
+            custom_rules: Some(
+                lexega_core::rules::build_v1_rule_corpus(loaded.clone(), false)
+                    .expect("corpus builds")
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        analyze_risk_with_policy_config(sql, &config)
+            .expect("analysis")
+            .entries()
+            .any(|entry| entry.rule_id() == Some("MY-MASKED-AT-CREATE"))
+    };
+    assert!(custom(
+        mssql(),
+        "CREATE TABLE dbo.Customers (Id int NOT NULL, Email varchar(100) MASKED WITH (FUNCTION = 'email()') NULL)"
+    ));
+    assert!(!custom(
+        mssql(),
+        "CREATE TABLE dbo.Customers (Id int NOT NULL, Email varchar(100) NULL)"
+    ));
+    assert!(custom(
+        snowflake(),
+        "CREATE TABLE t (email STRING WITH MASKING POLICY email_mask)"
+    ));
 }
 
 #[test]

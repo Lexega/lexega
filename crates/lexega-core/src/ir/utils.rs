@@ -62,71 +62,329 @@ pub fn slice_span(source: &str, span: Span) -> Option<&str> {
     source.get(span.start as usize..span.end as usize)
 }
 
-/// The name `IDENTIFIER(…)`, written as `raw`, names: the one its string
-/// writes, or the text its variable (`$v`, `:v`) is known to hold at the
-/// statement being lowered ([`crate::ir::statement_values`]); `None` for
-/// any other text, and for a variable whose text the script does not say.
+/// The name the text `raw`, a name one or more of whose parts is
+/// `IDENTIFIER(…)`, writes ([`text_name`]): each such part the text it
+/// names, the others as written, joined by `.`. `None` for a name with no
+/// such part, and for one a part of which the statement computes when it
+/// runs.
 pub(crate) fn identifier_string_name(raw: &str) -> Option<String> {
+    match text_name(raw) {
+        TextName::Names(name) => Some(name),
+        TextName::AtRunTime | TextName::NoCall => None,
+    }
+}
+
+/// The name parts the name `name`, one or more of whose parts is
+/// `IDENTIFIER(…)`, writes, each part's as [`written_part_texts`] gives
+/// them; `None` where a part's text is not known at the statement being
+/// lowered.
+pub(crate) fn identifier_name_parts(
+    source: &str,
+    name: &crate::ast::AstIdentifierName,
+) -> Option<Vec<String>> {
+    Some(
+        name.parts
+            .iter()
+            .map(|part| written_part_texts(source, part))
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect(),
+    )
+}
+
+/// Whether the text `raw` is a name one or more of whose parts is
+/// `IDENTIFIER(…)` ([`text_name`]).
+pub(crate) fn written_with_identifier(raw: &str) -> bool {
+    !matches!(text_name(raw), TextName::NoCall)
+}
+
+/// What the text of a name writes, read part by part.
+enum TextName {
+    /// No part is `IDENTIFIER(…)`.
+    NoCall,
+    /// The name its parts write: each `IDENTIFIER(…)` part the text it
+    /// names ([`identifier_call`]), each other part as written.
+    Names(String),
+    /// A part `IDENTIFIER(…)` over an argument whose text is not known at
+    /// the statement being lowered.
+    AtRunTime,
+}
+
+/// [`TextName`] of the text `raw`, split into parts at each `.` outside
+/// parentheses.
+fn text_name(raw: &str) -> TextName {
+    use crate::lexer::{Punctuation, TokenKind};
+    let raw = raw.trim();
+    if !raw.to_ascii_uppercase().contains("IDENTIFIER") {
+        return TextName::NoCall;
+    }
+    let dialect = crate::ir::normalize::dialect_in_force();
+    let lexed = crate::ir::normalize::tokenize_in_force(raw, dialect.as_ref());
+    let mut parts: Vec<&str> = Vec::new();
+    let mut depth = 0usize;
+    let mut from: Option<usize> = None;
+    let mut to = 0usize;
+    for token in &lexed.tokens {
+        match token.kind {
+            TokenKind::Eof => break,
+            TokenKind::Punctuation(Punctuation::Dot) if depth == 0 => {
+                match from.take() {
+                    Some(start) => parts.push(&raw[start..to]),
+                    None => return TextName::NoCall,
+                }
+                continue;
+            }
+            TokenKind::Punctuation(Punctuation::LParen) => depth += 1,
+            TokenKind::Punctuation(Punctuation::RParen) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        from.get_or_insert(token.span.start as usize);
+        to = token.span.end as usize;
+    }
+    match from {
+        Some(start) => parts.push(&raw[start..to]),
+        None => return TextName::NoCall,
+    }
+    let mut called = false;
+    let mut written = Vec::with_capacity(parts.len());
+    for part in parts {
+        match identifier_call(part) {
+            IdentifierCall::Names(name) => {
+                called = true;
+                written.push(name);
+            }
+            IdentifierCall::AtRunTime => return TextName::AtRunTime,
+            IdentifierCall::NotOne => written.push(part.to_string()),
+        }
+    }
+    match called {
+        true => TextName::Names(written.join(".")),
+        false => TextName::NoCall,
+    }
+}
+
+/// What the text `raw` is, read as `IDENTIFIER(…)`.
+enum IdentifierCall {
+    /// `IDENTIFIER(…)` over a string, or a variable whose text is known at
+    /// the statement being lowered: the name that text writes.
+    Names(String),
+    /// `IDENTIFIER(…)` over any other argument: the name is computed when
+    /// the statement runs.
+    AtRunTime,
+    /// Not `IDENTIFIER(…)`.
+    NotOne,
+}
+
+/// [`IdentifierCall`] of the text `raw`.
+fn identifier_call(raw: &str) -> IdentifierCall {
     use crate::lexer::{LiteralKind, Punctuation, TokenKind};
     const WORD: &str = "IDENTIFIER";
     let raw = raw.trim();
-    if !raw.get(..WORD.len())?.eq_ignore_ascii_case(WORD) {
-        return None;
+    if !raw
+        .get(..WORD.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(WORD))
+    {
+        return IdentifierCall::NotOne;
     }
     let dialect = crate::ir::normalize::dialect_in_force();
-    let lexed = crate::lexer::tokenize_with_dialect(raw, dialect.as_ref());
+    let lexed = crate::ir::normalize::tokenize_in_force(raw, dialect.as_ref());
     let [word, open, argument @ .., close, end] = lexed.tokens.as_slice() else {
-        return None;
+        return IdentifierCall::NotOne;
     };
     let shaped = word.lexeme(raw).eq_ignore_ascii_case(WORD)
         && matches!(open.kind, TokenKind::Punctuation(Punctuation::LParen))
         && matches!(close.kind, TokenKind::Punctuation(Punctuation::RParen))
         && matches!(end.kind, TokenKind::Eof);
     if !shaped {
-        return None;
+        return IdentifierCall::NotOne;
     }
-    match argument {
-        [literal] if matches!(literal.kind, TokenKind::Literal(LiteralKind::String)) => {
-            crate::ir::span_extract::string_literal_value(literal.lexeme(raw))
-        }
-        // `$v`, where the dialect reads `$name` as a session variable.
-        [variable]
-            if dialect.dollar_name_is_session_variable()
-                && matches!(variable.kind, TokenKind::Identifier { .. }) =>
-        {
-            let name = variable.lexeme(raw).strip_prefix('$')?;
-            if name.starts_with('$') {
-                return None;
+    // The pieces of the argument's text, each a string literal, a session
+    // variable `$v` where the dialect has them, a variable or marker `:v`,
+    // a bare variable, or `?`: joined by `||`, or written side by side
+    // where the dialect joins adjacent strings. A piece whose text is not
+    // known, or any other token, leaves the name to the statement's run.
+    let mut named = String::new();
+    let mut rest = argument;
+    let mut joined = true;
+    loop {
+        let piece = match rest {
+            [] if !joined => break,
+            [literal, tail @ ..]
+                if matches!(literal.kind, TokenKind::Literal(LiteralKind::String)) =>
+            {
+                rest = tail;
+                crate::ir::span_extract::string_literal_value(literal.lexeme(raw))
             }
-            variable_text(true, name)
+            [colon, name, tail @ ..]
+                if matches!(colon.kind, TokenKind::Punctuation(Punctuation::Colon))
+                    && matches!(
+                        name.kind,
+                        TokenKind::Identifier { .. } | TokenKind::Keyword(_)
+                    ) =>
+            {
+                rest = tail;
+                variable_text(false, name.lexeme(raw))
+            }
+            [variable, tail @ ..] if matches!(variable.kind, TokenKind::Identifier { .. }) => {
+                rest = tail;
+                let written = variable.lexeme(raw);
+                match written
+                    .strip_prefix('$')
+                    .filter(|_| dialect.dollar_name_is_session_variable())
+                {
+                    Some(name) if !name.is_empty() && !name.starts_with('$') => {
+                        variable_text(true, name)
+                    }
+                    Some(_) => None,
+                    None => variable_text(false, written),
+                }
+            }
+            [_, ..] | [] => return IdentifierCall::AtRunTime,
+        };
+        let Some(piece) = piece else {
+            return IdentifierCall::AtRunTime;
+        };
+        named.push_str(&piece);
+        joined = false;
+        match rest {
+            [] => break,
+            [concat, tail @ ..] if concat.lexeme(raw) == "||" => {
+                rest = tail;
+                joined = true;
+            }
+            [_, ..] if dialect.adjacent_string_literals_join() => {}
+            [_, ..] => return IdentifierCall::AtRunTime,
         }
-        // `:v`, a scripting variable.
-        [colon, name]
-            if matches!(colon.kind, TokenKind::Punctuation(Punctuation::Colon))
-                && matches!(
-                    name.kind,
-                    TokenKind::Identifier { .. } | TokenKind::Keyword(_)
-                ) =>
-        {
-            variable_text(false, name.lexeme(raw))
-        }
-        _ => None,
     }
+    IdentifierCall::Names(named)
 }
 
 /// The text the `IDENTIFIER(…)` argument `argument` writes: the string a
 /// literal writes, or the text a variable (`$v`, `:v`) is known to hold at
 /// the statement being lowered.
 fn identifier_argument_text(source: &str, argument: &crate::ast::AstExpr) -> Option<String> {
-    use crate::ast::AstExpr;
+    use crate::ast::{AstExpr, AstLiteral};
+    use crate::ir::dynamic_sql::TextPiece;
     let argument = crate::ir::dynamic_sql::unparenthesized(argument);
-    if let AstExpr::SessionVarRef { name_span, .. } = argument {
-        return variable_text(true, slice_span(source, *name_span)?);
+    // Strings written side by side, which the dialect joins.
+    if let AstExpr::Literal {
+        literal: AstLiteral::Adjacent { parts },
+        ..
+    } = argument
+    {
+        return crate::ir::span_extract::joined_string_literal_value(parts, source);
     }
-    if let AstExpr::ScriptingVarRef { name_span, .. } = argument {
-        return variable_text(false, slice_span(source, *name_span)?);
+    // The text the argument's pieces build: its literals and the texts its
+    // variables are known to hold, joined.
+    let dialect = crate::ir::normalize::dialect_in_force();
+    let mut text = String::new();
+    for piece in crate::ir::dynamic_sql::text_pieces(argument, source, dialect.as_ref()) {
+        let part = match piece {
+            TextPiece::Literal(span) => {
+                crate::ir::span_extract::string_literal_value(slice_span(source, span)?)?
+            }
+            TextPiece::Variable { name, session, .. } => {
+                variable_text(session, slice_span(source, name)?)?
+            }
+            TextPiece::QuotedLiteral(_)
+            | TextPiece::TemplateText { .. }
+            | TextPiece::Verbatim(_)
+            | TextPiece::Value { .. }
+            | TextPiece::Rewritten { .. }
+            | TextPiece::Choice { .. }
+            | TextPiece::Break => return None,
+        };
+        text.push_str(&part);
     }
-    crate::ir::span_extract::string_literal_value(slice_span(source, argument.span())?)
+    Some(text)
+}
+
+/// Whether `name` is written `IDENTIFIER(…)` over an argument whose text is
+/// not known at the statement being lowered ([`identifier_argument_text`],
+/// [`identifier_call`]): the statement computes the name when it runs.
+pub(crate) fn names_at_run_time(source: &str, name: &crate::ast::AstObjectRef) -> bool {
+    if name.parts.is_some() {
+        return false;
+    }
+    match name.identifier.as_deref() {
+        Some(written) => written.parts.iter().any(|part| match part {
+            crate::ast::AstWrittenPart::Identifier { .. } => {
+                written_part_texts(source, part).is_none()
+            }
+            crate::ast::AstWrittenPart::Name(_) => false,
+        }),
+        // An `IDENTIFIER(…)` a reader of its own read whole.
+        None => slice_span(source, name.span).is_some_and(written_at_run_time),
+    }
+}
+
+/// The name parts the written part `part` gives: a word as written; for
+/// `IDENTIFIER(…)`, those of the text its argument names
+/// ([`identifier_argument_text`]), or, read without its argument, of the
+/// text its own text names ([`identifier_string_name`]). `None` for an
+/// omitted part, and where the text is not known.
+fn written_part_texts(source: &str, part: &crate::ast::AstWrittenPart) -> Option<Vec<String>> {
+    let text = match part {
+        crate::ast::AstWrittenPart::Name(part) => {
+            return slice_span(source, part.as_ref()?.span()).map(|word| vec![word.to_string()])
+        }
+        // Pieces written side by side (`'c.s.' :p`), which a reader of
+        // expressions reads otherwise, are read from the call's text.
+        crate::ast::AstWrittenPart::Identifier {
+            argument: Some(argument),
+            span,
+        } => identifier_argument_text(source, argument)
+            .or_else(|| identifier_string_name(slice_span(source, *span)?))?,
+        crate::ast::AstWrittenPart::Identifier {
+            span,
+            argument: None,
+        } => identifier_string_name(slice_span(source, *span)?)?,
+    };
+    let parts = crate::ir::lower::split_dotted_name(&text);
+    (!parts.iter().any(String::is_empty)).then_some(parts)
+}
+
+/// Whether the text `raw` is a name a part of which is `IDENTIFIER(…)`
+/// over an argument whose text is not known at the statement being lowered
+/// ([`text_name`]): a name the statement computes when it runs.
+pub(crate) fn written_at_run_time(raw: &str) -> bool {
+    matches!(text_name(raw), TextName::AtRunTime)
+}
+
+/// The data source and the path of the files `raw` names, where it is the
+/// dialect's ``source.`path` `` (Databricks ``delta.`s3://lake/t` ``,
+/// `` `delta`.`s3://lake/t` ``): a word, quoted or not, then a quoted part
+/// holding a `/` or a `:`. `None` for any other name.
+pub(crate) fn file_path_table(raw: &str) -> Option<(String, String)> {
+    use crate::lexer::{IdentifierKind, Punctuation, TokenKind};
+    let raw = raw.trim();
+    let dialect = crate::ir::normalize::dialect_in_force();
+    let lexed = crate::ir::normalize::tokenize_in_force(raw, dialect.as_ref());
+    let [format, dot, path, end] = lexed.tokens.as_slice() else {
+        return None;
+    };
+    let shaped = matches!(dot.kind, TokenKind::Punctuation(Punctuation::Dot))
+        && matches!(end.kind, TokenKind::Eof)
+        && matches!(
+            path.kind,
+            TokenKind::Identifier {
+                kind: IdentifierKind::Quoted,
+                ..
+            }
+        )
+        && matches!(
+            format.kind,
+            TokenKind::Identifier { .. } | TokenKind::Keyword(_)
+        )
+        && dialect.reads_files_at_data_source_paths();
+    if !shaped {
+        return None;
+    }
+    let format = crate::catalog::provider::strip_quoting(format.lexeme(raw)).0;
+    let path = crate::catalog::provider::strip_quoting(path.lexeme(raw)).0;
+    path.contains(['/', ':'])
+        .then(|| (format.to_string(), path.to_string()))
 }
 
 /// The text the variable written `written` is known to hold at the
@@ -145,7 +403,7 @@ fn variable_text(session: bool, written: &str) -> Option<String> {
 fn name_before_argument_list(raw: &str) -> Option<&str> {
     use crate::lexer::{Punctuation, TokenKind};
     let dialect = crate::ir::normalize::dialect_in_force();
-    let lexed = crate::lexer::tokenize_with_dialect(raw, dialect.as_ref());
+    let lexed = crate::ir::normalize::tokenize_in_force(raw, dialect.as_ref());
     let [written @ .., close, end] = lexed.tokens.as_slice() else {
         return None;
     };
@@ -186,11 +444,20 @@ fn name_before_argument_list(raw: &str) -> Option<&str> {
 
 /// The parts of the routine `name` names, as [`written_name_parts`] gives
 /// them, or, for a name written with its argument list (`DROP FUNCTION
-/// s1."MyFn"(INT)`), those of the name before the list.
+/// s1."MyFn"(INT)`), those of the name before the list. A name the
+/// statement computes when it runs ([`names_at_run_time`]) is its text, as
+/// written: the parentheses of `IDENTIFIER(…)` are no argument list.
 pub(crate) fn routine_name_parts(
     source: &str,
     name: &crate::ast::AstObjectRef,
 ) -> Option<(Option<String>, Option<String>, String)> {
+    if names_at_run_time(source, name) {
+        return Some((
+            None,
+            None,
+            slice_span(source, name.span)?.trim().to_string(),
+        ));
+    }
     written_name_parts(source, name)
         .or_else(|| text_name_parts(name_before_argument_list(slice_span(source, name.span)?)?))
 }
@@ -206,9 +473,9 @@ pub(crate) fn text_name_parts(written: &str) -> Option<(Option<String>, Option<S
     }
 }
 
-/// The `[[db.]schema.]name` parts `name` spells, each as written, or, for
-/// `IDENTIFIER(…)`, as the text it names writes them
-/// ([`identifier_string_name`]); `None` where the parser did not read it as
+/// The `[[db.]schema.]name` parts `name` spells, each as written, a part
+/// `IDENTIFIER(…)` giving those the text it names writes
+/// ([`written_part_texts`]); `None` where the parser did not read it as
 /// one to three parts (a list of names, an argument list, `IDENTIFIER(…)` of
 /// any other argument, an omitted part).
 pub(crate) fn written_name_parts(
@@ -220,18 +487,26 @@ pub(crate) fn written_name_parts(
             .iter()
             .map(|part| slice_span(source, part.as_ref()?.span()).map(str::to_string))
             .collect::<Option<_>>()?,
-        None => {
-            let value = match name.identifier_arg.as_ref() {
-                Some(argument) => identifier_argument_text(source, argument)?,
-                // An `IDENTIFIER('…')` read without its argument.
-                None => identifier_string_name(slice_span(source, name.span)?)?,
-            };
-            let parts = crate::ir::lower::split_dotted_name(&value);
-            if parts.iter().any(String::is_empty) {
-                return None;
+        // Each `IDENTIFIER(…)` part gives the parts its text writes.
+        None => match name.identifier.as_deref() {
+            Some(written) => written
+                .parts
+                .iter()
+                .map(|part| written_part_texts(source, part))
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect(),
+            // An `IDENTIFIER('…')` a reader of its own read whole.
+            None => {
+                let value = identifier_string_name(slice_span(source, name.span)?)?;
+                let parts = crate::ir::lower::split_dotted_name(&value);
+                if parts.iter().any(String::is_empty) {
+                    return None;
+                }
+                parts
             }
-            parts
-        }
+        },
     };
     let written: Vec<String> = relation_written_parts(written.into_iter().map(Some).collect())
         .into_iter()

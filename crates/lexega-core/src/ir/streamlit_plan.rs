@@ -12,6 +12,7 @@
 //! (the app can reach external network endpoints); which integrations are
 //! acceptable is YAML.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     types::AstStreamlitAction, AstAlterStreamlit, AstCreateStreamlit, AstDrop, NodeId,
 };
@@ -55,8 +56,8 @@ pub struct StreamlitTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct StreamlitOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -69,8 +70,7 @@ pub fn lower_create_streamlit_to_streamlit_plan(
         action: StreamlitAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: StreamlitOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         has_external_access_integrations: s.external_access_integrations_span.is_some(),
@@ -89,8 +89,7 @@ pub fn lower_alter_streamlit_to_streamlit_plan(
         action: StreamlitAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: StreamlitOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         has_external_access_integrations: s.external_access_integrations_span.is_some(),
@@ -110,8 +109,7 @@ pub fn lower_drop_streamlit_to_streamlit_plan(s: &AstDrop, source: &str) -> Stre
             .as_ref()
             .map(|name| target_from_span(source, name.span)),
         options: StreamlitOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         has_external_access_integrations: false,

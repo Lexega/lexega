@@ -623,3 +623,34 @@ fn test_declare_cursor_complex_query() {
         fmt
     );
 }
+
+// A handler's action may be a labeled block: `div0: BEGIN … END div0`.
+#[test]
+fn test_declare_handler_with_labeled_block() {
+    let sql = "BEGIN DECLARE b INT DEFAULT 5; \
+DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO div0: BEGIN VALUES (15); END div0; \
+SET b = b / 0; END;";
+    let dialect = databricks();
+    let script =
+        lexega_syntax::parse_sql_with_dialect(sql, dialect.as_ref()).expect("should parse");
+    let AstStmt::Block(block) = &script.stmts[0] else {
+        panic!("expected Block, got {:?}", script.stmts[0]);
+    };
+    let handler = block
+        .body
+        .iter()
+        .chain(block.decls.iter())
+        .find_map(|s| match s {
+            AstStmt::DeclareHandler(handler) => Some(handler),
+            _ => None,
+        })
+        .expect("a handler");
+    let AstStmt::Block(action) = handler.handler_action.as_ref() else {
+        panic!("a block action: {:?}", handler.handler_action);
+    };
+    let text =
+        |span: Option<lexega_syntax::Span>| span.map(|s| &sql[s.start as usize..s.end as usize]);
+    assert_eq!(text(action.label_span), Some("div0:"));
+    assert_eq!(text(action.end_label_span), Some("div0"));
+    format_and_verify(sql);
+}

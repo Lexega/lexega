@@ -17,7 +17,6 @@ use crate::dialect::LabelPosition;
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Operator, Span, Token, TokenKind};
 use crate::parser::core::Parser;
-use crate::parser::scripting::expr_span_end;
 
 /// Parsed components of a SELECT before its FROM clause, threaded from
 /// [`Parser::parse_select_head`] into [`Parser::finish_select`] so the prelude
@@ -167,7 +166,7 @@ impl<'a> Parser<'a> {
             TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
         ) {
             // Parenthesized expression: TOP (expr)
-            let lparen = self.advance().unwrap();
+            let lparen = self.advance().expect_invariant("( peeked above");
             let lparen_token_id = self.last_token_id();
             let inner_expr = self.parse_expr()?;
             let rparen = self.advance().ok_or_else(|| {
@@ -204,7 +203,7 @@ impl<'a> Parser<'a> {
             TokenKind::Literal(crate::lexer::LiteralKind::Number)
         ) {
             // Bare number: TOP 10
-            let num_tok = self.advance().unwrap();
+            let num_tok = self.advance().expect_invariant("number peeked above");
             let expr = AstExpr::Literal {
                 node_id: self.id_gen.next(),
                 literal: AstLiteral::Number { span: num_tok.span },
@@ -225,7 +224,7 @@ impl<'a> Parser<'a> {
             if matches!(pct_tok.kind, TokenKind::Identifier { .. })
                 && pct_tok.lexeme(self.source).eq_ignore_ascii_case("PERCENT")
             {
-                let pct = self.advance().unwrap();
+                let pct = self.advance().expect_invariant("PERCENT peeked above");
                 percent_span = Some(pct.span);
                 span_end = pct.span.end;
             }
@@ -236,12 +235,12 @@ impl<'a> Parser<'a> {
         if let Some(with_tok) = self.peek() {
             if matches!(with_tok.kind, TokenKind::Keyword(Keyword::With)) {
                 let save_idx = self.idx;
-                let with_t = self.advance().unwrap();
+                let with_t = self.advance().expect_invariant("WITH peeked above");
                 if let Some(ties_tok) = self.peek() {
                     if matches!(ties_tok.kind, TokenKind::Identifier { .. })
                         && ties_tok.lexeme(self.source).eq_ignore_ascii_case("TIES")
                     {
-                        let ties_t = self.advance().unwrap();
+                        let ties_t = self.advance().expect_invariant("TIES peeked above");
                         with_ties_span = Some(Span {
                             start: with_t.span.start,
                             end: ties_t.span.end,
@@ -292,7 +291,7 @@ impl<'a> Parser<'a> {
         let mut trailing_end = suffix_inline_fragments
             .last()
             .map(|f| f.span.end)
-            .unwrap_or_else(|| expr_span_end(&expr));
+            .unwrap_or_else(|| expr.span().end);
 
         // Consume any continuation AND/OR tokens ONLY if we have Jinja inline fragments
         // This handles patterns like: WHERE expr {% if %}AND expr2{% endif %} AND expr3
@@ -314,7 +313,7 @@ impl<'a> Parser<'a> {
                     // Try to parse the RHS expression
                     match self.parse_expr() {
                         Ok(rhs) => {
-                            trailing_end = expr_span_end(&rhs);
+                            trailing_end = rhs.span().end;
                             // Successfully consumed continuation - store in AST for formatting
                             continuation_fragments.push((op_keyword, rhs));
                             continue;
@@ -762,60 +761,11 @@ impl<'a> Parser<'a> {
                 | TokenKind::Keyword(Keyword::Cross)
                 | TokenKind::Keyword(Keyword::Natural) => {
                     if content.is_none() {
-                        let dummy_span = tok.span;
-                        let dummy_name = crate::ast::AstObjectRef {
-                            name_kind: crate::ast::AstTableNameKind::Catalog,
-                            node_id: self.id_gen.next(),
-                            span: dummy_span,
-                            // Synthetic placeholder for error-recovery
-                            // path; not a real qualified name.
-                            parts: None,
-                            identifier_arg: None,
-                        };
-                        let mut temp_table = crate::ast::AstTableRef {
-                            node_id: self.id_gen.next(),
-                            span: dummy_span,
-                            name: Box::new(dummy_name),
-                            prefix_inline_fragments: Box::new(Vec::new()),
-                            alias: None,
-                            alias_columns: None,
-                            result_alias: None,
-                            result_alias_columns: None,
-                            subquery: None,
-                            subquery_lparen_span: None,
-                            subquery_rparen_span: None,
-                            paren_group: None,
-                            values: None,
-                            lateral_keyword_span: None,
-                            only_span: None,
-                            stream_span: None,
-                            time_travel: None,
-                            syntax_id: None,
-                            sample: None,
-                            changes: None,
-                            stage_options: None,
-                            stage: None,
-                            table_function: None,
-                            tvf_schema_span: None,
-                            table_function_columns: None,
-                            column_definitions_span: None,
-                            with_ordinality_span: None,
-                            with_offset: None,
-                            pivot: None,
-                            unpivot: None,
-                            match_recognize: None,
-                            table_hints: None,
-                            index_hints: None,
-                            partition_selection: None,
-                            suffix_inline_fragments: Box::new(Vec::new()),
-                            joins: Box::new(Vec::new()),
-                        };
-
-                        if self.parse_join_chain(&mut temp_table).is_err() {
+                        let Ok(joins) = self.parse_joins() else {
                             return None;
-                        }
+                        };
 
-                        if !temp_table.joins.is_empty() {
+                        if !joins.is_empty() {
                             // Check if there's a WHERE clause after the JOINs
                             if let Some(next_tok) = self.peek() {
                                 if matches!(next_tok.kind, TokenKind::Keyword(Keyword::Where)) {
@@ -823,7 +773,7 @@ impl<'a> Parser<'a> {
                                     if let Ok(where_expr) = self.parse_expr() {
                                         // We have both JOIN and WHERE
                                         content = Some(JinjaInlineBlockContent::JoinsAndWhere {
-                                            joins: *temp_table.joins,
+                                            joins,
                                             where_clause: Box::new(where_expr),
                                         });
                                     } else {
@@ -831,12 +781,11 @@ impl<'a> Parser<'a> {
                                     }
                                 } else {
                                     // Only JOINs, no WHERE
-                                    content =
-                                        Some(JinjaInlineBlockContent::Joins(*temp_table.joins));
+                                    content = Some(JinjaInlineBlockContent::Joins(joins));
                                 }
                             } else {
                                 // Only JOINs, no WHERE
-                                content = Some(JinjaInlineBlockContent::Joins(*temp_table.joins));
+                                content = Some(JinjaInlineBlockContent::Joins(joins));
                             }
                         } else {
                             return None;
@@ -1402,7 +1351,7 @@ impl<'a> Parser<'a> {
 
         // --- ALL ---
         if matches!(next.kind, TokenKind::Keyword(Keyword::All)) {
-            let all_tok = self.advance().unwrap();
+            let all_tok = self.advance().expect_invariant("ALL peeked above");
             return Ok(Some(crate::ast::AstForSystemTime {
                 node_id: self.id_gen.next(),
                 expr: None,
@@ -1512,7 +1461,7 @@ impl<'a> Parser<'a> {
                         TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
                     ) =>
                 {
-                    self.advance().unwrap()
+                    self.advance().expect_invariant(") peeked above")
                 }
                 _ => {
                     self.idx = saved_idx;
@@ -1717,30 +1666,44 @@ impl<'a> Parser<'a> {
         }
         self.advance(); // consume '('
 
-        // Parse the size: either a probability (expression) or num ROWS
-        let size_expr = self.parse_expr()?;
+        // `BUCKET <bucket> OUT OF <buckets>`; elsewhere `bucket` is a name
+        // in the size.
+        let bucket = self.try_read(|p| {
+            p.idx = p.words_end(p.idx, &["BUCKET"])?;
+            let bucket = p.parse_expr_without_recovery()?;
+            p.idx = p.words_end(p.idx, &["OUT", "OF"])?;
+            Some((bucket, p.parse_expr_without_recovery()?))
+        });
 
-        // Check if followed by ROWS or PERCENT keyword for sampling method
-        let size = if let Some(rows_tok) = self.peek() {
-            // Check for ROWS as keyword OR as identifier (Snowflake accepts both)
-            let is_rows = matches!(rows_tok.kind, TokenKind::Keyword(Keyword::Rows))
-                || (self.can_be_identifier_token(rows_tok)
-                    && rows_tok.lexeme(self.source).eq_ignore_ascii_case("ROWS"));
-            // Check for PERCENT (BigQuery TABLESAMPLE SYSTEM (10 PERCENT))
-            let is_percent = self.can_be_identifier_token(rows_tok)
-                && rows_tok.lexeme(self.source).eq_ignore_ascii_case("PERCENT");
-
-            if is_rows {
-                self.advance(); // consume ROWS
-                crate::ast::AstSampleSize::Rows(size_expr)
-            } else if is_percent {
-                self.advance(); // consume PERCENT
-                crate::ast::AstSampleSize::Probability(size_expr)
-            } else {
-                crate::ast::AstSampleSize::Probability(size_expr)
+        // Parse the size: a bucket, a probability (expression) or num ROWS
+        let size = match bucket {
+            Some((bucket, buckets)) => crate::ast::AstSampleSize::Bucket { bucket, buckets },
+            None => {
+                let size_expr = self.parse_expr()?;
+                // ROWS as keyword or identifier (Snowflake accepts both), or
+                // PERCENT (BigQuery TABLESAMPLE SYSTEM (10 PERCENT)).
+                let unit = self.peek().map(|tok| {
+                    let rows = matches!(tok.kind, TokenKind::Keyword(Keyword::Rows))
+                        || (self.can_be_identifier_token(tok)
+                            && tok.lexeme(self.source).eq_ignore_ascii_case("ROWS"));
+                    let percent = self.can_be_identifier_token(tok)
+                        && tok.lexeme(self.source).eq_ignore_ascii_case("PERCENT");
+                    (rows, percent)
+                });
+                match unit {
+                    Some((true, _)) => {
+                        self.advance(); // consume ROWS
+                        crate::ast::AstSampleSize::Rows(size_expr)
+                    }
+                    Some((false, true)) => {
+                        self.advance(); // consume PERCENT
+                        crate::ast::AstSampleSize::Probability(size_expr)
+                    }
+                    Some((false, false)) | None => {
+                        crate::ast::AstSampleSize::Probability(size_expr)
+                    }
+                }
             }
-        } else {
-            crate::ast::AstSampleSize::Probability(size_expr)
         };
 
         // Expect closing parenthesis
@@ -2763,10 +2726,7 @@ impl<'a> Parser<'a> {
                         // Accept identifiers, keywords, and string literals as aliases
                         if self
                             .can_be_label(self.idx, LabelPosition::ColumnLabel { after_as: true })
-                            || matches!(
-                                alias_tok.kind,
-                                TokenKind::Literal(crate::lexer::LiteralKind::String)
-                            )
+                            || alias_tok.kind.is_string_literal()
                         {
                             let alias_tok = self
                                 .advance()
@@ -2852,6 +2812,767 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    /// A query starting with `FROM` where the dialect reads pipe queries:
+    /// the FROM list, then its operators. `None`, consuming nothing, where
+    /// the list is followed by anything but `|>`, `;`, a closing `)` or the
+    /// end: there the `FROM` is a template's clause fragment.
+    pub(crate) fn try_parse_pipe_from_query(&mut self) -> ParseResult<Option<AstStmt>> {
+        use crate::lexer::Punctuation;
+        let from = (self.idx, self.recovery_errors.len());
+        let Some(from_span) = self
+            .peek()
+            .filter(|tok| tok.kind == TokenKind::Keyword(Keyword::From))
+            .map(|tok| tok.span)
+        else {
+            return Ok(None);
+        };
+        let items = self
+            .parse_select_from_clause(from_span)
+            .ok()
+            .filter(|items| !items.is_empty());
+        let ends = self.pipe_arrow_at(self.idx)
+            || self.peek().is_none_or(|tok| {
+                matches!(
+                    tok.kind,
+                    TokenKind::Punctuation(Punctuation::Semi | Punctuation::RParen)
+                        | TokenKind::Eof
+                )
+            });
+        let Some(items) = items.filter(|_| ends) else {
+            self.idx = from.0;
+            self.recovery_errors.truncate(from.1);
+            return Ok(None);
+        };
+        let span = Span {
+            start: from_span.start,
+            end: self.tokens[self.idx - 1].span.end,
+        };
+        let input = AstPipeInput::From {
+            from_span,
+            items,
+            span,
+        };
+        self.parse_pipe_query(None, input, span).map(Some)
+    }
+
+    /// `query` and the pipe operators written after it, where the dialect
+    /// reads pipe queries and one follows; `query` itself otherwise. The
+    /// `WITH` written before the query, outside any parentheses, names
+    /// tables its operators read too: it is the pipe query's.
+    pub(crate) fn continue_pipe_query(&mut self, mut query: AstStmt) -> ParseResult<AstStmt> {
+        let piped = self.dialect.supports_pipe_syntax() && self.pipe_arrow_at(self.idx);
+        if !piped {
+            return Ok(query);
+        }
+        let with = take_leading_with(&mut query, self.tokens);
+        let query_span = query.span();
+        let span = Span {
+            start: with
+                .as_ref()
+                .map_or(query_span.start, |with| with.span.start),
+            end: query_span.end,
+        };
+        let input = AstPipeInput::Query(Box::new(query));
+        self.parse_pipe_query(with.map(Box::new), input, span)
+    }
+
+    /// The pipe query whose input, `input`, spans `input_span` with the
+    /// `with_clause` written before it: every `|> operator` at the cursor.
+    fn parse_pipe_query(
+        &mut self,
+        with_clause: Option<Box<AstWithClause>>,
+        input: AstPipeInput,
+        input_span: Span,
+    ) -> ParseResult<AstStmt> {
+        let mut operators = Vec::new();
+        while let Some(arrow_span) = self
+            .peek()
+            .filter(|_| self.pipe_arrow_at(self.idx))
+            .map(|tok| tok.span)
+        {
+            self.advance(); // |> or |
+            let keyword_span = self.current_span();
+            let kind = self.parse_pipe_operator()?;
+            operators.push(AstPipeOperator {
+                node_id: self.id_gen.next(),
+                arrow_span,
+                keyword_span,
+                kind,
+                span: Span {
+                    start: keyword_span.start,
+                    end: self.tokens[self.idx - 1].span.end,
+                },
+            });
+        }
+        let end = operators.last().map_or(input_span.end, |op| op.span.end);
+        Ok(AstStmt::PipeQuery(Box::new(AstPipeQuery {
+            node_id: self.id_gen.next(),
+            with_clause,
+            input,
+            operators,
+            span: Span {
+                start: input_span.start,
+                end,
+            },
+        })))
+    }
+
+    /// Whether the pipe arrow is at token `idx`: `|>`, or, where the dialect
+    /// writes it so, `|` before a word a pipe operator starts with.
+    pub(crate) fn pipe_arrow_at(&self, idx: usize) -> bool {
+        let Some(tok) = self.tokens.get(idx) else {
+            return false;
+        };
+        if tok.kind == TokenKind::Operator(Operator::PipeGt) {
+            return true;
+        }
+        tok.kind == TokenKind::Operator(Operator::Bar)
+            && self.dialect.bare_pipe_arrow()
+            && self.pipe_start_after(idx).is_some()
+    }
+
+    /// Whether `|` at token `idx`, after an operand, is the pipe arrow and
+    /// not bitwise OR: the word after it starts a pipe operator and is no
+    /// name a column may have, nor a call.
+    pub(crate) fn pipe_arrow_ends_operand(&self, idx: usize) -> bool {
+        let call_follows = self.tokens.get(idx + 2).is_some_and(|after| {
+            after.kind == TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+        });
+        self.pipe_arrow_at(idx)
+            && matches!(self.pipe_start_after(idx), Some(PipeStart::Clause))
+            && !call_follows
+    }
+
+    /// How the word after token `idx` starts a pipe operator, one
+    /// [`Self::parse_pipe_operator`] reads; `None` where it starts none.
+    fn pipe_start_after(&self, idx: usize) -> Option<PipeStart> {
+        let tok = self.tokens.get(idx + 1)?;
+        if let TokenKind::Keyword(keyword) = &tok.kind {
+            if matches!(
+                keyword,
+                Keyword::Select
+                    | Keyword::Set
+                    | Keyword::Drop
+                    | Keyword::As
+                    | Keyword::Where
+                    | Keyword::Limit
+                    | Keyword::Distinct
+                    | Keyword::Order
+                    | Keyword::Union
+                    | Keyword::Intersect
+                    | Keyword::Except
+                    | Keyword::Minus
+                    | Keyword::With
+                    | Keyword::MatchRecognize
+                    | Keyword::Join
+                    | Keyword::Left
+                    | Keyword::Right
+                    | Keyword::Full
+                    | Keyword::Inner
+                    | Keyword::Cross
+                    | Keyword::Natural
+                    | Keyword::Lateral
+                    | Keyword::Call
+            ) {
+                return Some(PipeStart::Clause);
+            }
+            if matches!(keyword, Keyword::Rename | Keyword::Offset) {
+                return Some(PipeStart::Name);
+            }
+            return None;
+        }
+        (matches!(tok.kind, TokenKind::Identifier { .. })
+            && [
+                "EXTEND",
+                "AGGREGATE",
+                "TABLESAMPLE",
+                "PIVOT",
+                "UNPIVOT",
+                "SEMI",
+                "ANTI",
+            ]
+            .iter()
+            .any(|word| tok.lexeme(self.source).eq_ignore_ascii_case(word)))
+        .then_some(PipeStart::Name)
+    }
+
+    /// One pipe operator after its `|>`, read by its clause's reader.
+    fn parse_pipe_operator(&mut self) -> ParseResult<AstPipeOperatorKind> {
+        let first = self
+            .peek()
+            .ok_or_eof(self.current_span(), vec!["pipe operator".to_string()])?;
+        let at = |keyword: Keyword| first.kind == TokenKind::Keyword(keyword);
+        let at_word = |word: &str| {
+            matches!(first.kind, TokenKind::Identifier { .. })
+                && first.lexeme(self.source).eq_ignore_ascii_case(word)
+        };
+        let missing = |what: &str| {
+            ParseError::new(
+                first.span,
+                ParseErrorKind::InvalidSyntax {
+                    message: format!("Expected {what} after |>"),
+                },
+            )
+        };
+        if at(Keyword::Select) {
+            self.advance(); // SELECT
+            let mut as_qualifier = self.take_select_as_qualifier();
+            let quantifier = self.peek().and_then(|tok| {
+                if tok.kind == TokenKind::Keyword(Keyword::All) {
+                    Some(AstPipeQuantifier::All(tok.span))
+                } else if tok.kind == TokenKind::Keyword(Keyword::Distinct) {
+                    Some(AstPipeQuantifier::Distinct(tok.span))
+                } else {
+                    None
+                }
+            });
+            if quantifier.is_some() {
+                self.advance(); // ALL or DISTINCT
+            }
+            if as_qualifier.is_none() {
+                as_qualifier = self.take_select_as_qualifier();
+            }
+            let items = self
+                .parse_projection_items()?
+                .ok_or_else(|| missing("a select list"))?;
+            // Databricks groups a pipe `SELECT`'s items by `GROUP BY` keys.
+            let group_by = match self.words_end(self.idx, &["GROUP", "BY"]) {
+                Some(_) => self.pipe_grouping()?,
+                None => None,
+            };
+            let window = self.pipe_window()?;
+            Ok(AstPipeOperatorKind::Select(Box::new(AstPipeSelect {
+                select_span: first.span,
+                quantifier,
+                as_qualifier,
+                items,
+                group_by,
+                window,
+            })))
+        } else if at_word("EXTEND") {
+            self.advance(); // EXTEND
+            let items = self
+                .parse_projection_items()?
+                .ok_or_else(|| missing("a select list"))?;
+            let window = self.pipe_window()?;
+            Ok(AstPipeOperatorKind::Extend(Box::new(AstPipeExtend {
+                extend_span: first.span,
+                items,
+                window,
+            })))
+        } else if at(Keyword::Set) {
+            let assignments = crate::parser::sql_stmt::parse_set_assignments_natural(self);
+            if assignments.is_empty() {
+                return Err(missing("an assignment"));
+            }
+            if let Some(assignment) = assignments
+                .iter()
+                .find(|assignment| !matches!(*assignment.column, AstExpr::Ident { .. }))
+            {
+                return Err(ParseError::new(
+                    assignment.span,
+                    ParseErrorKind::InvalidSyntax {
+                        message: "Expected a column before = in |> SET".to_string(),
+                    },
+                ));
+            }
+            Ok(AstPipeOperatorKind::Set {
+                set_span: first.span,
+                assignments,
+            })
+        } else if at(Keyword::Drop) {
+            self.advance(); // DROP
+            let mut columns = Vec::new();
+            loop {
+                columns.push(self.take_alias().ok_or_else(|| missing("a column"))?);
+                if !self.take_comma() {
+                    break;
+                }
+            }
+            Ok(AstPipeOperatorKind::Drop {
+                drop_span: first.span,
+                columns,
+            })
+        } else if at(Keyword::Rename) {
+            self.advance(); // RENAME
+            let mut items = Vec::new();
+            loop {
+                let from = self.take_alias().ok_or_else(|| missing("a column"))?;
+                let as_span = self
+                    .peek()
+                    .filter(|tok| tok.kind == TokenKind::Keyword(Keyword::As))
+                    .map(|tok| tok.span);
+                if as_span.is_some() {
+                    self.advance(); // AS
+                }
+                let to = self.take_alias().ok_or_else(|| missing("a column"))?;
+                items.push(AstPipeRenameItem {
+                    node_id: self.id_gen.next(),
+                    from,
+                    as_span,
+                    to,
+                });
+                if !self.take_comma() {
+                    break;
+                }
+            }
+            Ok(AstPipeOperatorKind::Rename {
+                rename_span: first.span,
+                items,
+            })
+        } else if at(Keyword::As) {
+            self.advance(); // AS
+            Ok(AstPipeOperatorKind::As {
+                as_span: first.span,
+                alias: self.take_alias().ok_or_else(|| missing("an alias"))?,
+            })
+        } else if at(Keyword::Where) {
+            self.advance(); // WHERE
+            Ok(AstPipeOperatorKind::Where {
+                where_span: first.span,
+                predicate: Box::new(self.parse_expr()?),
+            })
+        } else if at(Keyword::Limit) {
+            self.advance(); // LIMIT
+            let count = Box::new(self.parse_expr()?);
+            let offset = self.pipe_offset()?;
+            Ok(AstPipeOperatorKind::Limit(AstPipeLimit::Limit {
+                limit_span: first.span,
+                count,
+                offset,
+            }))
+        } else if at(Keyword::Offset) {
+            let offset = self.pipe_offset()?.ok_or_else(|| missing("OFFSET"))?;
+            Ok(AstPipeOperatorKind::Limit(AstPipeLimit::Offset(offset)))
+        } else if at_word("AGGREGATE") {
+            self.advance(); // AGGREGATE
+            let mut items = Vec::new();
+            let grouped_only = self
+                .peek()
+                .is_some_and(|tok| tok.kind == TokenKind::Keyword(Keyword::Group));
+            if !grouped_only {
+                loop {
+                    let expr = self.parse_expr()?;
+                    items.push(self.pipe_aggregate_item(expr)?);
+                    if !self.take_comma() {
+                        break;
+                    }
+                }
+            }
+            let grouping = self.pipe_grouping()?;
+            Ok(AstPipeOperatorKind::Aggregate(Box::new(AstPipeAggregate {
+                aggregate_span: first.span,
+                items,
+                grouping,
+            })))
+        } else if at(Keyword::Distinct) {
+            self.advance(); // DISTINCT
+            Ok(AstPipeOperatorKind::Distinct {
+                distinct_span: first.span,
+            })
+        } else if at(Keyword::Order) {
+            Ok(AstPipeOperatorKind::OrderBy(Box::new(
+                self.parse_select_order_by()?
+                    .ok_or_else(|| missing("ORDER BY"))?,
+            )))
+        } else if let Some(op) = self.set_operator_after_mode(self.idx) {
+            let (modifier, set_op_syntax_id, pairing) =
+                crate::parser::set_operations::parse_set_operator(self);
+            let mut queries = Vec::new();
+            loop {
+                if !self.peek().is_some_and(|tok| {
+                    tok.kind == TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+                }) {
+                    return Err(missing("a parenthesized query"));
+                }
+                queries.push(crate::parser::set_operations::try_parse_set_operand(self)?);
+                if !self.take_comma() {
+                    break;
+                }
+            }
+            Ok(AstPipeOperatorKind::SetOperation(Box::new(
+                AstPipeSetOperation {
+                    op,
+                    modifier,
+                    pairing,
+                    set_op_syntax_id,
+                    queries,
+                },
+            )))
+        } else if at(Keyword::With) {
+            Ok(AstPipeOperatorKind::With(Box::new(
+                crate::parser::cte::try_parse_with_clause(self)?,
+            )))
+        } else if at(Keyword::MatchRecognize) {
+            let recognize = self
+                .parse_match_recognize()?
+                .ok_or_else(|| missing("MATCH_RECOGNIZE (…)"))?;
+            Ok(AstPipeOperatorKind::MatchRecognize(Box::new(recognize)))
+        } else if at(Keyword::Join)
+            || at(Keyword::Left)
+            || at(Keyword::Right)
+            || at(Keyword::Full)
+            || at(Keyword::Inner)
+            || at(Keyword::Cross)
+            || at(Keyword::Natural)
+            || at(Keyword::Lateral)
+            || at_word("SEMI")
+            || at_word("ANTI")
+        {
+            // The joins' left side is the input.
+            let joins = self.parse_joins()?;
+            if joins.is_empty() {
+                return Err(missing("a join"));
+            }
+            Ok(AstPipeOperatorKind::Join(joins))
+        } else if at_word("TABLESAMPLE") {
+            let sample = self
+                .parse_sample_clause()?
+                .ok_or_else(|| missing("TABLESAMPLE (…)"))?;
+            Ok(AstPipeOperatorKind::TableSample(Box::new(sample)))
+        } else if at_word("PIVOT") {
+            let pivot = self
+                .parse_pivot_clause()?
+                .ok_or_else(|| missing("PIVOT (…)"))?;
+            Ok(AstPipeOperatorKind::Pivot {
+                pivot: Box::new(pivot),
+                alias: self.pipe_result_alias(),
+            })
+        } else if at_word("UNPIVOT") {
+            let unpivot = self
+                .parse_unpivot_clause()?
+                .ok_or_else(|| missing("UNPIVOT (…)"))?;
+            Ok(AstPipeOperatorKind::Unpivot {
+                unpivot: Box::new(unpivot),
+                alias: self.pipe_result_alias(),
+            })
+        } else if at(Keyword::Call) {
+            self.advance(); // CALL
+            let call = self.parse_expr()?;
+            if !matches!(call, AstExpr::FunctionCall { .. }) {
+                return Err(missing("a table function call"));
+            }
+            Ok(AstPipeOperatorKind::Call {
+                call_span: first.span,
+                call: Box::new(call),
+                alias: self.pipe_result_alias(),
+            })
+        } else {
+            Err(ParseError::new(
+                first.span,
+                ParseErrorKind::InvalidSyntax {
+                    message: format!("Unknown pipe operator '{}'", first.lexeme(self.source)),
+                },
+            ))
+        }
+    }
+
+    /// BigQuery's `AS STRUCT` or `AS VALUE` at the cursor, consumed, where
+    /// one is written.
+    fn take_select_as_qualifier(&mut self) -> Option<Span> {
+        let qualified = self
+            .peek()
+            .is_some_and(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::As)))
+            && self.peek_ahead(1).is_some_and(|next| {
+                let lexeme = next.lexeme(self.source);
+                lexeme.eq_ignore_ascii_case("STRUCT") || lexeme.eq_ignore_ascii_case("VALUE")
+            });
+        if !qualified {
+            return None;
+        }
+        let as_tok = self.advance().expect_invariant("AS keyword after peek");
+        let qualifier_tok = self.advance().expect_invariant("STRUCT/VALUE after AS");
+        Some(Span {
+            start: as_tok.span.start,
+            end: qualifier_tok.span.end,
+        })
+    }
+
+    /// The `WINDOW` clause after a pipe `SELECT`'s or `EXTEND`'s items,
+    /// where the dialect reads one and it is written.
+    fn pipe_window(&mut self) -> ParseResult<Option<AstWindowClause>> {
+        if self.named_window_clause_at(self.idx) {
+            self.parse_window_clause().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// `OFFSET skip` at the cursor, consumed, where it is written.
+    fn pipe_offset(&mut self) -> ParseResult<Option<AstPipeOffset>> {
+        let Some(offset_span) = self
+            .peek()
+            .filter(|tok| tok.kind == TokenKind::Keyword(Keyword::Offset))
+            .map(|tok| tok.span)
+        else {
+            return Ok(None);
+        };
+        self.advance(); // OFFSET
+        Ok(Some(AstPipeOffset {
+            offset_span,
+            skip: Box::new(self.parse_expr()?),
+        }))
+    }
+
+    /// One item of a pipe `AGGREGATE`, or one grouping key, `expr [[AS]
+    /// alias] [ASC | DESC] [NULLS {FIRST | LAST}]`, its `expr` read.
+    fn pipe_aggregate_item(&mut self, expr: AstExpr) -> ParseResult<AstPipeAggregateItem> {
+        let start = expr.span().start;
+        // `ASC`, `DESC` and `NULLS` begin the item's sort, never its alias.
+        let suffixed = |p: &Self| {
+            p.peek().is_some_and(|tok| {
+                tok.kind == TokenKind::Keyword(Keyword::Nulls)
+                    || (matches!(tok.kind, TokenKind::Identifier { .. })
+                        && ["ASC", "DESC"]
+                            .iter()
+                            .any(|word| tok.lexeme(p.source).eq_ignore_ascii_case(word)))
+            })
+        };
+        let mut span = expr.span();
+        let alias = match suffixed(self) {
+            true => None,
+            false => self.parse_select_alias(None, &mut span)?,
+        };
+        let sort = self.order_suffix(Span {
+            start,
+            end: span.end,
+        })?;
+        if let Some(sort) = &sort {
+            span.end = sort.span.end;
+        }
+        Ok(AstPipeAggregateItem {
+            node_id: self.id_gen.next(),
+            expr,
+            alias,
+            sort,
+            span,
+        })
+    }
+
+    /// The `GROUP [AND ORDER] BY …` of a pipe `AGGREGATE`, where one is
+    /// written: plain keys are read here, each with its alias and sort;
+    /// `ROLLUP`, `CUBE`, `GROUPING SETS` and `ALL` by the `GROUP BY` reader.
+    fn pipe_grouping(&mut self) -> ParseResult<Option<AstPipeGrouping>> {
+        let Some(by_end) = self
+            .words_end(self.idx, &["GROUP", "AND", "ORDER", "BY"])
+            .or_else(|| self.words_end(self.idx, &["GROUP", "BY"]))
+        else {
+            return Ok(None);
+        };
+        let empty_set = [by_end, by_end + 1].map(|at| self.tokens.get(at).map(|tok| &tok.kind))
+            == [
+                Some(&TokenKind::Punctuation(crate::lexer::Punctuation::LParen)),
+                Some(&TokenKind::Punctuation(crate::lexer::Punctuation::RParen)),
+            ];
+        let shared = empty_set
+            || self.tokens.get(by_end).is_some_and(|tok| {
+                matches!(
+                    tok.kind,
+                    TokenKind::Keyword(
+                        Keyword::Rollup | Keyword::Cube | Keyword::Grouping | Keyword::All
+                    )
+                )
+            });
+        if shared {
+            return Ok(self
+                .parse_pipe_group_by()?
+                .map(|(group_by, and_order_span)| AstPipeGrouping::Shared {
+                    group_by,
+                    and_order_span,
+                }));
+        }
+        let group_span = self.tokens[self.idx].span;
+        let and_order_span = self
+            .words_end(self.idx + 1, &["AND", "ORDER"])
+            .map(|past| Span {
+                start: self.tokens[self.idx + 1].span.start,
+                end: self.tokens[past - 1].span.end,
+            });
+        let by_span = self.tokens[by_end - 1].span;
+        self.idx = by_end;
+        let mut keys = Vec::new();
+        loop {
+            let key = self.parse_group_key()?;
+            keys.push(self.pipe_aggregate_item(key)?);
+            if !self.take_comma() {
+                break;
+            }
+        }
+        Ok(Some(AstPipeGrouping::Keys {
+            group_span,
+            and_order_span,
+            by_span,
+            keys,
+            span: Span {
+                start: group_span.start,
+                end: self.tokens[self.idx - 1].span.end,
+            },
+        }))
+    }
+
+    /// `[AS] alias` after a pipe `PIVOT`, `UNPIVOT` or `CALL`, consumed.
+    fn pipe_result_alias(&mut self) -> Option<AstIdentifierWithAs> {
+        let as_span = self
+            .peek()
+            .filter(|tok| tok.kind == TokenKind::Keyword(Keyword::As))
+            .map(|tok| tok.span);
+        let named = self
+            .peek_ahead(usize::from(as_span.is_some()))
+            .is_some_and(|tok| matches!(tok.kind, TokenKind::Identifier { .. }));
+        if !named {
+            return None;
+        }
+        if as_span.is_some() {
+            self.advance(); // AS
+        }
+        let ident = self.take_alias()?;
+        Some(AstIdentifierWithAs {
+            node_id: self.id_gen.next(),
+            as_span,
+            ident,
+        })
+    }
+
+    /// The set operator at token `idx`, after the mode written before it
+    /// where one is ([`Self::set_mode_at`]).
+    pub(crate) fn set_operator_after_mode(&self, idx: usize) -> Option<AstSetOpKind> {
+        let at = self.set_mode_at(idx).map_or(idx, |(_, past)| past);
+        crate::parser::sql_stmt::is_set_op_keyword(&self.tokens.get(at)?.kind)
+    }
+
+    /// BigQuery's set operation mode at token `idx`, `INNER`, `FULL
+    /// [OUTER]` or `LEFT [OUTER]`, where a set operator follows it, with
+    /// the index past it; a join reads these words anywhere else.
+    pub(crate) fn set_mode_at(&self, idx: usize) -> Option<(crate::ast::AstSetModeKind, usize)> {
+        use crate::ast::AstSetModeKind;
+        let tok = self.tokens.get(idx)?;
+        let kind = if tok.kind == TokenKind::Keyword(Keyword::Inner) {
+            AstSetModeKind::Inner
+        } else if tok.kind == TokenKind::Keyword(Keyword::Full) {
+            AstSetModeKind::Full
+        } else if tok.kind == TokenKind::Keyword(Keyword::Left) {
+            AstSetModeKind::Left
+        } else {
+            return None;
+        };
+        let outer = kind != AstSetModeKind::Inner
+            && self
+                .tokens
+                .get(idx + 1)
+                .is_some_and(|t| t.kind == TokenKind::Keyword(Keyword::Outer));
+        let past = idx + 1 + usize::from(outer);
+        crate::parser::sql_stmt::is_set_op_keyword(&self.tokens.get(past)?.kind)
+            .map(|_| (kind, past))
+    }
+
+    /// The set operation mode at the cursor, consumed.
+    pub(crate) fn set_mode(&mut self) -> Option<crate::ast::AstSetMode> {
+        let (kind, past) = self.set_mode_at(self.idx)?;
+        let span = Span {
+            start: self.tokens[self.idx].span.start,
+            end: self.tokens[past - 1].span.end,
+        };
+        self.idx = past;
+        Some(crate::ast::AstSetMode { kind, span })
+    }
+
+    /// How a set operator at the cursor pairs columns by name, consumed:
+    /// `BY NAME [ON (…)]` or `[STRICT] CORRESPONDING [BY (…)]`.
+    pub(crate) fn set_names(&mut self) -> Option<crate::ast::AstSetNames> {
+        use crate::ast::AstSetNames;
+        let start = self.tokens.get(self.idx)?.span.start;
+        let span_to = |parser: &Self, past: usize| Span {
+            start,
+            end: parser.tokens[past - 1].span.end,
+        };
+        if let Some(past) = self.words_end(self.idx, &["BY", "NAME"]) {
+            self.idx = past;
+            if self.word_at(self.idx, "ON") {
+                self.idx += 1;
+                match self.alias_column_list() {
+                    Some(list) => {
+                        return Some(AstSetNames::ByNameOn {
+                            span: Span {
+                                start,
+                                end: list.end,
+                            },
+                            columns: list.columns,
+                        })
+                    }
+                    None => self.idx = past,
+                }
+            }
+            return Some(AstSetNames::ByName {
+                span: span_to(self, past),
+            });
+        }
+        let strict = self.word_at(self.idx, "STRICT");
+        let past = self.words_end(self.idx + usize::from(strict), &["CORRESPONDING"])?;
+        let from = self.idx;
+        self.idx = past;
+        if self.word_at(self.idx, "BY") {
+            self.idx += 1;
+            match self.alias_column_list() {
+                Some(list) => {
+                    return Some(AstSetNames::CorrespondingBy {
+                        span: Span {
+                            start,
+                            end: list.end,
+                        },
+                        strict,
+                        columns: list.columns,
+                    });
+                }
+                None => {
+                    self.idx = from;
+                    return None;
+                }
+            }
+        }
+        let span = span_to(self, past);
+        Some(AstSetNames::Corresponding { span, strict })
+    }
+
+    /// Whether a comma is at the cursor; consumed where it is.
+    pub(crate) fn take_comma(&mut self) -> bool {
+        let comma = self.peek().is_some_and(|tok| {
+            tok.kind == TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+        });
+        if comma {
+            self.advance();
+        }
+        comma
+    }
+
+    /// A `VALUES` row written as one expression without parentheses, where
+    /// the dialect writes one: `1` and `(2 + 3) * 4` in `VALUES 1, (2 + 3) *
+    /// 4`. `None`, consuming nothing, where the row is a parenthesized list
+    /// (`(1, 2)`, `(1)`) or the dialect has no such row.
+    pub(crate) fn bare_values_row(&mut self) -> Option<AstExpr> {
+        if !self.dialect.values_rows_without_parentheses() {
+            return None;
+        }
+        let from = (self.idx, self.recovery_errors.len());
+        let group_end = self
+            .tokens
+            .get(self.idx)
+            .filter(|tok| {
+                matches!(
+                    tok.kind,
+                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+                )
+            })
+            .and_then(|_| self.parens_end(self.idx));
+        match self.parse_expr() {
+            Ok(expr) if group_end != Some(self.idx) => Some(expr),
+            Ok(_) | Err(_) => {
+                self.idx = from.0;
+                self.recovery_errors.truncate(from.1);
+                None
+            }
+        }
+    }
+
     /// Parse a VALUES clause: VALUES (expr, ...), (expr, ...), ...
     pub(crate) fn parse_values(&mut self) -> Option<crate::ast::AstValues> {
         // Expect VALUES keyword
@@ -2865,8 +3586,8 @@ impl<'a> Parser<'a> {
 
         let mut rows: Vec<Vec<AstExpr>> = Vec::new();
         let mut row_keywords: Vec<Option<Span>> = Vec::new();
-        let mut row_lparens: Vec<crate::cst::TokenId> = Vec::new();
-        let mut row_rparens: Vec<crate::cst::TokenId> = Vec::new();
+        let mut row_lparens: Vec<Option<crate::cst::TokenId>> = Vec::new();
+        let mut row_rparens: Vec<Option<crate::cst::TokenId>> = Vec::new();
         let mut end_span = start_span;
 
         loop {
@@ -2881,6 +3602,29 @@ impl<'a> Parser<'a> {
                 true => self.advance().map(|row| row.span),
                 false => None,
             };
+            // A row of one expression without parentheses, where the
+            // dialect writes one.
+            if let Some(expr) = row_keyword
+                .is_none()
+                .then(|| self.bare_values_row())
+                .flatten()
+            {
+                end_span = expr.span().end;
+                rows.push(vec![expr]);
+                row_keywords.push(None);
+                row_lparens.push(None);
+                row_rparens.push(None);
+                if self.peek().is_some_and(|comma| {
+                    matches!(
+                        comma.kind,
+                        TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+                    )
+                }) {
+                    self.advance(); // consume comma
+                    continue;
+                }
+                break;
+            }
             // Expect '(' for each row
             let lparen = self.peek()?;
             if !matches!(
@@ -2891,7 +3635,7 @@ impl<'a> Parser<'a> {
             }
             self.advance(); // consume '('
             let lparen_id = self.last_token_id();
-            row_lparens.push(lparen_id);
+            row_lparens.push(Some(lparen_id));
 
             // Parse expressions in this row
             let mut row_exprs: Vec<AstExpr> = Vec::new();
@@ -2904,7 +3648,7 @@ impl<'a> Parser<'a> {
                         end_span = rparen.span.end;
                         self.advance(); // consume ')'
                         let rparen_id = self.last_token_id();
-                        row_rparens.push(rparen_id);
+                        row_rparens.push(Some(rparen_id));
                         break;
                     }
                 }
@@ -3063,25 +3807,7 @@ impl<'a> Parser<'a> {
 
         // Parse BigQuery SELECT AS STRUCT / SELECT AS VALUE qualifier
         // Must be checked BEFORE set quantifier (ALL/DISTINCT) since AS is consumed first
-        let mut select_as_qualifier: Option<Span> = None;
-        if let Some(tok) = self.peek() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::As)) {
-                // Peek ahead to check if next token is STRUCT or VALUE (both are Identifiers)
-                if let Some(next) = self.peek_ahead(1) {
-                    let lexeme = next.lexeme(self.source);
-                    if lexeme.eq_ignore_ascii_case("STRUCT") || lexeme.eq_ignore_ascii_case("VALUE")
-                    {
-                        let as_tok = self.advance().expect_invariant("AS keyword after peek");
-                        let qualifier_tok =
-                            self.advance().expect_invariant("STRUCT/VALUE after AS");
-                        select_as_qualifier = Some(Span {
-                            start: as_tok.span.start,
-                            end: qualifier_tok.span.end,
-                        });
-                    }
-                }
-            }
-        }
+        let select_as_qualifier = self.take_select_as_qualifier();
 
         // Parse [ALL|DISTINCT [ON (expr_list)]]
         let mut set_quantifier: Option<Box<crate::ast::AstSetQuantifier>> = None;
@@ -3405,7 +4131,7 @@ impl<'a> Parser<'a> {
                                 node_id: self.id_gen.next(),
                                 span: name_span,
                                 parts: None,
-                                identifier_arg: None,
+                                identifier: None,
                             }
                         }
                     };
@@ -3808,16 +4534,9 @@ impl<'a> Parser<'a> {
         // Parse WINDOW clause (named window definitions; PostgreSQL and Databricks)
         // Syntax: WINDOW w AS (...) [, w2 AS (...)]
         // WINDOW may be tokenized as either Identifier or Keyword depending on dialect.
-        let window_clause = if self.dialect.supports_named_window_clause() {
-            if let Some(tok) = self.peek() {
-                if tok.lexeme(self.source).eq_ignore_ascii_case("WINDOW") {
-                    Some(Box::new(self.parse_window_clause()?))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+        // `window(ts, '10 minutes')` is a function call, not the clause.
+        let window_clause = if self.named_window_clause_at(self.idx) {
+            Some(Box::new(self.parse_window_clause()?))
         } else {
             None
         };
@@ -3838,6 +4557,14 @@ impl<'a> Parser<'a> {
         // Parse dialect extension clauses that appear between ORDER BY and LIMIT/OFFSET.
         // Databricks supports DISTRIBUTE BY / SORT BY / CLUSTER BY here.
         let pre_limit_extension_clauses = self.parse_pre_limit_extension_clauses()?;
+
+        // Databricks also writes the WINDOW clause after the ordering clauses.
+        let window_clause = match window_clause {
+            None if self.named_window_clause_at(self.idx) => {
+                Some(Box::new(self.parse_window_clause()?))
+            }
+            held => held,
+        };
 
         // Parse LIMIT and OFFSET clauses
         let limit_offset = self.parse_select_limit_offset()?;
@@ -3908,12 +4635,12 @@ impl<'a> Parser<'a> {
             // order — take the max so the count expression is covered.
             limit
                 .as_ref()
-                .map(|l| expr_span_end(l))
+                .map(|l| l.span().end)
                 .unwrap_or(0)
-                .max(expr_span_end(off_expr))
+                .max(off_expr.span().end)
         } else if let Some(lim_expr) = &limit {
             // LIMIT is second-to-last
-            expr_span_end(lim_expr)
+            lim_expr.span().end
         } else {
             // Find the last clause that was actually parsed
             // Start with the projection span (at minimum we have SELECT <projection>)
@@ -3996,8 +4723,9 @@ impl<'a> Parser<'a> {
             }
             if let Some(from_item) = from.last() {
                 if let crate::ast::FromItemKind::TableRef(tbl) = &from_item.kind {
-                    // Calculate the full table reference span including all modifiers
-                    let mut tbl_end = tbl.name.span.end;
+                    // The reference's span holds what follows its source
+                    // (`STREAM ( t )`, time travel, a sample, options).
+                    let mut tbl_end = tbl.span.end.max(tbl.source.span().end);
 
                     // Check alias
                     if let Some(alias) = &tbl.alias {
@@ -4261,12 +4989,10 @@ impl<'a> Parser<'a> {
             return Ok(None);
         };
         // The file path must be a string literal directly after the word.
-        if !self.peek_ahead(1).is_some_and(|t| {
-            matches!(
-                t.kind,
-                TokenKind::Literal(crate::lexer::LiteralKind::String)
-            )
-        }) {
+        if !self
+            .peek_ahead(1)
+            .is_some_and(|t| t.kind.is_string_literal())
+        {
             return Ok(None);
         }
         let kind_span = self
@@ -4392,6 +5118,10 @@ impl<'a> Parser<'a> {
                         break;
                     }
 
+                    if self.named_window_clause_at(self.idx) {
+                        break;
+                    }
+
                     if self.can_be_identifier_token(tok)
                         && (tok.lexeme(self.source).eq_ignore_ascii_case("DISTRIBUTE")
                             || tok.lexeme(self.source).eq_ignore_ascii_case("SORT")
@@ -4457,7 +5187,10 @@ impl<'a> Parser<'a> {
                 .peek()
                 .expect_invariant("LParen exists after OPTION")
                 .span;
-            self.advance(); // consume '('
+            // The list closes before its statement or batch ends.
+            let open = self.idx;
+            self.closing_paren_or_err(open)?;
+            self.idx = open + 1;
             let mut end = lparen_span.end;
             let mut depth: usize = 1;
             let mut hints = Vec::new();
@@ -4642,15 +5375,15 @@ impl<'a> Parser<'a> {
                 TokenKind::Keyword(Keyword::Update)
             ) {
                 // FOR UPDATE
-                let tok = self.advance().unwrap();
+                let tok = self.advance().expect_invariant("UPDATE peeked above");
                 (crate::ast::LockStrength::Update, tok.span.end)
             } else if next_tok.lexeme(self.source).eq_ignore_ascii_case("SHARE") {
                 // FOR SHARE
-                let tok = self.advance().unwrap();
+                let tok = self.advance().expect_invariant("SHARE peeked above");
                 (crate::ast::LockStrength::Share, tok.span.end)
             } else if next_tok.lexeme(self.source).eq_ignore_ascii_case("NO") {
                 // FOR NO KEY UPDATE
-                let _no_tok = self.advance().unwrap();
+                let _no_tok = self.advance().expect_invariant("NO peeked above");
                 // Expect KEY
                 let key_tok = self.advance().ok_or_else(|| {
                     crate::error::ParseError::new(
@@ -4694,7 +5427,7 @@ impl<'a> Parser<'a> {
                 (crate::ast::LockStrength::NoKeyUpdate, update_tok.span.end)
             } else if matches!(next_tok.kind, TokenKind::Keyword(Keyword::Key)) {
                 // FOR KEY SHARE
-                let _key_tok = self.advance().unwrap();
+                let _key_tok = self.advance().expect_invariant("KEY peeked above");
                 // Expect SHARE
                 let share_tok = self.advance().ok_or_else(|| {
                     crate::error::ParseError::new(
@@ -4735,7 +5468,7 @@ impl<'a> Parser<'a> {
             let mut of_keyword_span = None;
             if let Some(tok) = self.peek_non_trivia() {
                 if matches!(tok.kind, TokenKind::Keyword(Keyword::Of)) {
-                    let of_tok = self.advance().unwrap();
+                    let of_tok = self.advance().expect_invariant("OF peeked above");
                     of_keyword_span = Some(of_tok.span);
 
                     // Parse comma-separated table names (possibly qualified: schema.table)
@@ -4761,13 +5494,13 @@ impl<'a> Parser<'a> {
             // Parse optional wait policy: NOWAIT | WAIT <duration> | SKIP LOCKED
             let wait_policy = match self.peek_non_trivia() {
                 Some(tok) if tok.lexeme(self.source).eq_ignore_ascii_case("NOWAIT") => {
-                    let nowait_tok = self.advance().unwrap();
+                    let nowait_tok = self.advance().expect_invariant("NOWAIT peeked above");
                     Some(crate::ast::ForUpdateWaitPolicy::NoWait {
                         nowait_span: nowait_tok.span,
                     })
                 }
                 Some(tok) if tok.lexeme(self.source).eq_ignore_ascii_case("WAIT") => {
-                    let wait_tok = self.advance().unwrap();
+                    let wait_tok = self.advance().expect_invariant("WAIT peeked above");
                     let wait_span = wait_tok.span;
                     let duration = Box::new(self.parse_expr()?);
                     Some(crate::ast::ForUpdateWaitPolicy::Wait {
@@ -4776,7 +5509,7 @@ impl<'a> Parser<'a> {
                     })
                 }
                 Some(tok) if matches!(tok.kind, TokenKind::Keyword(Keyword::Skip)) => {
-                    let skip_tok = self.advance().unwrap();
+                    let skip_tok = self.advance().expect_invariant("SKIP peeked above");
                     // Expect LOCKED
                     let locked_tok = self.advance().ok_or_else(|| {
                         crate::error::ParseError::new(
@@ -4814,9 +5547,7 @@ impl<'a> Parser<'a> {
             let end = if let Some(ref wp) = wait_policy {
                 match wp {
                     crate::ast::ForUpdateWaitPolicy::NoWait { nowait_span } => nowait_span.end,
-                    crate::ast::ForUpdateWaitPolicy::Wait { duration, .. } => {
-                        crate::parser::scripting::expr_span_end(duration)
-                    }
+                    crate::ast::ForUpdateWaitPolicy::Wait { duration, .. } => duration.span().end,
                     crate::ast::ForUpdateWaitPolicy::SkipLocked { skip_locked_span } => {
                         skip_locked_span.end
                     }
@@ -4881,14 +5612,18 @@ impl<'a> Parser<'a> {
         }
 
         // Consume FOR
-        let for_tok = self.advance().unwrap();
-        let start = for_tok.span.start;
-        #[allow(unused_assignments)]
-        let mut end = for_tok.span.end;
+        let start = self
+            .advance()
+            .expect_invariant("FOR checked above")
+            .span
+            .start;
 
         // Consume JSON or XML
-        let mode_tok = self.advance().unwrap();
-        end = mode_tok.span.end;
+        let mut end = self
+            .advance()
+            .expect_invariant("JSON or XML checked above")
+            .span
+            .end;
 
         // Consume mode keyword (PATH, AUTO, RAW, EXPLICIT) — may be Keyword or Identifier
         if let Some(mode_next) = self.peek_non_trivia() {
@@ -4899,7 +5634,9 @@ impl<'a> Parser<'a> {
                 || mode_lex.eq_ignore_ascii_case("RAW")
                 || mode_lex.eq_ignore_ascii_case("EXPLICIT");
             if is_mode {
-                let tok = self.advance().unwrap();
+                let tok = self
+                    .advance()
+                    .expect_invariant("mode keyword checked above");
                 end = tok.span.end;
 
                 // Optional parenthesized element name: PATH('name') or RAW('name')
@@ -4910,7 +5647,7 @@ impl<'a> Parser<'a> {
                         let mut depth = 1u32;
                         while depth > 0 {
                             if let Some(_inner) = self.peek_non_trivia() {
-                                let t = self.advance().unwrap();
+                                let t = self.advance().expect_invariant("token peeked above");
                                 end = t.span.end;
                                 match t.kind {
                                     TokenKind::Punctuation(Punctuation::LParen) => depth += 1,
@@ -4955,7 +5692,9 @@ impl<'a> Parser<'a> {
                 break;
             }
 
-            let opt_tok = self.advance().unwrap();
+            let opt_tok = self
+                .advance()
+                .expect_invariant("option keyword checked above");
             end = opt_tok.span.end;
 
             // Some options have parenthesized arguments: ROOT('name')
@@ -4966,7 +5705,7 @@ impl<'a> Parser<'a> {
                         let mut depth = 1u32;
                         while depth > 0 {
                             if let Some(_inner) = self.peek_non_trivia() {
-                                let t = self.advance().unwrap();
+                                let t = self.advance().expect_invariant("token peeked above");
                                 end = t.span.end;
                                 match t.kind {
                                     TokenKind::Punctuation(Punctuation::LParen) => depth += 1,
@@ -4988,7 +5727,9 @@ impl<'a> Parser<'a> {
                     if sub_lex.eq_ignore_ascii_case("XSINIL")
                         || sub_lex.eq_ignore_ascii_case("ABSENT")
                     {
-                        let sub_tok = self.advance().unwrap();
+                        let sub_tok = self
+                            .advance()
+                            .expect_invariant("XSINIL or ABSENT checked above");
                         end = sub_tok.span.end;
                     }
                 }
@@ -5000,6 +5741,21 @@ impl<'a> Parser<'a> {
 
     /// Parse a WINDOW clause: WINDOW w AS (...) [, w2 AS (...)]
     /// Called when the current token is `WINDOW` (Identifier or Keyword).
+    /// Whether a named-window clause starts at `i`: `WINDOW <name> AS (`,
+    /// in a dialect that has the clause.
+    pub(crate) fn named_window_clause_at(&self, i: usize) -> bool {
+        self.dialect.supports_named_window_clause()
+            && self.word_at(i, "WINDOW")
+            && self.is_word_at(i + 1)
+            && self.word_at(i + 2, "AS")
+            && self.tokens.get(i + 3).is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+                )
+            })
+    }
+
     fn parse_window_clause(&mut self) -> crate::error::ParseResult<crate::ast::AstWindowClause> {
         // Consume the WINDOW keyword (it's an Identifier, not a Keyword)
         let window_tok = self
@@ -5116,4 +5872,36 @@ impl<'a> Parser<'a> {
             definitions,
         })
     }
+}
+
+/// How a word starts a pipe operator after a bare `|`.
+enum PipeStart {
+    /// A word no column is named, which only a clause starts with.
+    Clause,
+    /// A word a column may be named: after an operand, `|` is bitwise OR.
+    Name,
+}
+
+/// The `WITH` written before `query`, outside any parentheses, taken off
+/// it: a SELECT's, or the first operand's of a set operation. The query
+/// then starts at its first token after the `WITH`, among `tokens`.
+fn take_leading_with(query: &mut AstStmt, tokens: &[Token]) -> Option<AstWithClause> {
+    if let AstStmt::SetSelect(set) = query {
+        if set.paren_span.is_some() {
+            return None;
+        }
+        return take_leading_with(&mut set.left, tokens);
+    }
+    let AstStmt::Select(select) = query else {
+        return None;
+    };
+    if select.paren_span.is_some() {
+        return None;
+    }
+    let with = select.with_clause.take()?;
+    let after = tokens.partition_point(|tok| tok.span.start < with.span.end);
+    if let Some(tok) = tokens.get(after) {
+        select.span.start = tok.span.start;
+    }
+    Some(*with)
 }

@@ -41,17 +41,18 @@ pub enum Expr {
     Literal {
         literal: LiteralValue,
         /// Where the source writes the literal.
-        #[serde(default)]
+        #[serde(default = "super::identity::TextOrigin::printed")]
         origin: super::identity::TextOrigin,
     },
 
     /// Function call (scalar, table-valued, aggregate-as-expression, …).
     FuncCall { func_call: FuncCallExpr },
 
-    /// Binary operator: arithmetic, comparison, logical.
+    /// Binary operator: arithmetic, comparison, string, bitwise, JSON.
+    /// Never `AND` / `OR`, which are a `logical_chain`.
     BinaryOp { binary_op: BinaryOpExpr },
 
-    /// A run of two or more operands joined by the same `AND` / `OR`.
+    /// Every `AND` / `OR`: two or more operands joined by the same one.
     LogicalChain { logical_chain: LogicalChainExpr },
 
     /// A run of three or more operands joined by arithmetic,
@@ -150,21 +151,53 @@ pub struct NamedArgument {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct BinaryOpExpr {
+    /// Never `and` / `or`: an `AND` or `OR` is a `logical_chain`.
     pub op: BinaryOp,
     pub left: Box<Expr>,
     pub right: Box<Expr>,
 }
 
-/// A run of two or more operands joined by the same `AND` / `OR`.
-/// `a AND b AND c` is one chain with three operands rather than nested
-/// two-operand nodes, so a long `WHERE` clause stays flat.
+/// Two or more operands joined by the same `AND` / `OR`: the one shape
+/// every `AND` and `OR` has, in every clause of every statement. `a AND b`
+/// is a chain of two operands, and `a AND b AND c` one chain of three
+/// rather than nested two-operand nodes, so a long `WHERE` clause stays
+/// flat. An operand is never a chain of the same connective:
+/// `(a AND b) AND c` is the chain of `a`, `b` and `c`, and
+/// `x BETWEEN lo AND hi` is the chain of `x >= lo` and `x <= hi`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct LogicalChainExpr {
     pub op: LogicalChainOp,
-    /// Operands in source order; always two or more.
+    /// Operands in source order; always two or more, none of them a
+    /// chain of `op`.
     pub operands: Vec<Expr>,
+}
+
+impl Expr {
+    /// `operands` joined by `op`, as [`LogicalChainExpr`] says every
+    /// `AND` and `OR` is held: an operand that is a chain of `op` gives
+    /// its operands in its place.
+    pub(crate) fn logical_chain(
+        op: LogicalChainOp,
+        operands: impl IntoIterator<Item = Expr>,
+    ) -> Expr {
+        let mut flat = Vec::new();
+        for operand in operands {
+            if let Expr::LogicalChain { logical_chain } = operand {
+                if logical_chain.op == op {
+                    flat.extend(logical_chain.operands);
+                } else {
+                    flat.push(Expr::LogicalChain { logical_chain });
+                }
+            } else {
+                flat.push(operand);
+            }
+        }
+        Expr::LogicalChain {
+            logical_chain: LogicalChainExpr { op, operands: flat },
+        }
+    }
 }
 
 /// A run of three or more operands joined by operators of one precedence
@@ -191,6 +224,10 @@ pub enum LogicalChainOp {
     Or,
 }
 
+/// The operator of a `binary_op` or an `operator_chain`, and an operator a
+/// change names. `and` and `or` are no expression's operator, an `AND` or
+/// `OR` being a `logical_chain`; a change's `binary_operator_changed` can
+/// name them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -246,6 +283,49 @@ pub enum BinaryOp {
     Other(IdentName),
 }
 
+impl BinaryOp {
+    /// The connective this operator is, where it is `and` or `or`.
+    pub(crate) fn connective(&self) -> Option<LogicalChainOp> {
+        match self {
+            Self::And => Some(LogicalChainOp::And),
+            Self::Or => Some(LogicalChainOp::Or),
+            Self::Eq
+            | Self::Neq
+            | Self::Lt
+            | Self::Lte
+            | Self::Gt
+            | Self::Gte
+            | Self::IsDistinctFrom
+            | Self::IsNotDistinctFrom
+            | Self::Like
+            | Self::ILike
+            | Self::NotLike
+            | Self::NotILike
+            | Self::Similar
+            | Self::NotSimilar
+            | Self::In
+            | Self::NotIn
+            | Self::Add
+            | Self::Sub
+            | Self::Mul
+            | Self::Div
+            | Self::Mod
+            | Self::Pow
+            | Self::Concat
+            | Self::BitAnd
+            | Self::BitOr
+            | Self::BitXor
+            | Self::ShiftLeft
+            | Self::ShiftRight
+            | Self::JsonGet
+            | Self::JsonGetText
+            | Self::ArrayContains
+            | Self::ArrayOverlap
+            | Self::Other(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -257,7 +337,7 @@ pub struct UnaryOpExpr {
 /// `<lhs> <cmp> { ANY | ALL } (<rhs>)`. `negated` lifts surface-level
 /// negation out of `NOT IN` and explicit-NOT parens so the LHS,
 /// comparison operator, quantifier, and negation are all directly
-/// matchable; the RHS is either a subquery or a constant list (see
+/// matchable; the RHS is a subquery, a constant list or an array (see
 /// `QuantifiedRhsExpr`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -272,14 +352,24 @@ pub struct QuantifiedCmpExpr {
 }
 
 /// Right-hand side of a quantified comparison. Tagged-enum `kind` so
-/// rules can predicate on the shape (subquery vs constant list)
+/// rules can predicate on the shape (subquery, constant list or array)
 /// before drilling further.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QuantifiedRhsExpr {
-    Subquery { subquery: Box<SubqueryExpr> },
-    List { items: Vec<Expr> },
+    Subquery {
+        subquery: Box<SubqueryExpr>,
+    },
+    List {
+        items: Vec<Expr>,
+    },
+    /// An array, compared element by element (PostgreSQL `id = ANY (ids)`,
+    /// BigQuery `id IN UNNEST(ids)`).
+    /// Which elements it holds is not known, nor whether it holds any.
+    Array {
+        array: Box<Expr>,
+    },
 }
 
 /// Comparison operator at the head of a quantified comparison.
@@ -521,7 +611,7 @@ pub struct OpaqueExpr {
     /// Display only; never participates in predicate matching.
     pub rendered: String,
     /// Where the source writes the expression `rendered` is the text of.
-    #[serde(skip)]
+    #[serde(skip, default = "super::identity::TextOrigin::printed")]
     pub(crate) origin: super::identity::TextOrigin,
 }
 
@@ -530,9 +620,9 @@ impl Serialize for OpaqueExpr {
         use serde::ser::SerializeStruct;
         let mut out = serializer.serialize_struct("OpaqueExpr", 2)?;
         out.serialize_field("reason", &self.reason)?;
-        match self.origin.masked_in_print() {
-            true => out.serialize_field("rendered", super::MASKED_VALUE)?,
-            false => out.serialize_field("rendered", &self.rendered)?,
+        match self.origin.printed_text(&self.rendered) {
+            Some(printed) => out.serialize_field("rendered", &printed)?,
+            None => out.serialize_field("rendered", &self.rendered)?,
         }
         out.end()
     }
@@ -555,8 +645,8 @@ pub enum OpaqueExprReason {
 
 pub use super::identity::ScopeIdentity as ExprScopeIdentity;
 
-/// A literal as it serializes: each string it holds masked where a report
-/// prints it and the literal is not shown.
+/// A literal as it serializes: each secret it holds masked where a report
+/// prints it ([`LiteralValue::printed`]).
 /// The fields [`Expr::Literal`] serializes ([`serialize_literal`]).
 #[cfg(feature = "schema")]
 #[derive(JsonSchema)]
@@ -573,10 +663,9 @@ fn serialize_literal<S: serde::Serializer>(
 ) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeStruct;
     let mut out = serializer.serialize_struct("Literal", 1)?;
-    if origin.masked_in_print() {
-        out.serialize_field("literal", &literal.masked())?;
-    } else {
-        out.serialize_field("literal", literal)?;
+    match literal.printed(&|text| origin.printed_text(text)) {
+        Some(printed) => out.serialize_field("literal", &printed)?,
+        None => out.serialize_field("literal", literal)?,
     }
     out.end()
 }

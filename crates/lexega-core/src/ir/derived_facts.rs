@@ -43,16 +43,16 @@ use crate::context::node_metadata::{
     AggregateFact, ColumnRef, GroupByFact, HavingFact, IdentKey, IdentName, JoinEdge,
     JoinKind as MetadataJoinKind, LimitFact, NullsOrdering, OrderByFact, PredicateFact,
     ProjectionItemFact, ProjectionItemKind, ScopedPredicateFact, SetOperation, SetOperationFact,
-    StarProjectionInfo, StarRenameMapping, TableRef, WindowFunctionFact,
+    StarProjectionInfo, StarRenameMapping, TableRef, UnknownName, WindowFunctionFact,
 };
 use crate::ir::column::{BindingTable, ColumnId};
 use crate::ir::expression_fact::{build_scan_index, scalar_to_expression_fact, ScanIndex};
 use crate::ir::normalize_identifier;
 use crate::ir::plan::{
-    AggregateCall, AssignedValue, Assignment, ChangesClause, ChangesInformation, CteBody,
-    FilterKind, FrameBound, FrameMode, GroupKey, GroupingSpec, InsertSource, JoinKind, OriginHint,
-    ProjectItem, ProjectStar, RelPlan, ScanModifier, SetOpKind, StarQualifier, TimeTravel,
-    WindowCall,
+    AggregateCall, AssignedValue, Assignment, ChangesClause, ChangesInformation,
+    CreateTableFormKind, CteBody, FilterKind, FrameBound, FrameMode, GeneratedColumn, GroupKey,
+    GroupingSpec, InsertSource, JoinKind, OriginHint, ProjectExpr, ProjectItem, ProjectStar,
+    RelPlan, ResolvedFunc, ScanModifier, SetOpKind, StarQualifier, TimeTravel, WindowCall,
 };
 use crate::ir::predicate_extraction::{column_id_to_ref, resolved_func_name, span_text};
 use crate::ir::scalar::{FieldStep, Lit, QuantifiedRhs, ScalarExpr};
@@ -74,16 +74,55 @@ use crate::lexer::Span;
 ///
 /// `wf_acc` accumulates `WindowFunctionFact`s from every
 /// `RelPlan::Window` node encountered during the walk, flat across all
-/// scopes.
+/// scopes; `fn_acc` the table function of every `RelPlan::TableFunction`,
+/// named by `functions`.
 struct WalkCtx<'a> {
     bindings: &'a BindingTable,
-    func_catalog: &'a crate::ir::catalog::FunctionCatalog,
     scan_index: &'a ScanIndex,
     source: &'a str,
+    functions: &'a crate::ir::catalog::FunctionCatalog,
     agg_acc: RefCell<Vec<AggregateFact>>,
     wf_acc: RefCell<Vec<WindowFunctionFact>>,
+    fn_acc: RefCell<Vec<TableFunctionRead>>,
     alias_map: HashMap<ColumnId, Option<String>>,
 }
+/// A table function a statement reads rows from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableFunctionRead {
+    /// Its name: as written for a function the catalog does not hold, the
+    /// catalog's name for one it holds.
+    pub name: String,
+    /// The function catalog holds it.
+    pub in_catalog: bool,
+    /// Where the call is.
+    pub span: Span,
+}
+
+impl TableFunctionRead {
+    /// The function `call` calls, at `span`; `None` where `call` is no
+    /// function call (a variable or other value read as rows).
+    fn of(
+        call: &ScalarExpr,
+        span: Span,
+        functions: &crate::ir::catalog::FunctionCatalog,
+    ) -> Option<Self> {
+        let (name, in_catalog) = match call.called_function()? {
+            ResolvedFunc::Resolved { id, .. } => (
+                functions
+                    .signature(*id)
+                    .map_or_else(|| format!("{id}"), |sig| sig.display_name.clone()),
+                true,
+            ),
+            ResolvedFunc::Unresolved { raw_name, .. } => (raw_name.clone(), false),
+        };
+        Some(Self {
+            name,
+            in_catalog,
+            span,
+        })
+    }
+}
+
 /// The flat per-statement facts derived from [`RelPlan`].
 ///
 /// Field semantics are defined per-field below; values are derived
@@ -98,7 +137,11 @@ struct WalkCtx<'a> {
 ///   `select_output_columns`, `star_projections`) — set by the
 ///   outermost owning node along the scope-preserving spine.
 ///   Sub-scopes (CTE bodies, derived tables, scalar subqueries,
-///   set-op branches, DML sub-sources) do not contribute.
+///   set-op branches, DML sub-sources) do not contribute, except to
+///   `has_where`: an `INSERT`'s is its source query's, a set
+///   operation's is true when every branch has a WHERE, and the WHERE
+///   of a CTE or derived table the outer rows come through unchanged
+///   counts ([`RelPlan::feeding_filters`]).
 /// - **Any-scope** booleans (`has_implicit_cross_join`) — true iff some
 ///   node anywhere in the plan satisfies the predicate.
 /// - **Per-scope-set** lists (`tables_read`, `tables_written`,
@@ -125,6 +168,11 @@ pub struct DerivedFacts {
 
     /// True iff the query has a `WHERE` clause. `HAVING` is a distinct
     /// concept and tracked by [`has_aggregates`](Self::has_aggregates) / [`has_group_by`](Self::has_group_by).
+    /// A set operation has one only when every branch has one (a
+    /// branch that is itself a set operation, when all its branches
+    /// do): a branch without one reads its tables whole. The WHERE of a
+    /// CTE or derived table the outer rows come through unchanged counts
+    /// ([`RelPlan::feeding_filters`]).
     pub has_where: bool,
 
     /// True iff the query has a `QUALIFY` clause. `QUALIFY` shares the
@@ -236,10 +284,10 @@ pub struct DerivedFacts {
     /// provenance.
     ///
     /// Each [`RelPlan::Join`] contributes one [`JoinEdge`] iff both
-    /// `left` and `right` resolve to a single principal base-table
-    /// reference (via `principal_table`); joins over TVFs,
-    /// `VALUES`, derived tables, etc. emit no edge. `containing_cte`
-    /// is set from the immediately enclosing [`RelPlan::WithScope`]
+    /// `left` and `right` resolve to a relation (via
+    /// `principal_table`): a join is between two relations, so a join
+    /// of a table function's rows or of `VALUES` emits no edge.
+    /// `containing_cte` is set from the immediately enclosing [`RelPlan::WithScope`]
     /// binding when the join lives inside a CTE body. `on_clause`
     /// is projected through
     /// [`crate::ir::expression_fact::scalar_to_expression_fact`].
@@ -303,6 +351,11 @@ pub struct DerivedFacts {
     /// `PartialEq` on [`WindowFunctionFact`] compares the
     /// semantically stable subset.
     pub window_functions: Vec<WindowFunctionFact>,
+
+    /// Each table function the statement reads rows from, in walk order:
+    /// in any scope, a CTE body, a derived table or a subquery of an
+    /// expression. **Per-scope-set** disposition.
+    pub functions_read: Vec<TableFunctionRead>,
 
     /// Star projections (`SELECT *` / `SELECT t.*`) on the outer
     /// query's pure-star projection items. **Outer-only**
@@ -455,6 +508,7 @@ impl DerivedFacts {
             group_by: None,
             having: None,
             window_functions: Vec::new(),
+            functions_read: Vec::new(),
             star_projections: Vec::new(),
             column_refs: Vec::new(),
             select_output_columns: Vec::new(),
@@ -492,17 +546,21 @@ pub fn derive_facts_from_plan(
     derive_facts_from_indexed_plan(
         source,
         plan,
+        &[],
         bindings,
         func_catalog,
         &build_scan_index(plan),
     )
 }
 
-/// As [`derive_facts_from_plan`], read through `scan_index`, the scan
-/// index of `plan` ([`build_scan_index`]).
+/// As [`derive_facts_from_plan`], with `held_plans`, the plans the
+/// statement's expressions hold outside `plan` (a policy statement's
+/// bodies), each read as a subquery of the statement: their tables are the
+/// statement's. `scan_index` is the scan index of `plan` and `held_plans`.
 pub(crate) fn derive_facts_from_indexed_plan(
     source: &str,
     plan: &RelPlan,
+    held_plans: &[&RelPlan],
     bindings: &BindingTable,
     func_catalog: &crate::ir::catalog::FunctionCatalog,
     scan_index: &ScanIndex,
@@ -517,11 +575,12 @@ pub(crate) fn derive_facts_from_indexed_plan(
     let alias_map = build_alias_map(plan);
     let ctx = WalkCtx {
         bindings,
-        func_catalog,
         scan_index,
         source,
+        functions: func_catalog,
         agg_acc: RefCell::new(Vec::new()),
         wf_acc: RefCell::new(Vec::new()),
+        fn_acc: RefCell::new(Vec::new()),
         alias_map,
     };
     walk(
@@ -536,6 +595,14 @@ pub(crate) fn derive_facts_from_indexed_plan(
         None,
         &ctx,
     );
+    for held in held_plans {
+        walk_nested_query(held, &mut tables, &mut tables_written, &mut cte_refs, &ctx);
+    }
+    // Rows that pass a CTE's or derived table's WHERE on their way into the
+    // outer block are filtered as by the block's own.
+    if !plan.feeding_filters().is_empty() {
+        out.has_where = true;
+    }
     out.tables_read = finalize_table_set(tables);
     out.tables_written = finalize_table_set(tables_written);
     out.cte_names = cte_names
@@ -558,6 +625,7 @@ pub(crate) fn derive_facts_from_indexed_plan(
     out.scoped_predicates = preds.scoped_predicates;
     out.aggregates = ctx.agg_acc.into_inner();
     out.window_functions = ctx.wf_acc.into_inner();
+    out.functions_read = ctx.fn_acc.into_inner();
     let (order_by, limit_offset) = project_outer_order_limit(source, plan, bindings, scan_index);
     out.order_by = order_by;
     out.limit_offset = limit_offset.clone();
@@ -772,7 +840,7 @@ fn compute_projection_items(
         match item {
             ProjectItem::Expr(e) => {
                 // The item a group key names is the key's expression.
-                let as_item = as_written(e.as_written(scope_input), &written);
+                let as_item = as_written(e.as_written(scope_input), &written.reads);
                 let described = first_bare_key_read(
                     as_item.as_ref(),
                     &synthesized.key_exprs,
@@ -789,15 +857,29 @@ fn compute_projection_items(
                     span: e.span,
                 });
             }
-            ProjectItem::Star(s) => {
-                let star_info = project_star_info(s, source, scope_input);
-                out.push(ProjectionItemFact {
-                    column_id: None,
-                    alias: None,
-                    kind: ProjectionItemKind::Star { star_info },
-                    span: s.span,
-                });
-            }
+            // A generator's star is the call it is written as.
+            ProjectItem::Star(s) => match written.star_call(s) {
+                Some(call) => {
+                    let expression = scalar_to_expression_fact(call, bindings, scan_index);
+                    let expression =
+                        resolve_function_names_in_expression_fact(expression, func_catalog);
+                    out.push(ProjectionItemFact {
+                        column_id: None,
+                        alias: None,
+                        kind: ProjectionItemKind::Expr { expression },
+                        span: s.span,
+                    });
+                }
+                None => {
+                    let star_info = project_star_info(s, source, scope_input);
+                    out.push(ProjectionItemFact {
+                        column_id: None,
+                        alias: None,
+                        kind: ProjectionItemKind::Star { star_info },
+                        span: s.span,
+                    });
+                }
+            },
         }
     }
     out
@@ -824,7 +906,8 @@ fn find_outer_project(plan: &RelPlan) -> Option<(&[ProjectItem], &RelPlan)> {
         | RelPlan::ConnectBy { input, .. }
         | RelPlan::Unnest { input, .. } => find_outer_project(input),
         RelPlan::WithScope { body, .. } => find_outer_project(body),
-        RelPlan::Explain { body, .. } => find_outer_project(body),
+        // The statement an `EXPLAIN` shows is no part of its facts ([`walk`]).
+        RelPlan::Explain { .. } => None,
         // The relation a `CREATE … AS` makes is its query's projection.
         RelPlan::CreateAsQuery { body, .. } => body.as_deref().and_then(find_outer_project),
         // DerivedTable and Join are scope shapes that don't host a
@@ -839,6 +922,7 @@ fn find_outer_project(plan: &RelPlan) -> Option<(&[ProjectItem], &RelPlan)> {
         | RelPlan::SetOp { .. }
         | RelPlan::DerivedTable { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::CreateTableForm { .. }
         | RelPlan::ParseRecovery { .. }
         | RelPlan::Opaque { .. }
@@ -859,7 +943,7 @@ fn find_outer_project(plan: &RelPlan) -> Option<(&[ProjectItem], &RelPlan)> {
 /// base-table `Scan` reachable from the projection's relational input.
 fn project_star_info(s: &ProjectStar, source: &str, scope_input: &RelPlan) -> StarProjectionInfo {
     let qualifier_text = match &s.qualifier {
-        StarQualifier::Unqualified | StarQualifier::FromExpr(_) => None,
+        StarQualifier::Unqualified | StarQualifier::FromExpr(_) | StarQualifier::Source(_) => None,
         StarQualifier::Named(path) => path
             .first()
             .and_then(|p| crate::ir::slice_span(source, p.span).map(|t| t.trim().to_string())),
@@ -966,6 +1050,7 @@ fn resolve_alias_to_table_ref(plan: &RelPlan, qual: &IdentKey) -> Option<TableRe
         | RelPlan::ModelRef { .. }
         | RelPlan::Values { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::DerivedTable { .. }
         | RelPlan::SetOp { .. }
         | RelPlan::WithScope { .. }
@@ -1030,7 +1115,7 @@ fn collect_outer_scan_aliases(plan: &RelPlan, out: &mut HashMap<IdentKey, TableR
         | RelPlan::Unnest { input, .. }
         | RelPlan::Project { input, .. } => collect_outer_scan_aliases(input, out),
         RelPlan::WithScope { body, .. } => collect_outer_scan_aliases(body, out),
-        RelPlan::Explain { body, .. } => collect_outer_scan_aliases(body, out),
+        RelPlan::Explain { .. } => {}
         // Non-table sources: no Scan to contribute, do not descend.
         // Scope boundaries (DML / DDL roots, SetOp branches): their
         // aliases do not merge upward.
@@ -1038,6 +1123,7 @@ fn collect_outer_scan_aliases(plan: &RelPlan, out: &mut HashMap<IdentKey, TableR
         | RelPlan::CteRef { .. }
         | RelPlan::ModelRef { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::DerivedTable { .. }
         | RelPlan::SetOp { .. }
         | RelPlan::CreateTableForm { .. }
@@ -1089,7 +1175,7 @@ fn compute_combined_post_walk_facts(
                 left,
                 right,
                 kind,
-                implicit,
+                origin,
                 lateral,
                 on,
                 ..
@@ -1106,7 +1192,10 @@ fn compute_combined_post_walk_facts(
                 // separates `FROM a, LATERAL (...)` (which is
                 // correlated, not cartesian) from true comma-FROM, so
                 // honoring it here is sufficient.
-                if matches!(kind, JoinKind::Cross) && *implicit && !*lateral {
+                if matches!(kind, JoinKind::Cross)
+                    && matches!(origin, crate::ir::JoinOrigin::Comma)
+                    && !*lateral
+                {
                     self.has_implicit_cross_join = true;
                 }
                 if let Some(expr) = on {
@@ -1352,7 +1441,7 @@ fn compute_select_output_columns(
     for item in items {
         match item {
             ProjectItem::Expr(e) => {
-                let as_item = as_written(e.as_written(scope_input), &written);
+                let as_item = as_written(e.as_written(scope_input), &written.reads);
                 let key_expr =
                     first_bare_key_read(as_item.as_ref(), &synthesized.key_exprs, &mut walked_keys)
                         .filter(|key_expr| !matches!(key_expr, ScalarExpr::Column { .. }));
@@ -1371,6 +1460,11 @@ fn compute_select_output_columns(
                 }
             }
             ProjectItem::Star(s) => {
+                // A generator's star reads what its call reads.
+                if let Some(call) = written.star_call(s) {
+                    collect_column_refs_in_scalar(call, bindings, scan_index, &mut out);
+                    continue;
+                }
                 if !s.top_level_pure {
                     continue;
                 }
@@ -1378,7 +1472,13 @@ fn compute_select_output_columns(
             }
         }
     }
-    walk_outer_scope_synthesizers_for_select(scope_input, &written, bindings, scan_index, &mut out);
+    walk_outer_scope_synthesizers_for_select(
+        scope_input,
+        &written.reads,
+        bindings,
+        scan_index,
+        &mut out,
+    );
     out
 }
 
@@ -1447,10 +1547,36 @@ pub(crate) fn collect_outer_scope_synthesized_outputs(plan: &RelPlan) -> Synthes
     out
 }
 
-/// A read of a group key's output that the query wrote as the key's
-/// expression, by the column read and the read's span → the expression
-/// as written there.
+/// A read the facts present as what the query wrote there, by the column
+/// read and the read's span → that expression: a read of a group key's
+/// output the query wrote as the key's expression, and a read of a column
+/// standing for a select-list generator's call.
 pub(crate) type WrittenAgainReads<'p> = HashMap<(ColumnId, Span), &'p ScalarExpr>;
+
+/// What [`written_again_keys`] collects from the blocks of a plan.
+pub(crate) struct WrittenAgain<'p> {
+    pub(crate) reads: WrittenAgainReads<'p>,
+    /// Each table function's call, by the function's node.
+    pub(crate) function_calls: HashMap<crate::ast::NodeId, &'p ScalarExpr>,
+}
+
+impl<'p> WrittenAgain<'p> {
+    /// The call of the generator `generated` names.
+    pub(crate) fn generated_call(&self, generated: &GeneratedColumn) -> Option<&'p ScalarExpr> {
+        self.function_calls.get(&generated.generator).copied()
+    }
+
+    /// The call a generator's star stands for: that of the function at a
+    /// `Source` star's node. `None` for any other star.
+    pub(crate) fn star_call(&self, star: &ProjectStar) -> Option<&'p ScalarExpr> {
+        match &star.qualifier {
+            StarQualifier::Source(node) => self.function_calls.get(node).copied(),
+            StarQualifier::Unqualified | StarQualifier::Named(_) | StarQualifier::FromExpr(_) => {
+                None
+            }
+        }
+    }
+}
 
 /// `expr` as the query wrote it: each read listed in `written` replaced
 /// by what was written there, at any depth. Borrowed where `expr` holds
@@ -1509,19 +1635,36 @@ fn as_written<'e>(
     std::borrow::Cow::Owned(owned)
 }
 
-/// Every [`WrittenAgainReads`] entry of the blocks of `plan`. Plans
-/// nested in expressions are not entered.
-pub(crate) fn written_again_keys(plan: &RelPlan) -> WrittenAgainReads<'_> {
-    struct WrittenAgain<'p>(WrittenAgainReads<'p>);
+/// Every [`WrittenAgainReads`] entry of the blocks of `plan`, and every
+/// table function's call there. Plans nested in expressions are not
+/// entered.
+pub(crate) fn written_again_keys(plan: &RelPlan) -> WrittenAgain<'_> {
+    struct Collect<'p> {
+        written: WrittenAgain<'p>,
+        /// The select items that read a column in place of a call.
+        generated: Vec<&'p ProjectExpr>,
+    }
 
-    impl<'p> crate::ir::visitor::RelPlanVisitor<'p> for WrittenAgain<'p> {
+    impl<'p> crate::ir::visitor::RelPlanVisitor<'p> for Collect<'p> {
         fn visit_rel_plan(&mut self, plan: &'p RelPlan) {
             if let RelPlan::Aggregate { grouping, .. } = plan {
                 for_each_grouping_key(grouping, |key| {
                     for written in &key.written_again {
-                        self.0.insert((key.output, written.span()), written);
+                        self.written
+                            .reads
+                            .insert((key.output, written.span()), written);
                     }
                 });
+            }
+            if let RelPlan::Project { items, .. } = plan {
+                self.generated
+                    .extend(items.iter().filter_map(|item| match item {
+                        ProjectItem::Expr(e) if !e.generated.is_empty() => Some(e),
+                        ProjectItem::Expr(_) | ProjectItem::Star(_) => None,
+                    }));
+            }
+            if let RelPlan::TableFunction { call, node_id, .. } = plan {
+                self.written.function_calls.insert(*node_id, call);
             }
             crate::ir::visitor::walk_rel_plan(self, plan);
         }
@@ -1530,9 +1673,37 @@ pub(crate) fn written_again_keys(plan: &RelPlan) -> WrittenAgainReads<'_> {
         fn visit_scalar_expr(&mut self, _expr: &'p ScalarExpr) {}
     }
 
-    let mut written = WrittenAgain(HashMap::new());
-    crate::ir::visitor::RelPlanVisitor::visit_rel_plan(&mut written, plan);
-    written.0
+    let mut collect = Collect {
+        written: WrittenAgain {
+            reads: HashMap::new(),
+            function_calls: HashMap::new(),
+        },
+        generated: Vec::new(),
+    };
+    crate::ir::visitor::RelPlanVisitor::visit_rel_plan(&mut collect, plan);
+    let Collect {
+        mut written,
+        generated,
+    } = collect;
+    // A column a select item reads in place of a generator's call is that
+    // call, as the plan holds it; so is one such a call reads.
+    for item in generated {
+        let mut pending: Vec<&ScalarExpr> = vec![&item.expr];
+        while let Some(expr) = pending.pop() {
+            for (column, span) in crate::ir::visitor::column_reads(expr) {
+                let call = item
+                    .generated
+                    .iter()
+                    .find(|generated| generated.column == column)
+                    .and_then(|generated| written.generated_call(generated));
+                if let Some(call) = call {
+                    written.reads.insert((column, span), call);
+                    pending.push(call);
+                }
+            }
+        }
+    }
+    written
 }
 
 /// What [`collect_outer_scope_synthesized_outputs`] collects.
@@ -1600,9 +1771,10 @@ fn walk_collect_synthesized<'p>(plan: &'p RelPlan, out: &mut Synthesized<'p>) {
         | RelPlan::Unnest { input, .. } => {
             walk_collect_synthesized(input, out);
         }
-        RelPlan::WithScope { body, .. } | RelPlan::Explain { body, .. } => {
+        RelPlan::WithScope { body, .. } => {
             walk_collect_synthesized(body, out);
         }
+        RelPlan::Explain { .. } => {}
         // Scope boundaries / leaves: stop. Inner scopes compute
         // their own synthesized sets at their own outer `Project`s.
         RelPlan::Project { .. }
@@ -1614,6 +1786,7 @@ fn walk_collect_synthesized<'p>(plan: &'p RelPlan, out: &mut Synthesized<'p>) {
         | RelPlan::SetOp { .. }
         | RelPlan::DerivedTable { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::CreateTableForm { .. }
         | RelPlan::ParseRecovery { .. }
         | RelPlan::Opaque { .. }
@@ -1680,9 +1853,10 @@ fn walk_outer_scope_synthesizers_for_select(
         | RelPlan::Unnest { input, .. } => {
             walk_outer_scope_synthesizers_for_select(input, written, bindings, scan_index, acc);
         }
-        RelPlan::WithScope { body, .. } | RelPlan::Explain { body, .. } => {
+        RelPlan::WithScope { body, .. } => {
             walk_outer_scope_synthesizers_for_select(body, written, bindings, scan_index, acc);
         }
+        RelPlan::Explain { .. } => {}
         // Scope boundaries / leaves: stop.
         RelPlan::Project { .. }
         | RelPlan::Scan { .. }
@@ -1693,6 +1867,7 @@ fn walk_outer_scope_synthesizers_for_select(
         | RelPlan::SetOp { .. }
         | RelPlan::DerivedTable { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::CreateTableForm { .. }
         | RelPlan::ParseRecovery { .. }
         | RelPlan::Opaque { .. }
@@ -1717,7 +1892,7 @@ fn visit_plan_for_column_refs(
     acc: &mut Vec<ColumnRef>,
 ) {
     let written = written_again_keys(plan);
-    column_refs_in_plan(plan, &written, bindings, scan_index, acc);
+    column_refs_in_plan(plan, &written.reads, bindings, scan_index, acc);
 }
 
 /// [`visit_plan_for_column_refs`] over `plan`, a plan or a child plan of
@@ -1845,8 +2020,14 @@ fn column_refs_in_plan(
             right,
             on,
             match_condition,
+            origin,
             ..
         } => {
+            // What a join no query writes pairs its inputs on is lowering's.
+            let on = match origin {
+                crate::ir::JoinOrigin::Keyword | crate::ir::JoinOrigin::Comma => on.as_ref(),
+                crate::ir::JoinOrigin::SelectListGenerator => None,
+            };
             if let Some(p) = on {
                 collect_column_refs_in_scalar(p, bindings, scan_index, acc);
             }
@@ -1905,12 +2086,16 @@ fn column_refs_in_plan(
             column_refs_in_plan(input, written, bindings, scan_index, acc);
         }
 
-        RelPlan::Explain { body, .. } => {
-            column_refs_in_plan(body, written, bindings, scan_index, acc);
-        }
+        RelPlan::Explain { .. } => {}
 
         RelPlan::TableFunction { call, .. } => {
             collect_column_refs_in_scalar(call, bindings, scan_index, acc);
+        }
+
+        RelPlan::Lockstep { functions, .. } => {
+            for function in functions {
+                column_refs_in_plan(function, written, bindings, scan_index, acc);
+            }
         }
 
         RelPlan::Unnest { input, array, .. } => {
@@ -1970,9 +2155,13 @@ fn column_refs_in_plan(
         RelPlan::Insert {
             source: insert_src,
             on_conflict,
+            overwrite,
             returning,
             ..
         } => {
+            for expr in overwrite.iter().flat_map(|scope| scope.exprs()) {
+                collect_column_refs_in_scalar(expr, bindings, scan_index, acc);
+            }
             match insert_src {
                 InsertSource::Values(rows_plan) | InsertSource::Query(rows_plan) => {
                     column_refs_in_plan(rows_plan, written, bindings, scan_index, acc);
@@ -2238,6 +2427,9 @@ fn collect_column_refs_in_scalar(
                         collect_column_refs_in_scalar(v, bindings, scan_index, acc);
                     }
                 }
+                QuantifiedRhs::Array(array) => {
+                    collect_column_refs_in_scalar(array, bindings, scan_index, acc);
+                }
             }
         }
         ScalarExpr::RowCmp { left, subquery, .. } => {
@@ -2376,7 +2568,7 @@ fn for_each_grouping_key<'g>(grouping: &'g GroupingSpec, mut f: impl FnMut(&'g G
 /// equality-relevant fields (name, qualifier, resolved_table).
 fn make_star_marker(s: &ProjectStar, scope_input: &RelPlan) -> ColumnRef {
     let qualifier_text = match &s.qualifier {
-        StarQualifier::Unqualified | StarQualifier::FromExpr(_) => None,
+        StarQualifier::Unqualified | StarQualifier::FromExpr(_) | StarQualifier::Source(_) => None,
         StarQualifier::Named(path) => path.first().map(|p| p.name.as_str().to_string()),
     };
     let resolved_table = qualifier_text
@@ -2464,7 +2656,7 @@ fn expand_star_visit(
                 let Some(a) = alias else {
                     return;
                 };
-                if normalize_identifier(a.as_str()) != qn {
+                if normalize_identifier(a.name.as_str()) != qn {
                     return;
                 }
             }
@@ -2483,11 +2675,11 @@ fn expand_star_visit(
                 expand_star_visit(input, None, bindings, scan_index, visited, out);
             }
         }
-        RelPlan::SetOp { output_columns, .. } => {
+        RelPlan::SetOp { columns, .. } => {
             // SetOp arms are scope boundaries; the outer-visible schema
-            // is `output_columns`.
-            for cid in output_columns {
-                out.push(column_id_to_ref(*cid, bindings, scan_index));
+            // is its output columns.
+            for column in columns {
+                out.push(column_id_to_ref(column.output, bindings, scan_index));
             }
         }
         RelPlan::Aggregate {
@@ -2536,9 +2728,7 @@ fn expand_star_visit(
         RelPlan::WithScope { body, .. } => {
             expand_star_visit(body, qualifier_norm, bindings, scan_index, visited, out);
         }
-        RelPlan::Explain { body, .. } => {
-            expand_star_visit(body, qualifier_norm, bindings, scan_index, visited, out);
-        }
+        RelPlan::Explain { .. } => {}
         RelPlan::Join { left, right, .. } => {
             // Without a qualifier, a star enumerates every reachable
             // source; with a qualifier, only the matching side. Walk
@@ -2552,7 +2742,8 @@ fn expand_star_visit(
         RelPlan::Scan { .. }
         | RelPlan::Values { .. }
         | RelPlan::ModelRef { .. }
-        | RelPlan::TableFunction { .. } => {}
+        | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. } => {}
         // Terminals that don't contribute to a SELECT projection.
         RelPlan::Insert { .. }
         | RelPlan::Update { .. }
@@ -2579,7 +2770,7 @@ fn project_outer_order_limit(
     loop {
         match current {
             RelPlan::WithScope { body, .. } => current = body,
-            RelPlan::Explain { body, .. } => current = body,
+            RelPlan::Explain { .. } => break,
             RelPlan::Project { input, .. }
             | RelPlan::Filter { input, .. }
             | RelPlan::Aggregate { input, .. }
@@ -2617,6 +2808,7 @@ fn project_outer_order_limit(
             | RelPlan::ModelRef { .. }
             | RelPlan::Values { .. }
             | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
             | RelPlan::CreateAsQuery { .. }
             | RelPlan::CreateTableForm { .. }
             | RelPlan::Insert { .. }
@@ -2698,14 +2890,23 @@ fn project_limit_fact(limit: Option<&ScalarExpr>, offset: Option<&ScalarExpr>) -
     }
 }
 
-/// Resolve the principal base-table reference of an IR plan for
-/// join-edge projection. A JOIN's left/right side resolves to:
+/// What a join side stands for in [`DerivedFacts::join_edges`].
+enum JoinSidePrincipal {
+    /// A relation: a base table, a CTE, a model.
+    Relation(TableRef),
+    /// A table function's rows (one function, or several in lockstep):
+    /// no relation, so no side of a join edge.
+    FunctionRows,
+}
+
+/// Resolve the principal of an IR plan for join-edge projection. A
+/// JOIN's left/right side resolves to:
 ///
 ///   - the underlying base table at a [`RelPlan::Scan`];
 ///   - the CTE's name as a `TableRef` (no schema/db) at a
 ///     [`RelPlan::CteRef`];
-///   - the function's name as a `TableRef` at a [`RelPlan::TableFunction`]
-///     whose source is a call;
+///   - a function's rows at a [`RelPlan::TableFunction`] or a
+///     [`RelPlan::Lockstep`];
 ///   - the principal of the inner plan for scope-preserving
 ///     wrappers ([`Project`], [`Filter`], [`Aggregate`], [`Window`],
 ///     [`Sort`], [`Limit`], [`TableSample`], [`Pivot`], [`Unpivot`],
@@ -2714,15 +2915,16 @@ fn project_limit_fact(limit: Option<&ScalarExpr>, offset: Option<&ScalarExpr>) -
 ///     [`RelPlan::Join`] — after each join the
 ///     right-hand table becomes the new left for the next join in
 ///     the chain. So `A JOIN B JOIN C` (lowered as `Join(Join(A,B), C)`)
-///     emits edges `(A, B)` and `(B, C)`, not `(A, C)`.
+///     emits edges `(A, B)` and `(B, C)`, not `(A, C)`. A right
+///     subtree that is a function's rows leaves the left's principal:
+///     `A, LATERAL FLATTEN(…), C` emits `(A, C)`.
 ///   - the first input's principal at a [`RelPlan::SetOp`].
 ///
 /// Returns `None` for plans that have no single base-table
-/// representative (DML statements, a function source that is no
-/// call, `VALUES`, `Opaque`, etc.). Callers MUST skip emitting an edge
-/// when either side resolves to `None` — join_edges are omitted
-/// for unresolvable references rather than emitting placeholder
-/// rows.
+/// representative (DML statements, `VALUES`, `Opaque`, etc.). Callers
+/// MUST skip emitting an edge unless both sides resolve to a
+/// relation — join_edges are omitted for unresolvable references
+/// rather than emitting placeholder rows.
 ///
 /// [`Project`]: RelPlan::Project
 /// [`Filter`]: RelPlan::Filter
@@ -2737,21 +2939,27 @@ fn project_limit_fact(limit: Option<&ScalarExpr>, offset: Option<&ScalarExpr>) -
 /// [`ConnectBy`]: RelPlan::ConnectBy
 /// [`Unnest`]: RelPlan::Unnest
 /// [`DerivedTable`]: RelPlan::DerivedTable
-fn principal_table(
-    plan: &RelPlan,
-    functions: &crate::ir::catalog::FunctionCatalog,
-) -> Option<TableRef> {
+fn principal_table(plan: &RelPlan) -> Option<JoinSidePrincipal> {
     match plan {
-        RelPlan::Scan { table, .. } => Some(table.clone()),
-        RelPlan::CteRef { name, .. } => Some(TableRef::new(name.as_str().to_string())),
-        RelPlan::ModelRef { model, .. } => model.base_tables.first().cloned(),
-        RelPlan::TableFunction { call, .. } => call.called_function().map(|func| {
-            TableRef::new(crate::facts::extract::resolved_func_canonical_name(
-                func, functions,
-            ))
-        }),
-        RelPlan::Join { right, .. } => principal_table(right, functions),
-        RelPlan::SetOp { inputs, .. } => inputs.first().and_then(|p| principal_table(p, functions)),
+        RelPlan::Scan { table, .. } => Some(JoinSidePrincipal::Relation(table.clone())),
+        RelPlan::CteRef { name, span, .. } => Some(JoinSidePrincipal::Relation(TableRef::written(
+            name.as_str().to_string(),
+            *span,
+        ))),
+        RelPlan::ModelRef { model, .. } => model
+            .base_tables
+            .first()
+            .cloned()
+            .map(JoinSidePrincipal::Relation),
+        RelPlan::TableFunction { .. } | RelPlan::Lockstep { .. } => {
+            Some(JoinSidePrincipal::FunctionRows)
+        }
+        RelPlan::Join { left, right, .. } => match principal_table(right) {
+            Some(JoinSidePrincipal::FunctionRows) => principal_table(left),
+            Some(JoinSidePrincipal::Relation(table)) => Some(JoinSidePrincipal::Relation(table)),
+            None => None,
+        },
+        RelPlan::SetOp { inputs, .. } => inputs.first().and_then(|p| principal_table(p)),
         RelPlan::Project { input, .. }
         | RelPlan::Filter { input, .. }
         | RelPlan::Aggregate { input, .. }
@@ -2764,12 +2972,10 @@ fn principal_table(
         | RelPlan::MatchRecognize { input, .. }
         | RelPlan::ConnectBy { input, .. }
         | RelPlan::Unnest { input, .. }
-        | RelPlan::DerivedTable { input, .. } => principal_table(input, functions),
-        RelPlan::Explain { body, .. } => principal_table(body, functions),
-        RelPlan::CreateAsQuery { body, .. } => {
-            body.as_deref().and_then(|b| principal_table(b, functions))
-        }
-        RelPlan::WithScope { body, .. } => principal_table(body, functions),
+        | RelPlan::DerivedTable { input, .. } => principal_table(input),
+        RelPlan::Explain { .. } => None,
+        RelPlan::CreateAsQuery { body, .. } => body.as_deref().and_then(principal_table),
+        RelPlan::WithScope { body, .. } => principal_table(body),
         RelPlan::Values { .. }
         | RelPlan::CreateTableForm { .. }
         | RelPlan::Insert { .. }
@@ -2784,8 +2990,7 @@ fn principal_table(
 }
 
 /// Map an IR [`JoinKind`] to the smaller [`MetadataJoinKind`]
-/// alphabet. The IR distinguishes Semi/Anti flavors that
-/// [`MetadataJoinKind`] lacks; they collapse to `Inner`.
+/// alphabet. A semi or anti join of either side is one of its kind.
 fn ir_to_metadata_join_kind(kind: JoinKind) -> MetadataJoinKind {
     match kind {
         JoinKind::Inner => MetadataJoinKind::Inner,
@@ -2794,9 +2999,8 @@ fn ir_to_metadata_join_kind(kind: JoinKind) -> MetadataJoinKind {
         JoinKind::FullOuter => MetadataJoinKind::Full,
         JoinKind::Cross => MetadataJoinKind::Cross,
         JoinKind::Asof => MetadataJoinKind::Left,
-        JoinKind::LeftSemi | JoinKind::RightSemi | JoinKind::LeftAnti | JoinKind::RightAnti => {
-            MetadataJoinKind::Inner
-        }
+        JoinKind::LeftSemi | JoinKind::RightSemi => MetadataJoinKind::Semi,
+        JoinKind::LeftAnti | JoinKind::RightAnti => MetadataJoinKind::Anti,
     }
 }
 
@@ -2824,14 +3028,29 @@ fn set_op_kind_to_operation(kind: SetOpKind) -> SetOperation {
 pub type TableKey = (Option<String>, Option<String>, Option<String>, String);
 
 /// Tables collected by [`TableKey`], each with the span of its first
-/// reference in the source, where the plan says one.
+/// reference in the source, where the plan says one, and why it names no
+/// table the check knows, where it names none.
 #[derive(Debug, Default)]
-struct TableSet(BTreeMap<TableKey, Option<Span>>);
+struct TableSet(BTreeMap<TableKey, (Option<Span>, Option<UnknownName>)>);
 
 impl TableSet {
     /// Add `table`, referenced at `at`.
-    fn insert(&mut self, table: TableKey, at: Option<Span>) {
-        let held = self.0.entry(table).or_insert(at);
+    fn insert(&mut self, table: &TableRef, at: Option<Span>) {
+        let key = (
+            table.server.clone(),
+            table.db.clone(),
+            table.schema.clone(),
+            table.name.clone(),
+        );
+        self.add(key, at, table.unknown.clone());
+    }
+
+    /// Add the table of `key`, referenced at `at`.
+    fn add(&mut self, key: TableKey, at: Option<Span>, unknown: Option<UnknownName>) {
+        let (held, held_unknown) = self.0.entry(key).or_insert((at, None));
+        if held_unknown.is_none() {
+            *held_unknown = unknown;
+        }
         if let (Some(first), Some(at)) = (held.as_mut(), at) {
             if at.start < first.start {
                 *first = at;
@@ -2844,8 +3063,8 @@ impl TableSet {
 
     /// Add every table of `other`.
     fn extend(&mut self, other: TableSet) {
-        for (table, at) in other.0 {
-            self.insert(table, at);
+        for (key, (at, unknown)) in other.0 {
+            self.add(key, at, unknown);
         }
     }
 }
@@ -2854,12 +3073,13 @@ fn finalize_table_set(set: TableSet) -> Vec<TableRef> {
     let mut v: Vec<TableRef> = set
         .0
         .into_iter()
-        .map(|((server, db, schema, name), at)| {
+        .map(|((server, db, schema, name), (at, unknown))| {
             let mut t = TableRef::new(name);
             t.server = server;
             t.db = db;
             t.schema = schema;
             t.span = at;
+            t.unknown = unknown;
             t
         })
         .collect();
@@ -3068,7 +3288,7 @@ fn collect_aliases(plan: &RelPlan, map: &mut HashMap<ColumnId, Option<String>>) 
             }
             collect_aliases(body, map);
         }
-        RelPlan::Explain { body, .. } => collect_aliases(body, map),
+        RelPlan::Explain { .. } => {}
         RelPlan::CreateAsQuery { body, .. } => {
             if let Some(b) = body.as_deref() {
                 collect_aliases(b, map);
@@ -3090,6 +3310,7 @@ fn collect_aliases(plan: &RelPlan, map: &mut HashMap<ColumnId, Option<String>>) 
         | RelPlan::CteRef { .. }
         | RelPlan::ModelRef { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::Values { .. }
         | RelPlan::CreateTableForm { .. }
         | RelPlan::ParseRecovery { .. }
@@ -3506,15 +3727,7 @@ fn walk(
             // the same normalization `TableRef` equality uses. A table
             // is referenced where its name is written; the scan's own
             // span may hold the joins after it.
-            tables.insert(
-                (
-                    table.server.clone(),
-                    table.db.clone(),
-                    table.schema.clone(),
-                    table.name.clone(),
-                ),
-                Some(table.span.unwrap_or(*span)),
-            );
+            tables.insert(table, Some(table.span.unwrap_or(*span)));
         }
         RelPlan::CteRef { name, .. } => {
             // The reference itself contributes no table; record the
@@ -3527,15 +3740,7 @@ fn walk(
             // accumulator rather than the model's own relation name,
             // each at the reference to the model.
             for base in &model.base_tables {
-                tables.insert(
-                    (
-                        base.server.clone(),
-                        base.db.clone(),
-                        base.schema.clone(),
-                        base.name.clone(),
-                    ),
-                    Some(*span),
-                );
+                tables.insert(base, Some(*span));
             }
         }
         RelPlan::Project {
@@ -3562,9 +3767,12 @@ fn walk(
                         // `expr.*` shape; walk both so any nested
                         // scalar subqueries propagate their
                         // `tables_read` to the enclosing scope.
+                        // A generator's star reads nothing: its call is its
+                        // source's, under the `Project`.
                         match &s.qualifier {
                             crate::ir::plan::StarQualifier::Unqualified
-                            | crate::ir::plan::StarQualifier::Named(_) => {}
+                            | crate::ir::plan::StarQualifier::Named(_)
+                            | crate::ir::plan::StarQualifier::Source(_) => {}
                             crate::ir::plan::StarQualifier::FromExpr(e) => {
                                 walk_scalar(e, tables, tables_written, cte_refs, ctx);
                             }
@@ -3728,21 +3936,31 @@ fn walk(
             on,
             match_condition,
             span,
+            origin,
             ..
         } => {
-            facts.immediate_join_count += 1;
+            // A join no query writes is no join of the facts: its inputs
+            // are walked.
+            let written = match origin {
+                crate::ir::JoinOrigin::Keyword | crate::ir::JoinOrigin::Comma => true,
+                crate::ir::JoinOrigin::SelectListGenerator => false,
+            };
+            if written {
+                facts.immediate_join_count += 1;
+            }
             // Project a `JoinEdge` whenever both sides resolve to a
-            // single principal source reference. No edge is
-            // emitted when either side cannot be resolved (e.g.
-            // a `VALUES` source). `on_clause` is projected
-            // through the `ScalarExpr → ExpressionFact` bridge in
-            // `crate::ir::expression_fact`; `union_branch_index` has
-            // no IR-side analog on the flattened `SetOp` spine and is
-            // intentionally left `None`.
-            if let (Some(left_ref), Some(right_ref)) = (
-                principal_table(left, ctx.func_catalog),
-                principal_table(right, ctx.func_catalog),
-            ) {
+            // relation. No edge is emitted when either side cannot be
+            // resolved (e.g. a `VALUES` source) or is a function's rows.
+            // `on_clause` is projected through the `ScalarExpr →
+            // ExpressionFact` bridge in `crate::ir::expression_fact`;
+            // `union_branch_index` has no IR-side analog on the
+            // flattened `SetOp` spine and is intentionally left `None`.
+            if let (
+                true,
+                Some(JoinSidePrincipal::Relation(left_ref)),
+                Some(JoinSidePrincipal::Relation(right_ref)),
+            ) = (written, principal_table(left), principal_table(right))
+            {
                 join_edges.push(JoinEdge {
                     left: left_ref,
                     right: right_ref,
@@ -3787,19 +4005,15 @@ fn walk(
             );
         }
         RelPlan::SetOp { op, inputs, .. } => {
-            // Each branch of a SET operation is an independent query
-            // scope. Scalar flags
-            // (has_where / has_group_by / has_distinct /
-            // has_aggregates / immediate_join_count) describe the
-            // *outer* query only; a top-level set operation has no
-            // outer WHERE/GROUP/etc., so those flags stay false
-            // even when individual branches contain them. Collect
-            // `tables_read` /
-            // `tables_written` and CTE references across branches
-            // but do *not* propagate the scalar flags out of a
-            // branch. The `facts` we pass to the recursive walk is
-            // a scratch instance that gets discarded; the table /
-            // cte_refs accumulators are shared.
+            // Each branch of a set operation is a query scope of its
+            // own: its scalar flags are walked into a scratch instance
+            // and do not cross into the set operation, while the table,
+            // write and CTE-reference accumulators are shared. The one
+            // flag folded back is `has_where`: the set operation has a
+            // WHERE only when every branch has one, since a branch
+            // without one reads its tables whole. A branch that is
+            // itself a set operation has one when all its branches do.
+            let mut every_branch_filtered = !inputs.is_empty();
             for branch in inputs {
                 let mut scratch = DerivedFacts::empty();
                 // `cte_names` IS shared across SetOp branches, so a
@@ -3817,6 +4031,10 @@ fn walk(
                     containing_cte,
                     ctx,
                 );
+                every_branch_filtered &= scratch.has_where;
+            }
+            if every_branch_filtered {
+                facts.has_where = true;
             }
             // Un-flatten the IR's flattened spine into pairwise
             // syntactic events. The IR collapses
@@ -3916,8 +4134,9 @@ fn walk(
             target_read_columns: _,
             source,
             on_conflict,
-            overwrite: _,
+            overwrite,
             replace_into: _,
+            by_name: _,
             overriding: _,
             returning,
             returned_merges: _,
@@ -3928,15 +4147,11 @@ fn walk(
             hints: _,
         } => {
             // DML target → tables_written.
-            tables_written.insert(
-                (
-                    target.server.clone(),
-                    target.db.clone(),
-                    target.schema.clone(),
-                    target.name.clone(),
-                ),
-                target.span,
-            );
+            tables_written.insert(target, target.span);
+            // A `REPLACE WHERE` condition may hold a subquery.
+            for expr in overwrite.iter().flat_map(|scope| scope.exprs()) {
+                walk_scalar(expr, tables, tables_written, cte_refs, ctx);
+            }
             // INSERT is a DML root whose source is a sub-source
             // scope. Outer-only flat fields (`immediate_join_count`,
             // `has_group_by`, `has_aggregates`, `has_distinct`, ...)
@@ -4010,15 +4225,7 @@ fn walk(
                 .iter()
                 .map(|assignment| ctx.scan_index.written_table(assignment, target));
             for table in written {
-                tables_written.insert(
-                    (
-                        table.server.clone(),
-                        table.db.clone(),
-                        table.schema.clone(),
-                        table.name.clone(),
-                    ),
-                    table.span,
-                );
+                tables_written.insert(table, table.span);
             }
             // `has_where` reflects the UPDATE's own WHERE clause.
             // The other scalar flags are NOT set from the FROM
@@ -4087,15 +4294,7 @@ fn walk(
                 .iter()
                 .filter_map(|node| ctx.scan_index.get(node));
             for table in std::iter::once(target).chain(further) {
-                tables_written.insert(
-                    (
-                        table.server.clone(),
-                        table.db.clone(),
-                        table.schema.clone(),
-                        table.name.clone(),
-                    ),
-                    table.span,
-                );
+                tables_written.insert(table, table.span);
             }
             // `has_where` reflects the DELETE's own WHERE clause.
             // Same scoping rules as UPDATE.
@@ -4151,15 +4350,7 @@ fn walk(
             span: _,
             hints: _,
         } => {
-            tables_written.insert(
-                (
-                    target.server.clone(),
-                    target.db.clone(),
-                    target.schema.clone(),
-                    target.name.clone(),
-                ),
-                target.span,
-            );
+            tables_written.insert(target, target.span);
             // `has_where` is set unconditionally: a MERGE always has
             // an ON condition, so the statement is treated as
             // bounded by definition.
@@ -4225,15 +4416,7 @@ fn walk(
             // reachable target so that nested MultiInsert (e.g.
             // inside a CTE in some dialect) projects correctly.
             for clause in unconditional_clauses {
-                tables_written.insert(
-                    (
-                        clause.target.server.clone(),
-                        clause.target.db.clone(),
-                        clause.target.schema.clone(),
-                        clause.target.name.clone(),
-                    ),
-                    clause.target.span,
-                );
+                tables_written.insert(&clause.target, clause.target.span);
                 for v in clause.values.iter().flatten() {
                     walk_scalar(v, tables, tables_written, cte_refs, ctx);
                 }
@@ -4241,30 +4424,14 @@ fn walk(
             for when in when_clauses {
                 walk_scalar(&when.condition, tables, tables_written, cte_refs, ctx);
                 for clause in &when.targets {
-                    tables_written.insert(
-                        (
-                            clause.target.server.clone(),
-                            clause.target.db.clone(),
-                            clause.target.schema.clone(),
-                            clause.target.name.clone(),
-                        ),
-                        clause.target.span,
-                    );
+                    tables_written.insert(&clause.target, clause.target.span);
                     for v in clause.values.iter().flatten() {
                         walk_scalar(v, tables, tables_written, cte_refs, ctx);
                     }
                 }
             }
             for clause in else_clauses {
-                tables_written.insert(
-                    (
-                        clause.target.server.clone(),
-                        clause.target.db.clone(),
-                        clause.target.schema.clone(),
-                        clause.target.name.clone(),
-                    ),
-                    clause.target.span,
-                );
+                tables_written.insert(&clause.target, clause.target.span);
                 for v in clause.values.iter().flatten() {
                     walk_scalar(v, tables, tables_written, cte_refs, ctx);
                 }
@@ -4282,20 +4449,10 @@ fn walk(
                 ctx,
             );
         }
-        RelPlan::Explain { body, .. } => {
-            walk(
-                body,
-                facts,
-                tables,
-                tables_written,
-                cte_refs,
-                cte_names,
-                set_operations,
-                join_edges,
-                containing_cte,
-                ctx,
-            );
-        }
+        // The statement an `EXPLAIN` shows is no part of its facts: with
+        // `ANALYZE` it runs as a statement of its own, without it it does
+        // not run.
+        RelPlan::Explain { .. } => {}
         RelPlan::CreateAsQuery { body, .. } => {
             // CREATE VIEW / CTAS / CREATE DYNAMIC TABLE: the wrapped
             // `body` is the relational source whose tables / CTE
@@ -4320,9 +4477,25 @@ fn walk(
                 );
             }
         }
-        RelPlan::CreateTableForm { .. } => {
-            // Non-query-bearing DDL: no relational facts to derive.
-        }
+        // Non-query-bearing DDL: no relational facts to derive, but the
+        // relation a change flow fills the table from is read.
+        RelPlan::CreateTableForm {
+            kind, source, span, ..
+        } => match (kind, source) {
+            (CreateTableFormKind::ChangeFlow, Some(source)) => {
+                tables.insert(source, Some(source.span.unwrap_or(*span)));
+            }
+            (CreateTableFormKind::ChangeFlow, None)
+            | (
+                CreateTableFormKind::Plain
+                | CreateTableFormKind::Like
+                | CreateTableFormKind::Clone
+                | CreateTableFormKind::UsingTemplate
+                | CreateTableFormKind::FromArchive
+                | CreateTableFormKind::FromSnapshotSet,
+                _,
+            ) => {}
+        },
         RelPlan::WithScope { ctes, body, .. } => {
             // `WithScope` introduces CTE bindings visible to `body`
             // and to each other:
@@ -4608,7 +4781,7 @@ fn walk(
             // Derived tables are scope boundaries: the outer plan
             // sees them as a table reference, not as an inlined
             // source of predicates / joins / aggregates. Mirror the
-            // SetOp / scalar-subquery pattern — use scratch facts
+            // scalar-subquery pattern — use scratch facts
             // for the inner walk so scalar flags (`has_where`,
             // `has_group_by`, `immediate_join_count`, …) stay inside
             // the boundary, while `tables_read` / `tables_written`
@@ -4633,7 +4806,10 @@ fn walk(
                 ctx,
             );
         }
-        RelPlan::TableFunction { call, .. } => {
+        RelPlan::TableFunction { call, span, .. } => {
+            if let Some(read) = TableFunctionRead::of(call, *span, ctx.functions) {
+                ctx.fn_acc.borrow_mut().push(read);
+            }
             // A TVF is not a base-table read — the function name
             // itself must never enter `tables_read`. But its
             // arguments may contain subqueries whose inner
@@ -4643,6 +4819,22 @@ fn walk(
             // and recurses through the wrapped `RelPlan` with the
             // outer accumulators.
             walk_scalar(call, tables, tables_written, cte_refs, ctx);
+        }
+        RelPlan::Lockstep { functions, .. } => {
+            for function in functions {
+                walk(
+                    function,
+                    facts,
+                    tables,
+                    tables_written,
+                    cte_refs,
+                    cte_names,
+                    set_operations,
+                    join_edges,
+                    containing_cte,
+                    ctx,
+                );
+            }
         }
     }
     // The match above is exhaustive by design. A compile error here
@@ -4691,7 +4883,7 @@ fn walk_nested_query(
 /// reach them — it only recurses through relational children. This
 /// helper closes that gap.
 ///
-/// Scoping matches the [`RelPlan::SetOp`] precedent: a subquery is
+/// Scoping matches the [`RelPlan::DerivedTable`] precedent: a subquery is
 /// its own query scope, so its scalar flags (`has_where`,
 /// `has_group_by`, `immediate_join_count`, `has_distinct`,
 /// `has_aggregates`) must NOT propagate into the outer [`DerivedFacts`].
@@ -4800,6 +4992,9 @@ fn walk_scalar(
                     for e in list {
                         walk_scalar(e, tables, tables_written, cte_refs, ctx);
                     }
+                }
+                QuantifiedRhs::Array(array) => {
+                    walk_scalar(array, tables, tables_written, cte_refs, ctx);
                 }
                 QuantifiedRhs::Subquery(plan, _) => {
                     let mut scratch = DerivedFacts::empty();
@@ -5140,6 +5335,7 @@ fn project_scan_modifier_fact(
         only: _,
         table_hints: _,
         tvf_schema: _,
+        credential: _,
     } = modifier;
     ScanModifierFact {
         table: table.clone(),
@@ -5206,6 +5402,11 @@ fn walk_for_scan_modifiers(plan: &RelPlan, out: &mut Vec<ScanModifierFact>) {
             walk_for_scan_modifiers(left, out);
             walk_for_scan_modifiers(right, out);
         }
+        RelPlan::Lockstep { functions, .. } => {
+            for function in functions {
+                walk_for_scan_modifiers(function, out);
+            }
+        }
         RelPlan::SetOp { inputs, .. } => {
             for inp in inputs {
                 walk_for_scan_modifiers(inp, out);
@@ -5223,9 +5424,7 @@ fn walk_for_scan_modifiers(plan: &RelPlan, out: &mut Vec<ScanModifierFact>) {
             }
             walk_for_scan_modifiers(body, out);
         }
-        RelPlan::Explain { body, .. } => {
-            walk_for_scan_modifiers(body, out);
-        }
+        RelPlan::Explain { .. } => {}
         RelPlan::CreateAsQuery { body, .. } => {
             if let Some(body) = body.as_deref() {
                 walk_for_scan_modifiers(body, out);
@@ -5275,9 +5474,9 @@ fn relplan_source_identifier(plan: &RelPlan) -> Option<String> {
             Some(a) => a.as_str().to_string(),
             None => normalize_identifier(&model.name),
         }),
-        RelPlan::DerivedTable { alias, .. }
-        | RelPlan::TableFunction { alias, .. }
-        | RelPlan::Values { alias, .. } => alias.as_ref().map(|a| a.as_str().to_string()),
+        RelPlan::DerivedTable { alias, .. } => alias.as_ref().map(|a| a.name.as_str().to_string()),
+        RelPlan::TableFunction { alias, .. } => alias.as_ref().map(|a| a.name.as_str().to_string()),
+        RelPlan::Values { alias, .. } => alias.as_ref().map(|a| a.as_str().to_string()),
         // Wrapping operators surface their input's identifier — a
         // `LEFT JOIN (Project)` over `Scan(t)` should still surface
         // `t` as the right side's identifier.
@@ -5295,6 +5494,7 @@ fn relplan_source_identifier(plan: &RelPlan) -> Option<String> {
         | RelPlan::Unnest { input, .. } => relplan_source_identifier(input),
         RelPlan::Join { left, .. } => relplan_source_identifier(left),
         RelPlan::SetOp { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::WithScope { .. }
         | RelPlan::Explain { .. }
         | RelPlan::CreateAsQuery { .. }
@@ -5602,12 +5802,12 @@ pub fn visit_plan_for_scan_source(
                 let column_name = bindings
                     .get(*cid)
                     .map(|b| match &b.origin {
-                        // Prefer origin's column_name (raw catalog
+                        // Prefer origin's column (raw catalog
                         // identifier) over display_name, since
                         // display_name can be aliased by the lowerer
                         // for SetOp unification etc.
-                        ColumnOrigin::Table { column_name, .. } => column_name.clone(),
-                        ColumnOrigin::Unattributed { name, .. } => name.clone(),
+                        ColumnOrigin::Table { column, .. }
+                        | ColumnOrigin::Unattributed { column, .. } => column.text().into_owned(),
                         ColumnOrigin::Computed { .. }
                         | ColumnOrigin::Merged { .. }
                         | ColumnOrigin::SetOp { .. }
@@ -5648,6 +5848,11 @@ pub fn visit_plan_for_scan_source(
             visit_plan_for_scan_source(left, bindings, out);
             visit_plan_for_scan_source(right, bindings, out);
         }
+        RelPlan::Lockstep { functions, .. } => {
+            for function in functions {
+                visit_plan_for_scan_source(function, bindings, out);
+            }
+        }
         RelPlan::SetOp { inputs, .. } => {
             for inp in inputs {
                 visit_plan_for_scan_source(inp, bindings, out);
@@ -5665,9 +5870,7 @@ pub fn visit_plan_for_scan_source(
             }
             visit_plan_for_scan_source(body, bindings, out);
         }
-        RelPlan::Explain { body, .. } => {
-            visit_plan_for_scan_source(body, bindings, out);
-        }
+        RelPlan::Explain { .. } => {}
         RelPlan::CreateAsQuery { body, .. } => {
             if let Some(body) = body.as_deref() {
                 visit_plan_for_scan_source(body, bindings, out);
@@ -6038,23 +6241,69 @@ mod tests {
     }
 
     #[test]
-    fn setop_does_not_propagate_scalar_flags_from_branches() {
+    fn setop_has_a_where_when_every_branch_has_one_and_no_other_branch_flag() {
         let _folding = crate::ir::normalize::default_folding();
-        // Every branch has a WHERE; the outer SetSelect has no
-        // outer WHERE/GROUP/etc., so `has_where` etc. must be false
-        // ("immediate scope" semantics).
-        // Only `tables_read` accumulates across branches.
+        // Every branch has a WHERE, so the set operation has one. The
+        // branches' other flags stay in their own scopes; their tables
+        // accumulate.
         let f = facts_for(
             "SELECT a FROM t1 WHERE a > 1 \
-             UNION ALL SELECT a FROM t2 WHERE a < 10 \
-             UNION ALL SELECT a FROM t3 WHERE a = 0",
+             UNION ALL SELECT DISTINCT a FROM t2 WHERE a < 10 \
+             UNION ALL SELECT t3.a FROM t3 JOIN t4 ON t3.a = t4.a WHERE t3.a = 0 \
+             GROUP BY t3.a",
         );
-        assert!(!f.has_where);
+        assert!(f.has_where);
         assert!(!f.has_group_by);
         assert!(!f.has_distinct);
         assert!(!f.has_aggregates);
         assert_eq!(f.immediate_join_count, 0);
-        assert_eq!(f.tables_read.len(), 3);
+        assert_eq!(f.tables_read.len(), 4);
+    }
+
+    #[test]
+    fn setop_with_a_branch_without_where_has_none() {
+        let _folding = crate::ir::normalize::default_folding();
+        // A branch without a WHERE reads its table whole, whichever
+        // branch it is and whatever the operator.
+        for sql in [
+            "SELECT a FROM t1 WHERE a > 1 UNION ALL SELECT a FROM t2",
+            "SELECT a FROM t1 UNION SELECT a FROM t2 WHERE a < 10",
+            "SELECT a FROM t1 WHERE a > 1 INTERSECT SELECT a FROM t2",
+            "SELECT a FROM t1 WHERE a > 1 EXCEPT SELECT a FROM t2",
+            "SELECT a FROM t1 WHERE a > 1 UNION ALL SELECT a FROM t2 WHERE a < 3 \
+             UNION ALL SELECT a FROM t3",
+        ] {
+            assert!(!facts_for(sql).has_where, "{sql}");
+        }
+    }
+
+    #[test]
+    fn nested_setop_branch_has_a_where_when_all_its_branches_do() {
+        let _folding = crate::ir::normalize::default_folding();
+        let filtered = facts_for(
+            "(SELECT a FROM t1 WHERE a > 1 UNION SELECT a FROM t2 WHERE a < 3) \
+             INTERSECT SELECT a FROM t3 WHERE a = 0",
+        );
+        assert_eq!(filtered.set_operations.len(), 2);
+        assert!(filtered.has_where);
+        let inner_unfiltered = facts_for(
+            "(SELECT a FROM t1 WHERE a > 1 UNION SELECT a FROM t2) \
+             INTERSECT SELECT a FROM t3 WHERE a = 0",
+        );
+        assert_eq!(inner_unfiltered.set_operations.len(), 2);
+        assert!(!inner_unfiltered.has_where);
+    }
+
+    #[test]
+    fn insert_of_a_setop_has_the_setops_where() {
+        let _folding = crate::ir::normalize::default_folding();
+        let every = facts_for(
+            "INSERT INTO t SELECT a FROM t1 WHERE a > 1 UNION ALL SELECT a FROM t2 WHERE a < 3",
+        );
+        assert!(every.has_where);
+        let one =
+            facts_for("INSERT INTO t SELECT a FROM t1 WHERE a > 1 UNION ALL SELECT a FROM t2");
+        assert!(!one.has_where);
     }
 
     #[test]

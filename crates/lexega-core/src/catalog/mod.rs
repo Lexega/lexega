@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::context::node_metadata::{IdentKey, TableRef};
-use crate::ir::ddl_plan::DdlSchemaMutation;
+use crate::ir::ddl_plan::{ColumnPlacement, DdlSchemaMutation};
 use crate::ir::normalize::{keys_read_alike, scoped_folding, NameKind, QuotedHandling};
 use crate::ir::normalize_identifier;
 pub use provider::{
@@ -281,15 +281,20 @@ pub struct CatalogGrants {
 }
 
 /// A role hierarchy edge: GRANT ROLE parent TO ROLE child.
+///
+/// A role or user name of the grant graph is a [`CatalogIdent`], as a
+/// table's is: a plain string is matched as the dialect folds a bare name,
+/// and one marked `case_sensitive` (a role created quoted, such as
+/// `"Data Eng"`) by its exact text.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogRoleEdge {
     /// Role being granted (the parent in the hierarchy).
     #[serde(rename = "parent")]
-    pub parent_role: String,
+    pub parent_role: CatalogIdent,
 
     /// Role receiving the grant (the child, inherits parent's privileges).
     #[serde(rename = "child")]
-    pub child_role: String,
+    pub child_role: CatalogIdent,
 
     /// WITH GRANT OPTION modifier.
     #[serde(default)]
@@ -300,7 +305,7 @@ pub struct CatalogRoleEdge {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogObjectPrivilege {
     /// Role with the privilege.
-    pub role: String,
+    pub role: CatalogIdent,
 
     /// Privilege type (SELECT, INSERT, USAGE, OWNERSHIP, etc.).
     pub privilege: String,
@@ -317,10 +322,10 @@ pub struct CatalogObjectPrivilege {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogUserRole {
     /// User name.
-    pub user: String,
+    pub user: CatalogIdent,
 
     /// Role assigned to the user.
-    pub role: String,
+    pub role: CatalogIdent,
 }
 
 /// Governance-as-code input to [`CatalogSnapshot::enrich_column_tags`]:
@@ -522,6 +527,7 @@ impl CatalogSnapshot {
                             constraints: Vec::new(),
                             comment: None,
                             tags: Vec::new(),
+                            columns_in_order: false,
                         });
                     databases[db_idx].schemas[schema_idx].tables.len() - 1
                 }
@@ -615,6 +621,12 @@ pub struct CatalogTable {
 
     #[serde(default)]
     pub columns: Vec<CatalogColumn>,
+
+    /// Whether `columns` lists the table's columns in the order the table
+    /// declares them, so that a position (`$1`, an alias's column list)
+    /// reads the column listed there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub columns_in_order: bool,
 
     /// Optional statistics provided by the snapshot generator.
     ///
@@ -1337,6 +1349,22 @@ impl CatalogIndex {
     ) -> Option<&'t [CatalogColumn]> {
         self.lists_everything().then_some(table.columns.as_slice())
     }
+
+    /// How many tables of an inventory list their columns without
+    /// recording their order (`columns_in_order`); none where the snapshot
+    /// lists only named columns, whose order no read takes.
+    pub(crate) fn tables_without_column_order(&self) -> usize {
+        if !self.lists_everything() {
+            return 0;
+        }
+        self.snapshot
+            .databases
+            .iter()
+            .flat_map(|db| &db.schemas)
+            .flat_map(|schema| &schema.tables)
+            .filter(|table| !table.columns.is_empty() && !table.columns_in_order)
+            .count()
+    }
 }
 
 /// `part`, a part of a name as a statement writes it, as the catalog is
@@ -1401,13 +1429,9 @@ pub(crate) struct ScriptRelations {
     routines: Vec<RoutineChanges>,
     /// The triggers this script and the scripts run before define.
     triggers: ScriptTriggers,
-    /// The columns this script's statements, wherever they stand in it, and
-    /// those of the scripts run before write values into.
-    written: crate::facts::secrets::WrittenColumns,
-    /// The pipes this script and the scripts run before define, each with
-    /// where it holds from: the start of the statement defining it, `0`
-    /// for one a script run before defines.
-    pipes: Vec<(crate::facts::reasoning::TableIdentity, u32)>,
+    /// The names this script's statements, wherever they stand in it, and
+    /// those of the scripts run before give a column beyond its own.
+    names: crate::facts::secrets::ColumnNames,
 }
 
 /// A routine a script defines, and the relations its body changes, which
@@ -2299,8 +2323,7 @@ static NO_RELATIONS: ScriptRelations = ScriptRelations {
     temporary_drops: Vec::new(),
     routines: Vec::new(),
     triggers: ScriptTriggers::NONE,
-    written: crate::facts::secrets::WrittenColumns::NONE,
-    pipes: Vec::new(),
+    names: crate::facts::secrets::ColumnNames::NONE,
 };
 
 /// A relation as a statement left it.
@@ -2324,9 +2347,6 @@ struct ScriptTable {
     /// into one of them, or a change of it, changes what is known of its
     /// columns too.
     reruns: Vec<(IdentKey, RelationPlace)>,
-    /// Whether it is a view: its columns are names for what its query
-    /// selects.
-    view: bool,
     /// Of such a relation, its query, read again at a write into one of
     /// `reruns`.
     query: Option<std::sync::Arc<RelationQuery>>,
@@ -2347,7 +2367,6 @@ impl ScriptTable {
             values: std::collections::BTreeMap::new(),
             written: std::collections::BTreeMap::new(),
             temporary: false,
-            view: false,
             reruns: Vec::new(),
             query: None,
             holds_no_row: false,
@@ -2384,6 +2403,7 @@ impl ScriptTable {
         name: &str,
         columns: Option<Vec<MadeColumn>>,
         every_column: bool,
+        in_order: bool,
         standing: Option<&CatalogTable>,
         keys: Vec<CatalogConstraint>,
     ) -> Self {
@@ -2412,6 +2432,9 @@ impl ScriptTable {
             made_columns.push(column);
         }
         let mut table = made_table(name, made_columns);
+        // A statement that names every column of what it makes records
+        // their order where it gives them in it.
+        table.columns_in_order = every_column && in_order;
         table.constraints = keys;
         if let Some(standing) = standing {
             table.tags = standing.tags.clone();
@@ -2427,7 +2450,6 @@ impl ScriptTable {
             values,
             written,
             temporary: false,
-            view: false,
             reruns: Vec::new(),
             query: None,
             holds_no_row: false,
@@ -2833,13 +2855,15 @@ pub(crate) enum RelationEdit<'a> {
     /// Creates it, with the columns the statement names, each carrying the
     /// tags the statement gives it or its query's value carries: every
     /// column a reader can name where `every_column`, else some of them
-    /// and others not known; columns not known where `None`. A clone of
+    /// and others not known, in the relation's order where `in_order`;
+    /// columns not known where `None`. A clone of
     /// a table the script or the catalog has (`clone_of`) is that table,
     /// columns, tags and values. Under `if_not_exists`, a relation that
     /// exists is left as it is.
     Create {
         columns: Option<Vec<MadeColumn>>,
         every_column: bool,
+        in_order: bool,
         /// A temporary table, wherever it stands.
         temporary: bool,
         /// A temporary table in the session's own schema
@@ -2861,8 +2885,6 @@ pub(crate) enum RelationEdit<'a> {
         query: Option<std::sync::Arc<RelationQuery>>,
         /// The keys it declares, which hold whatever is written into it.
         keys: Vec<CatalogConstraint>,
-        /// A view: its columns are names for what its query selects.
-        view: bool,
     },
     /// Drops it, a table or a view; `temporary` where its name is a
     /// temporary table's whatever the script made of it.
@@ -3182,11 +3204,12 @@ impl ScriptRelations {
                 DdlSchemaMutation::DropColumn { column_name } => {
                     Removing::ColumnDropped(IdentKey::new_as(column_name, NameKind::Column))
                 }
-                DdlSchemaMutation::AddColumn { column_name } => {
+                DdlSchemaMutation::AddColumn { column_name, .. } => {
                     Removing::ColumnAdded(IdentKey::new_as(column_name, NameKind::Column))
                 }
                 DdlSchemaMutation::RenameTo { .. }
                 | DdlSchemaMutation::RenameColumn { .. }
+                | DdlSchemaMutation::PlaceColumn { .. }
                 | DdlSchemaMutation::SwapWith { .. }
                 | DdlSchemaMutation::SetColumnTags { .. }
                 | DdlSchemaMutation::UnsetColumnTags { .. }
@@ -3225,33 +3248,15 @@ impl ScriptRelations {
         }
     }
 
-    /// The columns the statements of this script and of the scripts run
-    /// before write values into.
-    pub(crate) fn written(&self) -> &crate::facts::secrets::WrittenColumns {
-        &self.written
+    /// The names the statements of this script and of the scripts run
+    /// before give a column beyond its own.
+    pub(crate) fn column_names(&self) -> &crate::facts::secrets::ColumnNames {
+        &self.names
     }
 
-    /// [`Self::written`], to record a statement's writes in.
-    pub(crate) fn written_mut(&mut self) -> &mut crate::facts::secrets::WrittenColumns {
-        &mut self.written
-    }
-
-    /// Record that the statement starting at `from` defines the pipe `name`.
-    pub(crate) fn define_pipe(&mut self, name: crate::facts::reasoning::TableIdentity, from: u32) {
-        self.pipes.push((name, from));
-    }
-
-    /// Whether a pipe that may be the one `name` names is defined, by this
-    /// script before the statement starting at `at` or by a script run
-    /// before. Definitions are recorded in the order the run reads them.
-    pub(crate) fn defines_pipe(
-        &self,
-        name: &crate::facts::reasoning::TableIdentity,
-        at: u32,
-    ) -> bool {
-        self.pipes
-            .iter()
-            .any(|(defined, from)| *from <= at && defined.partial_match(name))
+    /// [`Self::column_names`], to record the names a statement gives in.
+    pub(crate) fn column_names_mut(&mut self) -> &mut crate::facts::secrets::ColumnNames {
+        &mut self.names
     }
 
     /// The relations as the script leaves them, for a script that runs
@@ -3297,12 +3302,7 @@ impl ScriptRelations {
                     ..trigger.clone()
                 })
                 .collect(),
-            written: self.written.clone(),
-            pipes: self
-                .pipes
-                .iter()
-                .map(|(name, _)| (name.clone(), 0))
-                .collect(),
+            names: self.names.clone(),
             ..ScriptRelations::default()
         };
         for (name, changes) in &self.changes {
@@ -3425,6 +3425,7 @@ impl ScriptRelations {
             RelationEdit::Create {
                 columns,
                 every_column,
+                in_order,
                 temporary,
                 session_temporary,
                 if_not_exists,
@@ -3433,7 +3434,6 @@ impl ScriptRelations {
                 reruns,
                 query,
                 keys,
-                view,
             } => {
                 // The relations its query reads, where it runs it on each
                 // read: each where the script, else the catalog, has it.
@@ -3525,7 +3525,6 @@ impl ScriptRelations {
                         values,
                         written,
                         temporary,
-                        view: false,
                         reruns: Vec::new(),
                         query: None,
                         holds_no_row: at.holds_no_row(source),
@@ -3535,10 +3534,16 @@ impl ScriptRelations {
                     let query = query.filter(|_| !reruns.is_empty());
                     ScriptTable {
                         temporary,
-                        view,
                         reruns,
                         query,
-                        ..ScriptTable::made(&target.name, columns, every_column, standing, keys)
+                        ..ScriptTable::made(
+                            &target.name,
+                            columns,
+                            every_column,
+                            in_order,
+                            standing,
+                            keys,
+                        )
                     }
                 });
                 self.name(&target.name, place.clone(), site);
@@ -4022,6 +4027,7 @@ impl ScriptRelations {
         key: &RelationKey,
         columns: Option<Vec<MadeColumn>>,
         every_column: bool,
+        in_order: bool,
         site: RelationSite<'_>,
     ) {
         let Some(held) = self
@@ -4035,6 +4041,7 @@ impl ScriptRelations {
             &held.table.name.name,
             columns,
             every_column,
+            in_order,
             None,
             held.table.constraints.clone(),
         );
@@ -4232,21 +4239,6 @@ impl ScriptRelations {
             changes.extend(routine);
         }
         Called::Changes(changes)
-    }
-
-    /// Whether a call at `at` of the routine `name` runs only bodies the
-    /// run reads: one of the name is in force there, and each is read.
-    pub(crate) fn runs_read_routine(
-        &self,
-        name: &crate::facts::reasoning::TableIdentity,
-        at: u32,
-    ) -> bool {
-        let mut called = self
-            .routines
-            .iter()
-            .filter(|r| r.in_force_at(at) && r.name.partial_match(name))
-            .peekable();
-        called.peek().is_some() && called.all(|routine| routine.read)
     }
 
     /// Whether a call at `at` of the routine `name` may assign the argument
@@ -4934,6 +4926,7 @@ fn changes_columns(mutation: &DdlSchemaMutation) -> bool {
         DdlSchemaMutation::AddColumn { .. }
         | DdlSchemaMutation::DropColumn { .. }
         | DdlSchemaMutation::RenameColumn { .. }
+        | DdlSchemaMutation::PlaceColumn { .. }
         | DdlSchemaMutation::SwapWith { .. }
         | DdlSchemaMutation::SetColumnTags { .. }
         | DdlSchemaMutation::UnsetColumnTags { .. }
@@ -4953,6 +4946,7 @@ pub(crate) fn tag_in_session(tag: &CatalogTag, session: &crate::ir::SessionConte
         schema: tag.tag_schema.clone(),
         name: tag.tag_name.clone(),
         span: None,
+        unknown: None,
     };
     let (database, schema) = crate::ir::span_extract::session_default_parts(&named, session);
     // A part the name writes is folded already; one the session gives is
@@ -4999,10 +4993,11 @@ fn tag_named(held: &CatalogTag, named: &CatalogTag, written: bool) -> bool {
 }
 
 /// Change `relation`'s columns, and the keys that name them, as
-/// `mutations` add, rename and drop them, in order, and the tags of each
-/// column as they set and unset them, each tag placed by `session`. A
-/// swap leaves no column known; a change not read leaves the listed
-/// columns known and any other name undecided. A table that lists no
+/// `mutations` add, rename, move and drop them, in order, each added or
+/// moved column put where its placement says, and the tags of each column
+/// as they set and unset them, each tag placed by `session`. A swap leaves
+/// no column known; a change not read leaves the listed columns known, any
+/// other name undecided and their order not known. A table that lists no
 /// column has columns not known, and no change makes them known.
 fn edit_columns(
     relation: &mut ScriptTable,
@@ -5032,21 +5027,65 @@ fn edit_columns(
                 table.constraints.clear();
                 return;
             }
-            // A change not read may give any column another type.
+            // A change not read may give any column another type, or put
+            // one at another place.
             DdlSchemaMutation::ColumnsUnread => {
                 relation.listing = ColumnListing::Some;
+                table.columns_in_order = false;
                 for column in &mut table.columns {
                     column.data_type = None;
                 }
             }
-            DdlSchemaMutation::AddColumn { column_name } => {
+            DdlSchemaMutation::AddColumn {
+                column_name,
+                placement,
+            } => {
                 let added = key(column_name);
                 if !table
                     .columns
                     .iter()
                     .any(|column| key(&column.name.name) == added)
                 {
-                    table.columns.push(made_column(column_name, Vec::new()));
+                    let column = made_column(column_name, Vec::new());
+                    match placed_at(&table.columns, placement) {
+                        Some(at) => table.columns.insert(at, column),
+                        // After a column the table is not known to have: at
+                        // a place not known.
+                        None => {
+                            table.columns.push(column);
+                            table.columns_in_order = false;
+                        }
+                    }
+                }
+            }
+            DdlSchemaMutation::PlaceColumn {
+                column_name,
+                placement,
+            } => {
+                let moved = key(column_name);
+                match table
+                    .columns
+                    .iter()
+                    .position(|column| key(&column.name.name) == moved)
+                {
+                    Some(at) => {
+                        let column = table.columns.remove(at);
+                        match placed_at(&table.columns, placement) {
+                            Some(to) => table.columns.insert(to, column),
+                            // After a column the table is not known to have:
+                            // at a place not known.
+                            None => {
+                                table.columns.insert(at, column);
+                                table.columns_in_order = false;
+                            }
+                        }
+                    }
+                    // A column the table is not known to have is one it has,
+                    // at a place not known.
+                    None => {
+                        table.columns.push(made_column(column_name, Vec::new()));
+                        table.columns_in_order = false;
+                    }
                 }
             }
             DdlSchemaMutation::DropColumn { column_name } => {
@@ -5077,9 +5116,10 @@ fn edit_columns(
                     }
                 }
                 // A column the table is not known to have is one it has
-                // under its new name from then on.
+                // under its new name from then on, at a place not known.
                 if !found {
                     table.columns.push(made_column(to, Vec::new()));
+                    table.columns_in_order = false;
                 }
                 for constraint in &mut table.constraints {
                     for column in &mut constraint.columns {
@@ -5154,6 +5194,22 @@ fn edit_columns(
     }
 }
 
+/// The index among `columns` that `placement` puts a column at; `None`
+/// after a column not among them.
+fn placed_at(columns: &[CatalogColumn], placement: &ColumnPlacement) -> Option<usize> {
+    match placement {
+        ColumnPlacement::Last => Some(columns.len()),
+        ColumnPlacement::First => Some(0),
+        ColumnPlacement::After(name) => {
+            let follows = IdentKey::new_as(name, NameKind::Column);
+            columns
+                .iter()
+                .position(|held| IdentKey::new_as(&held.name.name, NameKind::Column) == follows)
+                .map(|at| at + 1)
+        }
+    }
+}
+
 /// A column a statement makes, named `name` as written, carrying `tags`.
 pub(crate) fn made_column(name: &str, tags: Vec<CatalogTag>) -> CatalogColumn {
     CatalogColumn {
@@ -5177,6 +5233,7 @@ fn made_table(name: &str, columns: Vec<CatalogColumn>) -> CatalogTable {
         constraints: Vec::new(),
         comment: None,
         tags: Vec::new(),
+        columns_in_order: false,
     }
 }
 
@@ -5243,32 +5300,6 @@ impl<'a> RelationsAt<'a> {
             }),
             (Some((place, table)), None) => (!self.removed(table_ref, &place)).then_some(table),
             (None, None) => None,
-        }
-    }
-
-    /// Whether the relation `table_ref` names under `session` is a view:
-    /// one an earlier statement made as one, or the catalog lists as one.
-    pub(crate) fn is_view(
-        self,
-        catalog: Option<&'a CatalogIndex>,
-        table_ref: &TableRef,
-        session: &crate::ir::SessionContext,
-    ) -> bool {
-        let table_ref = &self.resolved(catalog, table_ref, session);
-        match self.relations.find(table_ref, session, self.at) {
-            Some((_, index)) => self
-                .relations
-                .tables
-                .get(index)
-                .is_some_and(|held| held.view),
-            None => catalog
-                .and_then(|catalog| catalog.catalogued_place(table_ref, session))
-                .is_some_and(|(_, table)| {
-                    matches!(
-                        table.kind,
-                        CatalogTableKind::View | CatalogTableKind::MaterializedView
-                    )
-                }),
         }
     }
 
@@ -5682,21 +5713,38 @@ fn extract_tables_from_table_ref(
     let Some(_frame) = crate::ir::lower::enter_nested() else {
         return;
     };
-    // Check if this is a regular table reference (has a name with non-zero span)
-    if table_ref.name.span.start != table_ref.name.span.end {
-        tables.push(object_ref_to_catalog_name(&table_ref.name, source));
-    }
-
-    // Check for subquery (derived table)
-    if let Some(ref subquery) = table_ref.subquery {
-        if let crate::ast::AstStmt::Select(select) = subquery.as_ref() {
-            extract_tables_from_select_recursive(select.as_ref(), source, tables);
+    match &table_ref.source {
+        // A reference that names a table, or a stage.
+        crate::ast::AstTableSource::Named(name) => {
+            if name.span.start != name.span.end {
+                tables.push(object_ref_to_catalog_name(name, source));
+            }
         }
-    }
-
-    // Check for table function
-    if let Some(ref table_fn) = table_ref.table_function {
-        extract_tables_from_expr(table_fn, source, tables);
+        crate::ast::AstTableSource::Stage(stage) => {
+            tables.push(object_ref_to_catalog_name(&stage.name, source));
+        }
+        crate::ast::AstTableSource::RowsFrom(rows_from) => {
+            for function in &rows_from.rows_from.functions {
+                extract_tables_from_expr(&function.call, source, tables);
+            }
+        }
+        // Check for subquery (derived table)
+        crate::ast::AstTableSource::Subquery(subquery) => {
+            if let crate::ast::AstStmt::Select(select) = &subquery.query {
+                extract_tables_from_select_recursive(select.as_ref(), source, tables);
+            }
+        }
+        // Check for table function
+        crate::ast::AstTableSource::TableFunction(function) => {
+            if let Some(call) = &function.call {
+                extract_tables_from_expr(call, source, tables);
+            }
+        }
+        crate::ast::AstTableSource::Values(_) => {}
+        // The tables of a group read as one source.
+        crate::ast::AstTableSource::Joined(joined) => {
+            extract_tables_from_table_ref(&joined.table, source, tables);
+        }
     }
 
     // Process joins
@@ -5744,6 +5792,13 @@ fn extract_tables_from_expr(
                 extract_tables_from_select_recursive(select.as_ref(), source, tables);
             }
             extract_tables_from_expr(left, source, tables);
+        }
+        AstExpr::QuantifiedArray { left, array, .. }
+        | AstExpr::InUnnest {
+            expr: left, array, ..
+        } => {
+            extract_tables_from_expr(left, source, tables);
+            extract_tables_from_expr(array, source, tables);
         }
         AstExpr::BinaryOp { left, right, .. } => {
             extract_tables_from_expr(left, source, tables);
@@ -5821,8 +5876,8 @@ fn extract_tables_from_expr(
         | AstExpr::DbtConfig { .. }
         | AstExpr::DbtThis { .. }
         | AstExpr::PositionRef { .. }
-        | AstExpr::InListOpaque { .. }
-        | AstExpr::ExplSnowIdent { .. }
+        | AstExpr::GraphMatch { .. }
+        | AstExpr::IdentifierName { .. }
         | AstExpr::Spread { .. }
         | AstExpr::WindowExpr { .. }
         | AstExpr::TvfWithSchema { .. }

@@ -25,10 +25,9 @@ use crate::ast::types::{
     AstAlterUserMapping, AstCreateUserMapping, AstDropUserMapping, AstStmt, AstUserMappingOption,
 };
 use crate::error::{ParseError, ParseErrorKind, ParseResult, ParseResultExt};
-use crate::lexer::token::{LiteralKind, Token};
+use crate::lexer::token::Token;
 use crate::lexer::{Keyword, Punctuation, Span, TokenKind};
 use crate::parser::core::Parser;
-use crate::parser::principal::inner_literal_span;
 
 /// Disambiguation guard: `{ CREATE | ALTER | DROP } USER MAPPING` is a SQL/MED
 /// user mapping only when a `FOR` clause follows `MAPPING` (e.g. `CREATE USER
@@ -102,11 +101,23 @@ impl<'a> Parser<'a> {
                 },
             ));
         }
-        let user_tok = self
-            .advance()
-            .ok_or_eof(self.current_span(), vec!["user".to_string()])?;
-        let user_span = user_tok.span;
-        let is_public = user_tok.lexeme(self.source).eq_ignore_ascii_case("PUBLIC");
+        // user_name | USER | CURRENT_ROLE | CURRENT_USER | PUBLIC
+        self.skip_trivia();
+        let user_span = match ["USER", "CURRENT_ROLE", "CURRENT_USER", "PUBLIC"]
+            .iter()
+            .find_map(|word| self.words_end(self.idx, &[word]))
+        {
+            Some(past) => {
+                let span = self.tokens[self.idx].span;
+                self.idx = past;
+                span
+            }
+            None => self.parse_principal_span()?,
+        };
+        let is_public = self
+            .source
+            .get(user_span.start as usize..user_span.end as usize)
+            .is_some_and(|text| text.eq_ignore_ascii_case("PUBLIC"));
 
         let server_kw = self
             .advance()
@@ -181,26 +192,30 @@ impl<'a> Parser<'a> {
                 *end = key_tok.span.end;
             }
             let key_span = key_tok.span;
-            let value_literal_span = match self.peek_non_trivia() {
-                Some(v) if matches!(v.kind, TokenKind::Literal(LiteralKind::String)) => {
-                    Some(inner_literal_span(v.span, self.source, self.dialect))
-                }
-                _ => None,
-            };
+            // The value, a string in any spelling (`'…'`, `E'…'`, `$$…$$`,
+            // whose content the lexer gives as tokens), read whole.
+            let literal = self.one_literal_at(self.idx);
             // A rendered placeholder is not a statically-known value — drop
             // the capture (its secret is masked as the list's).
-            let value_literal_span =
-                value_literal_span.filter(|s| !self.span_overlaps_placeholder(*s));
+            let value_literal_span = literal
+                .as_ref()
+                .map(|literal| literal.content)
+                .filter(|s| !self.span_overlaps_placeholder(*s));
             options.push(AstUserMappingOption {
                 key_span,
                 value_literal_span,
             });
-            // Consume the value token (if any) so the next turn starts at a
-            // comma or the closing paren.
-            if let Some(v) = self.peek_non_trivia() {
-                if !matches!(v.kind, TokenKind::Punctuation(Punctuation::RParen)) {
-                    self.advance()
-                        .ok_or_eof(self.current_span(), vec![")".to_string()])?;
+            // Consume the value (if any) so the next turn starts at a comma
+            // or the closing paren.
+            match literal {
+                Some(literal) => self.idx = literal.past,
+                None => {
+                    if let Some(v) = self.peek_non_trivia() {
+                        if !matches!(v.kind, TokenKind::Punctuation(Punctuation::RParen)) {
+                            self.advance()
+                                .ok_or_eof(self.current_span(), vec![")".to_string()])?;
+                        }
+                    }
                 }
             }
         }

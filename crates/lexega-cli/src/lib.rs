@@ -16,9 +16,11 @@ pub mod cmd_ci;
 pub mod cmd_fmt;
 pub mod cmd_review;
 pub mod color;
+pub mod coverage;
 pub mod extension;
 pub mod git;
 pub mod io;
+pub mod options;
 pub mod output;
 pub mod pr_comment;
 pub mod recognition;
@@ -29,6 +31,73 @@ use std::borrow::Cow;
 use std::process;
 
 use extension::Extension;
+use options::{fail, split_at_end_of_options, CommandTable, Declaration, HELP};
+
+/// An option the program takes before a command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopArg {
+    Dialect(String),
+    Help,
+    Version,
+    Licenses,
+}
+
+option_table! {
+    /// The options the program takes before a command.
+    pub enum TopOption for TopArg in TOP_OPTIONS {
+        Dialect(text) = cmd_analyze::DIALECT,
+        Help = HELP,
+        Version = Declaration::flag("--version")
+            .short("-V")
+            .help(&["Show the version"]),
+        Licenses = Declaration::flag("--licenses")
+            .help(&["Show third-party licenses"]),
+    }
+}
+
+/// Every command's option table in the build `ext` extends: the program's
+/// own options, the built-in commands', then the extension's commands'.
+pub fn command_tables(ext: &dyn Extension) -> Vec<CommandTable> {
+    let fmt = CommandTable::new(&["fmt"], &cmd_fmt::FMT_OPTIONS, usage::fmt_help);
+    #[cfg(debug_assertions)]
+    let fmt = fmt.and(cmd_fmt::format_settings());
+    let mut tables = vec![
+        CommandTable::new(&[], &TOP_OPTIONS, |program, ext| ext.top_help(program)),
+        CommandTable::new(
+            &["analyze"],
+            &cmd_analyze::ANALYZE_OPTIONS,
+            usage::analyze_help,
+        ),
+        CommandTable::new(&["review"], &cmd_review::REVIEW_OPTIONS, usage::review_help)
+            .inherits(&cmd_analyze::ANALYZE_OPTIONS),
+        CommandTable::new(&["ci"], &cmd_ci::CI_OPTIONS, usage::ci_help)
+            .inherits(&cmd_review::REVIEW_OPTIONS)
+            .inherits(&cmd_analyze::ANALYZE_OPTIONS),
+        fmt,
+        CommandTable::new(
+            &["catalog"],
+            &cmd_catalog::CATALOG_OPTIONS,
+            usage::catalog_help,
+        ),
+        CommandTable::new(
+            &["catalog", "pull"],
+            &cmd_catalog::CATALOG_PULL_OPTIONS,
+            usage::catalog_help,
+        ),
+        CommandTable::new(
+            &["catalog", "inspect"],
+            &cmd_catalog::CATALOG_OPTIONS,
+            usage::catalog_help,
+        ),
+        CommandTable::new(
+            &["catalog", "diff"],
+            &cmd_catalog::CATALOG_OPTIONS,
+            usage::catalog_help,
+        ),
+    ];
+    tables.extend(ext.command_tables());
+    tables
+}
 
 /// Run the command line `args`, program name first.
 pub fn run(args: Vec<String>, ext: &dyn Extension) {
@@ -53,17 +122,58 @@ pub fn dispatch(args: &[String], ext: &dyn Extension) {
         "analyze" | "risk" => cmd_analyze::handle_risk_command(args, ext),
         "ci" => cmd_ci::handle_ci_command(args, ext),
         "review" => cmd_review::handle_review_command(args, ext),
-        "catalog" => cmd_catalog::handle_catalog_command(args),
-        "--licenses" => print!("{}", include_str!("../THIRD_PARTY_LICENSES.txt")),
-        "-h" | "--help" | "help" => ext.usage(program),
-        "-V" | "--version" | "version" => println!("{}", ext.version()),
-        _ => {
-            eprintln!("Unknown command: {}", command);
-            eprintln!();
-            ext.usage(program);
-            process::exit(1);
-        }
+        "catalog" => cmd_catalog::handle_catalog_command(args, ext),
+        "help" => ext.usage(program),
+        "version" => println!("{}", ext.version()),
+        _ => match TOP_OPTIONS.named(command) {
+            Some((option, _)) => match option {
+                TopOption::Licenses => print_licenses(),
+                TopOption::Help => ext.usage(program),
+                TopOption::Version => println!("{}", ext.version()),
+                // A dialect given first is moved after its command.
+                TopOption::Dialect => unknown_command(program, command, ext),
+            },
+            None => unknown_command(program, command, ext),
+        },
     }
+}
+
+fn unknown_command(program: &str, command: &str, ext: &dyn Extension) -> ! {
+    eprintln!("Unknown command: {}", command);
+    eprintln!();
+    ext.usage(program);
+    process::exit(1);
+}
+
+/// Whether `arg` asks for help, the version or the licenses.
+fn is_informational(arg: &str) -> bool {
+    match TOP_OPTIONS.named(arg) {
+        Some((option, _)) => match option {
+            TopOption::Help | TopOption::Version | TopOption::Licenses => true,
+            TopOption::Dialect => false,
+        },
+        None => matches!(arg, "help" | "version"),
+    }
+}
+
+/// The licenses of what this binary is built from: the Business Source
+/// License of each open-edition unit, then the notices of its third-party
+/// components.
+fn print_licenses() {
+    const RULE: &str =
+        "================================================================================";
+    let own = lexega_core::UnitLicense {
+        unit: "lexega-cli",
+        text: include_str!("../LICENSE"),
+    };
+    for license in lexega_core::OPEN_EDITION_LICENSES.iter().chain([&own]) {
+        println!(
+            "{RULE}\n{}: Business Source License 1.1\n{RULE}\n",
+            license.unit
+        );
+        println!("{}", license.text);
+    }
+    print!("{}", include_str!("../THIRD_PARTY_LICENSES.txt"));
 }
 
 /// `args` with a `--dialect <DIALECT>` that precedes the command moved to the
@@ -71,15 +181,13 @@ pub fn dispatch(args: &[String], ext: &dyn Extension) {
 /// command that reads no dialect refuses it, as does a word that is no
 /// command, with the usage.
 fn dialect_after_command<'a>(args: &'a [String], ext: &dyn Extension) -> Cow<'a, [String]> {
-    if args.get(1).map(String::as_str) != Some("--dialect") {
+    let Some((TopOption::Dialect, declaration)) =
+        args.get(1).and_then(|arg| TOP_OPTIONS.named(arg))
+    else {
         return Cow::Borrowed(args);
-    }
+    };
     let Some(dialect) = args.get(2) else {
-        eprintln!(
-            "Error: --dialect requires a value ({})",
-            io::DIALECT_OPTIONS
-        );
-        process::exit(1);
+        fail(cmd_analyze::missing_dialect());
     };
     let Some(command) = args.get(3) else {
         return Cow::Owned(vec![args[0].clone()]);
@@ -88,10 +196,7 @@ fn dialect_after_command<'a>(args: &'a [String], ext: &dyn Extension) -> Cow<'a,
         command.as_str(),
         "fmt" | "format" | "analyze" | "risk" | "ci" | "review"
     ) || ext.reads_dialect(command);
-    let informational = matches!(
-        command.as_str(),
-        "-h" | "--help" | "help" | "-V" | "--version" | "version" | "--licenses"
-    );
+    let informational = is_informational(command);
     let mut moved = vec![args[0].clone(), command.clone()];
     moved.extend_from_slice(&args[4..]);
     if informational {
@@ -104,11 +209,8 @@ fn dialect_after_command<'a>(args: &'a [String], ext: &dyn Extension) -> Cow<'a,
         process::exit(1);
     }
     // Options end at a bare `--`; the dialect goes before what follows it.
-    let at = moved
-        .iter()
-        .position(|arg| arg == "--")
-        .unwrap_or(moved.len());
-    moved.splice(at..at, ["--dialect".to_string(), dialect.clone()]);
+    let at = split_at_end_of_options(&moved).0.len();
+    moved.splice(at..at, [declaration.long.to_string(), dialect.clone()]);
     Cow::Owned(moved)
 }
 

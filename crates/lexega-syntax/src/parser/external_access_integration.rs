@@ -16,6 +16,7 @@
 //! - COMMENT is Keyword(Comment), TAG is Keyword(Tag)
 //! - Must use lexeme matching with eq_ignore_ascii_case()
 
+use crate::ast::AstOrWord;
 use crate::ast::AstStmt;
 use crate::ast::{
     AstAlterExternalAccessIntegration, AstAlterExternalAccessIntegrationAction,
@@ -45,42 +46,9 @@ impl<'a> Parser<'a> {
         let create_keyword = self.last_token_id();
         let start = create_span.start;
 
-        // Optional: OR REPLACE
-        let (or_keyword, replace_keyword, or_replace_span) =
-            if let Some(tok) = self.peek_non_trivia() {
-                if matches!(&tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                    let or_tok = self
-                        .advance()
-                        .expect_invariant("OR keyword in CREATE EXTERNAL ACCESS INTEGRATION");
-                    let or_token_id = self.last_token_id();
-
-                    let replace_tok = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["REPLACE".to_string()])?;
-                    if !matches!(replace_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                        return Err(ParseError::new(
-                            replace_tok.span,
-                            ParseErrorKind::InvalidStatement {
-                                message: "Expected REPLACE after OR".to_string(),
-                            },
-                        ));
-                    }
-                    let replace_token_id = self.last_token_id();
-                    let or_replace_span = Span {
-                        start: or_tok.span.start,
-                        end: replace_tok.span.end,
-                    };
-                    (
-                        Some(or_token_id),
-                        Some(replace_token_id),
-                        Some(or_replace_span),
-                    )
-                } else {
-                    (None, None, None)
-                }
-            } else {
-                (None, None, None)
-            };
+        // Optional OR REPLACE or OR ALTER
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
+        let (or_keyword, replace_keyword) = or_clause.replace_tokens();
 
         // EXTERNAL keyword (Identifier, NOT Keyword!)
         let external_tok = self
@@ -370,9 +338,11 @@ impl<'a> Parser<'a> {
                                             start: prop_start,
                                             end: tok.span.end,
                                         }),
-                                        span: Span {
-                                            start: prop_start,
-                                            end,
+                                        text: crate::ast::UnreadText {
+                                            span: Span {
+                                                start: prop_start,
+                                                end,
+                                            },
                                         },
                                         kind: UnknownKind::Property,
                                         node_id: self.id_gen.next(),
@@ -430,7 +400,7 @@ impl<'a> Parser<'a> {
             span: stmt_span,
             syntax_id: Some(syntax_id),
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             external_span,
             access_span,

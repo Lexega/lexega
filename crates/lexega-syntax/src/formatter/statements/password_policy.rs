@@ -8,6 +8,7 @@
 //! - `ALTER PASSWORD POLICY [IF EXISTS] name { RENAME TO | SET | UNSET }`
 //! - `DROP PASSWORD POLICY [IF EXISTS] name`
 
+use crate::ast::AstOrWord;
 use crate::ast::{
     AstAlterPasswordPolicy, AstAlterPasswordPolicyActionKind, AstCreatePasswordPolicy,
     AstDropPasswordPolicy, CreatePolicyProperty,
@@ -55,6 +56,14 @@ pub fn format_create_password_policy(
                 printer.push_keyword_token_id(replace_kw);
             }
         }
+        // OR ALTER, as written
+        if let Some(or_alter) = stmt
+            .or_clause
+            .filter(|clause| clause.word == AstOrWord::Alter)
+        {
+            printer.space();
+            printer.push_keywords_span(or_alter.span);
+        }
 
         // PASSWORD (Identifier token)
         printer.space();
@@ -87,7 +96,7 @@ pub fn format_create_password_policy(
 
         // Extras (unknown properties - preserve as-is, from AST)
         for extra in &stmt.extras {
-            printer.push_span(extra.span);
+            printer.push_span(extra.text.span);
         }
 
         return Ok(());
@@ -95,9 +104,12 @@ pub fn format_create_password_policy(
 
     // Fallback: span-based
     printer.push_keyword_span(stmt.create_span);
-    if let Some(or_replace_span) = stmt.or_replace_span {
+    if let Some(or_clause) = stmt.or_clause {
         printer.space();
-        printer.push_span(or_replace_span);
+        match or_clause.word {
+            AstOrWord::Replace => printer.push_span(or_clause.span),
+            AstOrWord::Alter | AstOrWord::Refresh => printer.push_keywords_span(or_clause.span),
+        }
     }
     printer.space();
     printer.push_span(stmt.password_span);
@@ -111,7 +123,7 @@ pub fn format_create_password_policy(
     printer.push_identifier_span_v2(stmt.policy_name_span);
     format_create_properties(printer, &stmt.properties);
     for extra in &stmt.extras {
-        printer.push_span(extra.span);
+        printer.push_span(extra.text.span);
     }
     Ok(())
 }

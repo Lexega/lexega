@@ -9,6 +9,8 @@
 use lexega_core::analyzer::RiskLevel;
 use std::io::IsTerminal;
 
+use crate::options::{Choice, Fold, ValueSet};
+
 /// User's `--color` preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorChoice {
@@ -17,14 +19,25 @@ pub enum ColorChoice {
     Never,
 }
 
+/// The values `--color` takes.
+pub const COLORS: ValueSet<ColorChoice> = ValueSet::new(
+    Fold::AsciiLowercase,
+    &[
+        (ColorChoice::Auto, Choice::new("auto")),
+        (
+            ColorChoice::Always,
+            Choice::new("always").aliases(&["yes", "on"]),
+        ),
+        (
+            ColorChoice::Never,
+            Choice::new("never").aliases(&["no", "off"]),
+        ),
+    ],
+);
+
 impl ColorChoice {
     pub fn from_cli_arg(s: &str) -> Option<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "auto" => Some(ColorChoice::Auto),
-            "always" | "yes" | "on" => Some(ColorChoice::Always),
-            "never" | "no" | "off" => Some(ColorChoice::Never),
-            _ => None,
-        }
+        COLORS.read(s)
     }
 }
 

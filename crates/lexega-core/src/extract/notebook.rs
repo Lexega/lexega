@@ -12,7 +12,8 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::{python, ExtractError, ExtractedSql, OffsetMap, SqlCallPattern, SqlEmbedding};
+use super::cells::{extract_cells, Cell, CellLanguage};
+use super::{ExtractError, Extraction, OffsetMap, SqlCallPattern, SqlEmbedding};
 use crate::analyzer::LineIndex;
 
 /// Minimal representation of a Jupyter notebook (v4 schema), each cell's
@@ -20,11 +21,30 @@ use crate::analyzer::LineIndex;
 #[derive(Deserialize)]
 struct Notebook<'a> {
     #[serde(borrow)]
-    cells: Vec<Cell<'a>>,
+    cells: Vec<JsonCell<'a>>,
+    #[serde(default)]
+    metadata: serde_json::Value,
+}
+
+impl Notebook<'_> {
+    /// Whether the notebook's own language is SQL, as its metadata says:
+    /// Databricks' `application/vnd.databricks.v1+notebook.language`, the
+    /// kernel's `kernelspec.language` or `language_info.name`. A code cell
+    /// with no magic in such a notebook is SQL.
+    fn is_sql(&self) -> bool {
+        [
+            &self.metadata["application/vnd.databricks.v1+notebook"]["language"],
+            &self.metadata["kernelspec"]["language"],
+            &self.metadata["language_info"]["name"],
+        ]
+        .iter()
+        .find_map(|value| value.as_str())
+        .is_some_and(|language| language.eq_ignore_ascii_case("sql"))
+    }
 }
 
 #[derive(Deserialize)]
-struct Cell<'a> {
+struct JsonCell<'a> {
     cell_type: String,
     /// Cell source — a single string or an array of line strings.
     #[serde(borrow)]
@@ -115,176 +135,122 @@ fn json_escape_len(escape: &str) -> (usize, usize) {
     }
 }
 
-/// Extract SQL fragments from a Jupyter notebook (.ipynb) file.
+/// Extract the SQL of a Jupyter notebook (.ipynb) file.
 ///
 /// Identifies code cells that begin with `%sql` or `%%sql` magic commands
 /// and extracts the SQL content: for `%sql`, the rest of the cell, on the
 /// magic's line or after a line break. Also detects `%sql` lines inside a
-/// Python cell, and reads the Python in the other code cells as a `.py` file
-/// is read, for the calls `patterns` name. Each fragment is placed where its
-/// text is written in the notebook's JSON.
+/// Python cell, and reads the Python in the other code cells as one module,
+/// for the calls `patterns` name. Each fragment is placed where its text is
+/// written in the notebook's JSON.
 ///
 /// A file that is no notebook is an error.
 pub fn extract_sql(
     source: &str,
     file_path: &Path,
     patterns: &[SqlCallPattern],
-) -> Result<Vec<ExtractedSql>, ExtractError> {
+) -> Result<Extraction, ExtractError> {
     let invalid = |e: serde_json::Error| ExtractError::InvalidNotebook(e.to_string());
     let notebook: Notebook = serde_json::from_str(source).map_err(invalid)?;
     let lines = LineIndex::new(source);
-
-    let mut results = Vec::new();
-    let mut python_cells: Vec<PythonCell> = Vec::new();
-
+    let sql_notebook = notebook.is_sql();
+    let mut cells = Vec::new();
     for cell in &notebook.cells {
         let read = CellText::read(cell.source, source).map_err(invalid)?;
         if cell.cell_type != "code" {
             continue;
         }
-        let cell_source = read.text.as_str();
-        let trimmed = cell_source.trim_start();
-        let magic_at = cell_source.len() - trimmed.len();
-        // The magic SQL in `cell_source` from byte `from` to `to`, as a
-        // fragment placed where its text is written.
-        let magic_sql = |from: usize, to: usize| {
-            let text = &cell_source[from..to];
-            let sql = text.trim();
-            let sql_at = from + text.len() - text.trim_start().len();
-            (!sql.is_empty()).then(|| {
-                ExtractedSql::placed_in(
-                    sql.to_string(),
-                    file_path,
-                    (source, &lines),
-                    &OffsetMap::starting_at(sql_at).then(&read.map, sql.len()),
-                    SqlEmbedding::NotebookMagicSql,
-                    false,
-                )
-            })
-        };
+        cells.extend(code_cell(&read, sql_notebook));
+    }
+    Ok(extract_cells(&cells, file_path, (source, &lines), patterns))
+}
 
-        // %%sql cell magic — entire cell is SQL
-        if let Some(after_prefix) = trimmed.strip_prefix("%%sql") {
-            let body_at = magic_at + "%%sql".len();
-            // %%sql is a cell magic — SQL starts on the next line; all
-            // on its line where there is none.
-            let sql_at = after_prefix
-                .find('\n')
-                .map_or(body_at, |newline_pos| body_at + newline_pos + 1);
-            results.extend(magic_sql(sql_at, cell_source.len()));
-        }
-        // %sql line magic — the rest of the cell is SQL, from the
-        // magic's line or from the lines after it
-        else if trimmed
-            .strip_prefix("%sql")
-            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-        {
-            results.extend(magic_sql(magic_at + "%sql".len(), cell_source.len()));
-        }
-        // Multi-line %sql (each line after %sql on its own line)
-        else {
-            // Check each line for %sql prefix
-            let mut line_at = 0;
-            for line in cell_source.split_inclusive('\n') {
-                let text = line.trim_end_matches(['\r', '\n']);
-                let line_trimmed = text.trim_start();
-                if line_trimmed.starts_with("%sql ") || line_trimmed.starts_with("%sql\t") {
-                    let sql_at = line_at + text.len() - line_trimmed.len() + "%sql".len();
-                    results.extend(magic_sql(sql_at, line_at + text.len()));
-                }
-                line_at += line.len();
-            }
-            // Another cell magic (`%%bash`, …) holds no Python.
-            if !trimmed.starts_with("%%") {
-                python_cells.push(PythonCell {
-                    text: without_ipython_syntax(cell_source),
-                    cell: read,
-                });
+/// The cells of code a code cell holds: its SQL, by its magic or by the
+/// notebook's language, and its Python.
+fn code_cell(read: &CellText, sql_notebook: bool) -> Vec<Cell> {
+    let cell_source = read.text.as_str();
+    let trimmed = cell_source.trim_start();
+    let magic_at = cell_source.len() - trimmed.len();
+    // The SQL in `cell_source` from byte `from` to `to`.
+    let sql = |from: usize, to: usize| Cell {
+        language: CellLanguage::Sql(SqlEmbedding::NotebookMagicSql),
+        text: cell_source[from..to].to_string(),
+        map: OffsetMap::starting_at(from).then(&read.map, to - from),
+    };
+
+    // In a SQL notebook, a cell with no magic is SQL whole; `%python`
+    // makes one Python.
+    if sql_notebook && !trimmed.starts_with('%') {
+        return vec![sql(magic_at, cell_source.len())];
+    }
+    if sql_notebook {
+        if let Some(after) = trimmed.strip_prefix("%python") {
+            if after.starts_with(char::is_whitespace) || after.is_empty() {
+                // The magic's line is emptied, so the Python keeps its
+                // place.
+                let mut text = cell_source.to_string();
+                let end = magic_at + "%python".len();
+                text.replace_range(magic_at..end, &" ".repeat(end - magic_at));
+                return vec![python_cell(&without_ipython_syntax(&text), read)];
             }
         }
     }
-
-    // The cells share one namespace, so the Python in them is one module: a
-    // query assigned in one cell and run in a later one is found. Where the
-    // module does not parse (one cell is not Python), each cell is read alone.
-    let notebook_text = (source, &lines);
-    let mut found = python_in_cells(&python_cells, file_path, patterns, notebook_text);
-    if found.is_empty() && python_cells.len() > 1 {
-        for cell in &python_cells {
-            found.extend(python_in_cells(
-                std::slice::from_ref(cell),
-                file_path,
-                patterns,
-                notebook_text,
-            ));
-        }
+    // %%sql cell magic — entire cell is SQL
+    if let Some(after_prefix) = trimmed.strip_prefix("%%sql") {
+        let body_at = magic_at + "%%sql".len();
+        // %%sql is a cell magic — SQL starts on the next line; all on its
+        // line where there is none.
+        let sql_at = after_prefix
+            .find('\n')
+            .map_or(body_at, |newline_pos| body_at + newline_pos + 1);
+        return vec![sql(sql_at, cell_source.len())];
     }
-    results.extend(found);
-    results.sort_by_key(|fragment| (fragment.origin.line, fragment.origin.column));
-
-    Ok(results)
+    // %sql line magic — the rest of the cell is SQL, from the magic's line
+    // or from the lines after it
+    if trimmed
+        .strip_prefix("%sql")
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    {
+        return vec![sql(magic_at + "%sql".len(), cell_source.len())];
+    }
+    // `%sql` lines in a Python cell, each its own SQL.
+    let mut cells = Vec::new();
+    let mut line_at = 0;
+    for line in cell_source.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\r', '\n']);
+        let line_trimmed = text.trim_start();
+        if line_trimmed.starts_with("%sql ") || line_trimmed.starts_with("%sql\t") {
+            let sql_at = line_at + text.len() - line_trimmed.len() + "%sql".len();
+            cells.push(sql(sql_at, line_at + text.len()));
+        }
+        line_at += line.len();
+    }
+    // Another cell magic (`%%bash`, …) holds no Python.
+    if !trimmed.starts_with("%%") {
+        cells.push(python_cell(&without_ipython_syntax(cell_source), read));
+    }
+    cells
 }
 
-/// The Python of a code cell, ready to join with the others.
-struct PythonCell {
-    /// The cell's text with IPython lines emptied.
-    text: String,
-    /// The cell's text as written, and where it is in the notebook.
-    cell: CellText,
-}
-
-/// The fragments in `cells` read as one Python module, each placed where it
-/// is written in `notebook`, the notebook's JSON text and its line index.
-fn python_in_cells(
-    cells: &[PythonCell],
-    file_path: &Path,
-    patterns: &[SqlCallPattern],
-    notebook: (&str, &LineIndex),
-) -> Vec<ExtractedSql> {
-    let mut module = String::new();
-    // Where each byte of the module is in the notebook: each line of a cell
-    // where that line is written, an emptied line at its end.
-    let mut placed = OffsetMap::default();
-    for cell in cells {
-        let mut to_cell = OffsetMap::default();
-        let start = module.len();
-        let mut written = 0;
-        for (line, as_written) in cell
-            .text
-            .split_inclusive('\n')
-            .zip(cell.cell.text.split_inclusive('\n'))
-        {
-            to_cell.push(
-                module.len() - start,
-                written + as_written.len() - line.len(),
-            );
-            module.push_str(line);
-            written += as_written.len();
-        }
-        if !module.ends_with('\n') {
-            module.push('\n');
-        }
-        for (from, to) in to_cell.then(&cell.cell.map, module.len() - start).0 {
-            placed.push(start + from, to);
-        }
+/// A Python cell of `text`, the cell `read` with lines emptied: each line
+/// placed where the end of its line is written, an emptied line at its
+/// line break.
+fn python_cell(text: &str, read: &CellText) -> Cell {
+    let mut to_cell = OffsetMap::default();
+    let (mut at, mut written) = (0, 0);
+    for (line, as_written) in text
+        .split_inclusive('\n')
+        .zip(read.text.split_inclusive('\n'))
+    {
+        to_cell.push(at, written + as_written.len() - line.len());
+        at += line.len();
+        written += as_written.len();
     }
-    let module_lines = LineIndex::new(&module);
-    python::extract_sql(&module, file_path, patterns)
-        .into_iter()
-        .filter_map(|fragment| {
-            let at =
-                module_lines.offset_at(&module, fragment.origin.line, fragment.origin.column)?;
-            let map = OffsetMap::starting_at(at).then(&placed, fragment.sql.len());
-            Some(ExtractedSql::placed_in(
-                fragment.sql,
-                file_path,
-                notebook,
-                &map,
-                fragment.embedding,
-                fragment.has_interpolation,
-            ))
-        })
-        .collect()
+    Cell {
+        language: CellLanguage::Python,
+        text: text.to_string(),
+        map: to_cell.then(&read.map, text.len()),
+    }
 }
 
 /// `cell` with each IPython line magic (`%…`) and shell escape (`!…`) line
@@ -311,8 +277,10 @@ mod tests {
         SqlCallPattern::spark_defaults()
     }
 
-    fn extract(nb: &str) -> Vec<ExtractedSql> {
-        extract_sql(nb, &PathBuf::from("test.ipynb"), &patterns()).expect("a notebook")
+    fn extract(nb: &str) -> Vec<super::super::ExtractedSql> {
+        extract_sql(nb, &PathBuf::from("test.ipynb"), &patterns())
+            .expect("a notebook")
+            .fragments
     }
 
     /// A notebook as Jupyter writes one: each line of a cell's source a
@@ -339,6 +307,28 @@ mod tests {
         let at = nb.find(text).expect("written");
         let place = crate::analyzer::LineIndex::new(nb).position(nb, at);
         (place.line, place.column)
+    }
+
+    // In a notebook whose language is SQL, a cell with no magic is SQL;
+    // a `%python` cell is read as Python.
+    #[test]
+    fn a_sql_notebook_cell_is_sql_without_magic() {
+        let nb = serde_json::json!({
+            "cells": [
+                {"cell_type": "code", "source": "DELETE FROM main.s.audit"},
+                {"cell_type": "markdown", "source": "notes"},
+                {"cell_type": "code", "source": "%python\nspark.sql(\"DROP TABLE main.s.tmp\")"},
+            ],
+            "metadata": {"application/vnd.databricks.v1+notebook": {"language": "sql"}},
+        })
+        .to_string();
+        let sqls: Vec<String> = extract(&nb).into_iter().map(|f| f.sql).collect();
+        assert_eq!(sqls, ["DELETE FROM main.s.audit", "DROP TABLE main.s.tmp"]);
+        // In a Python notebook the same first cell is Python, and holds no SQL.
+        let python = nb.replace("\"sql\"", "\"python\"");
+        assert!(extract(&python)
+            .iter()
+            .all(|f| f.sql != "DELETE FROM main.s.audit"));
     }
 
     #[test]

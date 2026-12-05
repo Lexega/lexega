@@ -10,10 +10,11 @@ use crate::{
     analyze_reading_last, analyze_risk_core, analyzer, ast, build_script_context_fold,
     builtin_load_failure_to_parse_error, ddl_family, ddl_statement_facts, error,
     evaluate_statements, facts, flat_stmts_for_rules, ir, parse_sql, parse_sql_with_dialect,
-    parse_with_optional_dialect, prepare_and_parse_for_analysis,
-    prepare_sql_for_analysis_with_context, privilege_plan_facts, query_facts, reported_unwalked,
-    rules, script_relations, template, CarriedRelations, DdlFamily, DdlReading, DialectScope,
-    FamilyReader, LastStatement, PreparedScript, QueryReading, ScriptAnalysis,
+    parse_with_optional_dialect, parsed_secrets, prepare_and_parse_for_analysis,
+    prepare_sql_for_analysis_with_context, privilege_plan_facts, query_facts, rules,
+    script_relations, secret_parameters_of, template, CarriedRelations, DdlFamily, DdlReading,
+    DialectScope, FamilyReader, LastStatement, PreparedScript, QueryReading, ScriptAnalysis,
+    SecretParameter,
 };
 
 /// Runs analysis with the semantic depth its reasoning provider supplies.
@@ -95,6 +96,7 @@ impl<'r> Engine<'r> {
         source_file: Option<&str>,
         model_catalog: Option<&ir::model_catalog::ModelCatalog>,
     ) -> Result<analyzer::AnalysisReport, analyzer::RiskError> {
+        let _jinja = crate::ir::normalize::read_jinja_as(render.jinja_delimiters);
         analyze_risk_core(
             render,
             script,
@@ -123,6 +125,7 @@ impl<'r> Engine<'r> {
         model_catalog: Option<&ir::model_catalog::ModelCatalog>,
         read_last: &mut dyn FnMut(LastStatement<'_>),
     ) -> Result<analyzer::AnalysisReport, analyzer::RiskError> {
+        let _jinja = crate::ir::normalize::read_jinja_as(render.jinja_delimiters);
         analyze_reading_last(
             render,
             script,
@@ -154,6 +157,7 @@ impl<'r> Engine<'r> {
         model_catalog: Option<&ir::model_catalog::ModelCatalog>,
         carried: &mut CarriedRelations,
     ) -> Result<analyzer::AnalysisReport, analyzer::RiskError> {
+        let _jinja = crate::ir::normalize::read_jinja_as(render.jinja_delimiters);
         analyze_carrying(
             render,
             script,
@@ -265,6 +269,7 @@ impl<'r> Engine<'r> {
         catalog_index: Option<&crate::catalog::CatalogIndex>,
         source_file: Option<&str>,
     ) -> Result<analyzer::AnalysisReport, analyzer::RiskError> {
+        let _jinja = crate::ir::normalize::read_jinja_as(render.jinja_delimiters);
         let (render, script) = substituted_and_parsed(render, policy_config)?;
         analyze_risk_core(
             &render,
@@ -278,6 +283,19 @@ impl<'r> Engine<'r> {
         )
     }
 
+    /// The parameters of the routines `render`'s text creates that take a
+    /// secret, by the evidence its analysis finds: each written, or passed
+    /// on, where a secret's value goes ([`SecretParameter`]).
+    pub fn secret_parameters(
+        &self,
+        render: &template::RenderArtifacts,
+        policy_config: &analyzer::AnalysisConfig,
+    ) -> Result<Vec<SecretParameter>, analyzer::RiskError> {
+        let _jinja = crate::ir::normalize::read_jinja_as(render.jinja_delimiters);
+        let (render, script) = substituted_and_parsed(render, policy_config)?;
+        secret_parameters_of(&render, &script, policy_config, self.reasoning)
+    }
+
     /// [`Self::analyze_risk_with_source_map`], keeping what comparing the
     /// script with another reads: the text analysed, each statement's facts
     /// and the report's findings occurrence by occurrence
@@ -289,6 +307,7 @@ impl<'r> Engine<'r> {
         catalog_index: Option<&crate::catalog::CatalogIndex>,
         source_file: Option<&str>,
     ) -> Result<ScriptAnalysis, analyzer::RiskError> {
+        let _jinja = crate::ir::normalize::read_jinja_as(render.jinja_delimiters);
         let (render, script) = substituted_and_parsed(render, policy_config)?;
         analyze_for_comparison(
             &render,
@@ -321,7 +340,7 @@ impl<'r> Engine<'r> {
         Ok(evaluate_statements(
             &flat_stmts_for_rules(&script),
             &fold,
-            &reported_unwalked(&script, sql, None),
+            &parsed_secrets(&script, sql, None),
             corpus,
             None,
             None,
@@ -355,7 +374,7 @@ impl<'r> Engine<'r> {
         Ok(evaluate_statements(
             &flat_stmts_for_rules(&script),
             &fold,
-            &reported_unwalked(&script, sql, None),
+            &parsed_secrets(&script, sql, None),
             corpus,
             None,
             None,
@@ -432,10 +451,13 @@ impl<'r> Engine<'r> {
         let read_in = dialect.unwrap_or(snowflake.as_ref());
         let meaning = read_in.syntax_meaning();
         let bodies_dialect = run_bodies_dialect(dialect_name);
+        // `sql` is text as the caller wrote it: no render read an environment.
+        let withheld = template::WithheldTexts::default();
         let (relations, bodies) = script_relations(
             &script,
             sql,
             &[],
+            template::TemplateHoles::default(),
             &fold,
             &functions,
             read_in,
@@ -446,10 +468,12 @@ impl<'r> Engine<'r> {
             &[],
             crate::RunTexts::Read {
                 dialect: &bodies_dialect,
+                withheld: &withheld,
                 analysed: false,
             },
         );
-        let bodies = bodies.unwrap_or_else(|| crate::DynamicBodies::lending(&bodies_dialect));
+        let bodies =
+            bodies.unwrap_or_else(|| crate::DynamicBodies::lending(&bodies_dialect, &withheld));
         let script_reasoning = reasoning.for_script(facts::reasoning::ScriptInputs {
             script: &script,
             source: sql,
@@ -465,6 +489,7 @@ impl<'r> Engine<'r> {
         let query = QueryReading {
             sql,
             placeholders: &[],
+            holes: crate::template::TemplateHoles::default(),
             fold: &fold,
             functions: &functions,
             meaning,
@@ -474,7 +499,6 @@ impl<'r> Engine<'r> {
             reasoning,
             output_columns: false,
             last: None,
-            shown_tags: &[],
         };
         let ddl = DdlReading::new(
             &script,
@@ -489,7 +513,7 @@ impl<'r> Engine<'r> {
         Ok(evaluate_statements(
             &flat_stmts_for_rules(&script),
             &fold,
-            &reported_unwalked(&script, sql, dialect),
+            &parsed_secrets(&script, sql, dialect),
             corpus,
             None,
             None,
@@ -586,10 +610,13 @@ impl<'r> Engine<'r> {
         let read_in = dialect.unwrap_or(snowflake.as_ref());
         let meaning = read_in.syntax_meaning();
         let bodies_dialect = run_bodies_dialect(dialect_name);
+        // `sql` is text as the caller wrote it: no render read an environment.
+        let withheld = template::WithheldTexts::default();
         let (relations, bodies) = script_relations(
             &script,
             sql,
             &[],
+            template::TemplateHoles::default(),
             &fold,
             &functions,
             read_in,
@@ -600,10 +627,12 @@ impl<'r> Engine<'r> {
             &[],
             crate::RunTexts::Read {
                 dialect: &bodies_dialect,
+                withheld: &withheld,
                 analysed: false,
             },
         );
-        let bodies = bodies.unwrap_or_else(|| crate::DynamicBodies::lending(&bodies_dialect));
+        let bodies =
+            bodies.unwrap_or_else(|| crate::DynamicBodies::lending(&bodies_dialect, &withheld));
         let mut script_reasoning = reasoning.for_script(facts::reasoning::ScriptInputs {
             script: &script,
             source: sql,
@@ -619,6 +648,7 @@ impl<'r> Engine<'r> {
         let query = QueryReading {
             sql,
             placeholders: &[],
+            holes: crate::template::TemplateHoles::default(),
             fold: &fold,
             functions: &functions,
             meaning,
@@ -628,12 +658,11 @@ impl<'r> Engine<'r> {
             reasoning,
             output_columns: false,
             last: None,
-            shown_tags: &[],
         };
         Ok(evaluate_statements(
             &flat_stmts_for_rules(&script),
             &fold,
-            &reported_unwalked(&script, sql, dialect),
+            &parsed_secrets(&script, sql, dialect),
             corpus,
             None,
             None,
@@ -683,7 +712,7 @@ impl<'r> Engine<'r> {
         Ok(evaluate_statements(
             &flat_stmts_for_rules(&script),
             &fold,
-            &reported_unwalked(&script, sql, None),
+            &parsed_secrets(&script, sql, None),
             corpus,
             None,
             None,
@@ -745,7 +774,7 @@ fn substituted_and_parsed<'a>(
         // already in the stats); each stage's own records attach below iff
         // their offsets index the final text.
         if prepared.sql != folded.sql {
-            folded.placeholder_spans.clear();
+            folded.clear_placeholder_spans();
         }
         folded.sql = prepared.sql.into_owned();
         // SnowSQL records index its output — the final text — by construction.

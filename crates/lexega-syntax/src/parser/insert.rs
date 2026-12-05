@@ -1,9 +1,10 @@
 // Copyright (c) 2025-2026 Lexega LLC
 // SPDX-License-Identifier: BUSL-1.1
 
+use crate::ast::AstOrWord;
 use crate::ast::*;
 use crate::error::{ExpectInvariant, ParseError};
-use crate::lexer::{Keyword, TokenKind};
+use crate::lexer::{Keyword, Punctuation, TokenKind};
 use crate::parser::Parser;
 use crate::Span;
 
@@ -35,11 +36,15 @@ struct InsertTargetParsed {
     columns_span: Option<Span>,
     columns: Vec<AstExpr>,
     column_count: Option<usize>,
+    /// `BY NAME` in place of the column list (Databricks).
+    by_name_span: Option<Span>,
     end: u32,
     into_span: Option<Span>,
     /// `TABLE` before the target (Databricks).
     table_keyword_span: Option<Span>,
     table_hints: Option<Box<crate::ast::AstTableHintClause>>,
+    /// `ONCE` after `INTO` (Databricks, in a flow: `INSERT INTO ONCE t`).
+    once_span: Option<Span>,
 }
 
 /// Whether a DML target's grammar lets its alias follow the name without `AS`.
@@ -77,11 +82,11 @@ impl<'a> Parser<'a> {
     /// The target of a DML statement whose tokens are
     /// `self.tokens[start..end]` (`start < end`), read as `name [WITH
     /// (hints)] [[AS] alias]` ([`Self::object_ref_at`] reads `name`), and
-    /// its alias. A range of any other shape is a target whose span covers
-    /// the whole range, with no parts and no alias. The target carries
-    /// `node_id`.
+    /// its alias, with the argument of a first part `IDENTIFIER(…)`. A range
+    /// of any other shape is a target whose span covers the whole range,
+    /// with no parts and no alias. The target carries `node_id`.
     pub(crate) fn dml_target(
-        &self,
+        &mut self,
         start: usize,
         end: usize,
         form: DmlTargetAlias,
@@ -95,7 +100,13 @@ impl<'a> Parser<'a> {
                 Some((name, alias))
             });
         match read {
-            Some(target) => target,
+            Some((mut target, alias)) => {
+                // The argument of a first part `IDENTIFIER(…)`.
+                if let Some((_, arguments)) = self.identifier_arguments_at(start) {
+                    target.set_identifier_args(arguments);
+                }
+                (target, alias)
+            }
             // Not a name with an alias: the range is not one name either.
             None => (self.object_ref_of_range(start, end, node_id), None),
         }
@@ -285,10 +296,186 @@ impl<'a> Parser<'a> {
             && self.dialect.is_table_valued_function(written)
     }
 
+    /// Whether a Databricks `REPLACE WHERE`, `REPLACE USING (…)` or
+    /// `REPLACE ON` clause of an INSERT starts at `i`.
+    fn insert_replace_at(&self, i: usize) -> bool {
+        self.word_at(i, "REPLACE")
+            && (self.word_at(i + 1, "WHERE")
+                || self.word_at(i + 1, "ON")
+                || (self.word_at(i + 1, "USING") && self.parens_end(i + 2).is_some()))
+    }
+
+    /// The index past the condition of a `REPLACE ON` that starts at `i`:
+    /// where the statement's source starts. The source is a query's first
+    /// word outside any parentheses, or a parenthesized query written
+    /// straight after an operand that ends the statement, with or without
+    /// an alias (`t.k = s.k (SELECT …) s`). One after an operator or a
+    /// keyword (`= (SELECT …)`, `IN (SELECT …)`) is the condition's own, as
+    /// is a call's argument list (`coalesce((SELECT …), 0)`).
+    fn replace_on_condition_end(&self, i: usize) -> usize {
+        use crate::lexer::Punctuation;
+        let ends_statement = |j: usize| {
+            self.tokens.get(j).is_none_or(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Eof | TokenKind::Punctuation(Punctuation::Semi)
+                )
+            })
+        };
+        let source_group_at = |open: usize| {
+            let Some(close_end) = self.parens_end(open) else {
+                return false;
+            };
+            let alias_at = close_end + usize::from(self.word_at(close_end, "AS"));
+            crate::parser::set_operations::query_starts_at(self, open + 1)
+                && (ends_statement(close_end)
+                    || (self
+                        .tokens
+                        .get(alias_at)
+                        .is_some_and(|t| matches!(t.kind, TokenKind::Identifier { .. }))
+                        && ends_statement(alias_at + 1)))
+        };
+        let mut depth = 0usize;
+        let mut at = i;
+        while let Some(tok) = self.tokens.get(at) {
+            let kind = &tok.kind;
+            if ends_statement(at) {
+                break;
+            }
+            if matches!(kind, TokenKind::Punctuation(Punctuation::RParen)) {
+                depth = depth.saturating_sub(1);
+            } else if matches!(kind, TokenKind::Punctuation(Punctuation::LParen)) {
+                // An operand: a name, a literal or a group, a keyword
+                // standing as a name included (`s.id`, `ID` a keyword).
+                let after_operand = at > i && {
+                    let before = &self.tokens[at - 1];
+                    let after_dot = at - 1 > i
+                        && matches!(
+                            self.tokens[at - 2].kind,
+                            TokenKind::Punctuation(Punctuation::Dot)
+                        );
+                    matches!(
+                        before.kind,
+                        TokenKind::Identifier { .. }
+                            | TokenKind::Literal(_)
+                            | TokenKind::Punctuation(Punctuation::RParen)
+                    ) || (after_dot && self.can_be_identifier_after_dot_token(before))
+                        || self.can_be_identifier_token(before)
+                };
+                if depth == 0 && after_operand && source_group_at(at) {
+                    break;
+                }
+                depth += 1;
+            } else if depth == 0
+                && at > i
+                && matches!(
+                    kind,
+                    TokenKind::Keyword(
+                        Keyword::Select | Keyword::With | Keyword::Values | Keyword::Table
+                    )
+                )
+            {
+                break;
+            }
+            at += 1;
+        }
+        at
+    }
+
+    /// A `SEQUENCE BY <expr>` at the current token, consumed: the
+    /// expression, read from the tokens before `past`. `None`, consuming
+    /// nothing, where none is written or no expression follows. A change
+    /// flow applies its changes in that order; an insert's `REPLACE USING`
+    /// keeps the row of each key that comes last in it. It records no
+    /// secrets.
+    pub(crate) fn take_sequence_by(&mut self, past: usize) -> Option<crate::ast::AstExpr> {
+        let first = self.words_end(self.idx, &["SEQUENCE", "BY"])?;
+        let (all, at) = (self.tokens, self.idx);
+        self.tokens = all.get(..past)?;
+        self.idx = first;
+        let expr =
+            self.without_recording_secrets(|p| p.try_read(|p| p.parse_expr_without_recovery()));
+        self.tokens = all;
+        if expr.is_none() {
+            self.idx = at;
+        }
+        expr
+    }
+
+    /// The `REPLACE WHERE | USING | ON` clause at the current token,
+    /// consumed.
+    pub(crate) fn parse_insert_replace(
+        &mut self,
+    ) -> crate::error::ParseResult<Option<crate::ast::AstInsertReplace>> {
+        use crate::ast::AstInsertReplace;
+        if !self.insert_replace_at(self.idx) {
+            return Ok(None);
+        }
+        let start = self.tokens[self.idx].span.start;
+        if self.word_at(self.idx + 1, "WHERE") {
+            self.idx += 2;
+            let condition = self.parse_expr()?;
+            return Ok(Some(AstInsertReplace::Where {
+                span: Span {
+                    start,
+                    end: condition.span().end,
+                },
+                condition: Box::new(condition),
+            }));
+        }
+        if self.word_at(self.idx + 1, "USING") {
+            let open = self.idx + 2;
+            let close = self.parens_end(open).unwrap_or(open + 1);
+            let names: Vec<Span> = self.tokens[open + 1..close - 1]
+                .iter()
+                .filter(|t| matches!(t.kind, TokenKind::Identifier { .. } | TokenKind::Keyword(_)))
+                .map(|t| t.span)
+                .collect();
+            let columns = names
+                .into_iter()
+                .filter_map(|name| self.expr_written_at(name))
+                .collect();
+            let mut end = self.tokens[close - 1].span.end;
+            self.idx = close;
+            // A flow's `SEQUENCE BY <column>`, which the source follows.
+            let source = self.replace_on_condition_end(close + 2);
+            let sequence_by = self.take_sequence_by(source).map(Box::new);
+            if let Some(column) = &sequence_by {
+                end = column.span().end;
+            }
+            return Ok(Some(AstInsertReplace::Using {
+                span: Span { start, end },
+                columns,
+                sequence_by,
+            }));
+        }
+        let first = self.idx + 2;
+        let past = self.replace_on_condition_end(first);
+        let Some(condition) = self.expr_of_tokens(first, past) else {
+            return Err(crate::error::ParseError::new(
+                self.tokens[self.idx + 1].span,
+                crate::error::ParseErrorKind::MissingClause {
+                    clause: "REPLACE ON requires a condition before the source".to_string(),
+                },
+            ));
+        };
+        self.idx = past;
+        Ok(Some(AstInsertReplace::On {
+            span: Span {
+                start,
+                end: condition.span().end,
+            },
+            condition: Box::new(condition),
+        }))
+    }
+
+    /// `once_after_into`: the statement may write `ONCE` after `INTO`, as a
+    /// Databricks flow's `INSERT` may.
     fn parse_insert_target_and_columns(
         &mut self,
         span_end: u32,
         overwrite: bool,
+        once_after_into: bool,
     ) -> crate::error::ParseResult<InsertTargetParsed> {
         let mut target_table: Option<AstObjectRef> = None;
         let target_node_id = self.id_gen.next();
@@ -309,6 +496,57 @@ impl<'a> Parser<'a> {
                     .expect_invariant("INTO keyword confirmed by peek");
                 into_span = Some(into_tok.span);
                 has_into = true;
+            }
+        }
+
+        // `INTO ONCE <target>`: the word `ONCE` is the keyword where the
+        // target's name follows it; otherwise it is the target's name, as
+        // where a reserved word or a clause that follows a target comes next
+        // (`BY NAME`, `PARTITION`, `REPLACE WHERE | USING | ON`).
+        let mut once_span: Option<Span> = None;
+        if once_after_into && has_into && self.word_at(self.idx, "ONCE") {
+            let after = crate::parser::principal::next_non_trivia_idx(self.tokens, self.idx + 1);
+            let clause_follows = |at: usize| {
+                self.words_end(at, &["BY", "NAME"]).is_some()
+                    || self.word_at(at, "PARTITION")
+                    || ["WHERE", "USING", "ON"]
+                        .iter()
+                        .any(|word| self.words_end(at, &["REPLACE", word]).is_some())
+            };
+            // What may follow a target: its column list, a clause of it, the
+            // query or values that fill it, or the statement's end. A name
+            // after `ONCE` followed by anything else (`INSERT INTO once
+            // SELECT 1`, where `SELECT 1` would be a name and a literal) is
+            // no target.
+            let follows_a_target = |at: Option<usize>| match at {
+                None => true,
+                Some(at) => {
+                    let punctuation = |mark: Punctuation| {
+                        self.tokens
+                            .get(at)
+                            .is_some_and(|tok| tok.kind == TokenKind::Punctuation(mark))
+                    };
+                    punctuation(Punctuation::Semi)
+                        || punctuation(Punctuation::LParen)
+                        || clause_follows(at)
+                        || ["SELECT", "VALUES", "WITH", "TABLE", "FROM"]
+                            .iter()
+                            .any(|word| self.word_at(at, word))
+                }
+            };
+            let name_follows = after
+                .filter(|at| !clause_follows(*at))
+                .and_then(|at| self.name_span_at(at, crate::parser::core::NamePosition::Object))
+                .is_some_and(|(next, _)| {
+                    follows_a_target(crate::parser::principal::next_non_trivia_idx(
+                        self.tokens,
+                        next,
+                    ))
+                });
+            if name_follows {
+                let once = self.advance().expect_invariant("ONCE confirmed by word_at");
+                once_span = Some(once.span);
+                updated_end = once.span.end;
             }
         }
 
@@ -353,6 +591,13 @@ impl<'a> Parser<'a> {
                 self.idx = next;
             }
             while let Some(t) = self.peek() {
+                // A `REPLACE WHERE | USING | ON` clause, or `BY NAME`,
+                // follows the target.
+                if self.insert_replace_at(self.idx)
+                    || self.words_end(self.idx, &["BY", "NAME"]).is_some()
+                {
+                    break;
+                }
                 match &t.kind {
                     TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
                     | TokenKind::Keyword(Keyword::Values)
@@ -365,6 +610,10 @@ impl<'a> Parser<'a> {
                     TokenKind::Identifier { .. }
                         if stop_at_exec && t.lexeme(self.source).eq_ignore_ascii_case("EXEC") =>
                     {
+                        break
+                    }
+                    // A pipe query written from its FROM list heads the source.
+                    TokenKind::Keyword(Keyword::From) if self.dialect.supports_pipe_syntax() => {
                         break
                     }
                     // `INSERT ... TABLE tbl` (MySQL, PostgreSQL) — TABLE heads a query
@@ -544,6 +793,20 @@ impl<'a> Parser<'a> {
             (Some(_), None) | (None, Some(_)) | (None, None) => Vec::new(),
         };
 
+        // Databricks: `BY NAME` in place of the column list.
+        let by_name_span = match (columns_span, self.words_end(self.idx, &["BY", "NAME"])) {
+            (None, Some(past)) => {
+                let clause = Span {
+                    start: self.tokens[self.idx].span.start,
+                    end: self.tokens[past - 1].span.end,
+                };
+                self.idx = past;
+                updated_end = clause.end;
+                Some(clause)
+            }
+            (Some(_), Some(_)) | (Some(_), None) | (None, None) => None,
+        };
+
         Ok(InsertTargetParsed {
             target_table,
             target_node_id,
@@ -552,10 +815,12 @@ impl<'a> Parser<'a> {
             columns_span,
             columns,
             column_count,
+            by_name_span,
             end: updated_end,
             into_span,
             table_keyword_span,
             table_hints,
+            once_span,
         })
     }
 
@@ -707,6 +972,28 @@ impl<'a> Parser<'a> {
                         .expect_invariant("ROW keyword confirmed by peek");
                     row_kw_start = Some(row_tok.span.start);
                     values_row_constructor = true;
+                }
+
+                // A row of one expression without parentheses, where the
+                // dialect writes one.
+                if let Some(expr) = (row_kw_start.is_none() && !is_value_synonym)
+                    .then(|| self.bare_values_row())
+                    .flatten()
+                {
+                    row_number += 1;
+                    body_end = Some(expr.span().end);
+                    values_rows_spans.push(expr.span());
+                    values_rows.push(vec![expr]);
+                    if self.peek().is_some_and(|comma| {
+                        matches!(
+                            comma.kind,
+                            TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+                        )
+                    }) {
+                        let _ = self.advance(); // consume comma
+                        continue;
+                    }
+                    break;
                 }
 
                 // Check if next token is opening paren (start of row)
@@ -1083,6 +1370,27 @@ impl<'a> Parser<'a> {
             (None, None)
         };
 
+        // Databricks: WITH SCHEMA EVOLUTION, before INTO or OVERWRITE.
+        let with_schema_evolution_span = self
+            .words_end(self.idx, &["WITH", "SCHEMA", "EVOLUTION"])
+            .map(|end| Span {
+                start: self.tokens[self.idx].span.start,
+                end: self.tokens[end - 1].span.end,
+            });
+        if let Some(clause) = with_schema_evolution_span {
+            self.idx += 3;
+            span.end = clause.end;
+        }
+
+        // Databricks, in a flow: INSERT ONCE INTO.
+        let once_span = self
+            .words_end(self.idx, &["ONCE", "INTO"])
+            .map(|_| self.tokens[self.idx].span);
+        if let Some(once) = once_span {
+            self.idx += 1;
+            span.end = once.end;
+        }
+
         // Optional OVERWRITE keyword
         if let Some(tok) = self.peek() {
             if tok.lexeme(self.source).eq_ignore_ascii_case("OVERWRITE") {
@@ -1096,26 +1404,9 @@ impl<'a> Parser<'a> {
 
         // Optional OR REPLACE (Databricks: INSERT OR REPLACE INTO ...)
         if overwrite_span.is_none() {
-            if let Some(tok) = self.peek() {
-                if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                    let saved_idx = self.idx;
-                    let or_tok = self.advance().expect_invariant("OR confirmed by peek");
-                    if let Some(next) = self.peek() {
-                        if matches!(next.kind, TokenKind::Keyword(Keyword::Replace)) {
-                            let repl_tok =
-                                self.advance().expect_invariant("REPLACE confirmed by peek");
-                            replace_span = Some(Span {
-                                start: or_tok.span.start,
-                                end: repl_tok.span.end,
-                            });
-                            span.end = repl_tok.span.end;
-                        } else {
-                            self.idx = saved_idx; // Not OR REPLACE — restore
-                        }
-                    } else {
-                        self.idx = saved_idx;
-                    }
-                }
+            replace_span = self.parse_or_clause(&[AstOrWord::Replace])?.or_replace();
+            if let Some(clause) = replace_span {
+                span.end = clause.end;
             }
         }
 
@@ -1137,7 +1428,8 @@ impl<'a> Parser<'a> {
 
         // Parse target table, optional PARTITION selection, optional table
         // hints, and optional column list
-        let target = self.parse_insert_target_and_columns(span.end, overwrite_span.is_some())?;
+        let target =
+            self.parse_insert_target_and_columns(span.end, overwrite_span.is_some(), true)?;
         let InsertTargetParsed {
             target_table,
             target_node_id,
@@ -1146,10 +1438,12 @@ impl<'a> Parser<'a> {
             columns_span,
             columns,
             column_count: _column_count,
+            by_name_span,
             end: updated_end,
             into_span: into_kw_span,
             table_keyword_span,
             table_hints,
+            once_span: once_after_into,
         } = target;
         span.end = updated_end;
 
@@ -1161,6 +1455,12 @@ impl<'a> Parser<'a> {
                     clause: "INSERT statement requires INTO clause with target table".to_string(),
                 },
             ));
+        }
+
+        // Databricks: REPLACE WHERE | USING | ON before the source.
+        let replace = self.parse_insert_replace()?;
+        if let Some(clause) = &replace {
+            span.end = clause.span().end;
         }
 
         // PostgreSQL: Parse optional OVERRIDING { SYSTEM | USER } VALUE
@@ -1344,6 +1644,7 @@ impl<'a> Parser<'a> {
         stmt.into_span = into_kw_span;
         stmt.table_keyword_span = table_keyword_span;
         stmt.columns = columns;
+        stmt.by_name_span = by_name_span;
         stmt.values_keyword_span = body.values_keyword_span;
         stmt.execute = body.execute;
         stmt.output = output;
@@ -1362,6 +1663,29 @@ impl<'a> Parser<'a> {
         stmt.set_assignments = body.set_assignments;
         stmt.on_duplicate_key_update = on_duplicate_key_update;
         stmt.values_row_constructor = body.values_row_constructor;
+        stmt.with_schema_evolution_span = with_schema_evolution_span;
+        stmt.once_span = once_span.or(once_after_into);
+        // The alias of a parenthesized query a `REPLACE ON` reads.
+        if matches!(replace, Some(crate::ast::AstInsertReplace::On { .. }))
+            && matches!(stmt.source_kind, AstInsertSourceKind::Query)
+        {
+            let at = self.words_end(self.idx, &["AS"]).unwrap_or(self.idx);
+            let alias = self.tokens.get(at).filter(|t| {
+                matches!(t.kind, TokenKind::Identifier { .. })
+                    && self.tokens[self.idx - 1].kind
+                        == TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
+            });
+            if let Some(alias) = alias {
+                stmt.source_alias_span = Some(Span {
+                    start: self.tokens[self.idx].span.start,
+                    end: alias.span.end,
+                });
+                stmt.source_alias_name_span = Some(alias.span);
+                stmt.span.end = alias.span.end;
+                self.idx = at + 1;
+            }
+        }
+        stmt.replace = replace;
         Ok(AstStmt::Insert(Box::new(stmt)))
     }
 
@@ -1434,7 +1758,7 @@ impl<'a> Parser<'a> {
             None
         };
 
-        let target = self.parse_insert_target_and_columns(span.end, false)?;
+        let target = self.parse_insert_target_and_columns(span.end, false, false)?;
         let InsertTargetParsed {
             target_table,
             target_node_id,
@@ -1443,10 +1767,12 @@ impl<'a> Parser<'a> {
             columns_span,
             columns,
             column_count: _column_count,
+            by_name_span,
             end: updated_end,
             into_span,
             table_keyword_span: _table_keyword_span,
             table_hints: _table_hints,
+            once_span: _,
         } = target;
         span.end = updated_end;
 
@@ -1455,6 +1781,14 @@ impl<'a> Parser<'a> {
                 self.current_span(),
                 ParseErrorKind::MissingClause {
                     clause: "REPLACE statement requires a target table".to_string(),
+                },
+            ));
+        }
+        if let Some(by_name) = by_name_span {
+            return Err(ParseError::new(
+                by_name,
+                ParseErrorKind::InvalidStatement {
+                    message: "REPLACE takes a column list, not BY NAME".to_string(),
                 },
             ));
         }

@@ -6,7 +6,8 @@
 
 use lexega_syntax::ast::{
     AstExpr, AstNamePart, AstNamePiece, AstObjectRef, AstProjectionKind, AstSelectIntoTarget,
-    AstStmt, AstTableNameKind, AstTemplatedName, CteItem, FromItemKind, ProjectionItemKind,
+    AstStmt, AstTableFunctionForm, AstTableNameKind, AstTableSource, AstTemplatedName, CteItem,
+    FromItemKind, ProjectionItemKind,
 };
 use lexega_syntax::{parse_sql, parse_sql_with_dialect};
 
@@ -186,11 +187,23 @@ fn pieces(sql: &str, name: &AstTemplatedName) -> Vec<String> {
 fn first_object(stmt: &AstStmt) -> &AstObjectRef {
     match stmt {
         AstStmt::Select(select) => match &select.from[0].kind {
-            FromItemKind::TableRef(table) => &table.name,
+            FromItemKind::TableRef(table) => table.source.named().expect("a table"),
             other => panic!("not a table: {other:?}"),
         },
-        AstStmt::Delete(delete) => &delete.target_table.as_ref().expect("target").name,
-        AstStmt::Update(update) => &update.target_table.as_ref().expect("target").name,
+        AstStmt::Delete(delete) => delete
+            .target_table
+            .as_ref()
+            .expect("target")
+            .source
+            .named()
+            .expect("a table"),
+        AstStmt::Update(update) => update
+            .target_table
+            .as_ref()
+            .expect("target")
+            .source
+            .named()
+            .expect("a table"),
         AstStmt::Insert(insert) => insert.target_table.as_ref().expect("target"),
         AstStmt::CreateTable(create) => &create.name,
         other => panic!("unexpected statement: {other:?}"),
@@ -328,10 +341,11 @@ fn a_name_a_block_begins_ends_where_the_name_does() {
             panic!("{sql}: not a table");
         };
         let text = |span: lexega_syntax::lexer::Span| &sql[span.start as usize..span.end as usize];
-        assert_eq!(text(table.name.span), *name, "{sql}");
+        let table_name = table.source.named().expect("a table");
+        assert_eq!(text(table_name.span), *name, "{sql}");
         assert_eq!(table.alias.as_ref().map(|a| text(a.span)), *alias, "{sql}");
         assert_eq!(
-            parts_of(sql, &table.name),
+            parts_of(sql, table_name),
             [format!("{name}=t:{name}")],
             "{sql}"
         );
@@ -359,8 +373,11 @@ fn a_stage_or_stream_name_a_template_writes_part_of_is_read() {
     let FromItemKind::TableRef(table) = &select.from[0].kind else {
         panic!("{sql}: not a table");
     };
-    assert_eq!(text(sql, table.name.span), "@{{ target.schema }}.stg/f.csv");
-    assert_eq!(table.name.name_kind, AstTableNameKind::Stage);
+    let AstTableSource::Stage(stage) = &table.source else {
+        panic!("{sql}: not a stage");
+    };
+    assert_eq!(text(sql, stage.name.span), "@{{ target.schema }}.stg/f.csv");
+    assert_eq!(stage.name.name_kind, AstTableNameKind::Stage);
 
     // A streaming read of a table whose name a template writes some of.
     let sql = "SELECT * FROM STREAM s1.{{ var('t') }}";
@@ -373,7 +390,8 @@ fn a_stage_or_stream_name_a_template_writes_part_of_is_read() {
         panic!("{sql}: not a table");
     };
     assert!(table.stream_span.is_some(), "{sql}: not a stream");
-    assert_eq!(text(sql, table.name.span), "s1.{{ var('t') }}");
+    let name = table.source.named().expect("a table");
+    assert_eq!(text(sql, name.span), "s1.{{ var('t') }}");
 }
 
 #[test]
@@ -391,10 +409,21 @@ fn a_table_function_a_template_names_some_of_is_one_call() {
     ] {
         let script = parse_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         assert_eq!(script.stmts.len(), 1, "{sql}: {:?}", script.stmts);
-        let name = first_object(&script.stmts[0]);
+        let [AstStmt::Select(select)] = script.stmts.as_slice() else {
+            panic!("{sql}: {:?}", script.stmts);
+        };
+        let FromItemKind::TableRef(table) = &select.from[0].kind else {
+            panic!("{sql}: not a table");
+        };
+        let AstTableSource::TableFunction(function) = &table.source else {
+            panic!("{sql}: not a table function");
+        };
+        let AstTableFunctionForm::Named(name) = &function.form else {
+            panic!("{sql}: not called after its name");
+        };
         assert_eq!(name.name_kind, AstTableNameKind::Templated, "{sql}");
         assert_eq!(
-            &sql[name.span.start as usize..name.span.end as usize],
+            &sql[function.span.start as usize..function.span.end as usize],
             call,
             "{sql}"
         );
@@ -442,7 +471,12 @@ fn a_column_or_alias_a_template_writes_part_of_is_one_name() {
         let alias = items[i].alias.as_ref().expect("alias");
         pieces(
             sql,
-            alias.ident.templated.as_deref().expect("templated alias"),
+            alias
+                .name()
+                .expect("a name")
+                .templated
+                .as_deref()
+                .expect("templated alias"),
         )
     };
     assert_eq!(alias(3), ["w:d_", "t:{{ s }}"]);

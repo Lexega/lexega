@@ -122,40 +122,6 @@ impl FormattedContext {
         &self.span_map
     }
 
-    /// Translate source position to formatted position
-    ///
-    /// Time: O(log n)
-    /// Algorithm: Binary search in forward mappings
-    pub fn source_to_formatted(&self, offset: usize) -> Option<usize> {
-        self.span_map.source_to_target(offset)
-    }
-
-    /// Translate formatted position to source position
-    ///
-    /// Time: O(log n)
-    /// Algorithm: Binary search in reverse mappings
-    pub fn formatted_to_source(&self, offset: usize) -> Option<usize> {
-        self.span_map.target_to_source(offset)
-    }
-
-    /// Translate source span to formatted span(s)
-    ///
-    /// May return multiple spans if mapping is non-contiguous.
-    ///
-    /// Time: O(log n + k) where k is number of mappings in range
-    pub fn source_span_to_formatted(&self, span: Span) -> Vec<Span> {
-        self.span_map.source_span_to_target(span)
-    }
-
-    /// Translate formatted span to source span(s)
-    ///
-    /// May return multiple spans if mapping is non-contiguous.
-    ///
-    /// Time: O(log n + k) where k is number of mappings in range
-    pub fn formatted_span_to_source(&self, span: Span) -> Vec<Span> {
-        self.span_map.target_span_to_source(span)
-    }
-
     /// Get line/column for formatted position
     ///
     /// Time: O(log n)
@@ -345,36 +311,6 @@ mod tests {
 
         // Line 3: "  users" - 2 spaces = level 1
         assert_eq!(ctx.indent_level(16), 1);
-    }
-
-    #[test]
-    fn test_span_translation() {
-        let source = "SELECT * FROM users"; // 19 bytes
-        let formatted = "SELECT\n  *\nFROM\n  users"; // 23 bytes (not 24!)
-
-        let mappings = vec![SpanMapping {
-            source: Span { start: 0, end: 19 },
-            target: Span { start: 0, end: 23 }, // Correctly 23 bytes
-            kind: MappingKind::Reformatted,
-        }];
-
-        let span_map = SpanMap::from_mappings(
-            source.len(),    // 19
-            formatted.len(), // 23
-            mappings,
-            false,
-        )
-        .unwrap();
-
-        let ctx = FormattedContext::new(formatted.to_string(), span_map).unwrap();
-
-        // Test source to formatted
-        let formatted_pos = ctx.source_to_formatted(7).unwrap();
-        assert!(formatted_pos <= formatted.len());
-
-        // Test formatted to source
-        let source_pos = ctx.formatted_to_source(10).unwrap();
-        assert!(source_pos <= source.len());
     }
 
     #[test]

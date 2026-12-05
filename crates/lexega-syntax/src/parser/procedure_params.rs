@@ -3,9 +3,11 @@
 
 //! Cross-dialect procedure / function parameter parser.
 //!
-//! Consumes the raw text inside the parent statement's `params_span`
-//! and produces a [`Vec<AstProcedureParam>`], so consumers can match
-//! parameters positionally and by name at call sites.
+//! Reads the tokens inside the parent statement's `params_span` and
+//! produces a [`Vec<AstProcedureParam>`], so consumers can match
+//! parameters positionally and by name at call sites. Comments are trivia
+//! of the token stream, so one written before, between or after
+//! parameters is no part of any.
 //!
 //! # Per-dialect grammar
 //!
@@ -27,26 +29,23 @@
 
 use crate::ast::{AstProcedureParam, ProcedureParamMode};
 use crate::dialect::ProcedureParamGrammar;
-use crate::lexer::Span;
+use crate::lexer::{Operator, Punctuation, Span, Token, TokenKind};
 
 /// Dispatcher entry point.
 ///
 /// `params_span` is the parent struct's `params_span` (covers the
-/// outer parentheses inclusive). Per-grammar helpers below operate on
-/// the inner text. `grammar` is the dialect's declared parameter grammar
-/// shape ([`crate::dialect::Dialect::procedure_param_grammar`]).
+/// outer parentheses inclusive) and `tokens` the tokens of `source`.
+/// Per-grammar helpers below operate on the words of each parameter.
+/// `grammar` is the dialect's declared parameter grammar shape
+/// ([`crate::dialect::Dialect::procedure_param_grammar`]).
 pub fn parse_procedure_params(
     params_span: Span,
     source: &str,
+    tokens: &[Token],
     grammar: ProcedureParamGrammar,
     id_gen: &crate::ast::NodeIdGenerator,
 ) -> Vec<AstProcedureParam> {
-    let inner = inner_text(params_span, source);
-    if inner.trim().is_empty() {
-        return Vec::new();
-    }
-    let inner_offset = inner_start_offset(params_span, source);
-    let sections = split_top_level(inner, inner_offset);
+    let sections = param_sections(tokens_within(tokens, params_span), source);
     let mut out = Vec::with_capacity(sections.len());
     for sec in sections {
         let param = match grammar {
@@ -72,11 +71,13 @@ pub fn parse_procedure_params(
 pub(crate) fn parse_dropped_routine_args(
     params_span: Span,
     source: &str,
+    tokens: &[Token],
     id_gen: &crate::ast::NodeIdGenerator,
 ) -> Vec<AstProcedureParam> {
     parse_procedure_params(
         params_span,
         source,
+        tokens,
         ProcedureParamGrammar::LeadingModeOptionalName,
         id_gen,
     )
@@ -84,192 +85,152 @@ pub(crate) fn parse_dropped_routine_args(
 
 impl crate::parser::core::Parser<'_> {
     /// The parameters written at `params_span` ([`parse_procedure_params`]),
-    /// each initializer read as the expression it is where it is one.
+    /// each initializer read as the expression it is where it is one. The
+    /// initializer of a parameter whose name says secret is a value given
+    /// it ([`Self::record_written_literal`]).
     pub(crate) fn read_procedure_params(&mut self, params_span: Span) -> Vec<AstProcedureParam> {
         let mut params = parse_procedure_params(
             params_span,
             self.source,
+            self.tokens,
             self.dialect.procedure_param_grammar(),
             &self.id_gen,
         );
         for param in &mut params {
             if let Some(span) = param.default_span {
                 param.default_expr = self.expr_written_at(span).map(Box::new);
+                if let (Some(name), Some(value)) = (param.name_span, param.default_expr.as_deref())
+                {
+                    self.record_written_literal(name, value);
+                }
             }
         }
         params
     }
 }
 
-/// One pre-split parameter section: the substring covering one
-/// parameter declaration, with absolute-source span coordinates.
+/// One parameter declaration: its span, from its first token to its
+/// last, and its words.
 #[derive(Debug, Clone)]
 struct ParamSection {
     span: Span,
-    text: String,
+    /// Each word's text and span. A word is a run of tokens written
+    /// against each other, with whatever its parentheses or brackets
+    /// enclose (`DECIMAL(10, 2)`); `=` and `:=` are words of their own.
+    words: Vec<(String, Span)>,
 }
 
-fn inner_text(params_span: Span, source: &str) -> &str {
-    let start = params_span.start as usize;
-    let end = params_span.end as usize;
-    let raw = source.get(start..end).unwrap_or("");
-    // Strip a single leading `(` and trailing `)` if present.
-    let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix('(')
-        .map(|s| s.strip_suffix(')').unwrap_or(s))
-        .unwrap_or(trimmed);
-    stripped
+/// The tokens that start inside `span`.
+fn tokens_within(tokens: &[Token], span: Span) -> &[Token] {
+    let from = tokens.partition_point(|t| t.span.start < span.start);
+    let to = tokens.partition_point(|t| t.span.start < span.end);
+    tokens.get(from..to).unwrap_or(&[])
 }
 
-fn inner_start_offset(params_span: Span, source: &str) -> u32 {
-    let start = params_span.start as usize;
-    let end = params_span.end as usize;
-    let raw = source.get(start..end).unwrap_or("");
-    let trim_left = raw.len() - raw.trim_start().len();
-    let after_paren = raw[trim_left..]
-        .strip_prefix('(')
-        .map(|_| trim_left + 1)
-        .unwrap_or(trim_left);
-    params_span.start + after_paren as u32
+/// Whether `token` opens a parenthesis or a bracket.
+fn opens(token: &Token) -> bool {
+    matches!(
+        token.kind,
+        TokenKind::Punctuation(Punctuation::LParen | Punctuation::LBracket)
+    )
 }
 
-/// Split inner text on top-level commas (paren / bracket / quote
-/// aware). Each section span is absolute to `source`.
-fn split_top_level(inner: &str, inner_offset: u32) -> Vec<ParamSection> {
+/// Whether `token` closes a parenthesis or a bracket.
+fn closes(token: &Token) -> bool {
+    matches!(
+        token.kind,
+        TokenKind::Punctuation(Punctuation::RParen | Punctuation::RBracket)
+    )
+}
+
+/// The parameters of `list`, split at its top-level commas; the
+/// parentheses that enclose the whole list are no part of any.
+fn param_sections(list: &[Token], source: &str) -> Vec<ParamSection> {
+    let list = enclosed(list).unwrap_or(list);
     let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut in_str: Option<char> = None;
-    let mut section_start: usize = 0;
-    let bytes = inner.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        let ch = b as char;
-        match (in_str, ch) {
-            (Some(q), c) if c == q => in_str = None,
-            (Some(_), _) => {}
-            (None, '\'') | (None, '"') => in_str = Some(ch),
-            (None, '(') | (None, '[') => depth += 1,
-            (None, ')') | (None, ']') => depth -= 1,
-            (None, ',') if depth == 0 => {
-                push_section(&mut out, inner, section_start, i, inner_offset);
-                section_start = i + 1;
-            }
-            _ => {}
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, token) in list.iter().enumerate() {
+        if opens(token) {
+            depth += 1;
+        } else if closes(token) {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && matches!(token.kind, TokenKind::Punctuation(Punctuation::Comma)) {
+            out.extend(param_section(&list[start..i], source));
+            start = i + 1;
         }
     }
-    push_section(&mut out, inner, section_start, inner.len(), inner_offset);
+    out.extend(param_section(&list[start..], source));
     out
 }
 
-fn push_section(
-    out: &mut Vec<ParamSection>,
-    inner: &str,
-    start: usize,
-    end: usize,
-    inner_offset: u32,
-) {
-    if end <= start {
-        return;
+/// The tokens between the parentheses of `list`, where its first token
+/// opens the parenthesis its last token closes.
+fn enclosed(list: &[Token]) -> Option<&[Token]> {
+    let [first, inner @ .., last] = list else {
+        return None;
+    };
+    let wraps = matches!(first.kind, TokenKind::Punctuation(Punctuation::LParen))
+        && matches!(last.kind, TokenKind::Punctuation(Punctuation::RParen));
+    if !wraps {
+        return None;
     }
-    let raw = &inner[start..end];
-    let text = raw.trim().to_string();
-    if text.is_empty() {
-        return;
+    // The first parenthesis closes before the last token where the nesting
+    // inside falls below zero.
+    let mut depth = 0usize;
+    for token in inner {
+        if opens(token) {
+            depth += 1;
+        } else if closes(token) {
+            depth = depth.checked_sub(1)?;
+        }
     }
-    // Compute absolute span: skip leading whitespace.
-    let leading_ws = raw.len() - raw.trim_start().len();
-    let trailing_ws = raw.len() - raw.trim_end().len();
-    let abs_start = inner_offset + (start as u32) + leading_ws as u32;
-    let abs_end = inner_offset + (end as u32) - trailing_ws as u32;
-    out.push(ParamSection {
+    Some(inner)
+}
+
+/// The section the tokens of one parameter make; `None` for no tokens.
+fn param_section(tokens: &[Token], source: &str) -> Option<ParamSection> {
+    let (first, last) = (tokens.first()?, tokens.last()?);
+    let mut spans: Vec<Span> = Vec::new();
+    let mut depth = 0usize;
+    let mut after_assignment = false;
+    for token in tokens {
+        let assignment = depth == 0
+            && matches!(
+                token.kind,
+                TokenKind::Operator(Operator::Eq | Operator::ColonEq)
+            );
+        match spans.last_mut() {
+            Some(word)
+                if !assignment
+                    && !after_assignment
+                    && (depth > 0 || word.end == token.span.start) =>
+            {
+                word.end = token.span.end;
+            }
+            Some(_) | None => spans.push(token.span),
+        }
+        if opens(token) {
+            depth += 1;
+        } else if closes(token) {
+            depth = depth.saturating_sub(1);
+        }
+        after_assignment = assignment;
+    }
+    let words = spans
+        .into_iter()
+        .filter_map(|span| {
+            let text = source.get(span.start as usize..span.end as usize)?;
+            Some((text.to_string(), span))
+        })
+        .collect();
+    Some(ParamSection {
         span: Span {
-            start: abs_start,
-            end: abs_end,
+            start: first.span.start,
+            end: last.span.end,
         },
-        text,
-    });
-}
-
-/// Tokenize a parameter section into whitespace-delimited word slices
-/// with absolute-source spans. Skips inside parens / brackets / quotes
-/// — the type expression `DECIMAL(10, 2)` stays a single token.
-fn tokenize_param(sec: &ParamSection) -> Vec<(String, Span)> {
-    let mut out = Vec::new();
-    let bytes = sec.text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i] as char).is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let start = i;
-        // Handle `=` and `:=` as own tokens.
-        if bytes[i] as char == '=' {
-            let end = i + 1;
-            out.push((
-                "=".to_string(),
-                Span {
-                    start: sec.span.start + start as u32,
-                    end: sec.span.start + end as u32,
-                },
-            ));
-            i = end;
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] as char == ':' && bytes[i + 1] as char == '=' {
-            let end = i + 2;
-            out.push((
-                ":=".to_string(),
-                Span {
-                    start: sec.span.start + start as u32,
-                    end: sec.span.start + end as u32,
-                },
-            ));
-            i = end;
-            continue;
-        }
-        // Consume a "word" — atom that may include nested parens/brackets.
-        let mut depth = 0i32;
-        let mut in_str: Option<char> = None;
-        while i < bytes.len() {
-            let c = bytes[i] as char;
-            if let Some(q) = in_str {
-                if c == q {
-                    in_str = None;
-                }
-                i += 1;
-                continue;
-            }
-            match c {
-                '\'' | '"' => {
-                    in_str = Some(c);
-                    i += 1;
-                }
-                '(' | '[' => {
-                    depth += 1;
-                    i += 1;
-                }
-                ')' | ']' => {
-                    depth -= 1;
-                    i += 1;
-                }
-                c if c.is_ascii_whitespace() && depth == 0 => break,
-                ',' | '=' if depth == 0 => break,
-                _ => i += 1,
-            }
-        }
-        let end = i;
-        out.push((
-            sec.text[start..end].to_string(),
-            Span {
-                start: sec.span.start + start as u32,
-                end: sec.span.start + end as u32,
-            },
-        ));
-    }
-    out
+        words,
+    })
 }
 
 /// Whether `lex` starts a parameter's initializer.
@@ -329,7 +290,7 @@ fn parse_tsql_param(
     _source: &str,
     id_gen: &crate::ast::NodeIdGenerator,
 ) -> Option<AstProcedureParam> {
-    let toks = tokenize_param(sec);
+    let toks = sec.words.as_slice();
     if toks.is_empty() {
         return None;
     }
@@ -364,7 +325,7 @@ fn parse_tsql_param(
         type_span: typ.map(|t| t.1),
         mode,
         default_expr: None,
-        default_span: default_span(&toks, sec),
+        default_span: default_span(toks, sec),
     })
 }
 
@@ -375,7 +336,7 @@ fn parse_pg_param(
     _source: &str,
     id_gen: &crate::ast::NodeIdGenerator,
 ) -> Option<AstProcedureParam> {
-    let toks = tokenize_param(sec);
+    let toks = sec.words.as_slice();
     if toks.is_empty() {
         return None;
     }
@@ -424,7 +385,7 @@ fn parse_pg_param(
         type_span,
         mode,
         default_expr: None,
-        default_span: default_span(&toks, sec),
+        default_span: default_span(toks, sec),
     })
 }
 
@@ -472,7 +433,7 @@ fn parse_snowflake_param(
     _source: &str,
     id_gen: &crate::ast::NodeIdGenerator,
 ) -> Option<AstProcedureParam> {
-    let toks = tokenize_param(sec);
+    let toks = sec.words.as_slice();
     if toks.is_empty() {
         return None;
     }
@@ -485,7 +446,7 @@ fn parse_snowflake_param(
         type_span,
         mode: ProcedureParamMode::In,
         default_expr: None,
-        default_span: default_span(&toks, sec),
+        default_span: default_span(toks, sec),
     })
 }
 
@@ -495,7 +456,7 @@ fn parse_mysql_param(
     _source: &str,
     id_gen: &crate::ast::NodeIdGenerator,
 ) -> Option<AstProcedureParam> {
-    let toks = tokenize_param(sec);
+    let toks = sec.words.as_slice();
     if toks.is_empty() {
         return None;
     }
@@ -528,7 +489,7 @@ fn parse_mysql_param(
         type_span: remaining.get(1).map(|t| t.1),
         mode,
         default_expr: None,
-        default_span: default_span(&toks, sec),
+        default_span: default_span(toks, sec),
     })
 }
 
@@ -538,7 +499,7 @@ fn parse_bq_param(
     _source: &str,
     id_gen: &crate::ast::NodeIdGenerator,
 ) -> Option<AstProcedureParam> {
-    let toks = tokenize_param(sec);
+    let toks = sec.words.as_slice();
     if toks.is_empty() {
         return None;
     }
@@ -554,7 +515,7 @@ fn parse_bq_param(
         type_span,
         mode: ProcedureParamMode::In,
         default_expr: None,
-        default_span: default_span(&toks, sec),
+        default_span: default_span(toks, sec),
     })
 }
 
@@ -566,11 +527,21 @@ mod tests {
         crate::ast::NodeIdGenerator::new()
     }
 
+    fn lex(src: &str, dialect: &dyn crate::dialect::Dialect) -> Vec<Token> {
+        crate::lexer::tokenize_with_dialect(src, dialect).tokens
+    }
+
     #[test]
     fn empty_params_returns_empty() {
         let src = "()";
         let span = Span { start: 0, end: 2 };
-        let v = parse_procedure_params(span, src, ProcedureParamGrammar::NameThenType, &idg());
+        let v = parse_procedure_params(
+            span,
+            src,
+            &lex(src, &crate::dialect::SnowflakeDialect),
+            ProcedureParamGrammar::NameThenType,
+            &idg(),
+        );
         assert!(v.is_empty());
     }
 
@@ -584,6 +555,7 @@ mod tests {
         let v = parse_procedure_params(
             span,
             src,
+            &lex(src, &crate::dialect::MsSqlDialect),
             ProcedureParamGrammar::AtPrefixedTrailingMode,
             &idg(),
         );
@@ -602,6 +574,7 @@ mod tests {
         let v = parse_procedure_params(
             span,
             src,
+            &lex(src, &crate::dialect::PostgresDialect),
             ProcedureParamGrammar::LeadingModeOptionalName,
             &idg(),
         );
@@ -618,7 +591,13 @@ mod tests {
             start: 0,
             end: src.len() as u32,
         };
-        let v = parse_procedure_params(span, src, ProcedureParamGrammar::NameThenType, &idg());
+        let v = parse_procedure_params(
+            span,
+            src,
+            &lex(src, &crate::dialect::SnowflakeDialect),
+            ProcedureParamGrammar::NameThenType,
+            &idg(),
+        );
         assert_eq!(v.len(), 2);
         assert!(v.iter().all(|p| matches!(p.mode, ProcedureParamMode::In)));
         assert!(v[0].name_span.is_some());

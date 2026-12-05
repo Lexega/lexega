@@ -11,9 +11,41 @@
 //! Outside CI it exits with guidance instead of guessing.
 
 use super::ci_env::CiPlatform;
+use super::cmd_analyze::{AnalyzeOption, ANALYZE_OPTIONS};
+use super::cmd_review::REVIEW_OPTIONS;
 use super::extension::Extension;
+use super::options::{
+    fail, refuse, split_at_end_of_options, Arg, Declaration, Grammar, Missing, OptionTable, Parser,
+    HELP,
+};
+use crate::option_table;
 use std::env;
 use std::process;
+
+/// An option `ci` reads itself, with its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CiArg {
+    Snapshot,
+    Range(String),
+    Help,
+}
+
+option_table! {
+    /// The options `ci` reads itself; every other argument goes on to
+    /// `review` or `analyze`.
+    pub enum CiOption for CiArg in CI_OPTIONS {
+        Snapshot = Declaration::flag("--snapshot")
+            .help(&["Force snapshot mode (skip detection)"]),
+        Range(text) = Declaration::text(
+            "--range",
+            "<BASE..HEAD>",
+            Missing::Says("--range requires a value (BASE..HEAD)"),
+        )
+        .once()
+        .help(&["Force change mode with an explicit range"]),
+        Help = HELP,
+    }
+}
 
 /// What the CI event tells us to measure.
 enum CiMode {
@@ -25,7 +57,7 @@ enum CiMode {
 
 pub fn handle_ci_command(args: &[String], ext: &dyn Extension) {
     let rest = &args[2..];
-    if rest.iter().any(|a| a == "-h" || a == "--help") {
+    if CI_OPTIONS.mentions(rest, CiOption::Help) {
         super::usage::print_ci_usage(&args[0], ext);
         return;
     }
@@ -34,38 +66,22 @@ pub fn handle_ci_command(args: &[String], ext: &dyn Extension) {
     let mut forced_snapshot = false;
     let mut forced_range: Option<String> = None;
     let mut remaining: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--snapshot" => {
-                forced_snapshot = true;
-                i += 1;
-            }
-            "--range" => {
-                if i + 1 >= rest.len() {
-                    eprintln!("Error: --range requires a value (BASE..HEAD)");
-                    process::exit(1);
+    for arg in Parser::new(args, 2, Grammar::PASS_THROUGH, |arg| CI_OPTIONS.find(arg)) {
+        match arg {
+            Ok(Arg::Positional(arg)) => remaining.push(arg.to_string()),
+            Ok(Arg::Option(arg)) => match arg {
+                CiArg::Snapshot => forced_snapshot = true,
+                CiArg::Range(range) => forced_range = Some(range),
+                CiArg::Help => {
+                    super::usage::print_ci_usage(&args[0], ext);
+                    return;
                 }
-                if let Some(first) = forced_range.as_ref().filter(|first| **first != rest[i + 1]) {
-                    eprintln!(
-                        "Error: --range is given twice, as '{}' and as '{}'; give it once",
-                        first,
-                        rest[i + 1]
-                    );
-                    process::exit(1);
-                }
-                forced_range = Some(rest[i + 1].clone());
-                i += 2;
-            }
-            _ => {
-                remaining.push(rest[i].clone());
-                i += 1;
-            }
+            },
+            Err(error) => refuse(&error, || super::usage::print_ci_usage(&args[0], ext)),
         }
     }
     if forced_snapshot && forced_range.is_some() {
-        eprintln!("Error: --snapshot and --range are mutually exclusive");
-        process::exit(1);
+        fail("--snapshot and --range are mutually exclusive");
     }
 
     let (paths, options) = split_paths_and_options(&remaining);
@@ -126,7 +142,7 @@ pub fn handle_ci_command(args: &[String], ext: &dyn Extension) {
         CiMode::Snapshot { detail } => {
             eprintln!("ci: {} → analyzing current state", detail);
             let mut forwarded = vec![args[0].clone(), "analyze".to_string()];
-            forwarded.extend(paths);
+            forwarded.extend(snapshot_paths(paths, &options));
             forwarded.extend(recursion);
             let (options, dropped) = strip_review_only_options(options);
             for flag in dropped {
@@ -138,24 +154,43 @@ pub fn handle_ci_command(args: &[String], ext: &dyn Extension) {
     }
 }
 
-/// PR-only flags that `analyze` rejects. A dual-trigger workflow carries
-/// one `ci` line for both legs, so on a snapshot run these are dropped
-/// (with a note) instead of failing the push build over a flag that only
-/// means something on a pull request. Bare flags only — none take a value.
-const REVIEW_ONLY_FLAGS: &[&str] = &["--pr-comment"];
-
-/// Remove review-only flags from a snapshot run's forwarded options.
-/// Returns the surviving options and the flags that were dropped.
-fn strip_review_only_options(options: Vec<String>) -> (Vec<String>, Vec<&'static str>) {
-    let dropped: Vec<&'static str> = REVIEW_ONLY_FLAGS
-        .iter()
-        .copied()
-        .filter(|f| options.iter().any(|o| o == f))
-        .collect();
-    let kept = options
+/// The options `review` reads and `analyze` does not. A dual-trigger
+/// workflow carries one `ci` line for both legs, so on a snapshot run these
+/// are dropped (with a note) instead of failing the push build over an
+/// option that only means something on a pull request.
+fn review_only_options() -> Vec<&'static Declaration> {
+    REVIEW_OPTIONS
+        .declarations()
         .into_iter()
-        .filter(|o| !REVIEW_ONLY_FLAGS.contains(&o.as_str()))
+        .filter(|declaration| ANALYZE_OPTIONS.find(declaration.long).is_none())
+        .collect()
+}
+
+/// Remove review-only options, with their values, from a snapshot run's
+/// forwarded options. Returns the surviving options and the options that
+/// were dropped.
+fn strip_review_only_options(options: Vec<String>) -> (Vec<String>, Vec<&'static str>) {
+    let review_only = review_only_options();
+    let dropped: Vec<&'static str> = review_only
+        .iter()
+        .filter(|declaration| options.iter().any(|o| declaration.spells(o)))
+        .map(|declaration| declaration.long)
         .collect();
+    let mut kept = Vec::with_capacity(options.len());
+    let mut options = options.into_iter();
+    while let Some(option) = options.next() {
+        match review_only
+            .iter()
+            .find(|declaration| declaration.spells(&option))
+        {
+            Some(declaration) => {
+                if !declaration.value.is_flag() {
+                    options.next();
+                }
+            }
+            None => kept.push(option),
+        }
+    }
     (kept, dropped)
 }
 
@@ -163,28 +198,51 @@ fn strip_review_only_options(options: Vec<String>) -> (Vec<String>, Vec<&'static
 /// given is read with everything under it, on a change and a snapshot run
 /// alike.
 fn recursion_flag(options: &[String]) -> Option<String> {
-    let given = options.iter().any(|o| o == "-r" || o == "--recursive");
-    (!given).then(|| "-r".to_string())
+    if ANALYZE_OPTIONS.mentions(options, AnalyzeOption::Recursive) {
+        return None;
+    }
+    ANALYZE_OPTIONS
+        .declaration(AnalyzeOption::Recursive)
+        .map(|declaration| declaration.short.unwrap_or(declaration.long).to_string())
 }
 
 /// Leading non-flag arguments are paths; everything from the first flag
 /// onward is forwarded verbatim, so flag VALUES are never misread as
-/// paths. With no paths given, the whole tree.
+/// paths.
 fn split_paths_and_options(args: &[String]) -> (Vec<String>, Vec<String>) {
     let split = args
         .iter()
         .position(|a| a.starts_with('-'))
         .unwrap_or(args.len());
     let (paths, options) = args.split_at(split);
-    // Paths after `--` are explicit; nothing is defaulted around them.
-    let explicit_after_dashes = options
-        .iter()
-        .position(|a| a == "--")
-        .is_some_and(|at| at + 1 < options.len());
+    (paths.to_vec(), options.to_vec())
+}
+
+/// The paths a snapshot run analyzes: `paths`, or, where neither they nor
+/// paths after `--` in `options` name any, the whole repository, from any
+/// folder in it.
+fn snapshot_paths(paths: Vec<String>, options: &[String]) -> Vec<String> {
+    let explicit_after_dashes = split_at_end_of_options(options)
+        .1
+        .is_some_and(|after| !after.is_empty());
     if paths.is_empty() && !explicit_after_dashes {
-        (vec![".".to_string()], options.to_vec())
+        vec![repository_top()]
     } else {
-        (paths.to_vec(), options.to_vec())
+        paths
+    }
+}
+
+/// The repository's top directory from the working directory (`..`,
+/// `../..`); `.` at the top, and where git names no repository (outside
+/// one, or git not run), the working directory being the tree.
+fn repository_top() -> String {
+    let depth = super::git::working_prefix().map_or(0, |prefix| {
+        prefix.split('/').filter(|part| !part.is_empty()).count()
+    });
+    if depth == 0 {
+        ".".to_string()
+    } else {
+        vec![".."; depth].join("/")
     }
 }
 
@@ -193,11 +251,8 @@ fn split_paths_and_options(args: &[String]) -> (Vec<String>, Vec<String>) {
 /// option in `analyze`/`review` takes exactly one value, so a legitimate
 /// value always has a `-`-leading predecessor.)
 fn find_misplaced_positional(options: &[String]) -> Option<&str> {
-    let end = options
-        .iter()
-        .position(|a| a == "--")
-        .unwrap_or(options.len());
-    options[..end].windows(2).find_map(|w| {
+    let (options, _) = split_at_end_of_options(options);
+    options.windows(2).find_map(|w| {
         if !w[0].starts_with('-') && !w[1].starts_with('-') {
             Some(w[1].as_str())
         } else {
@@ -376,10 +431,20 @@ mod tests {
     }
 
     #[test]
-    fn split_defaults_to_the_whole_tree() {
+    fn split_names_no_path_where_none_is_given() {
         let (paths, options) = split_paths_and_options(&v(&["--policy", "p.yml"]));
-        assert_eq!(paths, v(&["."]));
+        assert!(paths.is_empty(), "{paths:?}");
         assert_eq!(options, v(&["--policy", "p.yml"]));
+    }
+
+    #[test]
+    fn a_snapshot_reads_the_paths_given_before_or_after_the_options() {
+        assert_eq!(
+            snapshot_paths(v(&["models/"]), &v(&["--env", "prod"])),
+            v(&["models/"])
+        );
+        assert!(snapshot_paths(Vec::new(), &v(&["--env", "prod", "--", "a.sql"])).is_empty());
+        assert_eq!(snapshot_paths(Vec::new(), &v(&["--env", "prod"])).len(), 1);
     }
 
     #[test]
@@ -404,7 +469,7 @@ mod tests {
     fn split_never_reads_flag_values_as_paths() {
         // `prod` is --env's value; it must stay in the forwarded options.
         let (paths, options) = split_paths_and_options(&v(&["--env", "prod", "models/"]));
-        assert_eq!(paths, v(&["."]));
+        assert!(paths.is_empty(), "{paths:?}");
         assert_eq!(options, v(&["--env", "prod", "models/"]));
     }
 
@@ -438,5 +503,18 @@ mod tests {
         let (kept, dropped) = strip_review_only_options(v(&["--policy", "p.yml"]));
         assert_eq!(kept, v(&["--policy", "p.yml"]));
         assert!(dropped.is_empty());
+
+        let (kept, dropped) = strip_review_only_options(v(&["--impact", "-r"]));
+        assert_eq!(kept, v(&["-r"]));
+        assert_eq!(dropped, ["--impact"]);
+
+        let (kept, dropped) = strip_review_only_options(v(&[
+            "--min-change-severity",
+            "info",
+            "--min-severity",
+            "low",
+        ]));
+        assert_eq!(kept, v(&["--min-severity", "low"]));
+        assert_eq!(dropped, ["--min-change-severity"]);
     }
 }

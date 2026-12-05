@@ -16,6 +16,7 @@
 //! 1:1 with a SNW-DYNTBL-* rule condition so
 //! YAML rules predicate against the flag directly.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     AstAlterDynamicTable, AstAlterDynamicTableActionKind, AstCreateDynamicTable, AstDrop, NodeId,
 };
@@ -23,6 +24,8 @@ use crate::lexer::token::Span;
 
 #[derive(Debug, Clone)]
 pub struct DynamicTablePlan {
+    /// What a `CLONE` copies and when; `None` for anything else.
+    pub clone_origin: Option<super::CloneOrigin>,
     pub action: DynamicTableAction,
     pub target: Option<DynamicTableTarget>,
     pub options: DynamicTableOptions,
@@ -41,8 +44,7 @@ pub enum DynamicTableAction {
     /// `ALTER DYNAMIC TABLE`
     Alter,
     /// `DROP DYNAMIC TABLE` — projected from the generic
-    /// `AstStmt::Drop` when `object_type_span` resolves to `DYNAMIC
-    /// TABLE`.
+    /// `AstStmt::Drop` of a dynamic table.
     Drop,
 }
 
@@ -56,14 +58,15 @@ pub struct DynamicTableTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct DynamicTableOptions {
-    pub or_replace: bool,
-    pub or_alter: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
     pub transient: bool,
     pub iceberg: bool,
     pub cascade: bool,
     pub restrict: bool,
+    /// Snowflake `COPY GRANTS`: the replaced dynamic table's grants are kept.
+    pub copy_grants: bool,
 }
 
 /// Per-category typed flags collected from
@@ -90,20 +93,22 @@ pub fn lower_create_dynamic_table_to_dynamic_table_plan(
     source: &str,
 ) -> DynamicTablePlan {
     DynamicTablePlan {
+        clone_origin: s.clone_source.as_ref().map(|clone| {
+            super::CloneOrigin::of(clone.span, s.clone_time_travel.as_deref(), source)
+        }),
         action: DynamicTableAction::Create,
         target: Some(target_from_span(source, s.name.span)),
         options: DynamicTableOptions {
-            or_replace: s.or_replace_span.is_some(),
-            or_alter: s.or_alter_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
             transient: s.transient_span.is_some(),
             iceberg: s.iceberg_span.is_some(),
             cascade: false,
             restrict: false,
+            copy_grants: s.copy_grants_span.is_some(),
         },
         alter_flags: DynamicTableAlterFlags::default(),
-        query_unparseable: s.query.is_err(),
+        query_unparseable: matches!(s.query, Some(Err(_))),
         node_id: s.node_id,
         span: s.span,
     }
@@ -122,17 +127,17 @@ pub fn lower_alter_dynamic_table_to_dynamic_table_plan(
     classify_alter_action(&s.action.kind, &mut flags);
 
     DynamicTablePlan {
+        clone_origin: None,
         action: DynamicTableAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: DynamicTableOptions {
-            or_replace: false,
-            or_alter: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
             transient: false,
             iceberg: false,
             cascade: false,
             restrict: false,
+            copy_grants: false,
         },
         alter_flags: flags,
         query_unparseable: false,
@@ -141,23 +146,12 @@ pub fn lower_alter_dynamic_table_to_dynamic_table_plan(
     }
 }
 
-/// Lower a generic `AstStmt::Drop` into a [`DynamicTablePlan`] when
-/// the `object_type_span` resolves to `DYNAMIC TABLE`
-/// (case-insensitive, whitespace-tolerant).
-///
-/// Returns `None` for any other object type — DROP for non-dynamic-table
-/// targets is handled by other lowerings (`lower_drop_stage_to_stage_plan`,
-/// generic DDL lowering).
+/// Lower a generic `AstStmt::Drop` of a `DYNAMIC TABLE` into a
+/// [`DynamicTablePlan`].
 pub fn lower_drop_dynamic_table_to_dynamic_table_plan(
     s: &AstDrop,
     source: &str,
-) -> Option<DynamicTablePlan> {
-    let object_type_span = s.object_type_span?;
-    let text = source.get(object_type_span.start as usize..object_type_span.end as usize)?;
-    let normalized = normalize_object_type(text);
-    if normalized != "DYNAMIC TABLE" {
-        return None;
-    }
+) -> DynamicTablePlan {
     let target = s
         .target_name
         .as_ref()
@@ -166,24 +160,24 @@ pub fn lower_drop_dynamic_table_to_dynamic_table_plan(
         matches!(s.cascade_restrict_span, Some(span) if matches_keyword(source, span, "CASCADE"));
     let restrict =
         matches!(s.cascade_restrict_span, Some(span) if matches_keyword(source, span, "RESTRICT"));
-    Some(DynamicTablePlan {
+    DynamicTablePlan {
+        clone_origin: None,
         action: DynamicTableAction::Drop,
         target,
         options: DynamicTableOptions {
-            or_replace: false,
-            or_alter: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
             transient: false,
             iceberg: false,
             cascade,
             restrict,
+            copy_grants: false,
         },
         alter_flags: DynamicTableAlterFlags::default(),
         query_unparseable: false,
         node_id: s.node_id,
         span: s.span,
-    })
+    }
 }
 
 /// Closed-enum classification of one `AstAlterDynamicTableActionKind`
@@ -256,13 +250,6 @@ fn target_from_span(source: &str, span: Span) -> DynamicTableTarget {
         db,
         span,
     }
-}
-
-fn normalize_object_type(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_uppercase()
 }
 
 fn matches_keyword(source: &str, span: Span, keyword: &str) -> bool {

@@ -19,6 +19,7 @@
 //! captures only the span of the property clause; the IR-lowering layer
 //! converts that span into a typed boolean.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{AstAlterPipe, AstAlterPipeActionKind, AstCreatePipe, AstDropPipe, NodeId};
 use crate::lexer::token::Span;
 
@@ -50,8 +51,8 @@ pub struct PipeTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct PipeOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -95,8 +96,7 @@ pub fn lower_create_pipe_to_pipe_plan(s: &AstCreatePipe, source: &str) -> PipePl
         action: PipeAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: PipeOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         create_flags,
@@ -119,8 +119,7 @@ pub fn lower_alter_pipe_to_pipe_plan(s: &AstAlterPipe, source: &str) -> PipePlan
         action: PipeAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: PipeOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         create_flags: PipeCreateFlags::default(),
@@ -136,8 +135,7 @@ pub fn lower_drop_pipe_to_pipe_plan(s: &AstDropPipe, source: &str) -> PipePlan {
         action: PipeAction::Drop,
         target: Some(target_from_span(source, s.name_span)),
         options: PipeOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         create_flags: PipeCreateFlags::default(),
@@ -154,6 +152,8 @@ fn classify_alter_action(kind: &AstAlterPipeActionKind, flags: &mut PipeAlterFla
         K::SetTag { .. } => flags.tag_set = true,
         K::UnsetTag { .. } => flags.tag_unset = true,
         K::Refresh { .. } => flags.refreshed = true,
+        // An action the parser did not read sets no flag.
+        K::Unknown { .. } => {}
     }
 }
 

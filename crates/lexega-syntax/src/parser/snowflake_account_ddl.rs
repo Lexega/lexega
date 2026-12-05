@@ -18,27 +18,30 @@
 
 use crate::ast::types::{
     AstAlterAlert, AstAlterAlertAction, AstAlterAlertActionKind, AstAlterApplication,
-    AstAlterApplicationPackage, AstAlterComputePool, AstAlterCortexSearchService,
-    AstAlterDatashare, AstAlterDatashareAction, AstAlterDatashareActionKind, AstAlterFailoverGroup,
-    AstAlterGitRepository, AstAlterImageRepository, AstAlterListing, AstAlterNetworkRule,
+    AstAlterApplicationPackage, AstAlterCatalogIntegration, AstAlterComputePool,
+    AstAlterCortexSearchService, AstAlterDatashare, AstAlterDatashareAction,
+    AstAlterDatashareActionKind, AstAlterFailoverGroup, AstAlterGitRepository,
+    AstAlterImageRepository, AstAlterListing, AstAlterNamedObject, AstAlterNetworkRule,
     AstAlterNetworkRuleAction, AstAlterNetworkRuleActionKind, AstAlterNotebook,
     AstAlterReplicationGroup, AstAlterResourceMonitor, AstAlterSecret, AstAlterSecretAction,
     AstAlterSecretActionKind, AstAlterSecurityIntegration, AstAlterSecurityIntegrationAction,
     AstAlterSecurityIntegrationActionKind, AstAlterSemanticView, AstAlterService, AstAlterShare,
     AstAlterShareAction, AstAlterShareActionKind, AstAlterStreamlit, AstApplicationAction,
-    AstComputePoolAction, AstCortexSearchServiceAction, AstCreateAccount, AstCreateAlert,
-    AstCreateApplication, AstCreateApplicationPackage, AstCreateComputePool,
-    AstCreateCortexSearchService, AstCreateDatashare, AstCreateGitRepository,
-    AstCreateImageRepository, AstCreateListing, AstCreateManagedAccount, AstCreateNetworkRule,
-    AstCreateNotebook, AstCreateReplicationFailoverGroup, AstCreateResourceMonitor,
-    AstCreateSecret, AstCreateSecurityIntegration, AstCreateSemanticView, AstCreateService,
-    AstCreateShare, AstCreateStreamlit, AstDatashareObjectKind, AstExpr, AstGitRepositoryAction,
-    AstImageRepositoryAction, AstListingAction, AstNotebookAction, AstObjectRef,
-    AstReplicationFailoverGroupAction, AstReplicationFailoverGroupActionKind,
+    AstComputePoolAction, AstCortexSearchScope, AstCortexSearchServiceAction, AstCreateAccount,
+    AstCreateAlert, AstCreateApplication, AstCreateApplicationPackage, AstCreateCatalogIntegration,
+    AstCreateComputePool, AstCreateContact, AstCreateCortexSearchService, AstCreateDatashare,
+    AstCreateExternalMcpServer, AstCreateGitRepository, AstCreateImageRepository, AstCreateListing,
+    AstCreateManagedAccount, AstCreateMcpServer, AstCreateNetworkRule, AstCreateNotebook,
+    AstCreateReplicationFailoverGroup, AstCreateResourceMonitor, AstCreateSecret,
+    AstCreateSecurityIntegration, AstCreateSemanticView, AstCreateService, AstCreateShare,
+    AstCreateSnapshot, AstCreateStreamlit, AstDatashareObjectKind, AstGitRepositoryAction,
+    AstImageRepositoryAction, AstListingAction, AstNamedObjectAlterAction, AstNotebookAction,
+    AstObjectRef, AstReplicationFailoverGroupAction, AstReplicationFailoverGroupActionKind,
     AstResourceMonitorTrigger, AstSemanticViewAction, AstSemanticViewTable, AstServiceAction,
     AstShareObjectKind, AstStageFileCommand, AstStageFileCommandKind, AstStmt, AstStreamlitAction,
     AstUnknownClause, UnknownKind,
 };
+use crate::ast::AstOrWord;
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, LiteralKind, Punctuation, Span, Token, TokenKind};
 use crate::parser::core::{NamePosition, Parser};
@@ -53,7 +56,7 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
 
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
         let share_span = expect_identifier_lexeme(self, "SHARE")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
         let name_span = self.parse_qualified_name_span()?;
@@ -85,7 +88,7 @@ impl<'a> Parser<'a> {
                 end,
             },
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             share_span,
             if_not_exists_span,
             name_span,
@@ -136,7 +139,7 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
 
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
         let datashare_span = expect_identifier_lexeme(self, "DATASHARE")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
         let name_span = self.parse_qualified_name_span()?;
@@ -180,7 +183,7 @@ impl<'a> Parser<'a> {
                 end,
             },
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             datashare_span,
             if_not_exists_span,
             name_span,
@@ -227,7 +230,7 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
 
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
         let security_span = expect_identifier_lexeme(self, "SECURITY")?;
         let integration_span =
             expect_keyword_or_identifier(self, Keyword::Integration, "INTEGRATION")?;
@@ -246,7 +249,7 @@ impl<'a> Parser<'a> {
         // Walk properties until ; / EOF (shared with ALTER … SET). TYPE /
         // ENABLED / COMMENT are additionally promoted to dedicated spans;
         // everything else extends the catch-all properties_span.
-        let properties = walk_object_properties(self);
+        let properties = walk_object_properties(self)?;
         for prop in &properties {
             let name_upper = self
                 .source
@@ -294,7 +297,7 @@ impl<'a> Parser<'a> {
                 end,
             },
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             security_span,
             integration_span,
@@ -308,6 +311,182 @@ impl<'a> Parser<'a> {
             properties_span,
         };
         Ok(AstStmt::CreateSecurityIntegration(Box::new(ast)))
+    }
+
+    /// Parse `CREATE [OR REPLACE] CATALOG INTEGRATION [IF NOT EXISTS] <name>
+    /// <property> = <value> …`.
+    pub(crate) fn try_parse_create_catalog_integration(&mut self) -> ParseResult<AstStmt> {
+        let _depth = self.track_depth("create_catalog_integration")?;
+        let create_span = self
+            .advance()
+            .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?
+            .span;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
+        let catalog_span = expect_identifier_lexeme(self, "CATALOG")?;
+        let integration_span =
+            expect_keyword_or_identifier(self, Keyword::Integration, "INTEGRATION")?;
+        let if_not_exists_span = self.parse_optional_if_not_exists()?;
+        let name_span = self.parse_qualified_name_span()?;
+        let properties = walk_object_properties(self)?;
+        let end = properties_end(&properties).unwrap_or(name_span.end);
+        Ok(AstStmt::CreateCatalogIntegration(Box::new(
+            AstCreateCatalogIntegration {
+                node_id: self.id_gen.next(),
+                span: Span {
+                    start: create_span.start,
+                    end,
+                },
+                create_span,
+                or_clause: or_clause.clause(),
+                if_not_exists_span,
+                catalog_span,
+                integration_span,
+                name_span,
+                properties,
+            },
+        )))
+    }
+
+    /// Parse `CREATE [OR REPLACE] MCP SERVER [IF NOT EXISTS] <name> FROM
+    /// SPECIFICATION <string>`, or `CREATE EXTERNAL MCP SERVER <name> [WITH]
+    /// <property> = <value> …`.
+    pub(crate) fn try_parse_create_mcp_server(&mut self) -> ParseResult<AstStmt> {
+        let _depth = self.track_depth("create_mcp_server")?;
+        let create_span = self
+            .advance()
+            .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?
+            .span;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
+        let external_span = self
+            .words_end(self.idx, &["EXTERNAL"])
+            .and_then(|_| self.advance())
+            .map(|tok| tok.span);
+        expect_identifier_lexeme(self, "MCP")?;
+        let server = self
+            .advance()
+            .ok_or_eof(self.current_span(), vec!["SERVER".to_string()])?;
+        if !server.lexeme(self.source).eq_ignore_ascii_case("SERVER") {
+            return Err(ParseError::new(
+                server.span,
+                ParseErrorKind::InvalidStatement {
+                    message: "Expected SERVER after MCP".to_string(),
+                },
+            ));
+        }
+        let if_not_exists_span = self.parse_optional_if_not_exists()?;
+        let name_span = self.parse_qualified_name_span()?;
+        if let Some(external_span) = external_span {
+            let with_span = self
+                .words_end(self.idx, &["WITH"])
+                .and_then(|_| self.advance())
+                .map(|tok| tok.span);
+            let properties = walk_object_properties(self)?;
+            let end = properties_end(&properties)
+                .or(with_span.map(|with| with.end))
+                .unwrap_or(name_span.end);
+            return Ok(AstStmt::CreateExternalMcpServer(Box::new(
+                AstCreateExternalMcpServer {
+                    node_id: self.id_gen.next(),
+                    span: Span {
+                        start: create_span.start,
+                        end,
+                    },
+                    create_span,
+                    or_clause: or_clause.clause(),
+                    if_not_exists_span,
+                    external_span,
+                    name_span,
+                    with_span,
+                    properties,
+                },
+            )));
+        }
+        let Some(at) = self.words_end(self.idx, &["FROM", "SPECIFICATION"]) else {
+            return Err(ParseError::new(
+                self.current_span(),
+                ParseErrorKind::InvalidStatement {
+                    message: "Expected FROM SPECIFICATION after CREATE MCP SERVER <name>"
+                        .to_string(),
+                },
+            ));
+        };
+        let Some(literal) = self.literal_at(at) else {
+            return Err(ParseError::new(
+                self.current_span(),
+                ParseErrorKind::InvalidStatement {
+                    message: "Expected the specification string after FROM SPECIFICATION"
+                        .to_string(),
+                },
+            ));
+        };
+        let specification_span = Span {
+            start: self.tokens[literal.first].span.start,
+            end: self.tokens[literal.past - 1].span.end,
+        };
+        self.idx = literal.past;
+        let specification = self
+            .source
+            .get(specification_span.start as usize..specification_span.end as usize)
+            .and_then(|text| crate::lexer::decode_string_literal(text, self.dialect))
+            .map(|decoded| decoded.value);
+        Ok(AstStmt::CreateMcpServer(Box::new(AstCreateMcpServer {
+            node_id: self.id_gen.next(),
+            span: Span {
+                start: create_span.start,
+                end: specification_span.end,
+            },
+            create_span,
+            or_clause: or_clause.clause(),
+            if_not_exists_span,
+            name_span,
+            specification_span,
+            specification,
+        })))
+    }
+
+    /// Parse `ALTER CATALOG INTEGRATION [IF EXISTS] <name> SET <property> =
+    /// <value> …`.
+    pub(crate) fn try_parse_alter_catalog_integration(&mut self) -> ParseResult<AstStmt> {
+        let _depth = self.track_depth("alter_catalog_integration")?;
+        let alter_span = self
+            .advance()
+            .ok_or_eof(self.current_span(), vec!["ALTER".to_string()])?
+            .span;
+        let catalog_span = expect_identifier_lexeme(self, "CATALOG")?;
+        let integration_span =
+            expect_keyword_or_identifier(self, Keyword::Integration, "INTEGRATION")?;
+        let if_exists_span = parse_optional_if_exists(self)?;
+        let name_span = self.parse_qualified_name_span()?;
+        let set_tok = self
+            .advance()
+            .ok_or_eof(self.current_span(), vec!["SET".to_string()])?;
+        if !matches!(set_tok.kind, TokenKind::Keyword(Keyword::Set)) {
+            return Err(ParseError::new(
+                set_tok.span,
+                ParseErrorKind::InvalidStatement {
+                    message: "Expected SET after ALTER CATALOG INTEGRATION <name>".to_string(),
+                },
+            ));
+        }
+        let set_span = set_tok.span;
+        let properties = walk_object_properties(self)?;
+        let end = properties_end(&properties).unwrap_or(set_span.end);
+        Ok(AstStmt::AlterCatalogIntegration(Box::new(
+            AstAlterCatalogIntegration {
+                node_id: self.id_gen.next(),
+                span: Span {
+                    start: alter_span.start,
+                    end,
+                },
+                alter_span,
+                catalog_span,
+                integration_span,
+                if_exists_span,
+                name_span,
+                set_span,
+                properties,
+            },
+        )))
     }
 
     /// Parse `ALTER SECURITY INTEGRATION [IF EXISTS] <name> <action>`.
@@ -355,7 +534,7 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
 
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
         let secret_span = expect_identifier_lexeme(self, "SECRET")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
         let name_span = self.parse_qualified_name_span()?;
@@ -364,7 +543,7 @@ impl<'a> Parser<'a> {
         let mut type_value_span: Option<Span> = None;
         let mut comment_span: Option<Span> = None;
 
-        let properties = walk_object_properties(self);
+        let properties = walk_object_properties(self)?;
         for prop in &properties {
             let name_upper = self
                 .source
@@ -392,7 +571,7 @@ impl<'a> Parser<'a> {
                 end,
             },
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             secret_span,
             if_not_exists_span,
             name_span,
@@ -425,7 +604,7 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::Set) => {
                 let set_tok = self.advance().expect_invariant("SET in alter secret");
                 let set_span = set_tok.span;
-                let properties = walk_object_properties(self);
+                let properties = walk_object_properties(self)?;
                 let end = properties
                     .last()
                     .map(|p| p.value_span.map(|v| v.end).unwrap_or(p.name_span.end))
@@ -513,7 +692,7 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
 
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
         let network_span = expect_identifier_lexeme(self, "NETWORK")?;
         let rule_span = expect_identifier_lexeme(self, "RULE")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
@@ -525,7 +704,7 @@ impl<'a> Parser<'a> {
         let mut value_list_span: Option<Span> = None;
         let mut comment_span: Option<Span> = None;
 
-        let properties = walk_object_properties(self);
+        let properties = walk_object_properties(self)?;
         for prop in &properties {
             let name_upper = self
                 .source
@@ -555,7 +734,7 @@ impl<'a> Parser<'a> {
                 end,
             },
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             network_span,
             rule_span,
             if_not_exists_span,
@@ -592,7 +771,7 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::Set) => {
                 let set_tok = self.advance().expect_invariant("SET in alter network rule");
                 let set_span = set_tok.span;
-                let properties = walk_object_properties(self);
+                let properties = walk_object_properties(self)?;
                 let end = properties
                     .last()
                     .map(|p| p.value_span.map(|v| v.end).unwrap_or(p.name_span.end))
@@ -683,7 +862,7 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
 
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
         let resource_span = expect_identifier_lexeme(self, "RESOURCE")?;
         let monitor_span = expect_identifier_lexeme(self, "MONITOR")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
@@ -700,7 +879,7 @@ impl<'a> Parser<'a> {
             _ => None,
         };
 
-        let properties = walk_object_properties_until(self, Some("TRIGGERS"));
+        let properties = walk_object_properties_until(self, Some("TRIGGERS"))?;
         let (credit_quota_span, frequency_value_span, notify_users_span) =
             resource_monitor_slots(self, &properties);
         if let Some(last) = properties.last() {
@@ -719,7 +898,7 @@ impl<'a> Parser<'a> {
                 end,
             },
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             resource_span,
             monitor_span,
             if_not_exists_span,
@@ -763,7 +942,7 @@ impl<'a> Parser<'a> {
         let set_span = set_tok.span;
         let mut end = set_span.end;
 
-        let properties = walk_object_properties_until(self, Some("TRIGGERS"));
+        let properties = walk_object_properties_until(self, Some("TRIGGERS"))?;
         let (credit_quota_span, frequency_value_span, notify_users_span) =
             resource_monitor_slots(self, &properties);
         if let Some(last) = properties.last() {
@@ -809,14 +988,14 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
         let compute_span = expect_identifier_lexeme(self, "COMPUTE")?;
         let pool_span = expect_identifier_lexeme(self, "POOL")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
         let name_span = self.parse_qualified_name_span()?;
         let mut end = name_span.end;
 
-        let properties = walk_object_properties(self);
+        let properties = walk_object_properties(self)?;
         let (instance_family_span, auto_resume_span, min_nodes_span, max_nodes_span) =
             compute_pool_slots(self, &properties);
         if let Some(last) = properties.last() {
@@ -830,7 +1009,7 @@ impl<'a> Parser<'a> {
                 end,
             },
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             compute_span,
             pool_span,
             if_not_exists_span,
@@ -872,7 +1051,7 @@ impl<'a> Parser<'a> {
         let action = if action_lex == "SET" {
             let set_tok = self.advance().expect_invariant("SET consumed after peek");
             end = set_tok.span.end;
-            properties = walk_object_properties(self);
+            properties = walk_object_properties(self)?;
             let (ifam, ar, _mn, _mx) = compute_pool_slots(self, &properties);
             instance_family_span = ifam;
             auto_resume_span = ar;
@@ -883,7 +1062,7 @@ impl<'a> Parser<'a> {
         } else if action_lex == "UNSET" {
             let unset_tok = self.advance().expect_invariant("UNSET consumed after peek");
             end = unset_tok.span.end;
-            let unset_props = walk_object_properties(self);
+            let unset_props = walk_object_properties(self)?;
             if let Some(last) = unset_props.last() {
                 end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
             }
@@ -950,14 +1129,14 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
         let git_span = expect_identifier_lexeme(self, "GIT")?;
         let repository_span = expect_identifier_lexeme(self, "REPOSITORY")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
         let name_span = self.parse_qualified_name_span()?;
         let mut end = name_span.end;
 
-        let properties = walk_object_properties(self);
+        let properties = walk_object_properties(self)?;
         let (api_integration_span, origin_span, git_credentials_span) =
             git_repository_slots(self, &properties);
         if let Some(last) = properties.last() {
@@ -971,7 +1150,7 @@ impl<'a> Parser<'a> {
                 end,
             },
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             git_span,
             repository_span,
             if_not_exists_span,
@@ -1012,7 +1191,7 @@ impl<'a> Parser<'a> {
         let action = if action_lex == "SET" {
             let set_tok = self.advance().expect_invariant("SET consumed after peek");
             end = set_tok.span.end;
-            properties = walk_object_properties(self);
+            properties = walk_object_properties(self)?;
             let (api, _origin, creds) = git_repository_slots(self, &properties);
             api_integration_span = api;
             git_credentials_span = creds;
@@ -1023,7 +1202,7 @@ impl<'a> Parser<'a> {
         } else if action_lex == "UNSET" {
             let unset_tok = self.advance().expect_invariant("UNSET consumed after peek");
             end = unset_tok.span.end;
-            let unset_props = walk_object_properties(self);
+            let unset_props = walk_object_properties(self)?;
             if let Some(last) = unset_props.last() {
                 end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
             }
@@ -1069,7 +1248,7 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
         let image_span = expect_identifier_lexeme(self, "IMAGE")?;
         let repository_span = expect_identifier_lexeme(self, "REPOSITORY")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
@@ -1077,7 +1256,7 @@ impl<'a> Parser<'a> {
         let mut end = name_span.end;
 
         // COMMENT / TAG are recorded for span coverage only.
-        let properties = walk_object_properties(self);
+        let properties = walk_object_properties(self)?;
         if let Some(last) = properties.last() {
             end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
         }
@@ -1089,7 +1268,7 @@ impl<'a> Parser<'a> {
                 end,
             },
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             image_span,
             repository_span,
             if_not_exists_span,
@@ -1125,7 +1304,7 @@ impl<'a> Parser<'a> {
         let action = if action_lex == "SET" {
             let set_tok = self.advance().expect_invariant("SET consumed after peek");
             end = set_tok.span.end;
-            properties = walk_object_properties(self);
+            properties = walk_object_properties(self)?;
             if let Some(last) = properties.last() {
                 end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
             }
@@ -1133,7 +1312,7 @@ impl<'a> Parser<'a> {
         } else if action_lex == "UNSET" {
             let unset_tok = self.advance().expect_invariant("UNSET consumed after peek");
             end = unset_tok.span.end;
-            let unset_props = walk_object_properties(self);
+            let unset_props = walk_object_properties(self)?;
             if let Some(last) = unset_props.last() {
                 end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
             }
@@ -1173,13 +1352,13 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
         let streamlit_span = expect_identifier_lexeme(self, "STREAMLIT")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
         let name_span = self.parse_qualified_name_span()?;
         let mut end = name_span.end;
 
-        let properties = walk_object_properties(self);
+        let properties = walk_object_properties(self)?;
         let external_access_integrations_span =
             external_access_integrations_slot(self, &properties);
         if let Some(last) = properties.last() {
@@ -1193,7 +1372,7 @@ impl<'a> Parser<'a> {
                 end,
             },
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             streamlit_span,
             if_not_exists_span,
             name_span,
@@ -1228,7 +1407,7 @@ impl<'a> Parser<'a> {
         let action = if action_lex == "SET" {
             let set_tok = self.advance().expect_invariant("SET consumed after peek");
             end = set_tok.span.end;
-            properties = walk_object_properties(self);
+            properties = walk_object_properties(self)?;
             external_access_integrations_span =
                 external_access_integrations_slot(self, &properties);
             if let Some(last) = properties.last() {
@@ -1238,7 +1417,7 @@ impl<'a> Parser<'a> {
         } else if action_lex == "UNSET" {
             let unset_tok = self.advance().expect_invariant("UNSET consumed after peek");
             end = unset_tok.span.end;
-            let unset_props = walk_object_properties(self);
+            let unset_props = walk_object_properties(self)?;
             if let Some(last) = unset_props.last() {
                 end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
             }
@@ -1279,7 +1458,7 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
         let service_span = expect_identifier_lexeme(self, "SERVICE")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
         let name_span = self.parse_qualified_name_span()?;
@@ -1310,7 +1489,7 @@ impl<'a> Parser<'a> {
 
         // Trailing property bag. In the `FROM @stage SPECIFICATION_FILE=…` form
         // the stage path + SPECIFICATION_FILE property are consumed here too.
-        let properties = walk_object_properties(self);
+        let properties = walk_object_properties(self)?;
         let external_access_integrations_span =
             external_access_integrations_slot(self, &properties);
         if let Some(last) = properties.last() {
@@ -1324,7 +1503,7 @@ impl<'a> Parser<'a> {
                 end,
             },
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             service_span,
             if_not_exists_span,
             name_span,
@@ -1361,7 +1540,7 @@ impl<'a> Parser<'a> {
                 .is_some_and(|t| self.delimits_dollar_quote(t));
             let body_is_string = self
                 .peek_non_trivia()
-                .map(|t| matches!(t.kind, TokenKind::Literal(LiteralKind::String)))
+                .map(|t| t.kind.is_string_literal())
                 .unwrap_or(false);
             if body_is_dollar {
                 let opener = self
@@ -1414,7 +1593,7 @@ impl<'a> Parser<'a> {
         let action = if action_lex == "SET" {
             let set_tok = self.advance().expect_invariant("SET consumed after peek");
             end = set_tok.span.end;
-            properties = walk_object_properties(self);
+            properties = walk_object_properties(self)?;
             external_access_integrations_span =
                 external_access_integrations_slot(self, &properties);
             if let Some(last) = properties.last() {
@@ -1424,7 +1603,7 @@ impl<'a> Parser<'a> {
         } else if action_lex == "UNSET" {
             let unset_tok = self.advance().expect_invariant("UNSET consumed after peek");
             end = unset_tok.span.end;
-            let unset_props = walk_object_properties(self);
+            let unset_props = walk_object_properties(self)?;
             if let Some(last) = unset_props.last() {
                 end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
             }
@@ -1479,13 +1658,13 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
         let notebook_span = expect_identifier_lexeme(self, "NOTEBOOK")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
         let name_span = self.parse_qualified_name_span()?;
         let mut end = name_span.end;
 
-        let properties = walk_object_properties(self);
+        let properties = walk_object_properties(self)?;
         let external_access_integrations_span =
             external_access_integrations_slot(self, &properties);
         if let Some(last) = properties.last() {
@@ -1499,7 +1678,7 @@ impl<'a> Parser<'a> {
                 end,
             },
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             notebook_span,
             if_not_exists_span,
             name_span,
@@ -1534,7 +1713,7 @@ impl<'a> Parser<'a> {
         let action = if action_lex == "SET" {
             let set_tok = self.advance().expect_invariant("SET consumed after peek");
             end = set_tok.span.end;
-            properties = walk_object_properties(self);
+            properties = walk_object_properties(self)?;
             external_access_integrations_span =
                 external_access_integrations_slot(self, &properties);
             if let Some(last) = properties.last() {
@@ -1544,7 +1723,7 @@ impl<'a> Parser<'a> {
         } else if action_lex == "UNSET" {
             let unset_tok = self.advance().expect_invariant("UNSET consumed after peek");
             end = unset_tok.span.end;
-            let unset_props = walk_object_properties(self);
+            let unset_props = walk_object_properties(self)?;
             if let Some(last) = unset_props.last() {
                 end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
             }
@@ -1575,6 +1754,194 @@ impl<'a> Parser<'a> {
         Ok(AstStmt::AlterNotebook(Box::new(ast)))
     }
 
+    /// Parse `CREATE [OR REPLACE] SNAPSHOT [IF NOT EXISTS] <name> FROM SERVICE
+    /// <service> VOLUME "<volume>" INSTANCE <n> [<props>]`.
+    pub(crate) fn try_parse_create_snapshot(&mut self) -> ParseResult<AstStmt> {
+        let _depth = self.track_depth("create_snapshot")?;
+        let create_tok = self
+            .advance()
+            .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
+        let create_span = create_tok.span;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
+        let snapshot_span = expect_identifier_lexeme(self, "SNAPSHOT")?;
+        let if_not_exists_span = self.parse_optional_if_not_exists()?;
+        let name_span = self.parse_qualified_name_span()?;
+        let mut end = name_span.end;
+        let mut service_span = None;
+        if let Some(past) = self.words_end(self.idx, &["FROM", "SERVICE"]) {
+            self.idx = past;
+            let service = self.parse_qualified_name_span()?;
+            end = service.end;
+            service_span = Some(service);
+        }
+        // `VOLUME "<volume>"` and `INSTANCE <n>`: the word, then one token.
+        let mut word_value = |p: &mut Self, word: &str| -> Option<Span> {
+            let past = p.words_end(p.idx, &[word])?;
+            let value = p.tokens.get(past).filter(|tok| {
+                !matches!(
+                    tok.kind,
+                    TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
+                )
+            })?;
+            let span = value.span;
+            p.idx = past + 1;
+            end = span.end;
+            Some(span)
+        };
+        let volume_span = word_value(self, "VOLUME");
+        let instance_span = word_value(self, "INSTANCE");
+        let properties = walk_object_properties(self)?;
+        if let Some(last) = properties.last() {
+            end = last.value_span.map_or(last.name_span.end, |v| v.end);
+        }
+        Ok(AstStmt::CreateSnapshot(Box::new(AstCreateSnapshot {
+            node_id: self.id_gen.next(),
+            span: Span {
+                start: create_span.start,
+                end,
+            },
+            create_span,
+            or_clause: or_clause.clause(),
+            snapshot_span,
+            if_not_exists_span,
+            name_span,
+            service_span,
+            volume_span,
+            instance_span,
+            properties,
+        })))
+    }
+
+    /// Parse `CREATE [OR REPLACE] CONTACT [IF NOT EXISTS] <name> [SET] <props>`.
+    pub(crate) fn try_parse_create_contact(&mut self) -> ParseResult<AstStmt> {
+        let _depth = self.track_depth("create_contact")?;
+        let create_tok = self
+            .advance()
+            .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
+        let create_span = create_tok.span;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
+        let contact_span = expect_identifier_lexeme(self, "CONTACT")?;
+        let if_not_exists_span = self.parse_optional_if_not_exists()?;
+        let name_span = self.parse_qualified_name_span()?;
+        let mut end = name_span.end;
+        let set_span = self.words_end(self.idx, &["SET"]).map(|past| {
+            let span = self.tokens[self.idx].span;
+            self.idx = past;
+            end = span.end;
+            span
+        });
+        let properties = walk_object_properties(self)?;
+        if let Some(last) = properties.last() {
+            end = last.value_span.map_or(last.name_span.end, |v| v.end);
+        }
+        Ok(AstStmt::CreateContact(Box::new(AstCreateContact {
+            node_id: self.id_gen.next(),
+            span: Span {
+                start: create_span.start,
+                end,
+            },
+            create_span,
+            or_clause: or_clause.clause(),
+            contact_span,
+            if_not_exists_span,
+            name_span,
+            set_span,
+            properties,
+        })))
+    }
+
+    /// Parse `ALTER { SNAPSHOT | CONTACT } [IF EXISTS] <name> { SET <props> |
+    /// UNSET <props> | RENAME TO <new_name> }`, `kind` the object it names.
+    pub(crate) fn try_parse_alter_named_object(
+        &mut self,
+        kind: NamedObject,
+    ) -> ParseResult<AstStmt> {
+        let _depth = self.track_depth("alter_named_object")?;
+        let alter_tok = self
+            .advance()
+            .ok_or_eof(self.current_span(), vec!["ALTER".to_string()])?;
+        let alter_span = alter_tok.span;
+        // The object's words, read as the kind the dispatch routed here.
+        let kind_span = match self.object_kind_at(self.idx) {
+            Some((read, end)) if NamedObject::try_from(&read) == Ok(kind) => {
+                let span = Span {
+                    start: self.tokens[self.idx].span.start,
+                    end: self.tokens[end - 1].span.end,
+                };
+                self.idx = end;
+                span
+            }
+            Some(_) | None => {
+                return Err(ParseError::new(
+                    self.current_span(),
+                    ParseErrorKind::InvalidStatement {
+                        message: "Expected the kind of object to alter".to_string(),
+                    },
+                ))
+            }
+        };
+        let if_exists_span = parse_optional_if_exists(self)?;
+        let name_span = self.parse_qualified_name_span()?;
+        let mut properties = Vec::new();
+        let (action, mut end) = if let Some(past) = self.words_end(self.idx, &["RENAME", "TO"]) {
+            self.idx = past;
+            let new_name_span = self.parse_qualified_name_span()?;
+            (
+                AstNamedObjectAlterAction::RenameTo { new_name_span },
+                new_name_span.end,
+            )
+        } else if let Some(past) = self
+            .words_end(self.idx, &["SET"])
+            .or_else(|| self.words_end(self.idx, &["UNSET"]))
+        {
+            let word = &self.tokens[self.idx];
+            let (word_end, sets) = (
+                word.span.end,
+                word.lexeme(self.source).eq_ignore_ascii_case("SET"),
+            );
+            self.idx = past;
+            properties = walk_object_properties(self)?;
+            let action = match sets {
+                true => AstNamedObjectAlterAction::Set,
+                false => AstNamedObjectAlterAction::Unset,
+            };
+            (action, word_end)
+        } else {
+            return Err(ParseError::new(
+                self.current_span(),
+                ParseErrorKind::InvalidStatement {
+                    message: format!(
+                        "Expected SET, UNSET or RENAME TO after the {}'s name",
+                        self.source
+                            .get(kind_span.start as usize..kind_span.end as usize)
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                    ),
+                },
+            ));
+        };
+        if let Some(last) = properties.last() {
+            end = last.value_span.map_or(last.name_span.end, |v| v.end);
+        }
+        let ast = AstAlterNamedObject {
+            node_id: self.id_gen.next(),
+            span: Span {
+                start: alter_span.start,
+                end,
+            },
+            alter_span,
+            kind_span,
+            if_exists_span,
+            name_span,
+            action,
+            properties,
+        };
+        Ok(match kind {
+            NamedObject::Snapshot => AstStmt::AlterSnapshot(Box::new(ast)),
+            NamedObject::Contact => AstStmt::AlterContact(Box::new(ast)),
+        })
+    }
+
     /// Parse `CREATE [OR REPLACE] SEMANTIC VIEW [IF NOT EXISTS] <name>
     ///   TABLES (...) [RELATIONSHIPS (...)] [FACTS (...)] [DIMENSIONS (...)]
     ///   [METRICS (...)] [trailing properties]`.
@@ -1591,7 +1958,7 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let start = create_tok.span.start;
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
         expect_identifier_lexeme(self, "SEMANTIC")?;
         expect_keyword_or_identifier(self, Keyword::View, "VIEW")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
@@ -1654,7 +2021,9 @@ impl<'a> Parser<'a> {
 
         // Trailing properties (COMMENT = '…', [WITH] EXTENSION (…)) carry no
         // governance relevance — absorb opaquely to the statement terminator.
-        let tail_end = skip_to_statement_terminator(self);
+        let tail_end = self
+            .record_unparsed_secrets_of(|p| p.consume_statement_text())
+            .end;
         if tail_end > end {
             end = tail_end;
         }
@@ -1662,7 +2031,7 @@ impl<'a> Parser<'a> {
         let ast = AstCreateSemanticView {
             node_id: self.id_gen.next(),
             span: Span { start, end },
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             name_span,
             tables,
@@ -1807,7 +2176,7 @@ impl<'a> Parser<'a> {
         let action = if action_lex == "SET" {
             let set_tok = self.advance().expect_invariant("SET consumed after peek");
             end = set_tok.span.end;
-            let props = walk_object_properties(self);
+            let props = walk_object_properties(self)?;
             if let Some(last) = props.last() {
                 end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
             }
@@ -1815,7 +2184,7 @@ impl<'a> Parser<'a> {
         } else if action_lex == "UNSET" {
             let unset_tok = self.advance().expect_invariant("UNSET consumed after peek");
             end = unset_tok.span.end;
-            let props = walk_object_properties(self);
+            let props = walk_object_properties(self)?;
             if let Some(last) = props.last() {
                 end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
             }
@@ -1869,7 +2238,7 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let start = create_tok.span.start;
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
         expect_identifier_lexeme(self, "CORTEX")?;
         expect_identifier_lexeme(self, "SEARCH")?;
         expect_identifier_lexeme(self, "SERVICE")?;
@@ -1877,7 +2246,7 @@ impl<'a> Parser<'a> {
         let name_span = self.parse_qualified_name_span()?;
         let mut end = name_span.end;
 
-        let properties = walk_object_properties_until(self, Some("AS"));
+        let properties = walk_object_properties_until(self, Some("AS"))?;
         let embedding_model_span = embedding_model_slot(self, &properties);
         if let Some(last) = properties.last() {
             end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
@@ -1892,7 +2261,9 @@ impl<'a> Parser<'a> {
         if is_as {
             self.advance().expect_invariant("AS consumed after peek");
             let body_start = self.peek_non_trivia().map(|t| t.span.start).unwrap_or(end);
-            let body_end = skip_to_statement_terminator(self);
+            let body_end = self
+                .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                .end;
             if body_end > body_start {
                 source_query_span = Some(Span {
                     start: body_start,
@@ -1905,7 +2276,7 @@ impl<'a> Parser<'a> {
         let ast = AstCreateCortexSearchService {
             node_id: self.id_gen.next(),
             span: Span { start, end },
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             name_span,
             embedding_model_span,
@@ -1941,7 +2312,7 @@ impl<'a> Parser<'a> {
         let action = if action_lex == "SET" {
             let set_tok = self.advance().expect_invariant("SET consumed after peek");
             end = set_tok.span.end;
-            let props = walk_object_properties(self);
+            let props = walk_object_properties(self)?;
             embedding_model_span = embedding_model_slot(self, &props);
             if let Some(last) = props.last() {
                 end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
@@ -1950,7 +2321,7 @@ impl<'a> Parser<'a> {
         } else if action_lex == "UNSET" {
             let unset_tok = self.advance().expect_invariant("UNSET consumed after peek");
             end = unset_tok.span.end;
-            let props = walk_object_properties(self);
+            let props = walk_object_properties(self)?;
             if let Some(last) = props.last() {
                 end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
             }
@@ -1960,13 +2331,15 @@ impl<'a> Parser<'a> {
                 .advance()
                 .expect_invariant("RESUME consumed after peek");
             end = t.span.end;
-            AstCortexSearchServiceAction::Resume
+            let scope = cortex_search_scope(self, &mut end);
+            AstCortexSearchServiceAction::Resume { scope }
         } else if action_lex == "SUSPEND" {
             let t = self
                 .advance()
                 .expect_invariant("SUSPEND consumed after peek");
             end = t.span.end;
-            AstCortexSearchServiceAction::Suspend
+            let scope = cortex_search_scope(self, &mut end);
+            AstCortexSearchServiceAction::Suspend { scope }
         } else {
             return Err(ParseError::new(
                 self.current_span(),
@@ -1999,7 +2372,7 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let start = create_tok.span.start;
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
         expect_identifier_lexeme(self, "APPLICATION")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
         let name_span = self.parse_qualified_name_span()?;
@@ -2043,7 +2416,7 @@ impl<'a> Parser<'a> {
             // else: unknown FROM target — leave for the property walk
         }
 
-        let properties = walk_object_properties(self);
+        let properties = walk_object_properties(self)?;
         let debug_mode_span = property_value_by_name(self, &properties, "DEBUG_MODE");
         if let Some(last) = properties.last() {
             end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
@@ -2052,7 +2425,7 @@ impl<'a> Parser<'a> {
         let ast = AstCreateApplication {
             node_id: self.id_gen.next(),
             span: Span { start, end },
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             name_span,
             from_listing,
@@ -2074,7 +2447,7 @@ impl<'a> Parser<'a> {
         expect_identifier_lexeme(self, "APPLICATION")?;
         let if_exists_span = parse_optional_if_exists(self)?;
         let name_span = self.parse_qualified_name_span()?;
-        let (action, debug_mode_span, end) = self.parse_application_alter_tail("DEBUG_MODE");
+        let (action, debug_mode_span, end) = self.parse_application_alter_tail("DEBUG_MODE")?;
 
         let ast = AstAlterApplication {
             node_id: self.id_gen.next(),
@@ -2096,14 +2469,14 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let start = create_tok.span.start;
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
         expect_identifier_lexeme(self, "APPLICATION")?;
         expect_identifier_lexeme(self, "PACKAGE")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
         let name_span = self.parse_qualified_name_span()?;
         let mut end = name_span.end;
 
-        let properties = walk_object_properties(self);
+        let properties = walk_object_properties(self)?;
         let distribution_span = property_value_by_name(self, &properties, "DISTRIBUTION");
         if let Some(last) = properties.last() {
             end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
@@ -2112,7 +2485,7 @@ impl<'a> Parser<'a> {
         let ast = AstCreateApplicationPackage {
             node_id: self.id_gen.next(),
             span: Span { start, end },
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             name_span,
             distribution_span,
@@ -2133,7 +2506,7 @@ impl<'a> Parser<'a> {
         expect_identifier_lexeme(self, "PACKAGE")?;
         let if_exists_span = parse_optional_if_exists(self)?;
         let name_span = self.parse_qualified_name_span()?;
-        let (action, distribution_span, end) = self.parse_application_alter_tail("DISTRIBUTION");
+        let (action, distribution_span, end) = self.parse_application_alter_tail("DISTRIBUTION")?;
 
         let ast = AstAlterApplicationPackage {
             node_id: self.id_gen.next(),
@@ -2153,7 +2526,7 @@ impl<'a> Parser<'a> {
     fn parse_application_alter_tail(
         &mut self,
         value_prop_name: &str,
-    ) -> (AstApplicationAction, Option<Span>, u32) {
+    ) -> ParseResult<(AstApplicationAction, Option<Span>, u32)> {
         let action_lex = self
             .peek_non_trivia()
             .map(|t| t.lexeme(self.source).to_ascii_uppercase())
@@ -2161,25 +2534,27 @@ impl<'a> Parser<'a> {
         if action_lex == "SET" {
             let set_tok = self.advance().expect_invariant("SET consumed after peek");
             let mut end = set_tok.span.end;
-            let props = walk_object_properties(self);
+            let props = walk_object_properties(self)?;
             let value = property_value_by_name(self, &props, value_prop_name);
             if let Some(last) = props.last() {
                 end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
             }
-            (AstApplicationAction::Set, value, end)
+            Ok((AstApplicationAction::Set, value, end))
         } else if action_lex == "UNSET" {
             let unset_tok = self.advance().expect_invariant("UNSET consumed after peek");
             let mut end = unset_tok.span.end;
-            let props = walk_object_properties(self);
+            let props = walk_object_properties(self)?;
             if let Some(last) = props.last() {
                 end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
             }
-            (AstApplicationAction::Unset, None, end)
+            Ok((AstApplicationAction::Unset, None, end))
         } else {
             // UPGRADE / ADD VERSION / SET DEFAULT RELEASE DIRECTIVE / … —
             // consume to the terminator; recognized as the alter family.
-            let end = skip_to_statement_terminator(self);
-            (AstApplicationAction::Other, None, end)
+            let end = self
+                .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                .end;
+            Ok((AstApplicationAction::Other, None, end))
         }
     }
 
@@ -2197,7 +2572,7 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let start = create_tok.span.start;
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
         let is_external = self
             .peek_non_trivia()
             .map(|t| t.lexeme(self.source).eq_ignore_ascii_case("EXTERNAL"))
@@ -2243,7 +2618,7 @@ impl<'a> Parser<'a> {
         end = self.consume_as_manifest(end);
 
         // Property bag: PUBLISH / REVIEW / COMMENT.
-        let properties = walk_object_properties(self);
+        let properties = walk_object_properties(self)?;
         let publish_span = property_value_by_name(self, &properties, "PUBLISH");
         if let Some(last) = properties.last() {
             end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
@@ -2252,7 +2627,7 @@ impl<'a> Parser<'a> {
         let ast = AstCreateListing {
             node_id: self.id_gen.next(),
             span: Span { start, end },
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             name_span,
             is_external,
@@ -2263,7 +2638,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse `ALTER LISTING [IF EXISTS] <name>
-    ///   { SET <props> | UNSET <props> | PUBLISH | UNPUBLISH | AS <manifest> | ... }`.
+    ///   { SET <props> | UNSET <props> | PUBLISH | UNPUBLISH
+    ///   | AS <manifest> [<props>] | ... }`.
     pub(crate) fn try_parse_alter_listing(&mut self) -> ParseResult<AstStmt> {
         let _depth = self.track_depth("alter_listing")?;
 
@@ -2286,7 +2662,7 @@ impl<'a> Parser<'a> {
         let action = if action_lex == "SET" {
             let set_tok = self.advance().expect_invariant("SET consumed after peek");
             end = set_tok.span.end;
-            let props = walk_object_properties(self);
+            let props = walk_object_properties(self)?;
             publish_span = property_value_by_name(self, &props, "PUBLISH");
             if let Some(last) = props.last() {
                 end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
@@ -2295,17 +2671,41 @@ impl<'a> Parser<'a> {
         } else if action_lex == "UNSET" {
             let unset_tok = self.advance().expect_invariant("UNSET consumed after peek");
             end = unset_tok.span.end;
-            let props = walk_object_properties(self);
+            let props = walk_object_properties(self)?;
             if let Some(last) = props.last() {
                 end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
             }
             AstListingAction::Unset
+        } else if let Some(verb_action) = [
+            ("PUBLISH", AstListingAction::Publish),
+            ("UNPUBLISH", AstListingAction::Unpublish),
+        ]
+        .into_iter()
+        .find_map(|(verb, action)| (action_lex == verb).then_some(action))
+        {
+            let verb = self
+                .advance()
+                .expect_invariant("PUBLISH or UNPUBLISH consumed after peek");
+            end = verb.span.end;
+            let tail = self
+                .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                .end;
+            end = end.max(tail);
+            verb_action
         } else {
-            // PUBLISH / UNPUBLISH / RENAME / AS <manifest> / … — consume an
-            // optional AS manifest body (so a $$ body does not fragment), then
-            // any remainder to the terminator.
+            // REVIEW / RENAME / AS <manifest> [<props>] / … — consume an
+            // optional AS manifest body (so a $$ body does not fragment) and
+            // the property bag after it, then any remainder to the terminator.
             end = self.consume_as_manifest(name_span.end);
-            let tail = skip_to_statement_terminator(self);
+            let has_manifest = end != name_span.end;
+            if has_manifest {
+                let props = walk_object_properties(self)?;
+                publish_span = property_value_by_name(self, &props, "PUBLISH");
+                end = properties_end(&props).unwrap_or(end);
+            }
+            let tail = self
+                .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                .end;
             end = end.max(tail);
             AstListingAction::Other
         };
@@ -2338,7 +2738,7 @@ impl<'a> Parser<'a> {
             .is_some_and(|t| self.delimits_dollar_quote(t));
         let body_is_string = self
             .peek_non_trivia()
-            .map(|t| matches!(t.kind, TokenKind::Literal(LiteralKind::String)))
+            .map(|t| t.kind.is_string_literal())
             .unwrap_or(false);
         if body_is_dollar {
             let opener = self
@@ -2376,14 +2776,14 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let start = create_tok.span.start;
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
         expect_identifier_lexeme(self, "MANAGED")?;
         expect_identifier_lexeme(self, "ACCOUNT")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
         let name_span = self.parse_qualified_name_span()?;
         let mut end = name_span.end;
 
-        let properties = walk_object_properties(self);
+        let properties = walk_object_properties(self)?;
         let account_type_span = property_value_by_name(self, &properties, "TYPE");
         if let Some(last) = properties.last() {
             end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
@@ -2392,7 +2792,7 @@ impl<'a> Parser<'a> {
         let ast = AstCreateManagedAccount {
             node_id: self.id_gen.next(),
             span: Span { start, end },
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             name_span,
             account_type_span,
@@ -2412,13 +2812,13 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let start = create_tok.span.start;
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
         expect_identifier_lexeme(self, "ACCOUNT")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
         let name_span = self.parse_qualified_name_span()?;
         let mut end = name_span.end;
 
-        let properties = walk_object_properties(self);
+        let properties = walk_object_properties(self)?;
         if let Some(last) = properties.last() {
             end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
         }
@@ -2426,7 +2826,7 @@ impl<'a> Parser<'a> {
         let ast = AstCreateAccount {
             node_id: self.id_gen.next(),
             span: Span { start, end },
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             name_span,
         };
@@ -2596,13 +2996,13 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
 
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
         let alert_span = expect_identifier_lexeme(self, "ALERT")?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
         let name_span = self.parse_qualified_name_span()?;
         let mut end = name_span.end;
 
-        let properties = walk_object_properties_until(self, Some("IF"));
+        let properties = walk_object_properties_until(self, Some("IF"))?;
         let (warehouse_span, schedule_span, comment_span) = alert_property_slots(self, &properties);
         if let Some(last) = properties.last() {
             end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
@@ -2611,7 +3011,7 @@ impl<'a> Parser<'a> {
         // IF ( EXISTS ( <query> ) )
         let mut if_span: Option<Span> = None;
         let mut condition_span: Option<Span> = None;
-        let mut condition: Option<Box<AstExpr>> = None;
+        let mut condition: Option<Result<Box<AstStmt>, crate::ast::UnreadText>> = None;
         if matches!(
             self.peek_non_trivia(),
             Some(t) if matches!(t.kind, TokenKind::Keyword(Keyword::If))
@@ -2623,15 +3023,32 @@ impl<'a> Parser<'a> {
                 self.peek_non_trivia(),
                 Some(t) if matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen))
             ) {
-                let from = self.idx;
-                let cspan = match self.parse_parenthesized_expr() {
-                    Some((cspan, expr)) => {
+                // `( EXISTS ( <statement> ) )`: the statement inside, read
+                // whole; else the parentheses' text, kept as written.
+                let open = self.idx;
+                let past = self.parens_end(open);
+                self.idx = open + 1;
+                let read = self.read_exists_statement();
+                let closes = past
+                    .is_some_and(|past| self.peek_non_trivia().is_some() && self.idx == past - 1);
+                self.idx = open;
+                let whole = read.filter(|_| closes).zip(past);
+                let cspan = match whole {
+                    Some(((_, statement), past)) => {
                         // Secrets in the condition are masked as in text kept as written.
-                        self.record_unparsed_secrets(from, self.idx);
-                        condition = Some(Box::new(expr));
+                        self.record_unparsed_secrets(open, past);
+                        self.idx = past;
+                        condition = Some(statement);
+                        Span {
+                            start: self.tokens[open].span.start,
+                            end: self.tokens[past - 1].span.end,
+                        }
+                    }
+                    None => {
+                        let cspan = self.consume_balanced_parens()?;
+                        condition = Some(Err(crate::ast::UnreadText { span: cspan }));
                         cspan
                     }
-                    None => self.consume_balanced_parens()?,
                 };
                 condition_span = Some(cspan);
                 end = cspan.end;
@@ -2640,7 +3057,7 @@ impl<'a> Parser<'a> {
 
         // THEN <action_statement>
         let mut then_span: Option<Span> = None;
-        let mut action: Option<Result<Box<AstStmt>, Span>> = None;
+        let mut action: Option<Result<Box<AstStmt>, crate::ast::UnreadText>> = None;
         if matches!(
             self.peek_non_trivia(),
             Some(t) if matches!(t.kind, TokenKind::Keyword(Keyword::Then))
@@ -2648,19 +3065,16 @@ impl<'a> Parser<'a> {
             let then_tok = self.advance().expect_invariant("THEN consumed after peek");
             then_span = Some(then_tok.span);
             // `end` is set by both match arms below.
-            match self.parse_statement() {
-                Ok(stmt) => {
+            match self.try_read(|p| p.parse_statement().ok()) {
+                Some(stmt) => {
                     end = stmt.span().end;
                     action = Some(Ok(Box::new(stmt)));
                 }
-                Err(_) => {
-                    let body_start = self.current_span().start;
-                    let body_end = skip_to_statement_terminator(self);
-                    action = Some(Err(Span {
-                        start: body_start,
-                        end: body_end,
-                    }));
-                    end = body_end;
+                None => {
+                    // The action as written, from its first token.
+                    let text = self.record_unparsed_secrets_of(|p| p.consume_statement_text());
+                    action = Some(Err(crate::ast::UnreadText { span: text }));
+                    end = text.end;
                 }
             }
         }
@@ -2672,7 +3086,7 @@ impl<'a> Parser<'a> {
                 end,
             },
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             alert_span,
             if_not_exists_span,
             name_span,
@@ -2692,6 +3106,39 @@ impl<'a> Parser<'a> {
     /// Parse `ALTER ALERT [IF EXISTS] <name>
     ///   { RESUME | SUSPEND | SET <props> | UNSET <props>
     ///   | MODIFY CONDITION EXISTS (…) | MODIFY ACTION <statement> }`.
+    /// The statement written `EXISTS ( <statement> )` at the current token
+    /// (an alert's condition: a SELECT, SHOW or CALL), consumed with its
+    /// `EXISTS` and parentheses, and the span from `EXISTS` to the `)`: the
+    /// statement read whole, or the text inside the parentheses, unread,
+    /// where it does not read. `None`, consuming nothing, where no
+    /// `EXISTS (` is written there.
+    fn read_exists_statement(
+        &mut self,
+    ) -> Option<(Span, Result<Box<AstStmt>, crate::ast::UnreadText>)> {
+        self.peek_non_trivia()?;
+        let at = self.idx;
+        if !self.word_at(at, "EXISTS") {
+            return None;
+        }
+        let open = crate::parser::principal::next_non_trivia_idx(self.tokens, at + 1)?;
+        let close = self.parens_end(open)? - 1;
+        let span = Span {
+            start: self.tokens[at].span.start,
+            end: self.tokens[close].span.end,
+        };
+        let inner = Span {
+            start: self.tokens[open].span.end,
+            end: self.tokens[close].span.start,
+        };
+        let statement = crate::parser::scripting::read_tokens_whole(self, open + 1, close, |r| {
+            r.parse_statement()
+        })
+        .map(Box::new)
+        .map_err(|_| crate::ast::UnreadText { span: inner });
+        self.idx = close + 1;
+        Some((span, statement))
+    }
+
     pub(crate) fn try_parse_alter_alert(&mut self) -> ParseResult<AstStmt> {
         let _depth = self.track_depth("alter_alert")?;
 
@@ -2732,7 +3179,7 @@ impl<'a> Parser<'a> {
         } else if matches!(action_tok.kind, TokenKind::Keyword(Keyword::Set)) {
             let set_tok = self.advance().expect_invariant("SET consumed after match");
             let set_span = set_tok.span;
-            let properties = walk_object_properties_until(self, None);
+            let properties = walk_object_properties_until(self, None)?;
             AstAlterAlertActionKind::Set {
                 set_span,
                 properties,
@@ -2782,27 +3229,31 @@ impl<'a> Parser<'a> {
                     .map(|t| t.span.start)
                     .unwrap_or(modify_span.end);
                 let from = self.idx;
-                // The condition is the expression up to the statement's end;
-                // else the text there is kept as written.
-                let parsed = self.try_read(|p| {
-                    let expr = p.parse_expr_without_recovery()?;
-                    p.peek_non_trivia()
-                        .is_none_or(|t| {
-                            matches!(
-                                t.kind,
-                                TokenKind::Eof | TokenKind::Punctuation(Punctuation::Semi)
-                            )
-                        })
-                        .then_some(expr)
+                // `EXISTS ( <statement> )` up to the statement's end, the
+                // statement read whole; else the text there is kept as
+                // written.
+                let read = self.read_exists_statement().filter(|_| {
+                    self.peek_non_trivia().is_none_or(|t| {
+                        matches!(
+                            t.kind,
+                            TokenKind::Eof | TokenKind::Punctuation(Punctuation::Semi)
+                        )
+                    })
                 });
-                let (cend, condition) = match parsed {
-                    Some(expr) => {
+                let (cend, condition) = match read {
+                    Some((span, statement)) => {
                         // Secrets in the condition are masked as in text kept as written.
                         self.record_unparsed_secrets(from, self.idx);
-                        let end = self.last_consumed_span().map_or(cstart, |last| last.end);
-                        (end, Some(Box::new(expr)))
+                        (span.end, statement)
                     }
-                    None => (skip_to_statement_terminator(self), None),
+                    None => {
+                        self.idx = from;
+                        let end = self
+                            .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                            .end;
+                        let text = Span { start: cstart, end };
+                        (end, Err(crate::ast::UnreadText { span: text }))
+                    }
                 };
                 AstAlterAlertActionKind::ModifyCondition {
                     modify_span,
@@ -2819,17 +3270,22 @@ impl<'a> Parser<'a> {
                     .peek_non_trivia()
                     .map(|t| t.span.start)
                     .unwrap_or(modify_span.end);
-                let (body, body_end) = match self.parse_statement() {
-                    Ok(stmt) => {
+                let (body, body_end) = match self.try_read(|p| p.parse_statement().ok()) {
+                    Some(stmt) => {
                         let e = stmt.span().end;
                         (Ok(Box::new(stmt)), e)
                     }
-                    Err(_) => {
-                        let e = skip_to_statement_terminator(self);
+                    None => {
+                        // The action as written, from its first token.
+                        let e = self
+                            .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                            .end;
                         (
-                            Err(Span {
-                                start: body_start,
-                                end: e,
+                            Err(crate::ast::UnreadText {
+                                span: Span {
+                                    start: body_start,
+                                    end: e,
+                                },
                             }),
                             e,
                         )
@@ -2917,7 +3373,7 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
 
         // REPLICATION or FAILOVER (Identifier)
         let group_type_tok = self.advance().ok_or_eof(
@@ -3007,7 +3463,7 @@ impl<'a> Parser<'a> {
                 end,
             },
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             group_type_span,
             group_keyword_span,
             if_not_exists_span,
@@ -3170,7 +3626,9 @@ fn parse_alter_datashare_action(parser: &mut Parser<'_>) -> ParseResult<AstAlter
         "REMOVE" => parse_datashare_add_remove(parser, false, action_start),
         "SET" => parse_datashare_set(parser, action_start),
         _ => {
-            let end = consume_until_semi_or_eof(parser, action_start);
+            let end = parser
+                .record_unparsed_secrets_of(|p| p.consume_to_statement_end(action_start))
+                .end;
             let body_span = Span {
                 start: action_start,
                 end,
@@ -3181,7 +3639,7 @@ fn parse_alter_datashare_action(parser: &mut Parser<'_>) -> ParseResult<AstAlter
                 kind: AstAlterDatashareActionKind::Unknown(AstUnknownClause {
                     node_id: parser.id_gen.next(),
                     introducer: None,
-                    span: body_span,
+                    text: crate::ast::UnreadText { span: body_span },
                     kind: UnknownKind::AlterAction,
                 }),
             })
@@ -3223,7 +3681,9 @@ fn parse_datashare_add_remove(
     };
 
     let name_span = parser.parse_qualified_name_span()?;
-    let end = consume_until_semi_or_eof(parser, name_span.end);
+    let end = parser
+        .record_unparsed_secrets_of(|p| p.consume_to_statement_end(name_span.end))
+        .end;
     let span = Span {
         start: action_start,
         end,
@@ -3261,7 +3721,9 @@ fn parse_datashare_set(
 
     // Generic SET fallback used when the property/value shape is unrecognized.
     let generic = |parser: &mut Parser<'_>, from: u32| {
-        let end = consume_until_semi_or_eof(parser, from);
+        let end = parser
+            .record_unparsed_secrets_of(|p| p.consume_to_statement_end(from))
+            .end;
         AstAlterDatashareAction {
             node_id: parser.id_gen.next(),
             span: Span {
@@ -3305,7 +3767,9 @@ fn parse_datashare_set(
     };
 
     if prop_upper == "PUBLICACCESSIBLE" {
-        let end = consume_until_semi_or_eof(parser, value_span.end);
+        let end = parser
+            .record_unparsed_secrets_of(|p| p.consume_to_statement_end(value_span.end))
+            .end;
         return Ok(AstAlterDatashareAction {
             node_id: parser.id_gen.next(),
             span: Span {
@@ -3339,7 +3803,9 @@ fn parse_datashare_set(
         }
     }
     let span_end = schema_span.map(|s| s.end).unwrap_or(value_span.end);
-    let end = consume_until_semi_or_eof(parser, span_end);
+    let end = parser
+        .record_unparsed_secrets_of(|p| p.consume_to_statement_end(span_end))
+        .end;
     Ok(AstAlterDatashareAction {
         node_id: parser.id_gen.next(),
         span: Span {
@@ -3368,6 +3834,17 @@ fn parse_alter_share_action(parser: &mut Parser<'_>) -> ParseResult<AstAlterShar
     let action_start = tok.span.start;
     let lexeme_upper = tok.lexeme(parser.source).to_ascii_uppercase();
 
+    if let Some((next, principal)) = parser.owner_to_at(parser.idx) {
+        parser.idx = next;
+        return Ok(AstAlterShareAction {
+            node_id: parser.id_gen.next(),
+            span: Span {
+                start: action_start,
+                end: principal.end,
+            },
+            kind: AstAlterShareActionKind::OwnerTo { principal },
+        });
+    }
     match lexeme_upper.as_str() {
         "ADD" => parse_share_add_or_remove_set_accounts(parser, AddRemoveSet::Add, action_start),
         "REMOVE" => {
@@ -3393,7 +3870,9 @@ fn parse_alter_share_action(parser: &mut Parser<'_>) -> ParseResult<AstAlterShar
                         .peek_non_trivia()
                         .map(|t| t.span.start)
                         .unwrap_or(accounts_span.end);
-                    let list_end = consume_until_semi_or_eof(parser, list_start);
+                    let list_end = parser
+                        .record_unparsed_secrets_of(|p| p.consume_to_statement_end(list_start))
+                        .end;
                     let account_list_span = Span {
                         start: list_start,
                         end: list_end,
@@ -3418,7 +3897,9 @@ fn parse_alter_share_action(parser: &mut Parser<'_>) -> ParseResult<AstAlterShar
                 .peek_non_trivia()
                 .map(|t| t.span.start)
                 .unwrap_or(set_span.end);
-            let end = consume_until_semi_or_eof(parser, prop_start);
+            let end = parser
+                .record_unparsed_secrets_of(|p| p.consume_to_statement_end(prop_start))
+                .end;
             // If body is empty (immediate semi), parser idx didn't move past
             // SET — preserve set_span as the span end.
             let _ = saved;
@@ -3443,7 +3924,9 @@ fn parse_alter_share_action(parser: &mut Parser<'_>) -> ParseResult<AstAlterShar
                 .advance()
                 .expect_invariant("UNSET consumed after lexeme check");
             let unset_span = unset_tok.span;
-            let end = consume_until_semi_or_eof(parser, unset_span.end);
+            let end = parser
+                .record_unparsed_secrets_of(|p| p.consume_to_statement_end(unset_span.end))
+                .end;
             let properties_span = Span {
                 start: unset_span.end,
                 end,
@@ -3462,7 +3945,9 @@ fn parse_alter_share_action(parser: &mut Parser<'_>) -> ParseResult<AstAlterShar
         }
         _ => {
             // Unknown action — consume body for forward-compat.
-            let end = consume_until_semi_or_eof(parser, action_start);
+            let end = parser
+                .record_unparsed_secrets_of(|p| p.consume_to_statement_end(action_start))
+                .end;
             let body_span = Span {
                 start: action_start,
                 end,
@@ -3473,7 +3958,7 @@ fn parse_alter_share_action(parser: &mut Parser<'_>) -> ParseResult<AstAlterShar
                 kind: AstAlterShareActionKind::Unknown(AstUnknownClause {
                     node_id: parser.id_gen.next(),
                     introducer: None,
-                    span: body_span,
+                    text: crate::ast::UnreadText { span: body_span },
                     kind: UnknownKind::AlterAction,
                 }),
             })
@@ -3486,22 +3971,39 @@ enum AddRemoveSet {
     Remove,
 }
 
-/// `TABLE | SCHEMA | VIEW | VOLUME | MODEL name` at the current token,
-/// consumed; nothing is consumed where the object word or the name is
-/// missing.
-fn share_object(parser: &mut Parser<'_>) -> Option<(AstShareObjectKind, Span, AstObjectRef)> {
-    let word = parser.peek_non_trivia()?;
-    let kind_span = word.span;
-    let kind = match word.lexeme(parser.source).to_ascii_uppercase().as_str() {
-        "TABLE" => AstShareObjectKind::Table,
-        "SCHEMA" => AstShareObjectKind::Schema,
-        "VIEW" => AstShareObjectKind::View,
-        "VOLUME" => AstShareObjectKind::Volume,
-        "MODEL" => AstShareObjectKind::Model,
-        _ => return None,
-    };
+/// `TABLE | SCHEMA | VIEW | MATERIALIZED VIEW | VOLUME | MODEL name` at the
+/// current token, consumed, with the span of the kind's words; with
+/// `kinded` false, a name with no kind before it is a table's. Nothing is
+/// consumed where the object word or the name is missing.
+fn share_object(
+    parser: &mut Parser<'_>,
+    kinded: bool,
+) -> Option<(AstShareObjectKind, Option<Span>, AstObjectRef)> {
     let saved = parser.idx;
-    parser.advance();
+    let words: [(&[&str], AstShareObjectKind); 6] = [
+        (&["TABLE"], AstShareObjectKind::Table),
+        (&["SCHEMA"], AstShareObjectKind::Schema),
+        (&["VIEW"], AstShareObjectKind::View),
+        (
+            &["MATERIALIZED", "VIEW"],
+            AstShareObjectKind::MaterializedView,
+        ),
+        (&["VOLUME"], AstShareObjectKind::Volume),
+        (&["MODEL"], AstShareObjectKind::Model),
+    ];
+    let start = parser.idx;
+    let kinded_at = words
+        .iter()
+        .find_map(|(written, kind)| Some((parser.words_end(start, written)?, *kind)));
+    let (kind, kind_span) = match kinded_at {
+        Some((past, kind)) => {
+            let span = parser.tokens_span(start, past);
+            parser.idx = past;
+            (kind, span)
+        }
+        None if !kinded => (AstShareObjectKind::Table, None),
+        None => return None,
+    };
     parser.skip_trivia();
     match parser.parse_object_ref_with_argument(NamePosition::Object) {
         Some(object) => Some((kind, kind_span, object)),
@@ -3510,6 +4012,71 @@ fn share_object(parser: &mut Parser<'_>) -> Option<(AstShareObjectKind, Span, As
             None
         }
     }
+}
+
+/// The clauses after the object a Databricks `ALTER SHARE … ADD` names,
+/// read in any order from the current token to the statement's end:
+/// `COMMENT '…'`, `PARTITION (…)`, `AS <name>`, `WITH HISTORY`, `WITHOUT
+/// HISTORY`. What follows them is unread text, and its secrets are recorded.
+struct ShareAddClauses {
+    comment: Option<Span>,
+    partition: Option<Span>,
+    shared_as: Option<AstObjectRef>,
+    history: Option<crate::ast::AstShareHistory>,
+    unread: Option<crate::ast::UnreadText>,
+}
+
+fn share_add_clauses(parser: &mut Parser<'_>) -> ShareAddClauses {
+    let mut clauses = ShareAddClauses {
+        comment: None,
+        partition: None,
+        shared_as: None,
+        history: None,
+        unread: None,
+    };
+    loop {
+        let at = parser.idx;
+        let string_at =
+            |p: &Parser<'_>, i: usize| p.tokens.get(i).is_some_and(|t| t.kind.is_string_literal());
+        if clauses.comment.is_none() && parser.word_at(at, "COMMENT") && string_at(parser, at + 1) {
+            clauses.comment = Some(parser.tokens[at + 1].span);
+            parser.idx = at + 2;
+        } else if let Some(past) = parser
+            .words_end(at, &["PARTITION"])
+            .filter(|_| clauses.partition.is_none())
+            .and_then(|open| parser.parens_end(open))
+        {
+            clauses.partition = parser.tokens_span(at, past);
+            parser.idx = past;
+        } else if clauses.shared_as.is_none() && parser.word_at(at, "AS") {
+            parser.idx = at + 1;
+            match parser.parse_object_ref_with_argument(NamePosition::Object) {
+                Some(name) => clauses.shared_as = Some(name),
+                None => {
+                    parser.idx = at;
+                    break;
+                }
+            }
+        } else if let Some(past) = parser
+            .words_end(at, &["WITH", "HISTORY"])
+            .filter(|_| clauses.history.is_none())
+        {
+            clauses.history = Some(crate::ast::AstShareHistory::With);
+            parser.idx = past;
+        } else if let Some(past) = parser
+            .words_end(at, &["WITHOUT", "HISTORY"])
+            .filter(|_| clauses.history.is_none())
+        {
+            clauses.history = Some(crate::ast::AstShareHistory::Without);
+            parser.idx = past;
+        } else {
+            break;
+        }
+    }
+    let from = parser.idx;
+    parser.record_unparsed_secrets_of(|p| p.consume_statement_rest());
+    clauses.unread = parser.unread_between(from, parser.idx);
+    clauses
 }
 
 fn parse_share_add_or_remove_set_accounts(
@@ -3539,7 +4106,9 @@ fn parse_share_add_or_remove_set_accounts(
             .peek_non_trivia()
             .map(|t| t.span.start)
             .unwrap_or(accounts_span.end);
-        let list_end = consume_until_semi_or_eof(parser, list_start);
+        let list_end = parser
+            .record_unparsed_secrets_of(|p| p.consume_to_statement_end(list_start))
+            .end;
         let account_list_span = Span {
             start: list_start,
             end: list_end,
@@ -3566,25 +4135,47 @@ fn parse_share_add_or_remove_set_accounts(
         });
     }
 
-    if let Some((kind, kind_span, object)) = share_object(parser) {
-        let end = consume_until_semi_or_eof(parser, object.span.end);
+    // `ADD` names a table with or without `TABLE`; `REMOVE` writes the kind.
+    let kinded = matches!(op, AddRemoveSet::Remove);
+    let before_object = parser.idx;
+    if let Some((kind, kind_span, object)) = share_object(parser, kinded) {
+        let kind = match op {
+            AddRemoveSet::Add => {
+                let clauses = share_add_clauses(parser);
+                // A name with no kind before it is a table only where what
+                // follows it reads as the clauses of an added table.
+                if kind_span.is_none() && clauses.unread.is_some() {
+                    parser.idx = before_object;
+                    return Ok(unknown_share_action(parser, action_start, op_span));
+                }
+                AstAlterShareActionKind::AddObject {
+                    add_span: op_span,
+                    kind,
+                    kind_span,
+                    object,
+                    comment: clauses.comment,
+                    partition: clauses.partition,
+                    shared_as: clauses.shared_as,
+                    history: clauses.history,
+                    unread: clauses.unread,
+                }
+            }
+            AddRemoveSet::Remove => {
+                parser.record_unparsed_secrets_of(|p| p.consume_to_statement_end(object.span.end));
+                AstAlterShareActionKind::RemoveObject {
+                    remove_span: op_span,
+                    kind,
+                    kind_span,
+                    object,
+                }
+            }
+        };
+        let end = parser
+            .last_consumed_span()
+            .map_or(op_span.end, |last| last.end);
         let span = Span {
             start: action_start,
             end,
-        };
-        let kind = match op {
-            AddRemoveSet::Add => AstAlterShareActionKind::AddObject {
-                add_span: op_span,
-                kind,
-                kind_span,
-                object,
-            },
-            AddRemoveSet::Remove => AstAlterShareActionKind::RemoveObject {
-                remove_span: op_span,
-                kind,
-                kind_span,
-                object,
-            },
         };
         return Ok(AstAlterShareAction {
             node_id: parser.id_gen.next(),
@@ -3594,21 +4185,33 @@ fn parse_share_add_or_remove_set_accounts(
     }
 
     // Unknown ADD/REMOVE shape — preserve as Unknown.
-    let end = consume_until_semi_or_eof(parser, op_span.end);
+    Ok(unknown_share_action(parser, action_start, op_span))
+}
+
+/// An `ADD` / `REMOVE` of a share not read: the action, from its word at
+/// `action_start` to the statement's end, unknown.
+fn unknown_share_action(
+    parser: &mut Parser<'_>,
+    action_start: u32,
+    op_span: Span,
+) -> AstAlterShareAction {
+    let end = parser
+        .record_unparsed_secrets_of(|p| p.consume_to_statement_end(op_span.end))
+        .end;
     let body_span = Span {
         start: action_start,
         end,
     };
-    Ok(AstAlterShareAction {
+    AstAlterShareAction {
         node_id: parser.id_gen.next(),
         span: body_span,
         kind: AstAlterShareActionKind::Unknown(AstUnknownClause {
             node_id: parser.id_gen.next(),
             introducer: None,
-            span: body_span,
+            text: crate::ast::UnreadText { span: body_span },
             kind: UnknownKind::AlterAction,
         }),
-    })
+    }
 }
 
 // ─── ALTER SECURITY INTEGRATION action ───
@@ -3632,7 +4235,7 @@ fn parse_alter_security_integration_action(
                 .advance()
                 .expect_invariant("SET in alter security integration");
             let set_span = set_tok.span;
-            let properties = walk_object_properties(parser);
+            let properties = walk_object_properties(parser)?;
             let end = properties
                 .last()
                 .map(|p| p.value_span.map(|v| v.end).unwrap_or(p.name_span.end))
@@ -3719,7 +4322,9 @@ fn parse_alter_security_integration_action(
             })
         }
         _ => {
-            let end = consume_until_semi_or_eof(parser, action_start);
+            let end = parser
+                .record_unparsed_secrets_of(|p| p.consume_to_statement_end(action_start))
+                .end;
             let body_span = Span {
                 start: action_start,
                 end,
@@ -3730,7 +4335,7 @@ fn parse_alter_security_integration_action(
                 kind: AstAlterSecurityIntegrationActionKind::Unknown(AstUnknownClause {
                     node_id: parser.id_gen.next(),
                     introducer: None,
-                    span: body_span,
+                    text: crate::ast::UnreadText { span: body_span },
                     kind: UnknownKind::AlterAction,
                 }),
             })
@@ -3747,7 +4352,9 @@ fn parse_replication_failover_group_action(
         ParseError::new(
             parser.current_span(),
             ParseErrorKind::InvalidStatement {
-                message: "Expected SET / UNSET / ADD / REMOVE / MOVE after group name".to_string(),
+                message: "Expected SET / UNSET / ADD / REMOVE / MOVE / REFRESH / SUSPEND / \
+                          RESUME / PRIMARY / RENAME after group name"
+                    .to_string(),
             },
         )
     })?;
@@ -3760,7 +4367,9 @@ fn parse_replication_failover_group_action(
                 .advance()
                 .expect_invariant("SET in replication/failover group");
             let set_span = set_tok.span;
-            let end = consume_until_semi_or_eof(parser, set_span.end);
+            let end = parser
+                .record_unparsed_secrets_of(|p| p.consume_to_statement_end(set_span.end))
+                .end;
             Ok(AstReplicationFailoverGroupAction {
                 node_id: parser.id_gen.next(),
                 span: Span {
@@ -3781,7 +4390,9 @@ fn parse_replication_failover_group_action(
                 .advance()
                 .expect_invariant("UNSET in replication/failover group");
             let unset_span = unset_tok.span;
-            let end = consume_until_semi_or_eof(parser, unset_span.end);
+            let end = parser
+                .record_unparsed_secrets_of(|p| p.consume_to_statement_end(unset_span.end))
+                .end;
             Ok(AstReplicationFailoverGroupAction {
                 node_id: parser.id_gen.next(),
                 span: Span {
@@ -3804,7 +4415,9 @@ fn parse_replication_failover_group_action(
                 .advance()
                 .expect_invariant("MOVE in replication/failover group");
             let move_span = move_tok.span;
-            let end = consume_until_semi_or_eof(parser, move_span.end);
+            let end = parser
+                .record_unparsed_secrets_of(|p| p.consume_to_statement_end(move_span.end))
+                .end;
             Ok(AstReplicationFailoverGroupAction {
                 node_id: parser.id_gen.next(),
                 span: Span {
@@ -3821,7 +4434,12 @@ fn parse_replication_failover_group_action(
             })
         }
         _ => {
-            let end = consume_until_semi_or_eof(parser, action_start);
+            if let Some(action) = parser.try_read(|p| read_group_state_change(p, action_start)) {
+                return Ok(action);
+            }
+            let end = parser
+                .record_unparsed_secrets_of(|p| p.consume_to_statement_end(action_start))
+                .end;
             let body_span = Span {
                 start: action_start,
                 end,
@@ -3832,12 +4450,72 @@ fn parse_replication_failover_group_action(
                 kind: AstReplicationFailoverGroupActionKind::Unknown(AstUnknownClause {
                     node_id: parser.id_gen.next(),
                     introducer: None,
-                    span: body_span,
+                    text: crate::ast::UnreadText { span: body_span },
                     kind: UnknownKind::AlterAction,
                 }),
             })
         }
     }
+}
+
+/// `REFRESH`, `SUSPEND [IMMEDIATE]`, `RESUME`, `PRIMARY` or `RENAME TO
+/// <new_name>`, where it is the rest of the statement; `None` otherwise.
+fn read_group_state_change(
+    parser: &mut Parser<'_>,
+    action_start: u32,
+) -> Option<AstReplicationFailoverGroupAction> {
+    use AstReplicationFailoverGroupActionKind as K;
+    let verb = parser.advance()?;
+    let verb_span = verb.span;
+    let kind = match verb.lexeme(parser.source).to_ascii_uppercase().as_str() {
+        "REFRESH" => K::Refresh {
+            refresh_span: verb_span,
+        },
+        "RESUME" => K::Resume {
+            resume_span: verb_span,
+        },
+        "PRIMARY" => K::Primary {
+            primary_span: verb_span,
+        },
+        "SUSPEND" => {
+            let immediate_span = parser
+                .peek_non_trivia()
+                .filter(|t| t.lexeme(parser.source).eq_ignore_ascii_case("IMMEDIATE"))
+                .map(|t| t.span);
+            if immediate_span.is_some() {
+                parser.advance();
+            }
+            K::Suspend {
+                suspend_span: verb_span,
+                immediate_span,
+            }
+        }
+        "RENAME" => {
+            let to_span = parser
+                .advance()
+                .filter(|t| t.lexeme(parser.source).eq_ignore_ascii_case("TO"))?
+                .span;
+            let new_name_span = parser.parse_qualified_name_span().ok()?;
+            K::RenameTo {
+                rename_span: verb_span,
+                to_span,
+                new_name_span,
+            }
+        }
+        _ => return None,
+    };
+    if parser.statement_end(parser.idx) != parser.idx {
+        return None;
+    }
+    let end = parser.last_consumed_span()?.end;
+    Some(AstReplicationFailoverGroupAction {
+        node_id: parser.id_gen.next(),
+        span: Span {
+            start: action_start,
+            end,
+        },
+        kind,
+    })
 }
 
 enum AddRemove {
@@ -3893,7 +4571,9 @@ fn parse_add_to_or_remove_from(
         .peek_non_trivia()
         .map(|t| t.span.start)
         .unwrap_or(list_end);
-    let target_end = consume_until_semi_or_eof(parser, target_start);
+    let target_end = parser
+        .record_unparsed_secrets_of(|p| p.consume_to_statement_end(target_start))
+        .end;
     let target_span = Span {
         start: target_start,
         end: target_end,
@@ -3957,15 +4637,61 @@ fn parse_optional_if_exists(parser: &mut Parser<'_>) -> ParseResult<Option<Span>
     }))
 }
 
-/// Walk `<name> [= <value>]` properties until `;` / EOF, collecting
-/// typed name/value span pairs. Shared by CREATE SECURITY INTEGRATION
-/// and ALTER SECURITY INTEGRATION … SET. Stray commas between
-/// properties are skipped; a value runs until the next token that looks
-/// like a property name followed by `=` (see [`is_likely_property_name`]).
+/// Walk `<name> [= <value>]` properties until `;` / EOF or an unmatched
+/// `)`, collecting typed name/value span pairs. Shared by CREATE SECURITY
+/// INTEGRATION and ALTER SECURITY INTEGRATION … SET. Stray commas between
+/// properties are skipped; a value runs until the next token outside its
+/// parentheses that looks like a property name followed by `=` (see
+/// [`is_likely_property_name`]). A value written as a list of properties,
+/// `( <name> = <value> … )`, is read as one, at any depth.
 pub(crate) fn walk_object_properties(
     parser: &mut Parser<'_>,
-) -> Vec<crate::ast::AstObjectProperty> {
+) -> ParseResult<Vec<crate::ast::AstObjectProperty>> {
     walk_object_properties_until(parser, None)
+}
+
+/// Where the last of `properties` ends: its value's end, or its name's.
+fn properties_end(properties: &[crate::ast::AstObjectProperty]) -> Option<u32> {
+    properties.last().map(|last| {
+        last.value_span
+            .map_or(last.name_span.end, |value| value.end)
+    })
+}
+
+/// `( <name> = <value> … )`: the properties of a parenthesized list, as
+/// [`walk_object_properties`] reads them, and the span from `(` to `)`.
+/// `None` where the next token is not `(`.
+pub(crate) fn walk_parenthesized_properties(
+    parser: &mut Parser<'_>,
+) -> ParseResult<Option<(Vec<crate::ast::AstObjectProperty>, Span)>> {
+    let Some(lparen) = parser
+        .peek_non_trivia()
+        .filter(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)))
+        .map(|t| t.span)
+    else {
+        return Ok(None);
+    };
+    let _depth = parser.track_depth("property list")?;
+    parser.advance();
+    let properties = walk_object_properties(parser)?;
+    let rparen = parser
+        .advance()
+        .ok_or_eof(parser.current_span(), vec![")".to_string()])?;
+    if !matches!(rparen.kind, TokenKind::Punctuation(Punctuation::RParen)) {
+        return Err(ParseError::new(
+            rparen.span,
+            ParseErrorKind::InvalidStatement {
+                message: "Expected ) after the property list".to_string(),
+            },
+        ));
+    }
+    Ok(Some((
+        properties,
+        Span {
+            start: lparen.start,
+            end: rparen.span.end,
+        },
+    )))
 }
 
 /// Walk `<name> [= <value>]` properties. When `stop_lexeme` is `Some`, the
@@ -3976,7 +4702,7 @@ pub(crate) fn walk_object_properties(
 fn walk_object_properties_until(
     parser: &mut Parser<'_>,
     stop_lexeme: Option<&str>,
-) -> Vec<crate::ast::AstObjectProperty> {
+) -> ParseResult<Vec<crate::ast::AstObjectProperty>> {
     let at_stop = |tok: &crate::lexer::Token, parser: &Parser<'_>| -> bool {
         let Some(stop) = stop_lexeme else {
             return false;
@@ -3987,15 +4713,29 @@ fn walk_object_properties_until(
         ) && tok.lexeme(parser.source).eq_ignore_ascii_case(stop)
     };
     let mut properties = Vec::new();
+    // Parentheses written between properties group them; a `)` no group
+    // opened ends the list the properties are written in.
+    let mut groups = 0usize;
     while let Some(tok) = parser.peek_non_trivia() {
         if matches!(
             tok.kind,
             TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
-        ) {
+        ) || at_stop(tok, parser)
+        {
             break;
         }
-        if at_stop(tok, parser) {
-            break;
+        if matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen)) {
+            if groups == 0 {
+                break;
+            }
+            groups -= 1;
+            parser.advance();
+            continue;
+        }
+        if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
+            groups += 1;
+            parser.advance();
+            continue;
         }
         if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Comma)) {
             parser.advance();
@@ -4011,6 +4751,8 @@ fn walk_object_properties_until(
             properties.push(crate::ast::AstObjectProperty {
                 name_span,
                 value_span: None,
+                properties: Vec::new(),
+                items: Vec::new(),
             });
             continue;
         }
@@ -4022,6 +4764,38 @@ fn walk_object_properties_until(
             .map(|t| t.span.start)
             .unwrap_or(name_span.end);
         let mut value_end = value_start;
+        // A value that is a list of properties: `( <name> = …`.
+        let mut nested = Vec::new();
+        let opens_list = |at: usize| {
+            let token = |k: usize| parser.tokens.get(at + k);
+            token(0).is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)))
+                && token(1).is_some_and(|t| {
+                    is_likely_property_name(
+                        t,
+                        parser.source,
+                        &t.lexeme(parser.source).to_ascii_uppercase(),
+                    )
+                })
+                && token(2).is_some_and(|t| {
+                    matches!(t.kind, TokenKind::Operator(crate::lexer::Operator::Eq))
+                })
+        };
+        if opens_list(parser.idx) {
+            if let Some((list, span)) = walk_parenthesized_properties(parser)? {
+                nested = list;
+                value_end = span.end;
+            }
+        }
+        // A value written as a list of values, `( <value>, … )`: each value.
+        let listed = nested.is_empty()
+            && parser
+                .peek_non_trivia()
+                .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)));
+        let mut items: Vec<Span> = Vec::new();
+        let mut item: Option<Span> = None;
+        // Parentheses open inside the value; an unmatched `)` closes a
+        // list the properties are written in.
+        let mut depth = 0usize;
         while let Some(next) = parser.peek_non_trivia() {
             if matches!(
                 next.kind,
@@ -4029,8 +4803,14 @@ fn walk_object_properties_until(
             ) {
                 break;
             }
-            if at_stop(next, parser) {
+            let rparen = matches!(next.kind, TokenKind::Punctuation(Punctuation::RParen));
+            if depth == 0 && (rparen || at_stop(next, parser)) {
                 break;
+            }
+            if rparen {
+                depth -= 1;
+            } else if matches!(next.kind, TokenKind::Punctuation(Punctuation::LParen)) {
+                depth += 1;
             }
             let next_lex = next.lexeme(parser.source).to_ascii_uppercase();
             let next_idx_saved = parser.idx;
@@ -4040,13 +4820,30 @@ fn walk_object_properties_until(
                 parser.peek_non_trivia(),
                 Some(t) if matches!(t.kind, TokenKind::Operator(crate::lexer::Operator::Eq))
             );
-            if following_is_eq && is_likely_property_name(next, parser.source, &next_lex) {
+            if depth == 0
+                && following_is_eq
+                && is_likely_property_name(next, parser.source, &next_lex)
+            {
                 // Roll back — leave the property-name token for the next iteration.
                 parser.idx = next_idx_saved;
                 break;
             }
             value_end = consumed;
+            if listed {
+                let opens = matches!(next.kind, TokenKind::Punctuation(Punctuation::LParen));
+                let separates =
+                    depth == 1 && matches!(next.kind, TokenKind::Punctuation(Punctuation::Comma));
+                if separates || (rparen && depth == 0) {
+                    items.extend(item.take());
+                } else if depth >= 1 && !(opens && depth == 1) {
+                    item = Some(item.map_or(next.span, |at| Span {
+                        start: at.start,
+                        end: next.span.end,
+                    }));
+                }
+            }
         }
+        items.extend(item);
         let value_span = Span {
             start: value_start,
             end: value_end,
@@ -4058,7 +4855,8 @@ fn walk_object_properties_until(
             .unwrap_or("")
             .to_ascii_uppercase();
         if crate::parser::core::is_credential_value_property(&name_upper) {
-            parser.redaction_spans.push(value_span);
+            let secret = parser.credential_property_secret(value_span);
+            parser.redaction_spans.extend(secret);
         }
         // A rendered placeholder is not a statically-known value — record
         // the property with no value span (redaction above still applies).
@@ -4070,9 +4868,11 @@ fn walk_object_properties_until(
         properties.push(crate::ast::AstObjectProperty {
             name_span,
             value_span,
+            properties: nested,
+            items,
         });
     }
-    properties
+    Ok(properties)
 }
 
 /// Pull the `CREDIT_QUOTA` / `FREQUENCY` / `NOTIFY_USERS` value spans out of a
@@ -4174,6 +4974,23 @@ fn external_access_integrations_slot(
     None
 }
 
+/// The `INDEXING` or `SERVING` after a Cortex Search service's `SUSPEND`
+/// or `RESUME`, consumed, `end` moved past it; `None` where neither follows.
+fn cortex_search_scope(parser: &mut Parser<'_>, end: &mut u32) -> Option<AstCortexSearchScope> {
+    let tok = parser.peek_non_trivia()?;
+    let word = tok.lexeme(parser.source);
+    let scope = if word.eq_ignore_ascii_case("INDEXING") {
+        AstCortexSearchScope::Indexing
+    } else if word.eq_ignore_ascii_case("SERVING") {
+        AstCortexSearchScope::Serving
+    } else {
+        return None;
+    };
+    *end = tok.span.end;
+    parser.advance();
+    Some(scope)
+}
+
 /// Pull the `EMBEDDING_MODEL = '<model>'` value span out of a property bag.
 fn embedding_model_slot(
     parser: &Parser<'_>,
@@ -4237,29 +5054,6 @@ fn alert_property_slots(
     (warehouse, schedule, comment)
 }
 
-/// Advance to (but do not consume) the statement terminator (`;` or EOF),
-/// returning the end position of the last consumed token. Used to capture
-/// an unparseable alert action body or a MODIFY CONDITION span.
-fn skip_to_statement_terminator(parser: &mut Parser<'_>) -> u32 {
-    let from = parser.idx;
-    let mut end = parser.current_span().end;
-    while let Some(tok) = parser.peek_non_trivia() {
-        if matches!(
-            tok.kind,
-            TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
-        ) {
-            break;
-        }
-        let t = parser
-            .advance()
-            .expect_invariant("token consumed in skip_to_statement_terminator");
-        end = t.span.end;
-    }
-    // The text is not read: its secrets are recorded as unparsed text's are.
-    parser.record_unparsed_secrets(from, parser.idx);
-    end
-}
-
 /// Known `NAME = <list>` property names in CREATE REPLICATION / FAILOVER
 /// GROUP. Used as value-scan boundaries by the targeted scanner.
 fn is_repl_group_property(upper_lexeme: &str) -> bool {
@@ -4284,6 +5078,27 @@ fn parse_optional_eq(parser: &mut Parser<'_>) -> Option<Span> {
         Some(tok.span)
     } else {
         None
+    }
+}
+
+/// A Snowflake object an `ALTER` reads as a property bag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NamedObject {
+    Snapshot,
+    Contact,
+}
+
+impl TryFrom<&crate::ast::AstObjectKind> for NamedObject {
+    type Error = crate::ast::KindNotTaken;
+
+    fn try_from(kind: &crate::ast::AstObjectKind) -> Result<Self, Self::Error> {
+        [
+            (crate::ast::AstObjectKind::Snapshot, NamedObject::Snapshot),
+            (crate::ast::AstObjectKind::Contact, NamedObject::Contact),
+        ]
+        .into_iter()
+        .find_map(|(named, object)| (named == *kind).then_some(object))
+        .ok_or(crate::ast::KindNotTaken)
     }
 }
 
@@ -4361,26 +5176,4 @@ fn is_likely_property_name(tok: &crate::lexer::Token, source: &str, upper_lex: &
     // Lowercase identifiers are typically values (provider names like
     // `aws_api_gateway`).
     lex.chars().all(|c| !c.is_ascii_lowercase())
-}
-
-/// Consume non-trivia tokens until the next semicolon / EOF, returning
-/// the end offset (or `start` if nothing was consumed). Used by the
-/// generic SET/UNSET/MOVE/Unknown bodies that don't enumerate every
-/// Snowflake property in the AST.
-fn consume_until_semi_or_eof(parser: &mut Parser<'_>, start: u32) -> u32 {
-    let from = parser.idx;
-    let mut end = start;
-    while let Some(tok) = parser.peek_non_trivia() {
-        if matches!(
-            tok.kind,
-            TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
-        ) {
-            break;
-        }
-        end = tok.span.end;
-        parser.advance();
-    }
-    // The text is not read: its secrets are recorded as unparsed text's are.
-    parser.record_unparsed_secrets(from, parser.idx);
-    end
 }

@@ -179,9 +179,16 @@ pub(crate) fn build_scan_index_over(plans: &[&RelPlan]) -> ScanIndex {
                 RelPlan::Scan { table, node_id, .. } => {
                     self.tables.insert(*node_id, table.clone());
                 }
-                RelPlan::CteRef { name, node_id, .. } => {
-                    self.tables
-                        .insert(*node_id, TableRef::new(name.as_str().to_string()));
+                RelPlan::CteRef {
+                    name,
+                    node_id,
+                    span,
+                    ..
+                } => {
+                    self.tables.insert(
+                        *node_id,
+                        TableRef::written(name.as_str().to_string(), *span),
+                    );
                 }
                 RelPlan::ModelRef { model, node_id, .. } => {
                     self.tables.insert(*node_id, model_ref_to_table_ref(model));
@@ -226,6 +233,7 @@ pub(crate) fn build_scan_index_over(plans: &[&RelPlan]) -> ScanIndex {
                 }
                 RelPlan::Values { .. }
                 | RelPlan::TableFunction { .. }
+                | RelPlan::Lockstep { .. }
                 | RelPlan::CreateTableForm { .. }
                 | RelPlan::ParseRecovery { .. }
                 | RelPlan::Opaque { .. }
@@ -290,6 +298,7 @@ fn model_ref_to_table_ref(model: &super::plan::ResolvedModel) -> TableRef {
             schema: Some((*schema).to_string()),
             name: (*name).to_string(),
             span: None,
+            unknown: None,
         },
         [schema, name] => TableRef {
             server: None,
@@ -297,6 +306,7 @@ fn model_ref_to_table_ref(model: &super::plan::ResolvedModel) -> TableRef {
             schema: Some((*schema).to_string()),
             name: (*name).to_string(),
             span: None,
+            unknown: None,
         },
         [name] => TableRef {
             server: None,
@@ -304,6 +314,7 @@ fn model_ref_to_table_ref(model: &super::plan::ResolvedModel) -> TableRef {
             schema: model.package.clone(),
             name: (*name).to_string(),
             span: None,
+            unknown: None,
         },
         _ => TableRef::new(model.name.clone()),
     }
@@ -549,6 +560,9 @@ pub fn scalar_to_expression_fact(
                         .collect(),
                     negated: *negated,
                 },
+                QuantifiedRhs::Array(array) => {
+                    scalar_to_expression_fact(array, bindings, scan_index)
+                }
             };
             quantified_cmp_fact(
                 *op,
@@ -648,7 +662,7 @@ pub fn scalar_to_expression_fact(
             text: "<lambda>".to_string(),
         },
         ScalarExpr::Opaque { reason, .. } => ExpressionFact::Opaque {
-            text: reason.clone(),
+            text: reason.tag().into_owned(),
         },
     }
 }
@@ -758,6 +772,11 @@ fn walk_for_subquery_tables(plan: &RelPlan, out: &mut Vec<String>) {
                 walk_for_subquery_tables(branch, out);
             }
         }
+        RelPlan::Lockstep { functions, .. } => {
+            for function in functions {
+                walk_for_subquery_tables(function, out);
+            }
+        }
         RelPlan::WithScope { body, ctes, .. } => {
             for cte in ctes {
                 match &cte.body {
@@ -770,7 +789,8 @@ fn walk_for_subquery_tables(plan: &RelPlan, out: &mut Vec<String>) {
             }
             walk_for_subquery_tables(body, out);
         }
-        RelPlan::Explain { body, .. } => walk_for_subquery_tables(body, out),
+        // The statement an `EXPLAIN` shows is no part of its facts.
+        RelPlan::Explain { .. } => {}
         RelPlan::CreateAsQuery { body, .. } => {
             if let Some(body) = body.as_deref() {
                 walk_for_subquery_tables(body, out)

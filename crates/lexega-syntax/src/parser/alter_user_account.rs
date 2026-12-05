@@ -214,10 +214,8 @@ impl<'a> Parser<'a> {
         // Optional IF EXISTS
         let if_exists_span = parse_optional_if_exists(self)?;
 
-        // User name (single identifier; quoted form acceptable). We use
-        // parse_qualified_name_span which gracefully degrades to a single
-        // ident when no dot follows.
-        let user_name_span = self.parse_qualified_name_span()?;
+        // User name: a principal.
+        let user_name_span = self.parse_principal_span()?;
 
         // Action
         let action = self.parse_alter_user_action()?;
@@ -272,6 +270,7 @@ impl<'a> Parser<'a> {
             span: stmt_span,
             alter_span,
             account_span,
+            account_name: None,
             action,
         };
         Ok(AstStmt::AlterAccount(Box::new(ast)))
@@ -297,6 +296,17 @@ impl<'a> Parser<'a> {
 
         // ACCOUNT (Identifier, not Keyword)
         let account_span = expect_identifier_lexeme(self, "ACCOUNT")?;
+        // The account an organization administrator alters, before its action.
+        let account_name = match self.peek_non_trivia().map(|t| &t.kind) {
+            Some(TokenKind::Keyword(Keyword::Set | Keyword::Unset)) | None => None,
+            Some(_) => match self.object_ref_at(self.idx, self.id_gen.next()) {
+                Some((next, name)) => {
+                    self.idx = next;
+                    Some(name)
+                }
+                None => None,
+            },
+        };
         // Each parameter's value, as every statement setting one records it.
         self.record_setting_secrets(self.idx);
 
@@ -310,8 +320,8 @@ impl<'a> Parser<'a> {
             )
         })?;
 
-        let (action_kind, action_span) = match kind_tok.kind {
-            TokenKind::Keyword(Keyword::Set) => {
+        let (action_kind, action_span) =
+            if matches!(kind_tok.kind, TokenKind::Keyword(Keyword::Set)) {
                 let set_tok = self
                     .advance()
                     .expect_invariant("SET: consumed after Keyword::Set match");
@@ -340,7 +350,7 @@ impl<'a> Parser<'a> {
                         .map(|t| t.span.start)
                         .unwrap_or(set_span.end);
                     let properties =
-                        crate::parser::snowflake_account_ddl::walk_object_properties(self);
+                        crate::parser::snowflake_account_ddl::walk_object_properties(self)?;
                     let end = properties
                         .last()
                         .map(|p| p.value_span.map(|v| v.end).unwrap_or(p.name_span.end))
@@ -360,8 +370,7 @@ impl<'a> Parser<'a> {
                         },
                     )
                 }
-            }
-            TokenKind::Keyword(Keyword::Unset) => {
+            } else if matches!(kind_tok.kind, TokenKind::Keyword(Keyword::Unset)) {
                 let unset_tok = self
                     .advance()
                     .expect_invariant("UNSET: consumed after Keyword::Unset match");
@@ -370,7 +379,8 @@ impl<'a> Parser<'a> {
                     .peek_non_trivia()
                     .map(|t| t.span.start)
                     .unwrap_or(unset_span.end);
-                let properties = crate::parser::snowflake_account_ddl::walk_object_properties(self);
+                let properties =
+                    crate::parser::snowflake_account_ddl::walk_object_properties(self)?;
                 let property_name_spans: Vec<Span> =
                     properties.iter().map(|p| p.name_span).collect();
                 let end = property_name_spans
@@ -391,16 +401,90 @@ impl<'a> Parser<'a> {
                         end,
                     },
                 )
-            }
-            _ => {
+            } else if self.words_end(self.idx, &["RENAME", "TO"]).is_some() {
+                let rename_span = kind_tok.span;
+                let at = self
+                    .words_end(self.idx, &["RENAME", "TO"])
+                    .expect_invariant("RENAME TO matched above");
+                let Some((next, new_name)) = self.object_ref_at(at, self.id_gen.next()) else {
+                    return Err(ParseError::new(
+                        self.current_span(),
+                        ParseErrorKind::InvalidStatement {
+                            message: "Expected the account's new name after RENAME TO".to_string(),
+                        },
+                    ));
+                };
+                self.idx = next;
+                let mut end = new_name.span.end;
+                let save_old_url = match self.words_end(self.idx, &["SAVE_OLD_URL"]) {
+                    Some(at)
+                        if self.tokens.get(at).is_some_and(|t| {
+                            matches!(t.kind, TokenKind::Operator(crate::lexer::Operator::Eq))
+                        }) =>
+                    {
+                        let value = self.tokens.get(at + 1).map(|t| t.span);
+                        if let Some(value) = value {
+                            self.idx = at + 2;
+                            end = value.end;
+                        }
+                        value
+                    }
+                    Some(_) | None => None,
+                };
+                (
+                    AstAlterAccountActionKind::RenameTo {
+                        rename_span,
+                        new_name,
+                        save_old_url,
+                    },
+                    Span {
+                        start: rename_span.start,
+                        end,
+                    },
+                )
+            } else if self
+                .any_words_end(
+                    self.idx,
+                    &[
+                        &["DROP", "OLD", "URL"],
+                        &["DROP", "OLD", "ORGANIZATION", "URL"],
+                    ],
+                )
+                .is_some()
+            {
+                let drop_span = kind_tok.span;
+                let organization_span = self
+                    .words_end(self.idx, &["DROP", "OLD", "ORGANIZATION"])
+                    .map(|at| self.tokens[at - 1].span);
+                let end_at = self
+                    .any_words_end(
+                        self.idx,
+                        &[
+                            &["DROP", "OLD", "URL"],
+                            &["DROP", "OLD", "ORGANIZATION", "URL"],
+                        ],
+                    )
+                    .expect_invariant("DROP OLD URL matched above");
+                let end = self.tokens[end_at - 1].span.end;
+                self.idx = end_at;
+                (
+                    AstAlterAccountActionKind::DropOldUrl {
+                        drop_span,
+                        organization_span,
+                    },
+                    Span {
+                        start: drop_span.start,
+                        end,
+                    },
+                )
+            } else {
                 return Err(ParseError::new(
                     kind_tok.span,
                     ParseErrorKind::InvalidStatement {
                         message: "Expected SET or UNSET after ACCOUNT".to_string(),
                     },
                 ));
-            }
-        };
+            };
 
         let action = AstAlterAccountAction {
             node_id: self.id_gen.next(),
@@ -416,6 +500,7 @@ impl<'a> Parser<'a> {
             },
             alter_span,
             account_span,
+            account_name,
             action,
         };
         Ok(AstStmt::AlterAccount(Box::new(ast)))

@@ -26,6 +26,7 @@ use crate::ast::types::{
     AstExternalDataSourceType, AstMssqlAlterExternalDataSource, AstMssqlCreateExternalDataSource,
     AstStmt,
 };
+use crate::ast::AstOrWord;
 use crate::error::{ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Operator, Punctuation, Span, TokenKind};
 use crate::parser::core::Parser;
@@ -45,24 +46,7 @@ impl<'a> Parser<'a> {
             .ok_or_eof(start_span, vec!["CREATE".to_string()])?;
         let start = create_tok.span.start;
         // Optional `OR REPLACE` / `OR ALTER` / `OR REFRESH`.
-        let mut or_replace = false;
-        if matches!(
-            self.peek_non_trivia().map(|t| &t.kind),
-            Some(TokenKind::Keyword(Keyword::Or))
-        ) {
-            self.advance()
-                .ok_or_eof(self.current_span(), vec!["OR".to_string()])?;
-            let modifier = self
-                .advance()
-                .ok_or_eof(self.current_span(), vec!["REPLACE".to_string()])?;
-            let lex = modifier.lexeme(self.source);
-            if lex.eq_ignore_ascii_case("REPLACE")
-                || lex.eq_ignore_ascii_case("ALTER")
-                || lex.eq_ignore_ascii_case("REFRESH")
-            {
-                or_replace = true;
-            }
-        }
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
         self.advance()
             .ok_or_eof(self.current_span(), vec!["EXTERNAL".to_string()])?;
         self.advance()
@@ -112,6 +96,8 @@ impl<'a> Parser<'a> {
                     },
                 ));
             }
+            // The list closes before its statement or batch ends.
+            self.closing_paren_or_err(self.idx - 1)?;
             end = lparen.span.end;
 
             // depth starts at 1 (inside the WITH paren). Recognize each
@@ -154,7 +140,7 @@ impl<'a> Parser<'a> {
                     .advance()
                     .ok_or_eof(self.current_span(), vec!["value".to_string()])?;
                 end = val.span.end;
-                props.ingest(key, val.lexeme(self.source), self.dialect);
+                props.ingest(key, val.lexeme(self.source), val.span);
             }
         }
 
@@ -165,11 +151,10 @@ impl<'a> Parser<'a> {
             node_id: self.id_gen.next(),
             span: stmt_span,
             keyword_span,
-            or_replace,
+            or_clause: or_clause.clause(),
             if_not_exists,
             name_span,
-            location_present: props.location_present,
-            location_scheme: props.location_scheme,
+            location: props.location,
             source_type: props.source_type,
             credential_present: props.credential_present,
             pushdown: props.pushdown,
@@ -181,11 +166,10 @@ impl<'a> Parser<'a> {
     /// CREDENTIAL = <name> | … }`. Reconfigures an existing endpoint.
     ///
     /// Dispatched from the `ALTER EXTERNAL` disambiguator in `core.rs` when the
-    /// token after EXTERNAL is the identifier `DATA`. The property tail uses an
+    /// token after EXTERNAL is the identifier `DATA`. The properties are an
     /// unparenthesized comma list (`SET k = v, …`) rather than CREATE's
-    /// `WITH (…)`; the scan classifies every recognized `<key> =` pair to the
-    /// depth-0 terminator, so both the `SET` list and a parenthesized form lift
-    /// the same neutral primitives.
+    /// `WITH (…)`; every recognized `<key> =` pair of the list is classified,
+    /// and a parenthesized form lifts the same neutral primitives.
     pub(crate) fn try_parse_mssql_alter_external_data_source(&mut self) -> ParseResult<AstStmt> {
         let _depth = self.track_depth("alter_external_data_source")?;
         let start_span = self.current_span();
@@ -223,33 +207,27 @@ impl<'a> Parser<'a> {
         let name_span = self.parse_qualified_name_span()?;
         let mut end = name_span.end;
 
-        // 3. Property tail: scan to the depth-0 terminator, classifying each
-        //    recognized `<key> = <value>` pair. Paren punctuation (a rare
-        //    `WITH (…)` form) is depth-tracked but otherwise transparent — the
-        //    governance primitives are the same at any depth.
+        // 3. Properties: `SET <key> = <value> [, …]`, or the list in
+        //    parentheses after SET or WITH. Each recognized pair is
+        //    classified, the same at any depth.
+        self.skip_trivia();
+        let past = self
+            .any_words_end(self.idx, &[&["SET"], &["WITH"]])
+            .and_then(|list| {
+                let property = |at: usize| match self.is_word_at(at) {
+                    true => self.eq_value_end(at + 1),
+                    false => None,
+                };
+                self.parens_end(list)
+                    .or_else(|| self.comma_list_end(list, property))
+            })
+            .unwrap_or(self.idx);
         let mut props = EdsProps::default();
-        let mut depth: u32 = 0;
-        while let Some(peeked) = self.peek_non_trivia() {
-            match peeked.kind {
-                TokenKind::Eof => break,
-                TokenKind::Punctuation(Punctuation::Semi) if depth == 0 => break,
-                _ => {}
-            }
+        while self.idx < past {
             let tok = self
                 .advance()
-                .ok_or_eof(self.current_span(), vec![";".to_string()])?;
+                .ok_or_eof(self.current_span(), vec!["property".to_string()])?;
             end = tok.span.end;
-            match tok.kind {
-                TokenKind::Punctuation(Punctuation::LParen) => {
-                    depth += 1;
-                    continue;
-                }
-                TokenKind::Punctuation(Punctuation::RParen) => {
-                    depth = depth.saturating_sub(1);
-                    continue;
-                }
-                _ => {}
-            }
             let is_type_key = matches!(tok.kind, TokenKind::Keyword(Keyword::Type));
             let key_lex = tok.lexeme(self.source);
             let Some(key) = EdsProps::key_of(is_type_key, key_lex) else {
@@ -267,7 +245,7 @@ impl<'a> Parser<'a> {
                 .advance()
                 .ok_or_eof(self.current_span(), vec!["value".to_string()])?;
             end = val.span.end;
-            props.ingest(key, val.lexeme(self.source), self.dialect);
+            props.ingest(key, val.lexeme(self.source), val.span);
         }
 
         let stmt_span = Span { start, end };
@@ -276,8 +254,7 @@ impl<'a> Parser<'a> {
             span: stmt_span,
             keyword_span,
             name_span,
-            location_present: props.location_present,
-            location_scheme: props.location_scheme,
+            location: props.location,
             source_type: props.source_type,
             credential_present: props.credential_present,
             pushdown: props.pushdown,
@@ -292,8 +269,7 @@ impl<'a> Parser<'a> {
 /// so the value-classification logic exists in exactly one place.
 #[derive(Default)]
 struct EdsProps {
-    location_present: bool,
-    location_scheme: Option<String>,
+    location: Option<Span>,
     source_type: Option<AstExternalDataSourceType>,
     credential_present: bool,
     pushdown: Option<bool>,
@@ -317,13 +293,12 @@ impl EdsProps {
         }
     }
 
-    /// Fold a recognized `<key> = <value>` pair, read as `dialect` reads
-    /// it, into the accumulator.
-    fn ingest(&mut self, key: &'static str, val_lex: &str, dialect: &dyn crate::dialect::Dialect) {
+    /// Fold a recognized `<key> = <value>` pair, the value written at
+    /// `val_span`, into the accumulator.
+    fn ingest(&mut self, key: &'static str, val_lex: &str, val_span: Span) {
         match key {
             "LOCATION" => {
-                self.location_present = true;
-                self.location_scheme = scheme_of_literal(val_lex, dialect);
+                self.location = Some(val_span);
             }
             "TYPE" => {
                 self.source_type = classify_source_type(val_lex);
@@ -343,17 +318,6 @@ impl EdsProps {
             _ => {}
         }
     }
-}
-
-/// Lowercased URI scheme of a quoted location literal — the chars before
-/// `://`. Returns `None` when the literal has no scheme separator.
-fn scheme_of_literal(lexeme: &str, dialect: &dyn crate::dialect::Dialect) -> Option<String> {
-    let value = crate::lexer::decode_string_literal(lexeme, dialect)
-        .map_or_else(|| lexeme.to_string(), |decoded| decoded.value);
-    value
-        .split_once("://")
-        .map(|(scheme, _)| scheme.to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
 }
 
 /// Map a TYPE value lexeme to its documented class. Unknown values yield

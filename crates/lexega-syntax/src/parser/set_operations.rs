@@ -33,6 +33,31 @@ pub(crate) fn query_starts_at(p: &Parser<'_>, mut i: usize) -> bool {
             TokenKind::Keyword(Keyword::Select | Keyword::With | Keyword::Values)
         ) || (matches!(t.kind, TokenKind::Keyword(Keyword::Table))
             && p.dialect.supports_table_query_statement())
+            // A pipe query written from its FROM list.
+            || (matches!(t.kind, TokenKind::Keyword(Keyword::From))
+                && p.dialect.supports_pipe_syntax())
+    })
+}
+
+/// The query at the current token, with any parentheses it is written in.
+/// `None`, consuming nothing, where no query starts there, it does not
+/// parse, or another statement is led by its `WITH`. Only a query is
+/// parsed, so any other statement there is parsed once, by what reads it
+/// next.
+pub(crate) fn try_take_query(p: &mut Parser<'_>) -> Option<AstStmt> {
+    if !query_starts_at(p, p.idx) {
+        return None;
+    }
+    p.try_read(|p| {
+        p.parse_statement().ok().filter(|stmt| {
+            matches!(
+                stmt,
+                AstStmt::Select(_)
+                    | AstStmt::ValuesQuery(_)
+                    | AstStmt::SetSelect(_)
+                    | AstStmt::PipeQuery(_)
+            )
+        })
     })
 }
 
@@ -256,10 +281,10 @@ fn parse_table_query_operand(p: &mut Parser<'_>) -> crate::error::ParseResult<As
         end = end.max(ob.span.end);
     }
     if let Some(le) = &limit_offset.limit_expr {
-        end = end.max(crate::parser::scripting::expr_span_end(le));
+        end = end.max(le.span().end);
     }
     if let Some(oe) = &limit_offset.offset_expr {
-        end = end.max(crate::parser::scripting::expr_span_end(oe));
+        end = end.max(oe.span().end);
     }
     let span = crate::lexer::Span { start, end };
 
@@ -403,10 +428,27 @@ pub(crate) fn try_parse_select_stmt_with_parser(
     Ok(AstStmt::Select(select))
 }
 
-/// Parse a SELECT statement or set operation (UNION/INTERSECT/EXCEPT) with Result-based error handling.
+/// Parse a query: a SELECT statement or set operation (UNION/INTERSECT/
+/// EXCEPT), and the pipe operators written after it where the dialect reads
+/// pipe queries; or a pipe query written from its FROM list.
 pub(crate) fn try_parse_set_or_select_stmt(
     p: &mut Parser<'_>,
 ) -> crate::error::ParseResult<AstStmt> {
+    if p.dialect.supports_pipe_syntax()
+        && p.peek()
+            .is_some_and(|tok| tok.kind == TokenKind::Keyword(Keyword::From))
+    {
+        if let Some(pipe) = p.try_parse_pipe_from_query()? {
+            return Ok(pipe);
+        }
+    }
+    let query = set_or_select_stmt(p)?;
+    p.continue_pipe_query(query)
+}
+
+/// A SELECT statement or set operation (UNION/INTERSECT/EXCEPT), without
+/// the pipe operators written after it.
+pub(crate) fn set_or_select_stmt(p: &mut Parser<'_>) -> crate::error::ParseResult<AstStmt> {
     // Optional: Parse WITH clause first (CTEs)
     // WITH [RECURSIVE] cte_name1 [(col_list)] AS (SELECT ...) [, cte_name2 ...] SELECT ...
     let with_clause = if let Some(tok) = p.peek() {
@@ -516,13 +558,13 @@ pub(crate) fn try_parse_set_operations_after(
 ) -> crate::error::ParseResult<AstStmt> {
     let mut last_set: Option<crate::ast::AstSetSelect> = None;
 
-    while let Some(op_tok) = p.peek() {
-        // Look for a set operator (UNION/INTERSECT/EXCEPT).
-        let op_kind = match crate::parser::sql_stmt::is_set_op_keyword(&op_tok.kind) {
+    while p.peek().is_some() {
+        // Look for a set operator (UNION/INTERSECT/EXCEPT), after its mode.
+        let op_kind = match p.set_operator_after_mode(p.idx) {
             Some(k) => k,
             None => break,
         };
-        let (modifier, set_op_syntax_id) = parse_set_operator(p);
+        let (modifier, set_op_syntax_id, pairing) = parse_set_operator(p);
 
         // Parse the right-hand side operand (could be SELECT or parenthesized statement)
         let mut right_stmt = try_parse_set_operand(p)?;
@@ -530,17 +572,16 @@ pub(crate) fn try_parse_set_operations_after(
         // INTERSECT operators that follow bind to the right operand.
         if !matches!(op_kind, crate::ast::AstSetOpKind::Intersect) {
             while matches!(
-                p.peek().map(|t| &t.kind),
-                Some(TokenKind::Keyword(Keyword::Intersect))
+                p.set_operator_after_mode(p.idx),
+                Some(crate::ast::AstSetOpKind::Intersect)
             ) {
-                let (modifier, set_op_syntax_id) = parse_set_operator(p);
+                let (modifier, set_op_syntax_id, pairing) = parse_set_operator(p);
                 let operand = try_parse_set_operand(p)?;
                 right_stmt = AstStmt::SetSelect(join_set_operands(
                     p,
                     right_stmt,
                     crate::ast::AstSetOpKind::Intersect,
-                    modifier,
-                    set_op_syntax_id,
+                    (modifier, set_op_syntax_id, pairing),
                     operand,
                 )?);
             }
@@ -550,8 +591,7 @@ pub(crate) fn try_parse_set_operations_after(
             p,
             left_stmt,
             op_kind,
-            modifier,
-            set_op_syntax_id,
+            (modifier, set_op_syntax_id, pairing),
             right_stmt,
         )?;
         left_stmt = AstStmt::SetSelect(new_set.clone());
@@ -572,17 +612,19 @@ pub(crate) fn try_parse_set_operations_after(
     ))
 }
 
-/// Consume the set operator keyword at the cursor and its optional `ALL` /
-/// `DISTINCT`, and allocate the operator's syntax node.
+/// Consume the set operator keyword at the cursor, its optional `ALL` /
+/// `DISTINCT` and `BY NAME`, and allocate the operator's syntax node.
 #[inline(never)]
-fn parse_set_operator(
+pub(crate) fn parse_set_operator(
     p: &mut Parser<'_>,
 ) -> (
     crate::ast::AstSetModifier,
     crate::syntax::SyntaxSetOperatorId,
+    Option<Box<crate::ast::AstSetPairing>>,
 ) {
     use crate::error::ExpectInvariant;
 
+    let mode = p.set_mode();
     let op_keyword_tok = p
         .advance()
         .expect_invariant("set operator keyword confirmed by peek");
@@ -611,14 +653,24 @@ fn parse_set_operator(
         }
     }
 
-    let set_op_syntax_id = p
-        .syntax_arena
-        .alloc_set_operator(crate::syntax::SyntaxSetOperator {
-            op_keyword: op_keyword_token_id,
-            modifier_keyword: modifier_token_id,
-            span: op_span,
-        });
-    (modifier, set_op_syntax_id)
+    let names = p.set_names();
+    if let Some(names) = &names {
+        op_span.end = names.span().end;
+    }
+    if let Some(mode) = &mode {
+        op_span.start = mode.span.start;
+    }
+    let syntax = crate::syntax::SyntaxSetOperator {
+        op_keyword: op_keyword_token_id,
+        modifier_keyword: modifier_token_id,
+        mode: mode.as_ref().map(|mode| mode.span),
+        pairing: names.as_ref().map(crate::ast::AstSetNames::span),
+        span: op_span,
+    };
+    let pairing = (mode.is_some() || names.is_some())
+        .then(|| Box::new(crate::ast::AstSetPairing { mode, names }));
+    let set_op_syntax_id = p.syntax_arena.alloc_set_operator(syntax);
+    (modifier, set_op_syntax_id, pairing)
 }
 
 /// Build the set operation `left op right`. An operand is a SELECT, a set
@@ -629,22 +681,27 @@ fn join_set_operands(
     p: &mut Parser<'_>,
     left: AstStmt,
     op: crate::ast::AstSetOpKind,
-    modifier: crate::ast::AstSetModifier,
-    set_op_syntax_id: crate::syntax::SyntaxSetOperatorId,
+    (modifier, set_op_syntax_id, pairing): (
+        crate::ast::AstSetModifier,
+        crate::syntax::SyntaxSetOperatorId,
+        Option<Box<crate::ast::AstSetPairing>>,
+    ),
     right: AstStmt,
 ) -> crate::error::ParseResult<crate::ast::AstSetSelect> {
     use crate::error::ParseError;
 
     let node_id = p.id_gen.next();
     if let AstStmt::Select(select) = right {
-        return Ok(crate::parser::sql_stmt::build_set_select(
+        let mut set = crate::parser::sql_stmt::build_set_select(
             node_id,
             left,
             op,
             modifier,
             Some(set_op_syntax_id),
             *select,
-        ));
+        );
+        set.pairing = pairing;
+        return Ok(set);
     }
     if !matches!(right, AstStmt::SetSelect(_) | AstStmt::ValuesQuery(_)) {
         return Err(ParseError::new(
@@ -660,6 +717,7 @@ fn join_set_operands(
         op,
         modifier,
         right: Box::new(right),
+        pairing,
         set_op_syntax_id: Some(set_op_syntax_id),
         semicolon_token: None,
         paren_syntax_id: None,
@@ -676,14 +734,6 @@ fn join_set_operands(
     })
 }
 
-/// Attach the trailing `ORDER BY` / `LIMIT` / `OFFSET` / `FETCH` of a set
-/// operation to the set node. The clause belongs to the whole query
-/// expression and arrives one of two ways:
-///   (a) a parenthesized last operand leaves it in the token stream, so it is
-///       consumed here; or
-///   (b) a bare last operand's SELECT parser greedily absorbed it (a bare set
-///       operand cannot legally own a trailing clause in SQL), so it is
-///       hoisted off the inner `AstSelect`.
 /// The `ORDER BY` / `LIMIT` / `OFFSET` / `FETCH` written after the `)` of a
 /// lone parenthesised query (`(SELECT …) ORDER BY 1 LIMIT 5`), read onto it
 /// as its [`AstQueryTail`]. Nothing is read after a query written without
@@ -746,6 +796,16 @@ fn attach_outer_tail(p: &mut Parser<'_>, stmt: &mut AstStmt) -> crate::error::Pa
     Ok(())
 }
 
+/// Attach the trailing `ORDER BY` / `LIMIT` / `OFFSET` / `FETCH` of a set
+/// operation to the set node. The clause belongs to the whole query
+/// expression and arrives one of two ways:
+///   (a) a parenthesized last operand leaves it in the token stream, so it is
+///       consumed here; or
+///   (b) a bare last operand's SELECT parser greedily absorbed it (a bare set
+///       operand cannot legally own a trailing clause in SQL), so it is
+///       hoisted off the inner `AstSelect`, whose span then ends before it.
+///       Only where nothing the operand keeps is written after it
+///       ([`absorbed_tail`]).
 pub(crate) fn attach_set_query_tail(
     p: &mut Parser<'_>,
     set: &mut AstSetSelect,
@@ -791,20 +851,50 @@ pub(crate) fn attach_set_query_tail(
         if sel.paren_syntax_id.is_some() {
             return Ok(());
         }
-        let has_tail = sel.order_by.is_some()
-            || sel.limit.is_some()
-            || sel.offset.is_some()
-            || sel.fetch_clause_span.is_some();
-        if has_tail {
-            set.order_by = sel.order_by.take();
-            set.limit = sel.limit.take();
-            set.offset = sel.offset.take();
-            set.limit_keyword_span = sel.limit_keyword_span.take();
-            set.fetch_clause_span = sel.fetch_clause_span.take();
-            set.fetch_with_ties_span = sel.fetch_with_ties_span.take();
-            set.offset_keyword_span = sel.offset_keyword_span.take();
-            set.limit_offset_comma_span = sel.limit_offset_comma_span.take();
+        let Some(tail) = absorbed_tail(sel) else {
+            return Ok(());
+        };
+        set.order_by = sel.order_by.take();
+        set.limit = sel.limit.take();
+        set.offset = sel.offset.take();
+        set.limit_keyword_span = sel.limit_keyword_span.take();
+        set.fetch_clause_span = sel.fetch_clause_span.take();
+        set.fetch_with_ties_span = sel.fetch_with_ties_span.take();
+        set.offset_keyword_span = sel.offset_keyword_span.take();
+        set.limit_offset_comma_span = sel.limit_offset_comma_span.take();
+        // The operand ends at the token before the tail.
+        let before = p.tokens.partition_point(|t| t.span.start < tail.start);
+        if let Some(last) = before.checked_sub(1).and_then(|at| p.tokens.get(at)) {
+            sel.span.end = last.span.end;
         }
     }
     Ok(())
+}
+
+/// The span from the first to the last of the `ORDER BY`, `LIMIT`,
+/// `OFFSET` and `FETCH` a bare set operand's SELECT read; `None` where it
+/// read none, or where a clause it keeps is written after the first of them
+/// (`… ORDER BY 1 FOR UPDATE`): the operand's own clauses then.
+fn absorbed_tail(sel: &AstSelect) -> Option<crate::lexer::Span> {
+    let parts = [
+        sel.order_by.as_ref().map(|o| o.span),
+        sel.limit.as_ref().map(|e| e.span()),
+        sel.offset.as_ref().map(|e| e.span()),
+        sel.limit_keyword_span,
+        sel.fetch_clause_span,
+        sel.fetch_with_ties_span,
+        sel.offset_keyword_span,
+        sel.limit_offset_comma_span,
+    ];
+    let start = parts.iter().flatten().map(|s| s.start).min()?;
+    let end = parts.iter().flatten().map(|s| s.end).max()?;
+    // A clause after the tail extends the operand's span past it; the ones
+    // the SELECT reads between `ORDER BY` and `LIMIT` do not.
+    let kept_inside = sel
+        .pre_limit_extension_clauses
+        .iter()
+        .map(|clause| clause.end)
+        .chain(sel.window_clause.as_ref().map(|window| window.span.end))
+        .any(|clause_end| clause_end > start);
+    (sel.span.end <= end && !kept_inside).then_some(crate::lexer::Span { start, end })
 }

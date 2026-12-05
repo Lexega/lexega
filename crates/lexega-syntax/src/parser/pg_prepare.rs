@@ -167,12 +167,17 @@ impl<'a> Parser<'a> {
 
         // Optional: ( parameter [, ...] )
         let mut args_span: Option<Span> = None;
+        let mut args: Result<Vec<crate::ast::AstExpr>, crate::ast::UnreadText> = Ok(Vec::new());
         if let Some(tok) = self.peek_non_trivia() {
             if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
                 let lparen_tok = self
                     .advance()
                     .ok_or_eof(self.current_span(), vec!["(".to_string()])?;
                 let paren_start = lparen_tok.span.start;
+                let first = self.idx;
+                // Where each argument starts, after the `(` and each `,`
+                // written outside nested parentheses.
+                let mut starts = vec![first];
                 let mut depth: u32 = 1;
                 let mut paren_end = lparen_tok.span.end;
                 while depth > 0 {
@@ -187,6 +192,9 @@ impl<'a> Parser<'a> {
                                 paren_end = t.span.end;
                             }
                         }
+                        TokenKind::Punctuation(Punctuation::Comma) if depth == 1 => {
+                            starts.push(self.idx);
+                        }
                         _ => {}
                     }
                 }
@@ -194,6 +202,25 @@ impl<'a> Parser<'a> {
                     start: paren_start,
                     end: paren_end,
                 });
+                // The arguments, each one expression; where one is not, the
+                // text inside the parentheses, unread.
+                let past = self.idx;
+                let close = past - 1;
+                let ends = starts.iter().skip(1).map(|start| start - 1).chain([close]);
+                let read: Option<Vec<crate::ast::AstExpr>> = starts
+                    .iter()
+                    .zip(ends)
+                    .map(|(start, end)| self.expr_of_tokens(*start, end))
+                    .collect();
+                args = match read {
+                    Some(read) => Ok(read),
+                    None => {
+                        self.idx = first;
+                        let text = self.consume_unread_list_rest();
+                        self.idx = past;
+                        text.map_or(Ok(Vec::new()), |span| Err(crate::ast::UnreadText { span }))
+                    }
+                };
             }
         }
 
@@ -209,7 +236,12 @@ impl<'a> Parser<'a> {
                 let mut using_end;
                 loop {
                     let expr = self.parse_expr()?;
-                    using_end = crate::parser::scripting::expr_span_end(&expr);
+                    using_end = expr.span().end;
+                    // After a list in parentheses left unread, no value is
+                    // kept: the statement is read in part.
+                    if let Ok(args) = &mut args {
+                        args.push(expr);
+                    }
                     if let Some(comma) = self.peek_non_trivia() {
                         if matches!(comma.kind, TokenKind::Punctuation(Punctuation::Comma)) {
                             self.advance(); // consume comma, continue param list
@@ -243,6 +275,7 @@ impl<'a> Parser<'a> {
             name,
             args_span,
             using_span,
+            args,
         };
         Ok(AstStmt::PgExecute(Box::new(ast)))
     }

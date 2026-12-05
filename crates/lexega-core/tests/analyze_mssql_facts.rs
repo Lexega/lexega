@@ -146,8 +146,8 @@ fn an_update_target_named_by_a_from_alias_is_the_aliased_table() {
     let snapshot: CatalogSnapshot = serde_json::from_str(
         r#"{"schema_version": 2, "databases": [
             {"name": "ZZ", "schemas": [{"name": "DBO", "tables": [
-                {"name": "ZZ_REAL", "kind": "Table", "columns": [{"name": "ID"}, {"name": "C"}]},
-                {"name": "ZZ_SRC", "kind": "Table", "columns": [{"name": "ID"}]}
+                {"name": "ZZ_REAL", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "C"}]},
+                {"name": "ZZ_SRC", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}]}
             ]}]}
         ]}"#,
     )
@@ -196,7 +196,7 @@ fn a_table_function_in_from_is_never_asked_of_the_catalog() {
     use lexega_core::catalog::{CatalogIndex, CatalogSnapshot};
     let snapshot: CatalogSnapshot = serde_json::from_str(
         r#"{"schema_version": 2, "databases": [
-            {"name": "ZZ", "schemas": [{"name": "DBO", "tables": [{"name": "ZZ_REAL", "kind": "Table", "columns": [{"name": "ID"}, {"name": "C"}]}]}]}
+            {"name": "ZZ", "schemas": [{"name": "DBO", "tables": [{"name": "ZZ_REAL", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "C"}]}]}]}
         ]}"#,
     )
     .expect("snapshot");
@@ -231,7 +231,7 @@ fn orders_catalog() -> lexega_core::catalog::CatalogIndex {
     let snapshot: CatalogSnapshot = serde_json::from_str(
         r#"{"schema_version": 2, "databases": [
             {"name": "SALES", "schemas": [{"name": "DBO", "tables": [
-                {"name": "ORDERS", "kind": "Table", "columns": [{"name": "ID"}, {"name": "STATUS"}]}
+                {"name": "ORDERS", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "STATUS"}]}
             ]}]}
         ]}"#,
     )
@@ -329,7 +329,7 @@ fn a_databricks_stream_or_table_argument_is_a_read_of_its_table() {
     use lexega_core::catalog::{CatalogIndex, CatalogSnapshot};
     let snapshot: CatalogSnapshot = serde_json::from_str(
         r#"{"schema_version": 2, "databases": [
-            {"name": "ZZ", "schemas": [{"name": "DBO", "tables": [{"name": "ZZ_REAL", "kind": "Table", "columns": [{"name": "ID"}, {"name": "C"}]}]}]}
+            {"name": "ZZ", "schemas": [{"name": "DBO", "tables": [{"name": "ZZ_REAL", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "C"}]}]}]}
         ]}"#,
     )
     .expect("snapshot");
@@ -406,8 +406,8 @@ fn a_conversion_type_argument_reads_no_column() {
     let snapshot: CatalogSnapshot = serde_json::from_str(
         r#"{"schema_version": 2, "databases": [
             {"name": "ZZ", "schemas": [{"name": "DBO", "tables": [
-                {"name": "U", "kind": "Table", "columns": [{"name": "ID"}, {"name": "NAME"}]},
-                {"name": "O", "kind": "Table", "columns": [{"name": "ID"}, {"name": "USER_ID"}]}
+                {"name": "U", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "NAME"}]},
+                {"name": "O", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "USER_ID"}]}
             ]}]}
         ]}"#,
     )
@@ -490,8 +490,8 @@ fn a_date_part_or_keyword_argument_reads_no_column() {
     let snapshot: CatalogSnapshot = serde_json::from_str(
         r#"{"schema_version": 2, "databases": [
             {"name": "ZZ", "schemas": [{"name": "DBO", "tables": [
-                {"name": "U", "kind": "Table", "columns": [{"name": "ID"}, {"name": "NAME"}]},
-                {"name": "O", "kind": "Table", "columns": [{"name": "ID"}, {"name": "USER_ID"}, {"name": "QUARTER"}]}
+                {"name": "U", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "NAME"}]},
+                {"name": "O", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "USER_ID"}, {"name": "QUARTER"}]}
             ]}]}
         ]}"#,
     )
@@ -611,7 +611,7 @@ fn a_bare_name_of_a_date_function_is_a_column() {
     let snapshot: CatalogSnapshot = serde_json::from_str(
         r#"{"schema_version": 2, "databases": [
             {"name": "ZZ", "schemas": [{"name": "DBO", "tables": [
-                {"name": "U", "kind": "Table", "columns": [{"name": "ID"}, {"name": "NAME"}]}
+                {"name": "U", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "NAME"}]}
             ]}]}
         ]}"#,
     )
@@ -672,8 +672,8 @@ fn a_join_to_a_table_function_is_a_join_with_the_function_on_that_side() {
     let snapshot: CatalogSnapshot = serde_json::from_str(
         r#"{"schema_version": 2, "databases": [
             {"name": "ZZ", "schemas": [{"name": "DBO", "tables": [
-                {"name": "ZZ_REAL", "kind": "Table", "columns": [{"name": "ID", "data_type": "INT", "nullable": true}, {"name": "C", "data_type": "INT", "nullable": true}]},
-                {"name": "ZZ_T", "kind": "Table", "columns": [{"name": "ID", "data_type": "INT", "nullable": true}]}
+                {"name": "ZZ_REAL", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID", "data_type": "INT", "nullable": true}, {"name": "C", "data_type": "INT", "nullable": true}]},
+                {"name": "ZZ_T", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID", "data_type": "INT", "nullable": true}]}
             ]}]}
         ]}"#,
     )
@@ -1480,6 +1480,7 @@ fn customers_catalog() -> lexega_core::CatalogIndex {
                     constraints: vec![],
                     comment: None,
                     tags: vec![],
+                    columns_in_order: true,
                 }],
             }],
         }],
@@ -1669,4 +1670,46 @@ fn openrowset_reading_a_file_runs_no_sql() {
         "SELECT * FROM OPENROWSET('SQLNCLI', 'Server=x;Trusted_Connection=yes;', 'SELECT 1') AS r;",
     );
     assert!(ids.contains(&"DYNSQL-CROSS-SERVER".to_string()), "{ids:?}");
+}
+
+// A comment between a procedure's name and its first parameter leaves the
+// parameter one of the procedure's: the dynamic SQL its body runs from it
+// reads as a parameter's.
+#[test]
+fn a_parameter_after_a_comment_is_one_of_the_procedures() {
+    for comment in [
+        "",
+        "/* the statement to run */",
+        "-- the statement to run\n",
+    ] {
+        let sql =
+            format!("CREATE PROCEDURE dbo.p {comment} @r NVARCHAR(200) AS BEGIN EXEC(@r); END;");
+        let ids = risk_rule_ids(&sql);
+        assert!(
+            ids.iter().any(|id| id == "DYNSQL-PARAM-TEXT"),
+            "{sql}: {ids:?}"
+        );
+    }
+}
+
+// A comment between two parameters written without parentheses leaves the
+// parameter after it one of the procedure's: the dynamic SQL the body runs
+// from it reads as a parameter's.
+#[test]
+fn a_parameter_after_a_comment_between_parameters_is_one_of_the_procedures() {
+    for between in [
+        ", ",
+        ", -- the statement to run\n",
+        ", /* the statement to run */ ",
+        " /* before the comma */ ,\n-- and after\n",
+    ] {
+        let sql = format!(
+            "CREATE PROCEDURE dbo.p @n INT{between}@r NVARCHAR(200) AS BEGIN EXEC(@r); END;"
+        );
+        let ids = risk_rule_ids(&sql);
+        assert!(
+            ids.iter().any(|id| id == "DYNSQL-PARAM-TEXT"),
+            "{sql}: {ids:?}"
+        );
+    }
 }

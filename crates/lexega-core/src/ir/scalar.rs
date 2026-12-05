@@ -18,8 +18,8 @@
 //! # CLOSED ENUM
 //!
 //! `ScalarExpr`, `Lit`, `Quantifier`, `QuantifiedRhs`, `FieldStep`,
-//! `UnaryOpKind`, `ComparisonOp`, `BinOpKind`, and `LikeKind` are
-//! **closed** (see `plan.rs` for the full rule).
+//! `UnaryOpKind`, `ComparisonOp`, `BinOpKind`, `LikeKind` and
+//! `OpaqueScalarReason` are **closed** (see `plan.rs` for the full rule).
 //! Exhaustive matches in `schema.rs`, `visitor.rs`, `pretty.rs`, and
 //! `outer_refs.rs` make drift a compile error, not a silent regression.
 //!
@@ -225,7 +225,7 @@ pub enum ScalarExpr {
         quantifier: Quantifier,
         negated: bool,
         left: Box<ScalarExpr>,
-        /// Either a subquery or a value list.
+        /// A subquery, a value list or an array.
         right: QuantifiedRhs,
         span: Span,
     },
@@ -298,9 +298,78 @@ pub enum ScalarExpr {
         span: Span,
     },
 
-    /// Parser recovery placeholder — an expression position the parser could
-    /// not structure, preserved as a raw span for faithful formatting.
-    Opaque { span: Span, reason: String },
+    /// An expression not lowered to structure, kept as its span, with why.
+    Opaque {
+        span: Span,
+        reason: OpaqueScalarReason,
+    },
+}
+
+/// Why an expression is a [`ScalarExpr::Opaque`].
+#[derive(Debug, Clone)]
+pub enum OpaqueScalarReason {
+    /// Text the parser could not read (its recovery node).
+    ParseError,
+    /// A call argument the parser keeps unparsed.
+    UnparsedArgument,
+    /// A `GROUP BY` position not resolved to a select item.
+    GroupByPosition,
+    /// `*` or `t.*` where a value goes.
+    StarInScalarPosition,
+    /// The condition of a multi-table `INSERT`'s `WHEN` branch.
+    MultiInsertWhen,
+    /// `ANY` / `ALL` after an operator that compares nothing.
+    QuantifierWithoutComparison,
+    /// A stand-in for an expression a reader does not carry.
+    NotCarried,
+    /// A graph path of any length (`SHORTEST_PATH`, `LAST_NODE(a) =
+    /// LAST_NODE(b)`): one node reaches another.
+    GraphPath,
+    /// A name written with `IDENTIFIER(…)` read as a value, a part of
+    /// which gives text not known at the statement.
+    NameAtRunTime,
+    /// Permissive lowering of an expression that failed, its error kept.
+    Lowering(super::lower::LowerErrorKind),
+}
+
+impl OpaqueScalarReason {
+    /// The reason as text, for fingerprints and display.
+    pub fn tag(&self) -> std::borrow::Cow<'static, str> {
+        use std::borrow::Cow;
+        match self {
+            OpaqueScalarReason::ParseError => Cow::Borrowed("parse_error_expr"),
+            OpaqueScalarReason::UnparsedArgument => Cow::Borrowed("unparsed_argument"),
+            OpaqueScalarReason::GroupByPosition => Cow::Borrowed("group_by_position_unresolved"),
+            OpaqueScalarReason::StarInScalarPosition => Cow::Borrowed("star_in_scalar_position"),
+            OpaqueScalarReason::MultiInsertWhen => Cow::Borrowed("multi_insert_when_predicate"),
+            OpaqueScalarReason::QuantifierWithoutComparison => {
+                Cow::Borrowed("ANY/ALL after no comparison operator")
+            }
+            OpaqueScalarReason::NotCarried => Cow::Borrowed("derived-facts-sourced"),
+            OpaqueScalarReason::GraphPath => Cow::Borrowed("graph_path"),
+            OpaqueScalarReason::NameAtRunTime => Cow::Borrowed("name_at_run_time"),
+            OpaqueScalarReason::Lowering(kind) => Cow::Owned(kind.label()),
+        }
+    }
+
+    /// Whether the expression is text the parser did not read.
+    pub fn is_unparsed(&self) -> bool {
+        match self {
+            OpaqueScalarReason::ParseError | OpaqueScalarReason::UnparsedArgument => true,
+            OpaqueScalarReason::Lowering(kind) => match kind {
+                super::lower::LowerErrorKind::ParseUpstream => true,
+                super::lower::LowerErrorKind::Opaque(_)
+                | super::lower::LowerErrorKind::InvalidInput(_) => false,
+            },
+            OpaqueScalarReason::GroupByPosition
+            | OpaqueScalarReason::StarInScalarPosition
+            | OpaqueScalarReason::MultiInsertWhen
+            | OpaqueScalarReason::QuantifierWithoutComparison
+            | OpaqueScalarReason::NotCarried
+            | OpaqueScalarReason::GraphPath
+            | OpaqueScalarReason::NameAtRunTime => false,
+        }
+    }
 }
 
 /// One parameter of a [`ScalarExpr::Lambda`]. Carries the source-level
@@ -345,6 +414,9 @@ pub enum Quantifier {
 pub enum QuantifiedRhs {
     Subquery(Box<RelPlan>, Vec<ColumnId>),
     List(Vec<ScalarExpr>),
+    /// An array, compared element by element. Which elements it holds is
+    /// not known, nor whether it holds any.
+    Array(Box<ScalarExpr>),
 }
 
 /// Typed classification of `ScalarExpr::UnaryOp.op`. Closed;
@@ -627,6 +699,56 @@ pub enum BinOpKind {
 }
 
 impl BinOpKind {
+    /// The [`LogicalOp`] this operator is, where it is a connective:
+    /// `AND` and `&&` are `And`; `OR` and MySQL's `||` are `Or`. The
+    /// inverse of [`LogicalOp::as_bin_op`].
+    pub fn as_logical_op(self) -> Option<LogicalOp> {
+        match self {
+            Self::And => Some(LogicalOp::And),
+            Self::Or | Self::LogicalOr => Some(LogicalOp::Or),
+            Self::Add
+            | Self::Sub
+            | Self::Mul
+            | Self::Div
+            | Self::Mod
+            | Self::IntDiv
+            | Self::Cmp(_)
+            | Self::IsDistinctFrom
+            | Self::IsNotDistinctFrom
+            | Self::Xor
+            | Self::Concat
+            | Self::AtTimeZone
+            | Self::Distance
+            | Self::ArrayContains
+            | Self::ArrayContainedBy
+            | Self::ArrayOverlap
+            | Self::JsonField
+            | Self::JsonFieldText
+            | Self::JsonPath
+            | Self::JsonPathText
+            | Self::JsonContains
+            | Self::JsonExists
+            | Self::RegexMatch
+            | Self::RegexMatchI
+            | Self::RegexNotMatch
+            | Self::RegexNotMatchI
+            | Self::Shl
+            | Self::Shr
+            | Self::BitXor
+            | Self::BitXorPg
+            | Self::BitAnd
+            | Self::BitOr
+            | Self::Exponent
+            | Self::QueryMatch
+            | Self::JsonExistsAny
+            | Self::JsonExistsAll
+            | Self::StartsWith
+            | Self::Overlaps
+            | Self::SoundsLike
+            | Self::MemberOf => None,
+        }
+    }
+
     /// Surface-level SQL spelling. Closed-enum exhaustive; used for the
     /// [`crate::context::node_metadata::PredicateFact::operator`]
     /// round-trip and for [`crate::ir::pretty`] display.

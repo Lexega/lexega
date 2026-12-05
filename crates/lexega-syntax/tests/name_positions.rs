@@ -11,10 +11,8 @@
 //!
 //! `LEXEGA_UPDATE_NAME_POSITIONS=1` rewrites the pins; the diff is reviewed.
 
-mod parser_source;
-
+use crate::parser_source::parser_functions;
 use lexega_syntax::{dialect, parse_sql_with_dialect, AstStmt, DialectRef};
-use parser_source::parser_functions;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -25,8 +23,11 @@ const UPDATE: &str = "LEXEGA_UPDATE_NAME_POSITIONS";
 
 /// The calls through which a parser function reads a name with the shared
 /// reader.
-const SHARED_READS: [&str; 11] = [
+const SHARED_READS: [&str; 14] = [
     "read_object_name(",
+    "parse_object_ref_with_argument(",
+    "principal_span_at(",
+    "parse_principal_span(",
     "parse_qualified_name_span(",
     "parse_object_name_span(",
     "parse_object_ref(",
@@ -36,7 +37,7 @@ const SHARED_READS: [&str; 11] = [
     "object_name_end(",
     "take_name_span(",
     "name_span_at(",
-    "identifier_argument_at(",
+    "identifier_arguments_at(",
 ];
 
 struct Row {

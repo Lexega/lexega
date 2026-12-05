@@ -36,7 +36,8 @@ pub struct ToolRun<'a> {
     /// definitions, not statements, each with what the run says of it.
     pub macro_files: &'a [(String, String)],
     /// What the run left undone that its findings do not show (templates
-    /// analyzed as written, a change not compared), a sentence each.
+    /// analyzed as written, a change not compared), and what a change
+    /// edits of the files that govern the run, a sentence each.
     pub run_notes: &'a [String],
 }
 
@@ -282,6 +283,14 @@ pub struct SarifNotificationDescriptor {
     pub id: String,
 }
 
+/// `descriptor.id` of the notification a report with statements it could
+/// not read carries.
+pub const NOT_READ_NOTIFICATION_ID: &str = "statement-not-read";
+
+/// What a report says about the statements it could not read.
+const NOT_READ_NOTE: &str =
+    "Statements were not read in full; no rule checked the parts that were not read.";
+
 /// `descriptor.id` of the notification a run at reduced depth carries.
 pub const DEPTH_NOTIFICATION_ID: &str = "analysis-depth";
 
@@ -300,19 +309,36 @@ pub(crate) const RUN_LIMITED_NOTIFICATION_ID: &str = "run-limited";
 /// analyze because it holds macro definitions.
 pub(crate) const MACRO_FILE_NOTIFICATION_ID: &str = "macro-file-not-analyzed";
 
-/// Where `path` is, as a SARIF artifact location: an absolute path as a
-/// `file://` URI, a relative one against `uri_base_id`.
-fn artifact_location(path: String, uri_base_id: &Option<String>) -> SarifArtifactLocation {
-    if path.starts_with('/') {
-        SarifArtifactLocation {
+/// The base a run's relative locations are against: `%SRCROOT%` and the
+/// path it stands for, where the run gives one.
+struct UriBase<'a> {
+    id: Option<String>,
+    path: Option<&'a str>,
+}
+
+/// Where `path` is, as a SARIF artifact location: relative against the
+/// run's base (`%SRCROOT%`), an absolute path under the base's path made
+/// relative to it; any other absolute path as a `file://` URI.
+fn artifact_location(path: String, base: &UriBase<'_>) -> SarifArtifactLocation {
+    let under_base = base
+        .path
+        .filter(|_| base.id.is_some())
+        .and_then(|root| path.strip_prefix(root.trim_end_matches('/')))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .map(str::to_string);
+    match under_base {
+        Some(relative) => SarifArtifactLocation {
+            uri: relative,
+            uri_base_id: base.id.clone(),
+        },
+        None if path.starts_with('/') => SarifArtifactLocation {
             uri: format!("file://{}", path),
             uri_base_id: None,
-        }
-    } else {
-        SarifArtifactLocation {
+        },
+        None => SarifArtifactLocation {
             uri: path,
-            uri_base_id: uri_base_id.clone(),
-        }
+            uri_base_id: base.id.clone(),
+        },
     }
 }
 
@@ -439,7 +465,7 @@ pub(super) fn get_line_number(finding: &RuleMatch) -> Option<usize> {
         }
     }
 
-    // Third: try line_number from evidence (rendered line, but still better than nothing)
+    // Third: try line_number from evidence (the line in the file as written)
     for evidence in finding.evidence() {
         if let super::RiskEvidence::RuleMatch {
             line_number: Some(line),
@@ -547,11 +573,8 @@ pub(super) fn get_statement_preview(finding: &RuleMatch) -> Option<String> {
 fn get_finding_tags(finding: &RuleMatch) -> Vec<String> {
     match finding {
         RuleMatch::Analysis(g) => {
-            // Diff findings (DIFF-* rule_ids) carry the
-            // `semantic-change` / `baseline` SARIF tags. The v1 fact
-            // engine routes them through `RuleMatch::Analysis`, so we
-            // discriminate by rule_id prefix.
-            if g.matched_rule.starts_with("DIFF-") {
+            // A finding the comparison of a change raised.
+            if finding.is_change() {
                 return vec!["semantic-change".to_string(), "baseline".to_string()];
             }
 
@@ -609,10 +632,9 @@ pub fn to_sarif(report: &AnalysisReport, run: &ToolRun<'_>) -> SarifReport {
         .to_string();
 
     // If base_path is provided, use %SRCROOT% as the base ID for relative paths
-    let uri_base_id = if base_path.is_some() {
-        Some("%SRCROOT%".to_string())
-    } else {
-        None
+    let uri_base = UriBase {
+        id: base_path.map(|_| "%SRCROOT%".to_string()),
+        path: base_path,
     };
 
     for finding in &report.findings {
@@ -667,7 +689,7 @@ pub fn to_sarif(report: &AnalysisReport, run: &ToolRun<'_>) -> SarifReport {
                     message: SarifMessage::new(finding.message()),
                     locations: vec![SarifLocation {
                         physical_location: SarifPhysicalLocation {
-                            artifact_location: artifact_location(path, &uri_base_id),
+                            artifact_location: artifact_location(path, &uri_base),
                             region: Some(SarifRegion {
                                 start_line: line,
                                 start_column: utf16_column,
@@ -721,7 +743,7 @@ pub fn to_sarif(report: &AnalysisReport, run: &ToolRun<'_>) -> SarifReport {
                 message: SarifMessage::new(finding.message()),
                 locations: vec![SarifLocation {
                     physical_location: SarifPhysicalLocation {
-                        artifact_location: artifact_location(finding_file_path, &uri_base_id),
+                        artifact_location: artifact_location(finding_file_path, &uri_base),
                         region,
                     },
                     message: None,
@@ -825,7 +847,7 @@ pub fn to_sarif(report: &AnalysisReport, run: &ToolRun<'_>) -> SarifReport {
                     .iter()
                     .map(|path| SarifLocation {
                         physical_location: SarifPhysicalLocation {
-                            artifact_location: artifact_location(path.to_string(), &uri_base_id),
+                            artifact_location: artifact_location(path.to_string(), &uri_base),
                             region: None,
                         },
                         message: None,
@@ -833,6 +855,45 @@ pub fn to_sarif(report: &AnalysisReport, run: &ToolRun<'_>) -> SarifReport {
                     .collect(),
             }
         }))
+        .chain({
+            // Statements of the report that were not read whole (sqlcmd
+            // commands apart), each at its line where the report names its
+            // file.
+            let unread: Vec<usize> = report
+                .not_read()
+                .iter()
+                .map(|not_read| not_read.line_number())
+                .collect();
+            (!unread.is_empty()).then(|| SarifNotification {
+                descriptor: SarifNotificationDescriptor {
+                    id: NOT_READ_NOTIFICATION_ID.to_string(),
+                },
+                level: "warning".to_string(),
+                message: SarifMessage::new(NOT_READ_NOTE),
+                locations: report
+                    .source_file_path
+                    .iter()
+                    .flat_map(|path| {
+                        unread
+                            .iter()
+                            .filter(|line| **line > 0)
+                            .map(|line| SarifLocation {
+                                physical_location: SarifPhysicalLocation {
+                                    artifact_location: artifact_location(path.clone(), &uri_base),
+                                    region: Some(SarifRegion {
+                                        start_line: *line,
+                                        start_column: None,
+                                        end_line: None,
+                                        end_column: None,
+                                        snippet: None,
+                                    }),
+                                },
+                                message: None,
+                            })
+                    })
+                    .collect(),
+            })
+        })
         .chain((!run.skipped_files.is_empty()).then(|| {
             SarifNotification {
                 descriptor: SarifNotificationDescriptor {
@@ -845,7 +906,7 @@ pub fn to_sarif(report: &AnalysisReport, run: &ToolRun<'_>) -> SarifReport {
                     .iter()
                     .map(|(path, reason)| SarifLocation {
                         physical_location: SarifPhysicalLocation {
-                            artifact_location: artifact_location(path.clone(), &uri_base_id),
+                            artifact_location: artifact_location(path.clone(), &uri_base),
                             region: None,
                         },
                         message: Some(SarifMessage::new(reason.as_str())),
@@ -864,7 +925,7 @@ pub fn to_sarif(report: &AnalysisReport, run: &ToolRun<'_>) -> SarifReport {
                     message: SarifMessage::new(note.as_str()),
                     locations: vec![SarifLocation {
                         physical_location: SarifPhysicalLocation {
-                            artifact_location: artifact_location(path.clone(), &uri_base_id),
+                            artifact_location: artifact_location(path.clone(), &uri_base),
                             region: None,
                         },
                         message: None,
@@ -945,6 +1006,8 @@ mod tests {
                 rule_id: "".to_string(),
                 line_number: Some(15),
                 column_number: None,
+                rendered_line_number: None,
+                rendered_column_number: None,
                 template_line_number: None,
                 is_generated: None,
                 macro_name: None,
@@ -952,7 +1015,9 @@ mod tests {
                 source_file: None,
                 location: None,
                 position: None,
+                subject: None,
                 assumed_role: None, // Test doesn't need role context
+                message: None,
             }],
             scan_type: None,
             affected_tables: None,
@@ -961,6 +1026,11 @@ mod tests {
             statement_cross_database: None,
             unbounded_write: None,
             assumed_role: None,
+            origin: crate::analyzer::FindingOrigin::Source,
+            folded_message: None,
+            statements: None,
+            flagged: None,
+            merged: Vec::new(),
         }));
 
         let sarif = to_sarif(&report, &RUN);
@@ -983,6 +1053,29 @@ mod tests {
                 .unwrap()
                 .start_line,
             15
+        );
+    }
+
+    #[test]
+    fn a_statement_not_read_is_a_notification_at_its_line() {
+        let mut report = AnalysisReport::new();
+        report.source_file_path = Some("models/a.sql".to_string());
+        report.skipped_details.push(super::super::SkippedStatement {
+            reason: super::super::SkipReason::UnparsedConstruct,
+            line_number: 2,
+            statement_prefix: String::new(),
+            impact_category: None,
+        });
+        let json = serde_json::to_value(to_sarif(&report, &RUN)).unwrap();
+        let notifications = &json["runs"][0]["invocations"][0]["toolExecutionNotifications"];
+        assert_eq!(
+            notifications[0]["descriptor"]["id"],
+            NOT_READ_NOTIFICATION_ID
+        );
+        assert_eq!(notifications[0]["level"], "warning");
+        assert_eq!(
+            notifications[0]["locations"][0]["physicalLocation"]["region"]["startLine"],
+            2
         );
     }
 
@@ -1206,6 +1299,8 @@ mod tests {
                 rule_id: "".to_string(),
                 line_number: Some(line),
                 column_number: None,
+                rendered_line_number: None,
+                rendered_column_number: None,
                 template_line_number: None,
                 is_generated: None,
                 macro_name: None,
@@ -1213,7 +1308,9 @@ mod tests {
                 source_file: None,
                 location: None,
                 position: None,
+                subject: None,
                 assumed_role: None,
+                message: None,
             }],
             scan_type: None,
             affected_tables: None,
@@ -1222,6 +1319,11 @@ mod tests {
             statement_cross_database: None,
             unbounded_write: None,
             assumed_role: None,
+            origin: crate::analyzer::FindingOrigin::Source,
+            folded_message: None,
+            statements: None,
+            flagged: None,
+            merged: Vec::new(),
         })
     }
 

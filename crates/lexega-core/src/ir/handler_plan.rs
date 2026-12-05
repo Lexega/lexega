@@ -164,6 +164,7 @@ fn collect_body_statement_kinds(stmt: &AstStmt, kinds: &mut Vec<HandlerBodyState
         | AstStmt::Perform(_)
         | AstStmt::SetSelect(_)
         | AstStmt::ValuesQuery(_)
+        | AstStmt::PipeQuery(_)
         | AstStmt::Insert(_)
         | AstStmt::ReplaceInto(_)
         | AstStmt::MultiInsert(_)
@@ -193,6 +194,10 @@ fn collect_body_statement_kinds(stmt: &AstStmt, kinds: &mut Vec<HandlerBodyState
         | AstStmt::AlterDatashare(_)
         | AstStmt::CreateSecurityIntegration(_)
         | AstStmt::AlterSecurityIntegration(_)
+        | AstStmt::CreateCatalogIntegration(_)
+        | AstStmt::AlterCatalogIntegration(_)
+        | AstStmt::CreateMcpServer(_)
+        | AstStmt::CreateExternalMcpServer(_)
         | AstStmt::AlterReplicationGroup(_)
         | AstStmt::AlterFailoverGroup(_)
         | AstStmt::AlterAuthenticationPolicy(_)
@@ -246,6 +251,7 @@ fn collect_body_statement_kinds(stmt: &AstStmt, kinds: &mut Vec<HandlerBodyState
         | AstStmt::BqDropSearchIndex(_)
         | AstStmt::BqDropSnapshotTable(_)
         | AstStmt::BqDropVectorIndex(_)
+        | AstStmt::DbxCommand(_)
         | AstStmt::BqExportData(_)
         | AstStmt::BqExportModel(_)
         | AstStmt::BqLoadData(_)
@@ -328,6 +334,7 @@ fn collect_body_statement_kinds(stmt: &AstStmt, kinds: &mut Vec<HandlerBodyState
         | AstStmt::MssqlExecuteAs(_)
         | AstStmt::MssqlRevert { .. }
         | AstStmt::MssqlAuditDdl(_)
+        | AstStmt::MssqlEventDdl(_)
         | AstStmt::MssqlSecurityObjectDdl(_)
         | AstStmt::Describe(_)
         | AstStmt::DescribeHistory(_)
@@ -419,7 +426,7 @@ fn collect_body_statement_kinds(stmt: &AstStmt, kinds: &mut Vec<HandlerBodyState
         | AstStmt::PgPrepare(_)
         | AstStmt::PgPublication(_)
         | AstStmt::PgReassignOwned(_)
-        | AstStmt::PgRefreshMatview(_)
+        | AstStmt::Refresh(_)
         | AstStmt::PgSet(_)
         | AstStmt::PgSubscription(_)
         | AstStmt::PgUnlisten(_)
@@ -474,6 +481,10 @@ fn collect_body_statement_kinds(stmt: &AstStmt, kinds: &mut Vec<HandlerBodyState
         | AstStmt::CreateService(_)
         | AstStmt::AlterService(_)
         | AstStmt::CreateNotebook(_)
+        | AstStmt::CreateSnapshot(_)
+        | AstStmt::AlterSnapshot(_)
+        | AstStmt::CreateContact(_)
+        | AstStmt::AlterContact(_)
         | AstStmt::AlterNotebook(_)
         | AstStmt::CreateSemanticView(_)
         | AstStmt::AlterSemanticView(_)
@@ -501,6 +512,7 @@ fn collect_body_statement_kinds(stmt: &AstStmt, kinds: &mut Vec<HandlerBodyState
         match body.role {
             crate::ast::BodyRole::ExceptionHandler
             | crate::ast::BodyRole::Routine
+            | crate::ast::BodyRole::Query
             | crate::ast::BodyRole::InsertExec => continue,
             crate::ast::BodyRole::Declarations
             | crate::ast::BodyRole::Block

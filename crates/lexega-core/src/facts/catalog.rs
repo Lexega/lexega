@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
 
-use super::identity::{IdentName, TableRef};
+use super::identity::{IdentName, TableRef, WrittenText};
 
 /// A catalog-defined tag attached to an object or column. Snowflake's
 /// classification tags, dbt model tags, and dialect-specific governance
@@ -26,7 +26,7 @@ pub struct CatalogTag {
     pub key: IdentName,
     /// Tag values can be arbitrary strings; not constrained to
     /// `IdentName`.
-    pub value: Option<String>,
+    pub value: Option<WrittenText>,
 }
 
 /// Classification labels attached to objects or columns. The common

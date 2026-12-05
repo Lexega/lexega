@@ -15,7 +15,7 @@
 use crate::ast::types::{AstMssqlDbcc, AstStmt};
 use crate::error::{ParseResult, ParseResultExt};
 use crate::lexer::token::Token;
-use crate::lexer::{Punctuation, Span, TokenKind};
+use crate::lexer::{Span, TokenKind};
 use crate::parser::core::Parser;
 
 /// Disambiguation guard: a statement-leading `DBCC` identifier introduces a
@@ -64,19 +64,8 @@ impl<'a> Parser<'a> {
             .with_list_end(after_args, |i| self.option_item_end(i))
             .unwrap_or(after_args);
         let bound = self.clauses_bound(grammar_end);
-        let mut depth: u32 = 0;
-        while let Some(tok) = self.peek_non_trivia().filter(|_| self.idx < bound) {
-            match tok.kind {
-                TokenKind::Punctuation(Punctuation::Semi) if depth == 0 => break,
-                TokenKind::Eof => break,
-                TokenKind::Punctuation(Punctuation::LParen) => depth += 1,
-                TokenKind::Punctuation(Punctuation::RParen) => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            let t = self
-                .advance()
-                .ok_or_eof(self.current_span(), vec![";".to_string()])?;
-            end = t.span.end;
+        if let Some(rest) = self.consume_statement_rest_before(bound) {
+            end = rest.end;
         }
 
         let stmt_span = Span { start, end };

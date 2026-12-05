@@ -19,6 +19,23 @@ pub struct SessionContext {
     /// and the first where such a name is created. Empty where they are not
     /// known: any schema may hold the name.
     pub search_path: Vec<String>,
+    /// The parts the session holds a value for that the run does not know
+    /// (each `None` above): a name that leaves one out names no table the
+    /// run knows. A part left `None` and not listed here is unnamed, the
+    /// server's own default.
+    pub unknown: Vec<SessionPart>,
+}
+
+/// A part of the namespace a relation's name may leave to the session.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SessionPart {
+    /// The first of three name levels: a database, a Databricks catalog.
+    Database,
+    Schema,
 }
 
 impl SessionContext {
@@ -44,6 +61,7 @@ impl SessionContext {
             db,
             schema,
             search_path: Vec::new(),
+            unknown: Vec::new(),
         }
     }
 
@@ -66,6 +84,7 @@ impl SessionContext {
             db,
             schema: Some(schema),
             search_path: Vec::new(),
+            unknown: Vec::new(),
         })
     }
 
@@ -81,5 +100,26 @@ impl SessionContext {
             schema.clone_from(&self.schema);
         }
         db.clone_from(&self.db);
+    }
+
+    /// The parts a name written with `db` and `schema` leaves to this
+    /// session, by the rule of [`Self::place`], whose value the session
+    /// does not know ([`Self::unknown`]): empty where the name, placed,
+    /// names a table the run knows.
+    pub fn unknown_left_out(
+        &self,
+        db: &Option<String>,
+        schema: &Option<String>,
+    ) -> Vec<SessionPart> {
+        let left_out = match (db, schema) {
+            (Some(_), _) => [None, None],
+            (None, Some(_)) => [Some(SessionPart::Database), None],
+            (None, None) => [Some(SessionPart::Database), Some(SessionPart::Schema)],
+        };
+        left_out
+            .into_iter()
+            .flatten()
+            .filter(|part| self.unknown.contains(part))
+            .collect()
     }
 }

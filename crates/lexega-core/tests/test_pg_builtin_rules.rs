@@ -61,6 +61,58 @@ fn test_pg_grant_to_a_grantee_list_reads_every_grantee() {
     assert!(!ids.contains("GRT-TO-PUBLIC"), "ids={ids:?}");
 }
 
+// A role membership grant is read whole: its grantees and its admin option
+// reach the rules, and the statement is not counted partial.
+#[test]
+fn test_pg_role_membership_grant_is_read_whole() {
+    let config = AnalysisConfig {
+        dialect: Some(Arc::new(PostgresDialect)),
+        ..Default::default()
+    };
+    for (sql, admin, public) in [
+        ("GRANT analyst TO bob;", false, false),
+        ("GRANT analyst, auditor TO bob, PUBLIC;", false, true),
+        ("GRANT analyst TO bob WITH ADMIN OPTION;", true, false),
+        (
+            "GRANT analyst TO bob WITH ADMIN TRUE GRANTED BY CURRENT_USER;",
+            true,
+            false,
+        ),
+        (
+            "GRANT analyst TO bob WITH INHERIT FALSE, SET TRUE;",
+            false,
+            false,
+        ),
+        (
+            "GRANT analyst TO bob WITH ADMIN FALSE GRANTED BY admin_role;",
+            false,
+            false,
+        ),
+        (
+            "REVOKE ADMIN OPTION FOR analyst FROM bob CASCADE;",
+            false,
+            false,
+        ),
+        (
+            "REVOKE analyst FROM bob GRANTED BY admin_role RESTRICT;",
+            false,
+            false,
+        ),
+    ] {
+        let report = analyze_risk_with_policy_config(sql, &config).expect("analyzes");
+        assert_eq!(report.summary.statements_partial, 0, "{sql}");
+        assert!(report.read_in_part().next().is_none(), "{sql}");
+        let ids = extract_rule_ids(report.entries());
+        assert_eq!(ids.contains("GRT-WITH-ADMIN-OPT"), admin, "{sql}: {ids:?}");
+        assert_eq!(ids.contains("GRT-TO-PUBLIC"), public, "{sql}: {ids:?}");
+    }
+    // Text after the grantees that is no clause of the grant is kept as
+    // written, and the statement is read in part.
+    let report = analyze_risk_with_policy_config("GRANT analyst TO bob WITH FROBNICATE;", &config)
+        .expect("analyzes");
+    assert_eq!(report.read_in_part().count(), 1);
+}
+
 #[test]
 fn test_pg_rls_policy_created() {
     let sql = "CREATE POLICY user_policy ON users USING (user_id = current_user);";
@@ -987,4 +1039,207 @@ fn an_always_true_policy_is_critical_only_for_every_role() {
             && !ids.contains("PG-RLS-WEAK-CHECK"),
         "{ids:?}"
     );
+}
+
+// Set-returning functions in a select list, one or several, are analyzed
+// whole, and each stays a call the facts list.
+#[test]
+fn select_list_set_returning_functions_are_analyzed() {
+    let config = AnalysisConfig {
+        dialect: Some(Arc::new(PostgresDialect)),
+        trace_mode: true,
+        ..Default::default()
+    };
+    for (sql, calls) in [
+        ("SELECT id, unnest(tags) FROM t;", vec!["unnest"]),
+        (
+            "SELECT unnest(a) AS x, generate_series(1, n) AS g FROM t WHERE id > 0 ORDER BY x;",
+            vec!["unnest", "generate_series"],
+        ),
+        // An aggregate is listed among the scope's aggregates.
+        (
+            "SELECT k, unnest(array_agg(v)) FROM t GROUP BY k;",
+            vec!["unnest"],
+        ),
+    ] {
+        let report = analyze_risk_with_policy_config(sql, &config).expect("analyzes");
+        assert_eq!(report.summary.statements_skipped, 0, "{sql}");
+        assert!(
+            report.not_analyzed().next().is_none(),
+            "{sql}: {:?}",
+            report.incomplete
+        );
+        let query = report
+            .statement_traces
+            .iter()
+            .find_map(|trace| trace.facts.as_ref()?.query.as_ref())
+            .expect("query facts");
+        for call in calls {
+            assert!(
+                query
+                    .function_calls
+                    .iter()
+                    .any(|f| f.name.normalized.eq_ignore_ascii_case(call)),
+                "{sql}: {call}"
+            );
+        }
+    }
+}
+
+// A `ROWS FROM (…)` item is analyzed whole: the table its functions read
+// and each function call.
+#[test]
+fn rows_from_is_analyzed() {
+    let config = AnalysisConfig {
+        dialect: Some(Arc::new(PostgresDialect)),
+        trace_mode: true,
+        ..Default::default()
+    };
+    let sql = "SELECT t.x, t.o FROM u, LATERAL ROWS FROM (unnest(u.arr), generate_series(1, 3)) \
+               WITH ORDINALITY AS t (x, n, o) WHERE t.x > 0;";
+    let report = analyze_risk_with_policy_config(sql, &config).expect("analyzes");
+    assert_eq!(report.summary.statements_skipped, 0);
+    assert!(
+        report.not_analyzed().next().is_none(),
+        "{:?}",
+        report.incomplete
+    );
+    let query = report
+        .statement_traces
+        .iter()
+        .find_map(|trace| trace.facts.as_ref()?.query.as_ref())
+        .expect("query facts");
+    // A function whose columns are unknown is presented as its call: no
+    // star was written.
+    let stars: usize = query
+        .scopes
+        .iter()
+        .map(|scope| scope.star_projections.len())
+        .sum();
+    assert_eq!(stars, 0, "{:?}", query.scopes);
+    assert!(query.reads_table.iter().any(|read| read
+        .table
+        .name
+        .normalized
+        .eq_ignore_ascii_case("u")));
+    for call in ["unnest", "generate_series"] {
+        assert!(
+            query
+                .function_calls
+                .iter()
+                .any(|f| f.name.normalized.eq_ignore_ascii_case(call)),
+            "{call}"
+        );
+    }
+}
+
+// The joins lowering builds are no joins of the facts: a select-list
+// generator's lateral join, the lockstep joins of several, a `ROWS FROM`'s;
+// a padded set-operation branch lists no projection it does not write.
+#[test]
+fn joins_and_projections_lowering_builds_are_not_the_querys() {
+    use lexega_core::facts::Expr;
+    let read = |sql: &str, dialect: lexega_core::dialect::DialectRef| {
+        let config = AnalysisConfig {
+            dialect: Some(dialect),
+            trace_mode: true,
+            ..Default::default()
+        };
+        let report = analyze_risk_with_policy_config(sql, &config).expect("analyzes");
+        report
+            .statement_traces
+            .iter()
+            .find_map(|trace| trace.facts.as_ref()?.query.clone())
+            .expect("query facts")
+    };
+    for (sql, dialect) in [
+        (
+            "SELECT unnest(a), unnest(b) FROM t;",
+            lexega_core::dialect::postgres(),
+        ),
+        (
+            "SELECT explode(x) FROM t;",
+            lexega_core::dialect::databricks(),
+        ),
+        (
+            "SELECT * FROM ROWS FROM (unnest(a), generate_series(1, 3)) AS r;",
+            lexega_core::dialect::postgres(),
+        ),
+    ] {
+        let query = read(sql, dialect);
+        for scope in &query.scopes {
+            assert!(scope.joins.is_empty(), "{sql}: {:?}", scope.joins);
+            assert!(scope.join_predicates.is_empty(), "{sql}");
+        }
+    }
+    let query = read(
+        "SELECT a FROM t UNION ALL BY NAME SELECT b FROM u;",
+        lexega_core::dialect::snowflake(),
+    );
+    let projections: Vec<&Expr> = query
+        .scopes
+        .iter()
+        .flat_map(|scope| &scope.projections)
+        .map(|projection| &projection.expr)
+        .collect();
+    // The first branch's select list names the operation's columns.
+    assert_eq!(projections.len(), 1, "{projections:?}");
+    assert!(
+        projections
+            .iter()
+            .all(|expr| !matches!(expr, Expr::Literal { .. })),
+        "{projections:?}"
+    );
+}
+
+// A set-returning call a select item makes is presented as the call, the
+// call it reads and the query it holds included.
+#[test]
+fn a_select_list_generator_is_presented_as_its_call() {
+    use lexega_core::facts::{Expr, ProjectionKind};
+    let config = AnalysisConfig {
+        dialect: Some(Arc::new(PostgresDialect)),
+        trace_mode: true,
+        ..Default::default()
+    };
+    let call = |expr: &Expr, name: &str| match expr {
+        Expr::FuncCall { func_call } if func_call.name.normalized.eq_ignore_ascii_case(name) => {
+            Some(func_call.args.clone())
+        }
+        _ => None,
+    };
+    for (sql, outer, inner) in [
+        (
+            "SELECT unnest(ARRAY(SELECT x FROM t WHERE t.k = o.k)) AS v FROM o;",
+            "unnest",
+            None,
+        ),
+        (
+            "SELECT jsonb_object_keys(jsonb_array_elements(o.doc)) FROM o;",
+            "jsonb_object_keys",
+            Some("jsonb_array_elements"),
+        ),
+    ] {
+        let report = analyze_risk_with_policy_config(sql, &config).expect("analyzes");
+        assert!(
+            report.not_analyzed().next().is_none(),
+            "{sql}: {:?}",
+            report.incomplete
+        );
+        let query = report
+            .statement_traces
+            .iter()
+            .find_map(|trace| trace.facts.as_ref()?.query.as_ref())
+            .expect("query facts");
+        let [projection] = query.scopes[0].projections.as_slice() else {
+            panic!("{sql}: one projection: {:?}", query.scopes[0].projections);
+        };
+        assert_eq!(projection.kind, ProjectionKind::Expression, "{sql}");
+        let Some(args) = call(&projection.expr, outer) else {
+            panic!("{sql}: {:?}", projection.expr);
+        };
+        if let Some(inner) = inner {
+            assert!(call(&args[0], inner).is_some(), "{sql}: {args:?}");
+        }
+    }
 }

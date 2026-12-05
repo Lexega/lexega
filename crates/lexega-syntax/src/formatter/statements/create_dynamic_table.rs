@@ -21,15 +21,9 @@ pub fn format_create_dynamic_table(
     printer.push_keyword_span(dt.create_span);
 
     // OR REPLACE (if present)
-    if let Some(or_replace_span) = dt.or_replace_span {
+    if let Some(or_clause) = dt.or_clause {
         printer.space();
-        printer.push_span(or_replace_span);
-    }
-
-    // OR ALTER (if present)
-    if let Some(or_alter_span) = dt.or_alter_span {
-        printer.space();
-        printer.push_span(or_alter_span);
+        printer.push_span(or_clause.span);
     }
 
     // TRANSIENT (if present)
@@ -62,14 +56,20 @@ pub fn format_create_dynamic_table(
     printer.space();
     printer.push_identifier_span_v2(dt.name.span);
 
+    // CLONE <source> [AT | BEFORE (…)]
+    if let Some(clone_span) = dt.clone_span {
+        printer.space();
+        printer.push_span(clone_span);
+    }
+
     // Column definitions (if present)
     if let Some(columns_span) = dt.columns_span {
         printer.space();
         printer.push_span(columns_span);
     }
 
-    // All the options - emit each on its own line for readability
-    for option_span in [
+    // Each option on its own line, in the order written.
+    let mut options: Vec<_> = [
         dt.target_lag_span,
         dt.warehouse_span,
         dt.init_warehouse_span,
@@ -87,9 +87,11 @@ pub fn format_create_dynamic_table(
         dt.immutable_where_span,
         dt.backfill_from_span,
     ]
-    .iter()
-    .filter_map(|s| *s)
-    {
+    .into_iter()
+    .flatten()
+    .collect();
+    options.sort_by_key(|span| span.start);
+    for option_span in options {
         printer.newline();
         printer.indent_up();
         printer.push_span(option_span);
@@ -103,12 +105,13 @@ pub fn format_create_dynamic_table(
         printer.newline();
 
         match &dt.query {
-            Ok(parsed_select) => {
+            None => {}
+            Some(Ok(parsed_select)) => {
                 // Format the parsed SELECT/SetSelect statement
                 use crate::formatter::statements::select::format_select;
                 format_select(printer, parsed_select.as_ref())?;
             }
-            Err(query_span) => {
+            Some(Err(crate::ast::UnreadText { span: query_span })) => {
                 // Query couldn't be parsed, emit span as-is
                 printer.emit_comments_before(query_span.start);
                 printer.push_span(*query_span);

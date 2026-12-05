@@ -1,6 +1,6 @@
 # Lexega rule corpus
 
-The built-in rules of [Lexega](https://lexega.com): 970 predicates over the
+The built-in rules of [Lexega](https://lexega.com): 1032 predicates over the
 facts [`lexega-core`](../crates/lexega-core) extracts from a SQL statement,
 written as data in [`builtin_rules.yaml`](builtin_rules.yaml).
 
@@ -111,7 +111,7 @@ text stays unrendered. A team that wants them reported replaces
 
 ## What is in it
 
-By severity: 97 critical, 85 high, 288 medium, 194 low, 306 info.
+By severity: 102 critical, 99 high, 319 medium, 204 low, 308 info.
 
 An identifier starts with what the rule looks at: a platform (`SNW-`
 Snowflake, `MSSQL-`, `PG-` PostgreSQL, `DBX-` Databricks, `BQ-` BigQuery,
@@ -129,7 +129,7 @@ fills.
   scripts. `lexega-core` on its own leaves those facts at their defaults, so
   these rules stay silent or report less precisely, and every report says how
   many rules that affects. They are listed below.
-- 81 rules (`DIFF-*`) predicate on `diff` facts: what changed between two
+- 91 rules (`DIFF-*`) predicate on `diff` facts: what changed between two
   versions of a script. Nothing in `lexega-core` or `lexega-cli` produces
   those facts, so these rules do not fire there.
 

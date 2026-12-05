@@ -12,6 +12,7 @@
 //! `KEY = value` options stay as names only — which option value is
 //! dangerous is a YAML policy decision, not a Rust one.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     AstAlterFileFormat, AstAlterFileFormatActionKind, AstCreateFileFormat, AstDrop,
     AstObjectProperty, NodeId,
@@ -27,7 +28,8 @@ pub struct FileFormatPlan {
     /// PARQUET / XML / …), when a `TYPE = <t>` property is present.
     pub format_type: Option<String>,
     /// `ALTER FILE FORMAT … RENAME TO` target, as written.
-    pub renamed_to: Option<String>,
+    /// `RENAME TO <name>`, with where the name is written.
+    pub renamed_to: Option<(String, Span)>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -49,8 +51,8 @@ pub struct FileFormatTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct FileFormatOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
     /// TEMP / TEMPORARY / VOLATILE transience present.
     pub temporary: bool,
@@ -64,8 +66,7 @@ pub fn lower_create_file_format_to_plan(s: &AstCreateFileFormat, source: &str) -
         action: FileFormatAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: FileFormatOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
             temporary: s.transient_span.is_some(),
             volatile: s.volatile,
@@ -85,7 +86,10 @@ pub fn lower_alter_file_format_to_plan(s: &AstAlterFileFormat, source: &str) -> 
     let (format_type, renamed_to) = match &s.action {
         AstAlterFileFormatActionKind::RenameTo { new_name_span, .. } => (
             None,
-            Some(span_text(source, *new_name_span).trim().to_string()),
+            Some((
+                span_text(source, *new_name_span).trim().to_string(),
+                *new_name_span,
+            )),
         ),
         AstAlterFileFormatActionKind::Set { properties, .. } => {
             (property_value(properties, source, "TYPE"), None)
@@ -95,8 +99,7 @@ pub fn lower_alter_file_format_to_plan(s: &AstAlterFileFormat, source: &str) -> 
         action: FileFormatAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: FileFormatOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
             temporary: false,
             volatile: false,
@@ -119,8 +122,7 @@ pub fn lower_drop_file_format_to_plan(s: &AstDrop, source: &str) -> FileFormatPl
             .as_ref()
             .map(|name| target_from_name(source, name)),
         options: FileFormatOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
             temporary: false,
             volatile: false,

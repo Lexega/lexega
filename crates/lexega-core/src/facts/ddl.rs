@@ -8,12 +8,11 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
 
-use super::catalog::CatalogTag;
 use super::catalog::{TaintLabel, ValueExposure};
-use super::expr::Expr;
-use super::identity::{IdentName, ObjectKind, ObjectRef, TableRef};
+use super::identity::{IdentName, ObjectKind, ObjectRef, TableRef, WrittenText};
 use super::key_management::PasswordLiteral;
-use super::literal::{DataType, LiteralValue};
+use super::literal::DataType;
+use crate::ir::CreateDisposition;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -29,8 +28,6 @@ pub struct DdlFacts {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<ObjectRef>,
     pub options: DdlOptions,
-    /// The list of changes applied by this ALTER statement. Empty for non-ALTER actions.
-    pub alter_changes: Vec<AlterChange>,
     /// Present for CREATE / ALTER STAGE and COPY INTO LOCATION statements.
     /// Contains inline credential options and storage properties.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,9 +122,20 @@ pub struct DdlFacts {
     /// Present for SQL/MED IMPORT FOREIGN SCHEMA statements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_foreign_schema: Option<ImportForeignSchemaFacts>,
-    /// Present for Databricks CREATE FLOW (Lakeflow CDC pipeline) statements.
+    /// A Databricks pipeline flow: present for `CREATE FLOW`, `APPLY
+    /// CHANGES INTO`, and a `CREATE STREAMING TABLE` with a `FLOW` clause,
+    /// whose flow writes the table it creates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<FlowFacts>,
+    /// The principal `ALTER <object> … [SET] OWNER TO <principal>` makes the
+    /// object's owner: of a catalog, schema, table, view, materialized
+    /// view, function, volume, external location, storage credential,
+    /// connection or share. Its kind is read as a grantee written the same
+    /// way: on Databricks a `user` where the name is an e-mail address, a
+    /// `service_principal` where it is an application id, a `group`
+    /// otherwise. Absent for any other statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_owner: Option<super::identity::PrincipalRef>,
     /// Present for T-SQL SET option statements.
     /// Contains the option name and value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,10 +172,19 @@ pub struct DdlFacts {
     /// because the two SQL forms have different action vocabularies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_state: Option<TriggerStateFacts>,
-    /// Present for PostgreSQL SET and RESET session configuration statements.
-    /// Contains the session action type.
+    /// Present for a Databricks `CREATE RECIPIENT` or `ALTER RECIPIENT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pg_session: Option<PgSessionFacts>,
+    pub recipient: Option<RecipientFacts>,
+    /// Present for a Databricks `ALTER PROVIDER`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderFacts>,
+    /// The files a Databricks `ADD { JAR | FILE | ARCHIVE }` loads into the
+    /// session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<LoadedFileFacts>,
+    /// Present for a Databricks `CREATE POLICY` or `DROP POLICY`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abac_policy: Option<AbacPolicyFacts>,
     /// Present for BigQuery ASSERT statements.
     /// Contains the optional AS description text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,9 +197,15 @@ pub struct DdlFacts {
     /// Contains the query body filter clauses when the AS body is a plain SELECT.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bq_export_data: Option<BqExportDataFacts>,
-    /// Present for BigQuery statements with credential-bearing OPTIONS or
-    /// WITH CONNECTION clauses (EXPORT DATA, LOAD DATA, CREATE/ALTER/EXPORT MODEL,
-    /// BQ-style CREATE EXTERNAL TABLE). Contains typed key-value pairs and all literal values.
+    /// The key-value pairs and string literals of a statement's options and
+    /// storage clauses. Present for BigQuery EXPORT DATA, LOAD DATA and
+    /// CREATE / ALTER / EXPORT MODEL (their OPTIONS (…) and WITH
+    /// CONNECTION); for CREATE EXTERNAL TABLE in any dialect that writes one
+    /// of OPTIONS (…), WITH CONNECTION, LOCATION, IAM_ROLE, STORED AS, a
+    /// SQL Server WITH (…) or its DATA_SOURCE (so a Databricks or Redshift
+    /// external table's LOCATION literal is here); and for CREATE EXTERNAL
+    /// SCHEMA with IAM_ROLE, URI or a DATABASE literal. Absent for an
+    /// external table or schema that writes none of these.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bq_options: Option<BqOptionsFacts>,
     /// Present for Amazon Redshift CREATE / ALTER DATASHARE statements.
@@ -200,10 +223,11 @@ pub struct DdlFacts {
     /// RENAME target, and whether the object is temporary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_format: Option<FileFormatFacts>,
-    /// Present for Snowflake `ALTER SESSION { SET | UNSET }` statements.
-    /// Carries the parameters configured or reset for the current session.
+    /// Present for a statement that sets, resets or shows session
+    /// parameters: Snowflake `ALTER SESSION { SET | UNSET }`, and `SET` /
+    /// `RESET`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<SessionFacts>,
+    pub session_parameter: Option<SessionParameterFacts>,
     /// Present for Snowflake CREATE / ALTER / DROP SHARE statements.
     /// Carries the consumer-account changes — the cross-account exposure
     /// primitives. Object grants flow through the privilege facts instead.
@@ -289,6 +313,14 @@ pub struct DdlFacts {
     /// query is declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cortex_search_service: Option<CortexSearchServiceFacts>,
+    /// Present for Snowflake CREATE / DROP MCP SERVER: an MCP server
+    /// Snowflake hosts, with the tools its specification lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server: Option<McpServerFacts>,
+    /// Present for Snowflake CREATE / DROP EXTERNAL MCP SERVER: a
+    /// connection to an MCP server outside Snowflake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_mcp_server: Option<ExternalMcpServerFacts>,
     /// Present for Snowflake CREATE / ALTER / DROP APPLICATION statements
     /// (Native Apps). A consumer-installed application running a provider's
     /// code; carries the install source provenance and debug mode.
@@ -319,8 +351,9 @@ pub struct DdlFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synonym: Option<SynonymFacts>,
     /// Present for T-SQL `ALTER SERVER CONFIGURATION SET …`. Carries the
-    /// instance-level configuration subsystem being changed (process affinity,
-    /// diagnostics log, buffer-pool extension, HADR / failover cluster, …).
+    /// first word of the instance-level configuration area being changed
+    /// (`process` for process affinity, `diagnostics` for the diagnostics log,
+    /// `buffer` for the buffer-pool extension, `hadr`, `failover`, …).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_configuration: Option<ServerConfigurationFacts>,
     /// Present for MySQL `LOAD DATA … INFILE`. Carries the LOCAL modifier
@@ -364,7 +397,6 @@ impl DdlFacts {
             target,
             targets: Vec::new(),
             options: DdlOptions::default(),
-            alter_changes: Vec::new(),
             stage: None,
             storage_credential: None,
             dynamic_table: None,
@@ -389,6 +421,7 @@ impl DdlFacts {
             foreign_table: None,
             import_foreign_schema: None,
             flow: None,
+            new_owner: None,
             mssql_set_option: None,
             mssql_principal: None,
             principal: None,
@@ -396,7 +429,10 @@ impl DdlFacts {
             index: None,
             trigger: None,
             trigger_state: None,
-            pg_session: None,
+            recipient: None,
+            provider: None,
+            resources: Vec::new(),
+            abac_policy: None,
             bq_assert: None,
             bq_create_model: None,
             bq_export_data: None,
@@ -404,7 +440,7 @@ impl DdlFacts {
             datashare: None,
             tag: None,
             file_format: None,
-            session: None,
+            session_parameter: None,
             share: None,
             secret: None,
             network_rule: None,
@@ -421,6 +457,8 @@ impl DdlFacts {
             account: None,
             semantic_view: None,
             cortex_search_service: None,
+            mcp_server: None,
+            external_mcp_server: None,
             application: None,
             application_package: None,
             listing: None,
@@ -482,7 +520,8 @@ pub struct ShowGrantsFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_kind: Option<String>,
     /// The target, principal, or container name, normalized for matching
-    /// (unquoted names are upper-cased; quoted identifiers keep their case).
+    /// (unquoted names are upper-cased; quoted identifiers keep their case),
+    /// a part written `IDENTIFIER(…)` read as the name its text writes.
     /// Present when the statement named one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -496,7 +535,9 @@ pub struct ShowScopeFacts {
     /// The scope kind: `ACCOUNT`, `DATABASE`, `SCHEMA`, `TABLE`,
     /// `VIEW`, or another keyword verbatim.
     pub kind: String,
-    /// The scope name as written, when the statement named one.
+    /// The scope name, its parts as written, a part written
+    /// `IDENTIFIER(…)` read as the name its text writes. Present when the
+    /// statement named one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
@@ -507,7 +548,7 @@ pub struct ShowScopeFacts {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct BqAssertFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    pub description: Option<WrittenText>,
 }
 
 /// BigQuery CREATE MODEL statement properties. `remote_connection` holds
@@ -517,7 +558,7 @@ pub struct BqAssertFacts {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct BqCreateModelFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_connection: Option<String>,
+    pub remote_connection: Option<WrittenText>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<BqQueryBodyFacts>,
 }
@@ -535,7 +576,7 @@ pub struct ExecuteImmediateFromFacts {
     pub location_kind: EifLocationKind,
     /// The file location: the stage path, or the dequoted relative path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub location: Option<String>,
+    pub location: Option<WrittenText>,
     /// Whether the statement runs the loaded SQL. `false` only when
     /// `DRY_RUN = TRUE` (the template is rendered but not executed).
     pub executes: bool,
@@ -574,18 +615,18 @@ pub struct BqExportDataFacts {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct BqQueryBodyFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub where_clause: Option<String>,
+    pub where_clause: Option<WrittenText>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub having_clause: Option<String>,
+    pub having_clause: Option<WrittenText>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qualify_clause: Option<String>,
+    pub qualify_clause: Option<WrittenText>,
 }
 
 /// Credential-bearing OPTIONS or WITH CONNECTION content from BigQuery DDL statements.
 /// Shared across EXPORT DATA, LOAD DATA, CREATE/ALTER/EXPORT MODEL, and
 /// BQ-style CREATE EXTERNAL TABLE statements.
 ///
-/// `options` — typed key/value pairs for rules that predicate on specific option names.
+/// `options` — the options written, for rules that predicate on specific option names.
 /// `all_literal_values` — every string literal from the options span, regardless of
 /// which key it belongs to, for content-pattern rules (e.g. matching connection strings
 /// or API keys by value).
@@ -593,30 +634,21 @@ pub struct BqQueryBodyFacts {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct BqOptionsFacts {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub options: Vec<BqOptionPair>,
+    pub options: Vec<SettingFacts>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub all_literal_values: Vec<BqLiteralValue>,
-}
-
-/// A single key/value pair from a BigQuery OPTIONS or WITH CONNECTION clause.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[cfg_attr(feature = "schema", schemars(rename = "BigQueryOption"))]
-pub struct BqOptionPair {
-    pub key: IdentName,
-    /// String literal value with surrounding quotes stripped.
-    pub value_literal: String,
 }
 
 /// One entry from the `all_literal_values` list. Wraps the literal text
 /// in a `value` field so rules can match against it. Also carries a
 /// `cloud_scheme` classification when the literal's URI scheme is
-/// recognized (`s3://`, `gs://`, `azure://`, etc.).
+/// recognized (`s3://`, `gs://`, `gcs://`, `azure://`, `abfss://`, `abfs://`,
+/// `wasbs://`, `wasb://`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(rename = "BigQueryLiteralValue"))]
 pub struct BqLiteralValue {
-    pub value: String,
+    pub value: WrittenText,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_scheme: Option<CloudVendor>,
     /// The password of each URL the literal writes with user information
@@ -639,7 +671,9 @@ pub enum CloudVendor {
     Aws,
     /// Google Cloud — `gs://` / `gcs://` URIs, GCP service-account credentials.
     GoogleCloud,
-    /// Microsoft Azure — `azure://` URIs, Azure Managed Identity / Service Principal credentials.
+    /// Microsoft Azure — `azure://`, `abfss://`, `abfs://`, `wasbs://` and `wasb://` URIs
+    /// (Azure Data Lake Storage and Blob Storage), Azure Managed Identity / Service Principal
+    /// credentials.
     Azure,
 }
 
@@ -653,7 +687,7 @@ impl StorageCredentialProviderVariantFacts {
                 Some(CloudVendor::Azure)
             }
             Self::DatabricksGcpServiceAccount => Some(CloudVendor::GoogleCloud),
-            Self::CloudflareApiToken { .. } | Self::Unparsed => None,
+            Self::CloudflareApiToken { .. } => None,
         }
     }
 }
@@ -764,7 +798,8 @@ pub struct PrincipalFacts {
     /// `PASSWORD = …`, T-SQL `WITH PASSWORD = …`, PostgreSQL and Redshift
     /// `[ENCRYPTED] PASSWORD '…'`, MySQL `IDENTIFIED [WITH plugin] BY '…'`
     /// or `IDENTIFIED BY RANDOM PASSWORD` — whatever the value is (a
-    /// literal, a reference, a dummy). `PASSWORD NULL`, `PASSWORD POLICY`,
+    /// literal, a reference, a dummy, a bind placeholder `?` whose value
+    /// the statement does not hold). `PASSWORD NULL`, `PASSWORD POLICY`,
     /// `UNSET PASSWORD` and MySQL `IDENTIFIED WITH plugin [AS 'hash']` do
     /// not set it.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -772,7 +807,7 @@ pub struct PrincipalFacts {
     /// MySQL `'user'@'host'` host literal (no surrounding quotes).
     /// Omitted for non-MySQL or unqualified forms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mysql_host: Option<String>,
+    pub mysql_host: Option<WrittenText>,
     /// SQL Server `SERVER ROLE` (vs database `ROLE`). Always present
     /// so rules can predicate on either value.
     #[serde(default)]
@@ -1036,8 +1071,11 @@ pub enum SecurityObjectKind {
     Credential,
 }
 
-/// T-SQL `EXECUTE AS { LOGIN | USER } = '<principal>'` statement
-/// properties — an execution-context switch to another principal.
+/// An execution-context switch to another principal: T-SQL's `EXECUTE AS
+/// { LOGIN | USER } = '<principal>'` statement (kind `mssql_execute_as`),
+/// the `AS { LOGIN | USER } = '<principal>'` of a dynamic `EXEC (…)`, whose
+/// text runs as that principal (kind `mssql_exec`), and `SETUSER` (kind
+/// `mssql_setuser`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -1154,6 +1192,16 @@ pub struct CallArgumentFacts {
     /// `days => 30`). `None` for a positional argument.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The parameter it is given to, lowercased: for a routine the dialect
+    /// documents (SQL Server's system procedures, such as `sp_add_jobstep`
+    /// and `sp_update_jobstep`), the documented parameter it is written to
+    /// or, positional, the one at its place (`subsystem` from the fifth
+    /// argument of `EXEC sp_add_jobstep NULL, N'j', 1, N's', N'CmdExec'`);
+    /// for another routine, `name`. `None` for a positional argument of
+    /// another routine, and where the call fits none of the routine's
+    /// documented forms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter: Option<String>,
     /// Zero-based position of the argument in the call's argument list,
     /// named arguments included.
     pub position: u32,
@@ -1169,23 +1217,26 @@ pub struct CallArgumentFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_number: Option<f64>,
     /// Where the source writes the value.
-    #[serde(skip)]
+    #[serde(skip, default = "super::identity::TextOrigin::printed")]
     pub(crate) value_origin: super::identity::TextOrigin,
 }
 
 /// An argument as it serializes: its number left out where a report prints
-/// it and the source's text of the value is masked
-/// (`super::secrets::masked_in_print`).
+/// it and the number is a secret (`super::secrets::masked_in_print`).
 impl Serialize for CallArgumentFacts {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let number = self
             .value_number
-            .filter(|_| !self.value_origin.masked_in_print());
-        let mut out = serializer.serialize_struct("CallArgumentFacts", 5)?;
+            .filter(|number| !self.value_origin.masked_in_print(&number.to_string()));
+        let mut out = serializer.serialize_struct("CallArgumentFacts", 6)?;
         match &self.name {
             Some(name) => out.serialize_field("name", name)?,
             None => out.skip_field("name")?,
+        }
+        match &self.parameter {
+            Some(parameter) => out.serialize_field("parameter", parameter)?,
+            None => out.skip_field("parameter")?,
         }
         out.serialize_field("position", &self.position)?;
         out.serialize_field("value_kind", &self.value_kind)?;
@@ -1268,7 +1319,7 @@ pub struct StorageCredentialFacts {
     /// downstream rules can flag URLs with embedded credentials placed
     /// in the metadata comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub comment: Option<String>,
+    pub comment: Option<WrittenText>,
     /// The password of each URL the comment writes with user information
     /// (`https://user:password@host`),
     /// decoded. Empty when it writes none, or when the engine rendered the
@@ -1342,7 +1393,7 @@ pub struct StorageCredentialLiteral {
     /// Literal from a storage-credential statement body — credential
     /// material by nature; masked in the facts copies attached to
     /// reports.
-    pub value: String,
+    pub value: WrittenText,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1351,53 +1402,33 @@ pub struct StorageCredentialLiteral {
 pub enum StorageCredentialProviderVariantFacts {
     AwsIamRole {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        role_arn: Option<String>,
+        role_arn: Option<WrittenText>,
     },
     AzureManagedIdentity {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        managed_identity_id: Option<String>,
+        managed_identity_id: Option<WrittenText>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        access_connector_id: Option<String>,
+        access_connector_id: Option<WrittenText>,
     },
     AzureServicePrincipal {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        directory_id: Option<String>,
+        directory_id: Option<WrittenText>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        application_id: Option<String>,
+        application_id: Option<WrittenText>,
         // Masked in the facts copies attached to reports.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        client_secret: Option<String>,
+        client_secret: Option<WrittenText>,
     },
     DatabricksGcpServiceAccount,
     CloudflareApiToken {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        account_id: Option<String>,
+        account_id: Option<WrittenText>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        access_key_id: Option<String>,
+        access_key_id: Option<WrittenText>,
         // Masked in the facts copies attached to reports.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        secret_access_key: Option<String>,
+        secret_access_key: Option<WrittenText>,
     },
-    /// Provider keyword recognized but body could not be typed.
-    /// Predicates can still match against `all_literal_values` when
-    /// the parser captured literals.
-    Unparsed,
-}
-
-/// One `NAME = VALUE` copy option from a COPY INTO statement
-/// (e.g. `ON_ERROR = CONTINUE`, `PURGE = TRUE`). Recognition only —
-/// which option/value is risky is decided by YAML rules.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub struct CopyOption {
-    /// Option name (e.g. `ON_ERROR`). Match with `key.normalized`.
-    pub key: IdentName,
-    /// Scalar value with surrounding quotes stripped (e.g. `CONTINUE`,
-    /// `TRUE`, `100`). Absent when the value is a parenthesized block such
-    /// as `FILE_FORMAT = (...)`. Match with `value.normalized`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<IdentName>,
 }
 
 /// A column unloaded by `COPY INTO <location>`, with the classification
@@ -1424,12 +1455,20 @@ pub struct ExportedColumn {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct StageDdlFacts {
-    /// Credential options from `CREDENTIALS=(...)`. Empty when the clause is absent
-    /// or specifies `STORAGE_INTEGRATION` instead.
-    pub credentials: Vec<StageCredentialOption>,
-    /// URL literal content (quotes stripped) from `URL='…'` (CREATE)
-    /// or `SET URL='…'` (ALTER). Omitted when the URL clause / SET
-    /// URL action is absent or the value is not a string literal.
+    /// Credential options from `CREDENTIALS=(...)`, or from a Databricks
+    /// `COPY INTO`'s temporary credentials, `WITH (CREDENTIAL (AWS_ACCESS_KEY
+    /// = '…', AWS_SECRET_KEY = '…', AWS_SESSION_TOKEN = '…'))` or
+    /// `(AZURE_SAS_TOKEN = '…')`; and the `MASTER_KEY` of a `COPY INTO`'s or
+    /// an `ALTER STAGE`'s `ENCRYPTION` clause. Empty when none is written: a
+    /// `STORAGE_INTEGRATION`, or a credential named instead, is no entry.
+    pub credentials: Vec<SettingFacts>,
+    /// The URL the statement writes as a string literal, quotes stripped:
+    /// a stage's `URL = '…'` (`CREATE STAGE`, `ALTER STAGE … SET URL =
+    /// '…'`), or the external location a `COPY` loads from or unloads to
+    /// (`COPY INTO t FROM 's3://…'`, `COPY INTO 's3://…' FROM t`, Redshift
+    /// `COPY t FROM 's3://…'` and `UNLOAD (…) TO 's3://…'`). Omitted where
+    /// the statement writes none as a string literal, as for a `COPY` from
+    /// a named stage (`@stage`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url_literal: Option<super::identity::WrittenText>,
     /// The password of the URL [`Self::url_literal`] writes with user
@@ -1466,7 +1505,7 @@ pub struct StageDdlFacts {
     /// `NAME = VALUE` copy options (`ON_ERROR`, `PURGE`, `FORCE`, …) from a
     /// COPY INTO statement (either direction). Empty when none are present.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub copy_options: Vec<CopyOption>,
+    pub copy_options: Vec<SettingFacts>,
     /// For `COPY INTO <location>` and Redshift `UNLOAD` (unload), the columns the source projects
     /// out of the warehouse, each with its classification and value exposure.
     /// Lets a rule flag classified data leaving the warehouse. Empty for
@@ -1569,9 +1608,16 @@ pub struct NetworkRuleFacts {
     /// `SNOWFLAKE_MANAGED_STORAGE_VOLUME`, `EGRESS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// The rule's `MODE` where the statement acts on it, and where that is
+    /// known from: the `MODE` the statement writes; for a `CREATE` that
+    /// writes none, Snowflake's default, `INGRESS`; for an `ALTER` or a
+    /// `DROP`, the `MODE` the statements earlier in the script leave the
+    /// rule it names with; otherwise unknown.
+    #[serde(default)]
+    pub mode_in_effect: NetworkRuleModeInEffect,
     /// VALUE_LIST entries (unquoted), e.g. host:port pairs or CIDRs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub value_list: Vec<String>,
+    pub value_list: Vec<WrittenText>,
     /// VALUE_LIST entries with IPv4/CIDR recognition applied (CIDR prefix,
     /// private-range, all-addresses `is_zero_route`). Meaningful for
     /// `TYPE = IPV4` rules; host/port and other types yield no IP fields.
@@ -1588,6 +1634,39 @@ pub struct NetworkRuleFacts {
     /// Property names removed by `ALTER … UNSET` (upper-cased).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub properties_unset: Vec<String>,
+}
+
+/// A network rule's `MODE` where a statement acts on it
+/// (`ddl.network_rule.mode_in_effect`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct NetworkRuleModeInEffect {
+    /// Where the mode is known from.
+    pub known_from: NetworkRuleModeSource,
+    /// The `MODE` (upper-cased), such as `INGRESS` or `EGRESS`. Absent
+    /// where `known_from` is `unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// Where a network rule's `MODE` is known from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkRuleModeSource {
+    /// The statement writes `MODE = <value>`.
+    Written,
+    /// A `CREATE NETWORK RULE` that writes no `MODE`: Snowflake's default.
+    Default,
+    /// The last earlier statement of the script that created the rule or
+    /// set its `MODE`, naming it the same way, with nothing between that
+    /// may drop or replace it.
+    EarlierStatement,
+    /// No statement says: the rule was made outside the script, or by a
+    /// statement that may not run, such as one in a procedure's body.
+    #[default]
+    Unknown,
 }
 
 /// A single resource-monitor credit-usage trigger. `SUSPEND` /
@@ -1662,7 +1741,7 @@ pub struct GitRepositoryFacts {
     pub api_integration: Option<String>,
     /// `ORIGIN` URL of the external git remote (CREATE only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<String>,
+    pub origin: Option<WrittenText>,
     /// True when `GIT_CREDENTIALS` references a secret.
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_git_credentials: bool,
@@ -1698,7 +1777,7 @@ pub struct ExternalFunctionFacts {
     /// The `AS '<url>'` endpoint (the proxy/resource the data is sent to),
     /// dequoted. The egress target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint_url: Option<String>,
+    pub endpoint_url: Option<WrittenText>,
     /// The URL scheme of the endpoint, lower-cased (`https`, `http`, …) — the
     /// transport-security recognition primitive for the egress target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1876,6 +1955,81 @@ pub enum SemanticViewAlterAction {
 /// Snowflake CREATE / ALTER / DROP CORTEX SEARCH SERVICE statement properties.
 /// A Cortex search service builds an AI-powered (embedding-backed) search index
 /// over the rows produced by a source query.
+/// An MCP server Snowflake hosts: the tools its specification lists.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct McpServerFacts {
+    /// The specification's `tools`, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<McpToolFacts>,
+    /// The specification's `tool_config` entries: a `selection` of `ALL`
+    /// makes a tool for every object of the type the caller can use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_selections: Vec<McpToolSelectionFacts>,
+    /// The specification is not YAML Lexega can read, so its tools are
+    /// unknown.
+    #[serde(default)]
+    pub specification_unread: bool,
+}
+
+/// One tool an MCP server's specification lists.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "McpTool"))]
+#[serde(rename_all = "snake_case")]
+pub struct McpToolFacts {
+    /// `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<WrittenText>,
+    /// `type`, upper-cased: `SYSTEM_EXECUTE_SQL`, `CORTEX_SEARCH_SERVICE_QUERY`,
+    /// `CORTEX_ANALYST_MESSAGE`, `CORTEX_AGENT_RUN`, `CODING_AGENT`, `GENERIC`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_type: Option<WrittenText>,
+    /// `identifier`: the object the tool runs, such as a search service, a
+    /// semantic view, an agent, a function or a procedure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<TableRef>,
+    /// A `GENERIC` tool's `config.type`, upper-cased: `FUNCTION` or
+    /// `PROCEDURE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine_kind: Option<WrittenText>,
+    /// A `GENERIC` tool's `config.warehouse`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warehouse: Option<IdentName>,
+}
+
+/// One `tool_config` entry of an MCP server's specification.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "McpToolSelection"))]
+#[serde(rename_all = "snake_case")]
+pub struct McpToolSelectionFacts {
+    /// `type`, upper-cased.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_type: Option<WrittenText>,
+    /// `selection`, upper-cased.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<WrittenText>,
+}
+
+/// A connection to an MCP server outside Snowflake.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct ExternalMcpServerFacts {
+    /// `DISPLAY_NAME`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<WrittenText>,
+    /// `URL`: where the server is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<super::url::UrlFacts>,
+    /// `API_INTEGRATION`: the integration the connection authenticates
+    /// through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_integration: Option<TableRef>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -1884,7 +2038,7 @@ pub struct CortexSearchServiceFacts {
     /// (e.g. `snowflake-arctic-embed-m`). Present when `EMBEDDING_MODEL` is
     /// declared on CREATE or `ALTER … SET`. Which models are acceptable is policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub embedding_model: Option<String>,
+    pub embedding_model: Option<WrittenText>,
     /// The service indexes the rows of a source query (`AS <query>`) — the data
     /// exposed to the search surface. Set on CREATE.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1904,10 +2058,29 @@ pub enum CortexSearchServiceAlterAction {
     Set,
     /// `UNSET <props>`.
     Unset,
-    /// `RESUME` — resumes the refresh schedule.
-    Resume,
-    /// `SUSPEND` — suspends the refresh schedule.
-    Suspend,
+    /// `RESUME [INDEXING | SERVING]`.
+    Resume {
+        /// The layer resumed; absent where none is written: both.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<CortexSearchScope>,
+    },
+    /// `SUSPEND [INDEXING | SERVING]`.
+    Suspend {
+        /// The layer suspended; absent where none is written: both.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<CortexSearchScope>,
+    },
+}
+
+/// A layer of a Cortex Search service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CortexSearchScope {
+    /// `INDEXING`: the refreshes that keep the service's index up to date.
+    Indexing,
+    /// `SERVING`: the queries the service answers.
+    Serving,
 }
 
 /// Snowflake CREATE / ALTER / DROP APPLICATION statement properties (Native
@@ -1925,7 +2098,7 @@ pub struct ApplicationFacts {
     /// The source application package / listing name the app was installed from
     /// (the supply-chain provenance), as written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_name: Option<String>,
+    pub source_name: Option<WrittenText>,
     /// `DEBUG_MODE` value when declared (CREATE or `ALTER … SET`). Debug mode
     /// lets the provider inspect the application's internals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1978,14 +2151,16 @@ pub struct ListingFacts {
     /// internal data-exchange listing).
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_external: bool,
-    /// `PUBLISH` value when declared (CREATE or `ALTER … SET`). A published
-    /// listing is live and consumable.
+    /// The `PUBLISH = <value>` a `CREATE LISTING`, an `ALTER LISTING … AS
+    /// '<manifest>'` or an `ALTER LISTING … SET` writes. A published listing
+    /// is live and consumable. `ALTER LISTING … PUBLISH` is the action
+    /// `publish` in `actions`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish: Option<bool>,
     /// The shared object the listing exposes (`SHARE <share>` /
     /// `APPLICATION PACKAGE <pkg>`), as written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shared_object: Option<String>,
+    pub shared_object: Option<WrittenText>,
     /// `ALTER LISTING` actions in source order. Empty on CREATE / DROP.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<ListingAlterAction>,
@@ -2000,7 +2175,13 @@ pub enum ListingAlterAction {
     Set,
     /// `UNSET <props>`.
     Unset,
-    /// Any other recognized alter form (PUBLISH, UNPUBLISH, ADD VERSION, …).
+    /// `PUBLISH`: the listing becomes discoverable.
+    Publish,
+    /// `UNPUBLISH`: new consumers no longer discover the listing; those it
+    /// has keep their access.
+    Unpublish,
+    /// Any other recognized alter form (REVIEW, ADD VERSION,
+    /// `AS '<manifest>'`, RENAME, …).
     Other,
 }
 
@@ -2072,10 +2253,11 @@ pub struct SecretFacts {
     pub properties_unset: Vec<String>,
 }
 
-/// Snowflake CREATE / ALTER / DROP SHARE statement properties. The
-/// consumer-account lists are the cross-account exposure surface:
-/// adding an account makes everything granted to the share readable
-/// from that account.
+/// CREATE / ALTER / DROP SHARE statement properties. Snowflake's
+/// consumer-account lists are the cross-account exposure surface: adding an
+/// account makes everything granted to the share readable from that
+/// account. A Databricks share holds the objects `ALTER SHARE … ADD` puts in
+/// it, which every recipient the share is granted to reads.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -2098,6 +2280,66 @@ pub struct ShareFacts {
     /// An unrecognized ALTER action body was encountered.
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_unknown_clauses: bool,
+    /// The objects a Databricks `ALTER SHARE … ADD` puts in the share.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objects_added: Vec<ShareObjectFacts>,
+    /// The objects a Databricks `ALTER SHARE … REMOVE` takes out of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objects_removed: Vec<ShareObjectFacts>,
+}
+
+/// An object a Databricks share adds or removes: `ALTER SHARE s ADD TABLE
+/// c.s.t AS shared.t PARTITION (region = 'EU') WITH HISTORY`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "ShareObject"))]
+#[serde(rename_all = "snake_case")]
+pub struct ShareObjectFacts {
+    /// What the object is.
+    pub kind: ShareObjectKind,
+    /// The object, as the statement names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<TableRef>,
+    /// The name `AS` gives the object in the share; absent where it keeps
+    /// its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_as: Option<TableRef>,
+    /// `PARTITION (…)` is written: the share holds the table's rows the
+    /// clause selects, not every row.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub partitioned: bool,
+    /// `WITH HISTORY` or `WITHOUT HISTORY`, as written; absent where
+    /// neither is, and the platform's default applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<ShareHistory>,
+    /// Where the object's name is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_span: Option<crate::lexer::token::Span>,
+}
+
+/// What a Databricks share adds or removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ShareObjectKind {
+    Table,
+    /// A schema: every object in it, and every object later added to it.
+    Schema,
+    View,
+    MaterializedView,
+    Volume,
+    Model,
+}
+
+/// Whether a share holds a table with its history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ShareHistory {
+    /// `WITH HISTORY`: recipients read earlier versions of the table too.
+    With,
+    /// `WITHOUT HISTORY`.
+    Without,
 }
 
 /// T-SQL `CREATE SYNONYM name FOR object` properties. A synonym is a named
@@ -2126,10 +2368,10 @@ pub struct TagFacts {
     /// Values supplied to ALLOWED_VALUES by CREATE TAG or by
     /// `ALTER TAG … {SET | ADD} ALLOWED_VALUES`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_values: Vec<String>,
+    pub allowed_values: Vec<WrittenText>,
     /// Values removed by `ALTER TAG … DROP ALLOWED_VALUES`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_values_removed: Vec<String>,
+    pub allowed_values_removed: Vec<WrittenText>,
     /// `ALTER TAG … UNSET ALLOWED_VALUES` — the value constraint is
     /// removed entirely; any string value becomes assignable.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -2179,45 +2421,20 @@ pub struct FileFormatFacts {
     pub temporary: bool,
 }
 
-/// Snowflake `ALTER SESSION { SET | UNSET }` — session-parameter mutation.
-/// Carries the parameters configured or reset for the current session.
+/// The parameters a statement sets, resets or shows.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
-pub struct SessionFacts {
-    /// Parameters assigned by `ALTER SESSION SET <param> = <value> [, …]`.
+pub struct SessionParameterFacts {
+    /// Each parameter named, in the order written. `SET ROLE` names `role`,
+    /// `SET SESSION AUTHORIZATION` names `session authorization`, and
+    /// `SET TIME ZONE` names `time zone`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub set_params: Vec<SessionParam>,
-    /// Parameter names reset to their defaults by
-    /// `ALTER SESSION UNSET <param> [, …]` (upper-cased).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unset_params: Vec<String>,
-}
-
-/// One `<param> = <value>` assignment in `ALTER SESSION SET`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub struct SessionParam {
-    /// Parameter name (upper-cased).
-    pub name: String,
-    /// The assigned value as written, with surrounding single quotes
-    /// stripped for string values.
-    pub value: String,
-    /// Whether the value is a string, number, or boolean.
-    pub value_kind: SessionValueKind,
-}
-
-/// The kind of a value assigned in `ALTER SESSION SET`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum SessionValueKind {
-    String,
-    Number,
-    Boolean,
-    /// Any other value form (bare identifier, NULL, etc.).
-    Other,
+    pub parameters: Vec<SettingFacts>,
+    /// Every parameter: `RESET ALL` and `RESET` alone reset them all, and
+    /// `SET` alone and `SET -v` show them all.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub all: bool,
 }
 
 /// CREATE / ALTER / DROP SCHEMA statement properties.
@@ -2246,7 +2463,8 @@ pub struct SchemaFacts {
     /// True for `ALTER SCHEMA … SWAP WITH …`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub swapped: bool,
-    /// True for `CREATE SCHEMA … MANAGED LOCATION '…'` (Databricks Unity Catalog).
+    /// True for `CREATE SCHEMA … MANAGED LOCATION '…'` and `ALTER SCHEMA …
+    /// SET MANAGED LOCATION '…'` (Databricks Unity Catalog).
     #[serde(default, skip_serializing_if = "is_false")]
     pub managed_location_present: bool,
     /// True for `CREATE SCHEMA … LOCATION '…'` (Databricks Hive metastore).
@@ -2264,6 +2482,41 @@ pub struct SchemaFacts {
     /// schema holds any object (`RESTRICT`, written or the default).
     #[serde(default, skip_serializing_if = "is_false")]
     pub drops_contents: bool,
+    /// The principal `CREATE SCHEMA … AUTHORIZATION <owner>` makes the
+    /// schema's owner, by name. Absent where the statement names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<IdentName>,
+    /// What SQL Server's `ALTER SCHEMA <schema> TRANSFER [<entity type> ::]
+    /// <name>` moves into the schema the statement alters. Absent for any
+    /// other statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transferred: Option<SchemaTransferFacts>,
+}
+
+/// The securable SQL Server's `ALTER SCHEMA … TRANSFER` moves into a schema.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct SchemaTransferFacts {
+    /// The entity type written before `::`, `object` where none is written.
+    pub entity: SchemaTransferEntity,
+    /// The securable's name as written. Its `schema` is the schema it
+    /// leaves, absent where the name is written without one.
+    pub securable: TableRef,
+}
+
+/// The class of securable SQL Server's `ALTER SCHEMA … TRANSFER` moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaTransferEntity {
+    /// `OBJECT`, or no entity type: a table, view, procedure, function,
+    /// synonym or queue. The statement does not say which.
+    Object,
+    /// `TYPE`: a user-defined type.
+    Type,
+    /// `XML SCHEMA COLLECTION`.
+    XmlSchemaCollection,
 }
 
 /// How a schema was created.
@@ -2288,6 +2541,9 @@ pub enum SchemaAlterAction {
     SetProperties,
     UnsetProperties,
     SetDbProperties,
+    /// Databricks `SET MANAGED LOCATION '<path>'`: where the schema's managed
+    /// tables are stored.
+    SetManagedLocation,
     OwnerTo,
     PredictiveOptimization,
     DefaultCollation,
@@ -2298,6 +2554,9 @@ pub enum SchemaAlterAction {
     UnsetComment,
     SetTags,
     UnsetTags,
+    /// SQL Server's `TRANSFER`: a securable moved into the schema from
+    /// another; `ddl.schema.transferred` says which.
+    Transfer,
     /// Clause present but not structurally recognized.
     Opaque,
 }
@@ -2395,29 +2654,139 @@ pub enum TriggerStateAction {
     Enable,
 }
 
-/// PostgreSQL SET / RESET session configuration statement properties.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// A file a statement loads: a Hive-style function's `USING JAR '<uri>'`,
+/// or a Databricks `ADD JAR '<uri>'`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "LoadedFile"))]
 #[serde(rename_all = "snake_case")]
-pub struct PgSessionFacts {
-    pub action: PgSessionAction,
+pub struct LoadedFileFacts {
+    pub kind: LoadedFileKind,
+    /// The file's URI or path, as written.
+    pub uri: super::identity::WrittenText,
 }
 
-/// The action from a PostgreSQL SET or RESET session configuration statement.
+/// What kind of file a statement loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LoadedFileKind {
+    /// A JAR, whose code the session can run.
+    Jar,
+    File,
+    Archive,
+    /// A file a Snowflake routine's `IMPORTS` names: a JAR, a Python
+    /// module, an archive.
+    Import,
+}
+
+/// A Databricks attribute-based access policy: `CREATE POLICY` or `DROP
+/// POLICY`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct AbacPolicyFacts {
+    /// What the policy does; absent for `DROP POLICY`, which does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<AbacPolicyKind>,
+    /// The kind of securable the policy is defined on.
+    pub securable: AbacSecurableKind,
+    /// The securable's name; absent for the metastore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub securable_name: Option<TableRef>,
+    /// The function of a row filter or column mask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<TableRef>,
+    /// The principals `TO` names, each with its kind, as a grant's grantees
+    /// are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub principals: Vec<crate::facts::identity::PrincipalRef>,
+    /// The principals `EXCEPT` exempts from the policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub except: Vec<crate::facts::identity::PrincipalRef>,
+    /// The privileges a `GRANT` policy grants, as a grant's privileges are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub privileges: Vec<crate::facts::privilege::Privilege>,
+}
+
+/// What a Databricks policy does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AbacPolicyKind {
+    /// `ROW FILTER <function>`: rows filtered for the principals.
+    RowFilter,
+    /// `COLUMN MASK <function>`: a column masked for the principals.
+    ColumnMask,
+    /// `GRANT <privilege> …`: privileges granted to the principals.
+    Grant,
+}
+
+/// The kind of securable a Databricks policy is defined on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AbacSecurableKind {
+    Metastore,
+    Catalog,
+    Schema,
+    Table,
+    ModelService,
+    ModelProviderService,
+    McpService,
+    AgentService,
+    Skill,
+}
+
+/// A Databricks `CREATE RECIPIENT` or `ALTER RECIPIENT`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct RecipientFacts {
+    /// `USING ID '<sharing id>'`: the recipient is a Databricks account,
+    /// named by its sharing identifier. Without it the recipient is an
+    /// open-sharing one, which reads the shares with a token.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub using_id: bool,
+    /// The action of an `ALTER RECIPIENT`, where read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<RecipientAlterAction>,
+}
+
+/// An action applied by an ALTER RECIPIENT statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PgSessionAction {
-    /// `SET [SESSION | LOCAL] ROLE …`.
-    SetRole,
-    /// `SET [SESSION | LOCAL] SESSION AUTHORIZATION …`.
-    SetSessionAuthorization,
-    /// `SET [SESSION | LOCAL] search_path TO …`.
-    SetSearchPath,
-    /// `SET [SESSION | LOCAL] <other_parameter> { TO | = } …`.
-    SetParameter,
-    /// Any `RESET` form.
-    Reset,
+pub enum RecipientAlterAction {
+    /// `RENAME TO new_name`.
+    RenameTo,
+    /// `[SET] OWNER TO principal`.
+    OwnerTo,
+    /// `SET PROPERTIES (…)`.
+    SetProperties,
+    /// `UNSET PROPERTIES (…)`.
+    UnsetProperties,
+}
+
+/// Databricks ALTER PROVIDER statement properties.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct ProviderFacts {
+    /// The action of the `ALTER PROVIDER`, where read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ProviderAlterAction>,
+}
+
+/// An action applied by an ALTER PROVIDER statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProviderAlterAction {
+    /// `RENAME TO new_name`.
+    RenameTo,
+    /// `[SET] OWNER TO principal`.
+    OwnerTo,
 }
 
 /// Databricks CREATE / ALTER / DROP CATALOG statement properties.
@@ -2432,6 +2801,10 @@ pub struct CatalogFacts {
     /// ALTER actions in source order. Empty for CREATE / DROP.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<CatalogAlterAction>,
+    /// The days of `RETAIN DROPPED { TO | FOR } <n> DAYS`: how long a
+    /// dropped object can be brought back with `UNDROP`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_dropped_days: Option<u32>,
 }
 
 /// An action applied by an ALTER CATALOG statement.
@@ -2451,6 +2824,8 @@ pub enum CatalogAlterAction {
     DisablePredictiveOptimization,
     /// `INHERIT PREDICTIVE OPTIMIZATION`.
     InheritPredictiveOptimization,
+    /// `RETAIN DROPPED { TO | FOR } <n> DAYS`.
+    RetainDropped,
     /// Any other ALTER CATALOG action (`DEFAULT COLLATION`, `OPTIONS (…)`).
     Other,
 }
@@ -2499,7 +2874,7 @@ pub struct VolumeFacts {
 pub struct StorageLocationFacts {
     /// `STORAGE_PROVIDER` value (e.g. `S3`, `GCS`, `AZURE`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
+    pub provider: Option<WrittenText>,
     /// True when the location specifies `STORAGE_AWS_ROLE_ARN` — the
     /// cloud IAM role the volume assumes to reach the bucket.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -2510,7 +2885,7 @@ pub struct StorageLocationFacts {
     /// `ENCRYPTION ( TYPE = … )` value (e.g. `NONE`, `AWS_SSE_S3`,
     /// `AWS_SSE_KMS`). Absent when no ENCRYPTION clause is present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub encryption_type: Option<String>,
+    pub encryption_type: Option<WrittenText>,
 }
 
 /// An action applied by an ALTER VOLUME statement.
@@ -2535,6 +2910,9 @@ pub enum VolumeAlterAction {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct ExternalLocationFacts {
+    /// The URL a CREATE gives or an `ALTER … SET URL` sets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<super::url::UrlFacts>,
     /// True when the CREATE statement specifies a URL clause.
     #[serde(default, skip_serializing_if = "is_false")]
     pub url_present: bool,
@@ -2580,6 +2958,13 @@ pub struct ConnectionFacts {
     /// `false` on ALTER and DROP.
     #[serde(default, skip_serializing_if = "is_false")]
     pub options_present: bool,
+    /// The entries of a Databricks `CREATE CONNECTION`'s or `ALTER
+    /// CONNECTION`'s `OPTIONS (…)`, in order, each a setting: `host`,
+    /// `port`, `user`, `password`. A value written as a call, such as
+    /// `secret('scope', 'key')`, has no `value_literal`. Empty on DROP and
+    /// on any other ALTER.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<SettingFacts>,
     /// True when the CREATE statement specifies `COMMENT '<text>'`.
     /// Always `false` on ALTER and DROP.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -2686,11 +3071,13 @@ pub struct ForeignServerFacts {
 
 /// `ALTER SERVER CONFIGURATION SET …` (T-SQL) statement properties. A
 /// server-instance-level reconfiguration. The `subsystem` is the recognition
-/// discriminator — the configuration area being changed (`process affinity`,
-/// `diagnostics log`, `buffer pool extension`, `hadr cluster context`,
-/// `failover cluster property`, `softnuma`, `memory_optimized`, …), lowercased.
-/// Which subsystems are sensitive (filesystem / availability surfaces) is a
-/// policy decision left to the rule layer.
+/// discriminator: the first word of the configuration area being changed,
+/// lowercased (`process` for `PROCESS AFFINITY`, `diagnostics` for
+/// `DIAGNOSTICS LOG`, `buffer` for `BUFFER POOL EXTENSION`, `hadr` for
+/// `HADR CLUSTER CONTEXT`, `failover` for `FAILOVER CLUSTER PROPERTY`,
+/// `softnuma`, `memory_optimized`, …). Which subsystems are sensitive
+/// (filesystem / availability surfaces) is a policy decision left to the
+/// rule layer.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -2716,7 +3103,7 @@ pub struct MysqlLoadDataFacts {
     pub local: bool,
     /// Dequoted `INFILE` path literal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub infile_path: Option<String>,
+    pub infile_path: Option<WrittenText>,
     /// Cloud-storage vendor classified from the path scheme, when recognized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_scheme: Option<CloudVendor>,
@@ -2770,10 +3157,10 @@ pub struct DefinerFacts {
     pub explicit: bool,
     /// The definer user name (dequoted), when explicit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
+    pub user: Option<WrittenText>,
     /// The host part of a `user@host` definer, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
+    pub host: Option<WrittenText>,
 }
 
 /// `SQL SECURITY` mode of a MySQL view — whose privileges its query runs under.
@@ -2817,19 +3204,21 @@ pub struct ViewFacts {
     /// The `SQL SECURITY { DEFINER | INVOKER }` mode, when stated explicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sql_security: Option<ViewSqlSecurity>,
-    /// PostgreSQL `WITH (security_invoker = ...)`: `true` runs the view's
+    /// PostgreSQL `WITH (security_invoker = ...)`, or `ALTER VIEW … SET
+    /// (security_invoker = ...)`: `true` runs the view's
     /// query with the calling user's privileges and row-level security;
     /// `false` (the PostgreSQL default) runs it as the view owner, which can
     /// bypass the caller's row-level security policies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_invoker: Option<bool>,
-    /// PostgreSQL `WITH (security_barrier = ...)`: whether the view prevents
+    /// PostgreSQL `WITH (security_barrier = ...)`, or `ALTER VIEW … SET (…)`
+    /// of it: whether the view prevents
     /// functions in outer queries from being pushed down into the view and
     /// seeing rows its condition would hide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_barrier: Option<bool>,
     /// `CHECK OPTION` enforcement on an updatable view, when stated
-    /// (PostgreSQL `WITH (check_option = ...)`).
+    /// (PostgreSQL `WITH (check_option = ...)` or `ALTER VIEW … SET (…)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_option: Option<ViewCheckOption>,
     /// Snowflake `CREATE SECURE [MATERIALIZED] VIEW`: the view's definition
@@ -2837,6 +3226,23 @@ pub struct ViewFacts {
     /// functions from seeing rows the view's filters hide.
     #[serde(default, skip_serializing_if = "is_false")]
     pub secure: bool,
+    /// Snowflake `CREATE INTERACTIVE MATERIALIZED VIEW`: a view an
+    /// interactive warehouse serves.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub interactive: bool,
+    /// The data source a Databricks temporary view reads instead of a
+    /// query: `CSV` in `CREATE TEMPORARY VIEW v USING CSV OPTIONS (path
+    /// '…')`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_source: Option<IdentName>,
+    /// The entries of that data source's `OPTIONS (…)`, in order: the
+    /// files' `path`, a JDBC `url`, `user` and `password`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_options: Vec<SettingFacts>,
+    /// The pipeline expectations a materialized view's column list
+    /// declares, in order, as a table's are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expectations: Vec<ExpectationFacts>,
     /// `ALTER [MATERIALIZED] VIEW … ADD ROW ACCESS POLICY …`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub row_access_policy_added: bool,
@@ -2916,7 +3322,11 @@ pub enum ViewAlterActionKind {
     /// A data metric function or its schedule added, dropped, set or
     /// unset.
     DataMetricFunction,
-    /// An action not read (a new definition of the view among them).
+    /// `[SET] OWNER TO <principal>`: the principal is `ddl.new_owner`.
+    OwnerTo,
+    /// `AS <query>`: a new definition of the view.
+    Definition,
+    /// An action not read.
     Unknown,
 }
 
@@ -3010,7 +3420,7 @@ pub struct UserMappingFacts {
     /// `OPTIONS (…)` entries (the remote connection settings, including the
     /// user and password).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub options: Vec<UserMappingOption>,
+    pub options: Vec<SettingFacts>,
 }
 
 /// `CREATE FOREIGN TABLE` (SQL/MED foreign table, PostgreSQL FDW) statement
@@ -3069,26 +3479,71 @@ pub struct ImportForeignSchemaFacts {
     pub options_present: bool,
 }
 
-/// One `OPTIONS (key 'value')` entry of a CREATE USER MAPPING.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub struct UserMappingOption {
-    /// Option key.
-    pub key: IdentName,
-    /// String-literal value with quotes stripped. Absent when the value is
-    /// not a string literal. `password` / `secret`-style keys' values are
-    /// masked in the facts copies attached to reports; other option
-    /// values (`user`, `host`, …) stay visible.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value_literal: Option<String>,
-}
-
-/// Databricks CREATE FLOW (Lakeflow CDC pipeline) statement properties.
+/// Databricks pipeline flow properties: `CREATE FLOW … AS {AUTO CDC |
+/// APPLY CHANGES | INSERT} [ONCE] INTO …`, or the statement `APPLY CHANGES
+/// INTO …`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
-pub struct FlowFacts {}
+pub struct FlowFacts {
+    /// What the flow does with its rows.
+    #[serde(default)]
+    pub mode: FlowMode,
+    /// `ONCE` is written: the flow runs one time, as a backfill does.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub once: bool,
+    /// The flow's name, as `CREATE FLOW <name>` writes it. Absent for
+    /// `APPLY CHANGES INTO` and a streaming table's `FLOW` clause, which
+    /// name none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<super::identity::TableRef>,
+    /// The table the flow writes: a streaming table's `FLOW` clause writes
+    /// the table it creates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<super::identity::TableRef>,
+    /// The relation a change flow reads, where it names one. An insert
+    /// flow's query is the flow's body, read as a statement of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<super::identity::TableRef>,
+    /// A change flow reads a snapshot query (`FROM SNAPSHOT (…)`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_snapshot: bool,
+    /// The columns of a change flow's `KEYS (…)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<IdentName>,
+    /// The expression of a change flow's `SEQUENCE BY`, as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_by: Option<super::identity::WrittenText>,
+    /// The number of `STORED AS SCD TYPE <n>`: `1` keeps the latest row
+    /// per key, `2` keeps each version. Absent where not written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scd_type: Option<u8>,
+    /// `APPLY AS DELETE WHEN <condition>` is written: a source row that
+    /// matches deletes its key's row.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub apply_as_delete: bool,
+    /// `APPLY AS TRUNCATE WHEN <condition>` is written: a source row that
+    /// matches empties the target.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub apply_as_truncate: bool,
+    /// `IGNORE NULL UPDATES` is written.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ignore_null_updates: bool,
+}
+
+/// What a pipeline flow does with its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FlowMode {
+    /// `AUTO CDC [ONCE] INTO`: applies the source's changes by key.
+    #[default]
+    AutoCdc,
+    /// `APPLY CHANGES INTO`: the earlier spelling of `AUTO CDC`.
+    ApplyChanges,
+    /// `INSERT [ONCE] INTO … BY NAME`: appends its query's rows.
+    Insert,
+}
 
 /// CREATE / ALTER FUNCTION statement properties.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -3106,12 +3561,44 @@ pub struct FunctionFacts {
     /// MySQL `SONAME 'lib'`: the shared library a loadable function is read
     /// from. Such a function runs native code inside the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub loadable_library: Option<String>,
+    pub loadable_library: Option<WrittenText>,
+    /// The language a `CREATE FUNCTION` names, in lower case (`python`,
+    /// `javascript`, `scala`), or `sql` where it names none. A Hive-style
+    /// `CREATE FUNCTION f AS '<class>'` is `java`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// The files a Hive-style function loads with `USING { JAR | FILE |
+    /// ARCHIVE } '<uri>'`, or a Snowflake function with `IMPORTS = ( … )`,
+    /// in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<LoadedFileFacts>,
+    /// Snowflake `HANDLER = '<handler>'`: the class and method, or the
+    /// function, in the code `resources` holds that runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler: Option<super::identity::WrittenText>,
+    /// Each package a Snowflake `PACKAGES = ( … )` names, such as
+    /// `com.snowflake:snowpark:latest`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<super::identity::WrittenText>,
     /// MySQL `DEFINER =` security context declared on `CREATE FUNCTION`.
     /// The body executes under this account's privileges regardless of
     /// the invoker. `None` when absent (`CURRENT_USER` / no clause).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definer: Option<DefinerFacts>,
+    /// The rights the function's body runs with, as the `EXECUTE AS`,
+    /// `SECURITY` or `SQL SECURITY` of a statement that defines it, or of
+    /// an `ALTER` that sets them, writes them. Omitted where none is
+    /// written, and for any other statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_as: Option<ProcedureExecuteAsMode>,
+    /// Where `runs_as` is `user`, the user T-SQL's `EXECUTE AS '<user>'`
+    /// names, as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_as_user: Option<IdentName>,
+    /// Snowflake `CREATE SECURE FUNCTION`: the definition is shown only to
+    /// the owner.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub secure: bool,
 }
 
 /// CREATE FUNCTION body properties.
@@ -3135,6 +3622,22 @@ pub struct FunctionBodyFacts {
     /// `positional_using` / `named_params` / `not_applicable`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamic_sql_calls: Vec<DynamicSqlCall>,
+    /// The function's named parameters, in order, each with its type.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<crate::facts::policy::PolicyArgument>,
+    /// The expression a body written as `RETURN <expr>` returns (a
+    /// Databricks SQL function, such as a column mask or a row filter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returns: Option<crate::facts::expr::Expr>,
+    /// Every value `returns` can yield on some path, after fanning out
+    /// `CASE` and `IF` branches and removing casts that change nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_returns: Vec<crate::facts::expr::Expr>,
+    /// For each value of `terminal_returns`, in the same order, whether it
+    /// is one of the function's parameters returned unchanged. A mask whose
+    /// every value is its parameter unchanged hides nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_flows: Vec<crate::facts::policy::MaskTerminalFlow>,
 }
 
 #[inline]
@@ -3197,6 +3700,16 @@ pub enum FunctionAlterActionKind {
     SetRequestTranslator,
     /// External function: `SET RESPONSE_TRANSLATOR = <udf>`.
     SetResponseTranslator,
+    /// `[SET] OWNER TO <principal>`: the principal is `ddl.new_owner`.
+    OwnerTo,
+    /// PostgreSQL's options or MySQL's characteristics, such as `SECURITY
+    /// DEFINER`, `SET search_path = public` or `SQL SECURITY INVOKER`. The
+    /// rights they set are `runs_as`.
+    SetCharacteristics,
+    /// PostgreSQL's `SET SCHEMA <schema>`.
+    SetSchema,
+    /// PostgreSQL's `[NO] DEPENDS ON EXTENSION <extension>`.
+    DependsOnExtension,
     /// Unclassified action (defensive parsing fallback).
     Unknown,
 }
@@ -3243,12 +3756,34 @@ pub struct ProcedureFacts {
     /// the invoker. `None` when absent (`CURRENT_USER` / no clause).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definer: Option<DefinerFacts>,
-    /// For a statement that defines the procedure: the rights it runs
-    /// with, the `EXECUTE AS` it names or else the dialect's default
-    /// (Snowflake runs a procedure as its owner). Omitted where neither
-    /// says, and for any other statement.
+    /// The rights the procedure runs with: for a statement that defines
+    /// it, the `EXECUTE AS` it names or else the dialect's default
+    /// (Snowflake runs a procedure as its owner); for an `ALTER`, the
+    /// `EXECUTE AS`, `SECURITY` or `SQL SECURITY` it sets. Omitted where
+    /// neither says, and for any other statement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs_as: Option<ProcedureExecuteAsMode>,
+    /// Where `runs_as` is `user`, the user T-SQL's `EXECUTE AS '<user>'`
+    /// names, as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_as_user: Option<IdentName>,
+    /// Snowflake `CREATE SECURE PROCEDURE`: the definition is shown only
+    /// to the owner.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub secure: bool,
+    /// The files a Snowflake procedure loads with `IMPORTS = ( … )`, in
+    /// order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<LoadedFileFacts>,
+    /// Snowflake `HANDLER = '<handler>'`: the class and method, or the
+    /// function, in the code `resources` holds that runs. A procedure
+    /// that names one may have no body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler: Option<super::identity::WrittenText>,
+    /// Each package a Snowflake `PACKAGES = ( … )` names, such as
+    /// `com.snowflake:snowpark:latest`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<super::identity::WrittenText>,
 }
 
 /// Properties of a body: a procedure's (`ddl.procedure.body`) or a T-SQL
@@ -3269,12 +3804,16 @@ pub struct ProcedureBodyFacts {
     /// per-call axes; same shape as `function.body.dynamic_sql_calls`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamic_sql_calls: Vec<DynamicSqlCall>,
-    /// `EXECUTE AS { OWNER | CALLER | RESTRICTED CALLER }` clause
-    /// declared on the statement defining a procedure (e.g. T-SQL
+    /// `EXECUTE AS { OWNER | CALLER | RESTRICTED CALLER | SELF | '<user>' }`
+    /// clause declared on the statement defining a procedure (e.g. T-SQL
     /// `WITH EXECUTE AS OWNER`, Snowflake `EXECUTE AS CALLER`). `None`
     /// when the clause is absent, and for a trigger's body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execute_as_mode: Option<ProcedureExecuteAsMode>,
+    /// Where `execute_as_mode` is `user`, the user the clause names, as
+    /// written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execute_as_user: Option<IdentName>,
 }
 
 /// A single dynamic-SQL call site. Exposes three orthogonal axes:
@@ -3409,6 +3948,14 @@ pub enum DynamicSqlSurface {
     /// psql's `\gexec`: each value the query before it returns runs as a
     /// statement, text the script does not hold.
     PsqlGexec,
+    /// An argument a routine of the dialect runs as SQL text in the
+    /// session: T-SQL's `sp_prepare`, `sp_cursoropen` and
+    /// `sp_execute_external_script`'s `@input_data_1`, PostgreSQL's
+    /// `query_to_xml`.
+    RoutineArgument,
+    /// SQL text a job runs later, in a session of its own: a SQL Server
+    /// Agent job step's T-SQL `@command`.
+    JobStep,
 }
 
 /// Structural shape of the SQL-being-executed argument.
@@ -3455,12 +4002,13 @@ pub enum DynamicSqlArg {
 pub enum DynamicSqlParameterization {
     /// Surface supports parameterization but none is in use.
     None,
-    /// `USING (a, b, c)` positional bind list.
+    /// Positional bind list: `USING (a, b, c)`, or the values after the
+    /// text in T-SQL's `EXEC ('… ?', a, b) AT srv`.
     PositionalUsing,
     /// `sp_executesql @sql, N'@p type', @p = expr` — declared list.
     NamedParams,
-    /// Surface does not expose parameterization (`EXEC(@sql)`,
-    /// `dblink_exec`).
+    /// Surface does not expose parameterization (`EXEC(@sql)` with no
+    /// value after the text, `dblink_exec`).
     NotApplicable,
 }
 
@@ -3510,6 +4058,17 @@ pub enum ProcedureAlterActionKind {
     UnsetTag,
     /// `EXECUTE AS { OWNER | CALLER | RESTRICTED CALLER }`.
     ExecuteAs,
+    /// PostgreSQL's `OWNER TO <principal>`: the principal is
+    /// `ddl.new_owner`.
+    OwnerTo,
+    /// PostgreSQL's options or MySQL's characteristics, such as `SECURITY
+    /// DEFINER` or `SQL SECURITY INVOKER`. The rights they set are
+    /// `runs_as`.
+    SetCharacteristics,
+    /// PostgreSQL's `SET SCHEMA <schema>`.
+    SetSchema,
+    /// PostgreSQL's `[NO] DEPENDS ON EXTENSION <extension>`.
+    DependsOnExtension,
     /// Unclassified action (defensive parsing fallback).
     Unknown,
 }
@@ -3547,6 +4106,11 @@ pub enum ProcedureExecuteAsMode {
     Owner,
     Caller,
     RestrictedCaller,
+    /// T-SQL `EXECUTE AS SELF`: the user who creates or alters the module.
+    #[serde(rename = "self")]
+    Creator,
+    /// T-SQL `EXECUTE AS '<user>'`: a database user, named beside the mode.
+    User,
 }
 
 /// Databricks / Delta / SparkSQL table-maintenance statement properties:
@@ -3602,6 +4166,10 @@ pub enum TableMaintenanceKind {
 pub struct VacuumOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retain_hours: Option<u64>,
+    /// `DRY RUN` (Databricks): the statement lists the files it would
+    /// delete and deletes none.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Options from a CACHE TABLE statement. `lazy` is true when the LAZY keyword is present.
@@ -3634,6 +4202,8 @@ pub enum RepairMode {
     Drop,
     /// `SYNC PARTITIONS`.
     Sync,
+    /// `SYNC METADATA`: the table's metadata written to Unity Catalog.
+    SyncMetadata,
 }
 
 /// One `RENAME TABLE <from> TO <to>` pair.
@@ -3652,9 +4222,6 @@ pub struct TableRenamePair {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct TableFacts {
-    /// `CREATE OR REPLACE TABLE`.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub or_replace: bool,
     /// The table the statement names is a temporary table, which the
     /// session that made it holds: one it creates `TEMP` / `TEMPORARY`, one
     /// written as a temporary table's name (T-SQL `#t`, `##t`), or one an
@@ -3668,6 +4235,49 @@ pub struct TableFacts {
     /// `ALTER TABLE … DROP COLUMN …` action present.
     #[serde(default, skip_serializing_if = "is_false")]
     pub column_dropped: bool,
+    /// A column's `NOT NULL` is dropped (`ALTER COLUMN c DROP NOT NULL`, or
+    /// a column redefined without it): the column may now hold NULL.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub not_null_dropped: bool,
+    /// `REPLACE COLUMNS (…)`: every column is replaced by the list; a
+    /// column it leaves out is dropped.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub columns_replaced: bool,
+    /// `SET LOCATION '…'`: the table reads its files from another path.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub location_set: bool,
+    /// Redshift `ALTER TABLE … APPEND FROM source`: the table whose rows
+    /// are moved into this one, leaving it empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appended_from: Option<TableRef>,
+    /// The text of the table's `COMMENT '…'`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<super::identity::WrittenText>,
+    /// Databricks / Hive `CREATE TABLE … LOCATION '…'`: where the table's
+    /// files are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<super::url::UrlFacts>,
+    /// The storage credential Databricks' `CREATE TABLE … LOCATION '…' WITH
+    /// (CREDENTIAL <name>)` reads and writes the location with, by name.
+    /// Absent where the location names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_credential: Option<IdentName>,
+    /// The name a `CREATE TABLE`'s `USING` gives: a Databricks data source
+    /// such as `DELTA`, `CSV` or `JDBC`, or a PostgreSQL table access
+    /// method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_source: Option<IdentName>,
+    /// Each `CLUSTER BY` key of a `CREATE TABLE` or an `ALTER TABLE`, as
+    /// written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_by: Vec<super::identity::WrittenText>,
+    /// Each partition key of a `CREATE TABLE`, as written: a column of
+    /// `PARTITIONED BY (…)`, or an expression of `PARTITION BY …`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partition_by: Vec<super::identity::WrittenText>,
+    /// Each column a `CREATE TABLE` declares, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<TableColumnFacts>,
     /// `ALTER TABLE … RENAME TO …`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub renamed: bool,
@@ -3685,14 +4295,17 @@ pub struct TableFacts {
     /// See also `drop_all_row_access_policies` for the top-level DROP ALL form.
     #[serde(default, skip_serializing_if = "is_false")]
     pub row_access_policy_removed: bool,
-    /// `ALTER TABLE … ALTER COLUMN … SET MASKING POLICY …`,
-    /// `ALTER TABLE … ALTER COLUMN … SET MASK …` (Databricks), or
-    /// `ALTER TABLE … ALTER COLUMN … SET PROJECTION POLICY …`.
+    /// A mask is put on a column: `ALTER TABLE … ALTER COLUMN … SET MASKING
+    /// POLICY …`, `… SET MASK …` (Databricks), `… SET PROJECTION POLICY …`
+    /// or `… ADD MASKED WITH (FUNCTION = '…')` (SQL Server dynamic data
+    /// masking); a column added with a masking policy or with `MASKED WITH
+    /// (…)`; or a `CREATE TABLE` that declares a column with a masking
+    /// policy, a Databricks `MASK` or `MASKED WITH (…)`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub masking_policy_added: bool,
-    /// `ALTER TABLE … ALTER COLUMN … UNSET MASKING POLICY`,
-    /// `ALTER TABLE … ALTER COLUMN … DROP MASK` (Databricks), or
-    /// `ALTER TABLE … ALTER COLUMN … UNSET PROJECTION POLICY`.
+    /// A column's mask is removed: `ALTER TABLE … ALTER COLUMN … UNSET
+    /// MASKING POLICY`, `… DROP MASK` (Databricks), `… DROP MASKED` (SQL
+    /// Server dynamic data masking) or `… UNSET PROJECTION POLICY`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub masking_policy_removed: bool,
     /// `ALTER TABLE … UNSET AGGREGATION POLICY` or
@@ -3729,8 +4342,9 @@ pub struct TableFacts {
     /// Redshift `BACKUP { YES | NO }` mode (CREATE TABLE only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupMode>,
-    /// Snowflake `CREATE { ICEBERG | HYBRID | EVENT } TABLE` variant
-    /// (CREATE TABLE only). Absent for an ordinary table.
+    /// The kind of table a Snowflake `CREATE { ICEBERG | HYBRID | EVENT }
+    /// TABLE` makes, or a `DESCRIBE { ICEBERG | HYBRID | EVENT } TABLE`
+    /// names. Absent for an ordinary table and every other statement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<CreateTableKind>,
     /// The `DATA_RETENTION_TIME_IN_DAYS = <n>` value set on the table by
@@ -3740,6 +4354,196 @@ pub struct TableFacts {
     /// dropped or modified rows cannot be recovered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_retention_days: Option<i64>,
+    /// The table properties the statement sets or removes, in order: the
+    /// entries of `TBLPROPERTIES (…)` on `CREATE TABLE`, of `ALTER TABLE …
+    /// SET TBLPROPERTIES (…)` and of `… UNSET TBLPROPERTIES (…)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub properties: Vec<SettingFacts>,
+    /// The entries of a data source's `OPTIONS (…)` on `CREATE TABLE`
+    /// (`USING jdbc OPTIONS (url '…', user '…', password '…')`), in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_options: Vec<SettingFacts>,
+    /// The pipeline expectations a `CREATE TABLE` declares, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expectations: Vec<ExpectationFacts>,
+}
+
+/// A column a `CREATE TABLE` declares.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "TableColumn"))]
+#[serde(rename_all = "snake_case")]
+pub struct TableColumnFacts {
+    /// The column's name.
+    pub name: IdentName,
+    /// The column's type (`STRING`, `DECIMAL(10, 2)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_type: Option<DataType>,
+    /// The column is declared `NOT NULL`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub not_null: bool,
+    /// The column has a `DEFAULT`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_default: bool,
+    /// The column is computed from an expression (`GENERATED ALWAYS AS
+    /// (…)`, `AS (…)`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub generated: bool,
+    /// The column is an identity or auto-increment column.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub identity: bool,
+    /// The masking policy or Databricks mask function the column names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<TableRef>,
+    /// The text of the column's `COMMENT '…'`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<super::identity::WrittenText>,
+}
+
+/// A pipeline expectation a `CREATE TABLE` declares: `CONSTRAINT <name>
+/// EXPECT (<condition>) [ON VIOLATION …]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "Expectation"))]
+#[serde(rename_all = "snake_case")]
+pub struct ExpectationFacts {
+    /// The expectation's name.
+    pub name: IdentName,
+    /// What the pipeline does with a row that fails the expectation.
+    pub on_violation: ExpectationAction,
+    /// The condition a row must meet, as an expression; a condition that
+    /// holds for every row, such as `1 = 1` or `TRUE`, is the literal
+    /// `true`. Absent where the text in its parentheses is not one
+    /// expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<super::expr::Expr>,
+    /// The expectation, from `CONSTRAINT` to its last word.
+    pub source_span: Option<crate::lexer::token::Span>,
+}
+
+/// What a pipeline does with a row that fails an expectation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ExpectationAction {
+    /// No `ON VIOLATION`: the row is kept and the failure counted.
+    Warn,
+    /// `ON VIOLATION DROP ROW`: the row is left out of the table.
+    DropRow,
+    /// `ON VIOLATION FAIL UPDATE`: the update stops.
+    FailUpdate,
+}
+
+/// A setting a statement gives, changes or removes: a property, an option or a parameter, written `<key> = <value>`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "Setting"))]
+#[serde(rename_all = "snake_case")]
+pub struct SettingFacts {
+    /// The setting's name, compared as the dialect compares a name.
+    pub key: IdentName,
+    /// The value as written, without a string's quotes. Absent where none is written (a removal, a keyword with no value) and where the value is a list of settings, which `settings` holds.
+    #[serde(default)]
+    pub value_literal: Option<WrittenText>,
+    /// `value_literal` upper-cased, for matching whatever case it is written in (`'Enable'`, `enable` and `ENABLE` are all `ENABLE`).
+    #[serde(default)]
+    pub value_normalized: Option<WrittenText>,
+    /// The kind of value written.
+    #[serde(default)]
+    pub value_kind: Option<SettingValueKind>,
+    /// The number the value writes.
+    #[serde(default)]
+    pub value_number: Option<f64>,
+    /// The length of time the value writes, in hours (`interval 7 days`).
+    #[serde(default)]
+    pub value_hours: Option<f64>,
+    /// The setting is removed (`UNSET`, `RESET`).
+    #[serde(default)]
+    pub unset: bool,
+    /// The settings of a value written as a list of them (`REST_AUTHENTICATION = ( TYPE = OAUTH … )`).
+    #[serde(default)]
+    pub settings: Vec<SettingFacts>,
+    /// Where the source writes the value.
+    #[serde(skip, default = "super::identity::TextOrigin::printed")]
+    pub(crate) value_origin: super::identity::TextOrigin,
+}
+
+/// A setting as it serializes: its numbers left out where a report
+/// prints it and the value is a secret.
+impl Serialize for SettingFacts {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let text = match (&self.value_literal, self.value_number) {
+            (Some(literal), _) => literal.text.clone(),
+            (None, Some(number)) => number.to_string(),
+            (None, None) => String::new(),
+        };
+        let shown = !self.value_origin.masked_in_print(&text);
+        let mut out = serializer.serialize_struct("SettingFacts", 8)?;
+        out.serialize_field("key", &self.key)?;
+        match &self.value_literal {
+            Some(literal) => out.serialize_field("value_literal", literal)?,
+            None => out.skip_field("value_literal")?,
+        }
+        match &self.value_normalized {
+            Some(normalized) => out.serialize_field("value_normalized", normalized)?,
+            None => out.skip_field("value_normalized")?,
+        }
+        match &self.value_kind {
+            Some(kind) => out.serialize_field("value_kind", kind)?,
+            None => out.skip_field("value_kind")?,
+        }
+        match self.value_number.filter(|_| shown) {
+            Some(number) => out.serialize_field("value_number", &number)?,
+            None => out.skip_field("value_number")?,
+        }
+        match self.value_hours.filter(|_| shown) {
+            Some(hours) => out.serialize_field("value_hours", &hours)?,
+            None => out.skip_field("value_hours")?,
+        }
+        match self.unset {
+            true => out.serialize_field("unset", &true)?,
+            false => out.skip_field("unset")?,
+        }
+        match self.settings.is_empty() {
+            false => out.serialize_field("settings", &self.settings)?,
+            true => out.skip_field("settings")?,
+        }
+        out.end()
+    }
+}
+
+impl SettingFacts {
+    /// Visit the text of the value, `value_literal` and `value_normalized`, and clear its numbers.
+    pub(crate) fn for_each_value_mut(&mut self, f: &mut dyn FnMut(&mut String)) {
+        if let Some(literal) = &mut self.value_literal {
+            f(&mut literal.text);
+        }
+        if let Some(normalized) = &mut self.value_normalized {
+            f(&mut normalized.text);
+        }
+        self.value_number = None;
+        self.value_hours = None;
+    }
+}
+
+/// The kind of a setting's value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SettingValueKind {
+    /// A string literal (`'x'`).
+    String,
+    /// A number.
+    Number,
+    /// `TRUE` or `FALSE`.
+    Boolean,
+    /// The `NULL` literal.
+    Null,
+    /// A bare word (`TYPE = OAUTH`).
+    Name,
+    /// Any other expression.
+    Other,
 }
 
 /// An action applied by an ALTER TABLE statement.
@@ -3772,6 +4576,15 @@ pub enum TableAlterAction {
     /// `ALTER TABLE … SWAP WITH <other>` — the two tables exchange their
     /// contents and metadata.
     SwapWith,
+    /// `ALTER EXTERNAL TABLE … REFRESH ['<path>']`: the table's file list is
+    /// read again from its stage.
+    RefreshFiles,
+    /// `ALTER EXTERNAL TABLE … ADD FILES ( '<path>' [, …] )`: files are added
+    /// to the table.
+    AddFiles,
+    /// `ALTER EXTERNAL TABLE … REMOVE FILES ( '<path>' [, …] )`: files, and
+    /// the rows they hold, are removed from the table.
+    RemoveFiles,
 }
 
 /// Which `ROW LEVEL SECURITY` toggle an `ALTER TABLE` applied.
@@ -4133,19 +4946,6 @@ pub enum AlertAlterActionKind {
     ModifyAction,
 }
 
-/// One account-level parameter changed by `ALTER ACCOUNT SET/UNSET`.
-/// `name` is the parameter name (upper-cased); `value` is the recognized
-/// value text (upper-cased, unquoted) for SET, empty for UNSET. Which
-/// (name, value) combinations are dangerous is YAML policy.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub struct AccountParameter {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub value: String,
-}
-
 /// Snowflake `ALTER ACCOUNT SET/UNSET <param>` statement properties.
 /// Account-level parameters control account-wide security posture
 /// (data-unload restrictions, network policy, key rotation, retention).
@@ -4155,10 +4955,31 @@ pub struct AccountParameter {
 pub struct AccountFacts {
     /// Parameters set by `ALTER ACCOUNT SET <name> = <value>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parameters_set: Vec<AccountParameter>,
+    pub parameters_set: Vec<SettingFacts>,
     /// Parameters reset to default by `ALTER ACCOUNT UNSET <name>` (no value).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parameters_unset: Vec<AccountParameter>,
+    pub parameters_unset: Vec<SettingFacts>,
+    /// The account's new name, `ALTER ACCOUNT <name> RENAME TO <new_name>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_to: Option<TableRef>,
+    /// `RENAME TO … SAVE_OLD_URL = { TRUE | FALSE }`: whether the old URL
+    /// keeps working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_old_url: Option<bool>,
+    /// `DROP OLD [ORGANIZATION] URL`: which old URL stops working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_old_url: Option<AccountUrl>,
+}
+
+/// Which of an account's URLs `ALTER ACCOUNT … DROP OLD … URL` drops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AccountUrl {
+    /// `DROP OLD URL`: the account URL.
+    Account,
+    /// `DROP OLD ORGANIZATION URL`: the organization URL.
+    Organization,
 }
 
 /// Whether a group replicates with failover capability or replication only.
@@ -4214,7 +5035,7 @@ pub struct DataMetricFunctionFacts {
     pub secure: bool,
 }
 
-/// Snowflake CREATE / ALTER / DROP DATABASE statement properties.
+/// CREATE / ALTER / DROP DATABASE statement properties.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -4226,6 +5047,11 @@ pub struct DatabaseFacts {
     /// Snowflake allows one action per ALTER DATABASE statement.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<DatabaseAlterAction>,
+    /// The properties a `CREATE DATABASE` sets, such as
+    /// `DATA_RETENTION_TIME_IN_DAYS = 0` or SQL Server's `TRUSTWORTHY ON`.
+    /// Absent for ALTER / DROP, where each `SET` action carries its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub properties: Option<DatabasePropertiesFacts>,
 }
 
 /// How a database was created.
@@ -4245,6 +5071,15 @@ pub enum DatabaseCreateOrigin {
     AsReplica,
     /// `CREATE DATABASE name FROM BACKUP SET ...`.
     FromBackup,
+    /// Redshift `CREATE DATABASE name FROM DATASHARE ...`.
+    FromDatashare,
+    /// SQL Server `CREATE DATABASE name ON ... FOR ATTACH` or
+    /// `FOR ATTACH_REBUILD_LOG`.
+    Attach,
+    /// SQL Server `CREATE DATABASE name ON ... AS SNAPSHOT OF source`.
+    Snapshot,
+    /// Azure SQL Database `CREATE DATABASE name AS COPY OF source`.
+    Copy,
 }
 
 /// One action from an ALTER DATABASE statement.
@@ -4264,7 +5099,7 @@ pub struct DatabaseAlterAction {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", schemars(rename = "DatabaseAlterActionType"))]
 pub enum DatabaseAlterActionKind {
-    /// `RENAME TO <new_name>`.
+    /// `RENAME TO <new_name>`, and SQL Server's `MODIFY NAME = <new_name>`.
     RenameTo,
     /// `SWAP WITH <other_db>`.
     SwapWith,
@@ -4296,17 +5131,18 @@ pub enum DatabaseAlterActionKind {
     Opaque,
 }
 
-/// Properties set by an `ALTER DATABASE SET <properties…>` clause.
+/// Properties a `CREATE DATABASE` or an `ALTER DATABASE SET <properties…>`
+/// clause sets.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct DatabasePropertiesFacts {
-    /// Property keys present in the SET clause.
+    /// Property keys present in the clause.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<DatabasePropertyKey>,
-    /// SQL Server `SET <KEY> { ON | OFF }` switch options present in
-    /// the clause (`TRUSTWORTHY ON`, `ENCRYPTION OFF`, …), with their
-    /// values.
+    /// SQL Server `<KEY> { ON | OFF }` switch options present in an
+    /// `ALTER DATABASE SET` or a `CREATE DATABASE WITH` clause
+    /// (`TRUSTWORTHY ON`, `ENCRYPTION OFF`, …), with their values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub switches: Vec<DatabasePropertySwitch>,
     /// The `DATA_RETENTION_TIME_IN_DAYS = <n>` value set by this clause.
@@ -4403,19 +5239,6 @@ pub struct WarehouseFacts {
     pub tag_unset: bool,
 }
 
-/// A single credential option from a CREDENTIALS clause.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub struct StageCredentialOption {
-    pub key: IdentName,
-    /// String literal value with quotes stripped.
-    /// Absent when the value is not a string literal. Masked in the
-    /// facts copies attached to reports (see
-    /// `crate::facts::StatementFacts::mask_credential_values`).
-    pub value_literal: Option<String>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -4435,6 +5258,9 @@ pub enum DdlAction {
     Maintenance,
     /// `SET` / `RESET` / `USE` / session-level configuration.
     Configure,
+    /// `SHOW` / `DESCRIBE`: reads the definition or metadata of the
+    /// target.
+    Inspect,
     /// `IF` / `WHILE` / `TRY-CATCH` body wrapper.
     ControlFlow,
     /// `BEGIN` / `COMMIT` / `ROLLBACK` / `SAVEPOINT`.
@@ -4455,10 +5281,19 @@ pub enum DdlAction {
 #[serde(rename_all = "snake_case")]
 pub struct DdlOptions {
     pub or_replace: bool,
-    /// `CREATE OR ALTER`: a T-SQL procedure or function (kind
-    /// `create_procedure` / `create_function`), a Snowflake task or dynamic
-    /// table.
+    /// `CREATE OR ALTER`: the object, if it exists, is changed to match
+    /// the statement instead of replaced. T-SQL procedures, functions,
+    /// views and triggers; on Snowflake, tables,
+    /// views, schemas, databases, warehouses, roles, stages, file formats,
+    /// tasks, dynamic tables, functions, procedures, policies, tags,
+    /// secrets, shares, network rules and integrations, among others.
     pub or_alter: bool,
+    /// `CREATE OR REFRESH`: a Databricks pipeline object recomputed from its query.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub or_refresh: bool,
+    /// The statement writes `IF EXISTS`, as in `DROP TABLE IF EXISTS t` or
+    /// `ALTER TABLE IF EXISTS t RENAME TO u`: it does nothing when the
+    /// object does not exist.
     pub if_exists: bool,
     pub if_not_exists: bool,
     pub temporary: bool,
@@ -4471,268 +5306,93 @@ pub struct DdlOptions {
     pub transient: bool,
     /// PG `CREATE … RECURSIVE` etc.
     pub recursive: bool,
-    /// `DROP … CASCADE`.
+    /// `DROP … CASCADE`, or Databricks' `DROP … FORCE`: the object dropped
+    /// whatever depends on it.
     pub cascade: bool,
     /// `DROP … RESTRICT` (default).
     pub restrict: bool,
-    /// Snowflake `CREATE OR REPLACE … COPY GRANTS`.
+    /// Snowflake `CREATE OR REPLACE … COPY GRANTS` on a table, view,
+    /// materialized view, dynamic table, stream or external table: the
+    /// replaced object's grants are kept.
     pub copy_grants: bool,
     /// Snowflake `CREATE VOLATILE TABLE`.
     pub volatile: bool,
+    /// Databricks `CREATE [OR REFRESH] PRIVATE MATERIALIZED VIEW` or
+    /// `PRIVATE STREAMING TABLE`: a pipeline dataset that is not added to
+    /// the catalog and that only the pipeline defining it can read.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub private: bool,
+    /// Databricks `REFRESH … FULL`: every row recomputed from the source,
+    /// so rows the source no longer holds are lost.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub full_refresh: bool,
+    /// Databricks `LOAD DATA … OVERWRITE INTO TABLE`: the table's rows
+    /// replaced by the files'.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub overwrite: bool,
+    /// The object a `CLONE` copies: a table, dynamic table, schema,
+    /// database, task or stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clone_source: Option<ObjectRef>,
     pub like_source: Option<ObjectRef>,
+    /// The point in time the `CLONE` copies its source at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_or_before: Option<TimeTravelClause>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TimeTravelClause {
-    AtTimestamp { value: LiteralValue },
-    AtOffset { value: LiteralValue },
-    AtStatement { value: IdentName },
-    BeforeTimestamp { value: LiteralValue },
-    BeforeOffset { value: LiteralValue },
-    BeforeStatement { value: IdentName },
+impl DdlOptions {
+    /// Options of a CREATE that does `disposition`, the rest unset.
+    pub(crate) fn from_disposition(disposition: CreateDisposition) -> Self {
+        let mut options = Self::default();
+        options.set_disposition(disposition);
+        options
+    }
+
+    /// Sets `or_replace`, `or_alter`, `or_refresh` and `if_not_exists` from
+    /// what a CREATE does where its object exists.
+    pub(crate) fn set_disposition(&mut self, disposition: CreateDisposition) {
+        self.or_replace = disposition.or_replace();
+        self.or_alter = disposition.or_alter();
+        self.or_refresh = disposition.or_refresh();
+        self.if_not_exists = disposition.if_not_exists();
+    }
 }
 
-/// One change inside an ALTER statement.
+/// The point in time a `CLONE` copies its source at: `AT | BEFORE ( … )`,
+/// `TIMESTAMP AS OF …`, `VERSION AS OF …` or `FOR SYSTEM_TIME AS OF …`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-#[cfg_attr(feature = "schema", schemars(rename = "AlterPropertyChange"))]
-pub enum AlterChange {
-    // ───────────────── Column shape ─────────────────
-    AddColumn(AddColumnFacts),
-    DropColumn {
-        column: IdentName,
-        if_exists: bool,
-        cascade: bool,
-    },
-    RenameColumn {
-        from: IdentName,
-        to: IdentName,
-    },
-    SetColumnType {
-        column: IdentName,
-        from: Option<DataType>,
-        to: DataType,
-        using: Option<Expr>,
-    },
-    SetColumnNullability {
-        column: IdentName,
-        nullable: bool,
-    },
-    SetColumnDefault {
-        column: IdentName,
-        default: Option<Expr>,
-    },
-    DropColumnDefault {
-        column: IdentName,
-    },
-    SetColumnComment {
-        column: IdentName,
-        comment: Option<String>,
-    },
-    SetColumnIdentity {
-        column: IdentName,
-        identity: IdentitySpec,
-    },
-
-    // ───────────────── Constraints ─────────────────
-    AddConstraint(AddConstraintFacts),
-    DropConstraint {
-        name: Option<IdentName>,
-        constraint_kind: Option<ConstraintKind>,
-        if_exists: bool,
-        cascade: bool,
-    },
-    RenameConstraint {
-        from: IdentName,
-        to: IdentName,
-    },
-    AlterConstraint {
-        name: IdentName,
-        change: ConstraintAlteration,
-    },
-
-    // ───────────────── Identity / location ─────────────────
-    RenameTo {
-        to: TableRef,
-    },
-    SetSchema {
-        to: IdentName,
-    },
-    SwapWith {
-        other: TableRef,
-    },
-
-    // ───────────────── Tags ─────────────────
-    SetTag {
-        tag: CatalogTag,
-    },
-    UnsetTag {
-        tag_key: IdentName,
-    },
-
-    // ───────────────── Properties / comments ─────────────────
-    SetProperty {
-        name: IdentName,
-        value: LiteralValue,
-    },
-    UnsetProperty {
-        name: IdentName,
-    },
-    SetComment {
-        target: CommentTarget,
-        comment: String,
-    },
-    UnsetComment {
-        target: CommentTarget,
-    },
-
-    // ───────────────── Policy attachment ─────────────────
-    AttachMaskingPolicy(AttachMaskingPolicyFacts),
-    DetachMaskingPolicy {
-        columns: Vec<IdentName>,
-    },
-    AttachRowAccessPolicy(AttachRowAccessPolicyFacts),
-    DetachRowAccessPolicy {
-        policy: Option<ObjectRef>,
-    },
-    DropAllRowAccessPolicies,
-    AttachAggregationPolicy {
-        policy: ObjectRef,
-    },
-    DetachAggregationPolicy {
-        policy: Option<ObjectRef>,
-    },
-    AttachProjectionPolicy {
-        policy: ObjectRef,
-        columns: Vec<IdentName>,
-    },
-    DetachProjectionPolicy {
-        columns: Vec<IdentName>,
-    },
-
-    // ───────────────── Performance / lifecycle ─────────────────
-    SetClusteringKey {
-        columns: Vec<Expr>,
-    },
-    DropClusteringKey,
-    SuspendRecluster,
-    ResumeRecluster,
-    AddSearchOptimization {
-        config: SearchOptimizationConfig,
-    },
-    DropSearchOptimization {
-        config: SearchOptimizationConfig,
-    },
-    Refresh {
-        copy_grants: bool,
-    },
-    /// Resume task / pipe / stream.
-    Resume,
-    /// Suspend task / pipe / stream.
-    Suspend,
-    /// Execute task once.
-    Execute,
-    /// Dialect-specific `MODIFY` clause body.
-    Modify(ModifyKind),
-
-    // ───────────────── Opaque escape ─────────────────
-    /// Change present but not structurally typed. `reason` identifies the cause;
-    /// `rendered` is display-only source text.
-    Opaque {
-        reason: OpaqueAlterReason,
-        rendered: String,
-    },
+#[serde(rename_all = "snake_case")]
+pub struct TimeTravelClause {
+    /// `at` (also `AS OF`) or `before`.
+    pub position: TimeTravelPosition,
+    /// What the value gives.
+    pub point: TimeTravelPoint,
+    /// The value, where it is written as one literal: a timestamp, an
+    /// offset in seconds, a statement's id or a version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_literal: Option<WrittenText>,
 }
 
+/// Whether a time travel clause reads at its point or just before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "schema", schemars(rename = "UnknownAlterReason"))]
-pub enum OpaqueAlterReason {
-    DialectSpecificProperty,
-    UnparsedRemainder,
-    Unknown,
+pub enum TimeTravelPosition {
+    At,
+    Before,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CommentTarget {
-    /// The table / object as a whole.
-    TableLevel,
-    /// A specific column.
-    ColumnLevel { column: IdentName },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub struct AddColumnFacts {
-    pub column: IdentName,
-    pub data_type: DataType,
-    pub nullable: bool,
-    pub default: Option<Expr>,
-    pub identity: Option<IdentitySpec>,
-    /// Generated / computed column expression.
-    pub computed: Option<Expr>,
-    pub virtual_: bool,
-    pub primary_key: bool,
-    pub unique: bool,
-    pub references: Option<ColumnReference>,
-    pub check: Option<Expr>,
-    pub collate: Option<IdentName>,
-    pub masking_policy: Option<AttachMaskingPolicyFacts>,
-    pub tags: Vec<CatalogTag>,
-    pub comment: Option<String>,
-    pub if_not_exists: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub struct AddConstraintFacts {
-    pub name: Option<IdentName>,
-    pub constraint_kind: ConstraintKind,
-    pub columns: Vec<IdentName>,
-    pub references: Option<ColumnReference>,
-    pub check: Option<Expr>,
-    pub deferrable: bool,
-    pub initially_deferred: bool,
-    pub enforced: bool,
-}
-
+/// What a time travel clause's value gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "schema", schemars(rename = "ConstraintType"))]
-pub enum ConstraintKind {
-    PrimaryKey,
-    ForeignKey,
-    Unique,
-    Check,
-    NotNull,
-    Default,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ConstraintAlteration {
-    EnableEnforced,
-    DisableEnforced,
-    SetDeferrable {
-        deferrable: bool,
-        initially_deferred: bool,
-    },
-    Validate,
-    NoValidate,
-    Rely,
-    NoRely,
+pub enum TimeTravelPoint {
+    Timestamp,
+    Offset,
+    Statement,
+    Stream,
+    Version,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4754,97 +5414,4 @@ pub enum ReferentialAction {
     Cascade,
     SetNull,
     SetDefault,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub struct AttachMaskingPolicyFacts {
-    pub policy: ObjectRef,
-    pub columns: Vec<IdentName>,
-    pub using: Vec<IdentName>,
-    pub force: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub struct AttachRowAccessPolicyFacts {
-    pub policy: ObjectRef,
-    pub on_columns: Vec<IdentName>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ModifyKind {
-    /// Snowflake `ALTER TABLE … MODIFY COLUMN …` shape.
-    SnowflakeColumn {
-        column: IdentName,
-        changes: Vec<ColumnModifyChange>,
-    },
-    /// MSSQL `ALTER TABLE … ALTER COLUMN …` shape.
-    MssqlColumn {
-        column: IdentName,
-        data_type: DataType,
-        nullable: bool,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-#[cfg_attr(feature = "schema", schemars(rename = "ColumnModification"))]
-pub enum ColumnModifyChange {
-    SetMaskingPolicy(AttachMaskingPolicyFacts),
-    UnsetMaskingPolicy,
-    SetTag { tag: CatalogTag },
-    UnsetTag { tag_key: IdentName },
-    SetNotNull,
-    DropNotNull,
-    SetType { data_type: DataType },
-    SetDefault { default: Expr },
-    DropDefault,
-    SetComment { comment: String },
-    UnsetComment,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub struct IdentitySpec {
-    pub start: i64,
-    pub increment: i64,
-    pub minvalue: Option<i64>,
-    pub maxvalue: Option<i64>,
-    pub cycle: bool,
-    pub generated_kind: GeneratedKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "schema", schemars(rename = "GeneratedColumnType"))]
-pub enum GeneratedKind {
-    Always,
-    ByDefault,
-    ByDefaultOnNull,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub struct SearchOptimizationConfig {
-    pub on_columns: Vec<IdentName>,
-    pub kind: SearchOptimizationKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum SearchOptimizationKind {
-    Equality,
-    Substring,
-    GeoSpatial,
-    Other(IdentName),
 }

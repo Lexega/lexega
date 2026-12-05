@@ -17,7 +17,6 @@ use crate::ast::*;
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Span, Token, TokenKind};
 use crate::parser::core::Parser;
-use crate::parser::scripting::expr_span_end;
 use crate::parser::select::InlineFragmentCollection;
 
 /// Result of parsing LIMIT/OFFSET clauses
@@ -174,8 +173,7 @@ impl<'a> Parser<'a> {
                         | TokenKind::Operator(crate::lexer::Operator::Pipe)
                         | TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
                         | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                ) || (self.dialect.supports_named_window_clause()
-                    && tok.lexeme(self.source).eq_ignore_ascii_case("WINDOW"))
+                ) || self.named_window_clause_at(self.idx)
                     // Dialect-gated clause boundaries (e.g., RETURNING in PostgreSQL)
                     || (self.can_be_identifier_token(tok)
                         && self.dialect.is_clause_boundary_keyword(tok.lexeme(self.source)))
@@ -267,8 +265,9 @@ impl<'a> Parser<'a> {
 
             *base.prefix_inline_fragments = prefix_inline_fragments;
 
-            // Parse regular join chain (handles non-Jinja joins)
-            self.parse_join_chain(&mut base)?;
+            // Parse regular join chain (handles non-Jinja joins), and a
+            // wrapper written after it.
+            let mut base = self.parse_wrapped_join_chain(base)?;
 
             // Check for dangling DIRECTED JOIN (syntax error)
             // But NOT if we just consumed a comma (valid: "FROM t1 AS directed, LATERAL...")
@@ -383,7 +382,7 @@ impl<'a> Parser<'a> {
                     Err(_) => {
                         // Error recovery - parse as expression
                         let expr = self.parse_expr_with_recovery()?;
-                        end_span = crate::parser::scripting::expr_span_end(&expr);
+                        end_span = expr.span().end;
                         where_clause = Some(Box::new(crate::ast::ConditionClause {
                             node_id: self.id_gen.next(),
                             prefix_inline_fragments: Vec::new(),
@@ -445,59 +444,8 @@ impl<'a> Parser<'a> {
 
             if is_join {
                 parsed_anything = true;
-                // Use parse_join_chain on a dummy table to extract joins
-                // Create minimal valid table ref
-                let dummy_name = crate::ast::AstObjectRef {
-                    name_kind: crate::ast::AstTableNameKind::Catalog,
-                    node_id: self.id_gen.next(),
-                    span: tok.span,
-                    // Synthetic placeholder used only to feed
-                    // `parse_join_chain`; not a real qualified name.
-                    parts: None,
-                    identifier_arg: None,
-                };
-                let mut temp_table = crate::ast::AstTableRef {
-                    node_id: self.id_gen.next(),
-                    span: tok.span,
-                    name: Box::new(dummy_name),
-                    prefix_inline_fragments: Box::new(Vec::new()),
-                    alias: None,
-                    alias_columns: None,
-                    result_alias: None,
-                    result_alias_columns: None,
-                    subquery: None,
-                    subquery_lparen_span: None,
-                    subquery_rparen_span: None,
-                    paren_group: None,
-                    values: None,
-                    lateral_keyword_span: None,
-                    only_span: None,
-                    stream_span: None,
-                    time_travel: None,
-                    syntax_id: None,
-                    sample: None,
-                    changes: None,
-                    stage_options: None,
-                    stage: None,
-                    table_function: None,
-                    tvf_schema_span: None,
-                    table_function_columns: None,
-                    column_definitions_span: None,
-                    with_ordinality_span: None,
-                    with_offset: None,
-                    pivot: None,
-                    unpivot: None,
-                    match_recognize: None,
-                    table_hints: None,
-                    index_hints: None,
-                    partition_selection: None,
-                    suffix_inline_fragments: Box::new(Vec::new()),
-                    joins: Box::new(Vec::new()),
-                };
-
-                // parse_join_chain will populate temp_table.joins
-                self.parse_join_chain(&mut temp_table)?;
-                joins.append(&mut temp_table.joins);
+                let mut read = self.parse_joins()?;
+                joins.append(&mut read);
 
                 if let Some(last_join) = joins.last() {
                     end_span = last_join.span.end;
@@ -522,7 +470,7 @@ impl<'a> Parser<'a> {
                     Err(_) => {
                         // Error recovery - use parse_expr_with_recovery as fallback
                         let expr = self.parse_expr_with_recovery()?;
-                        end_span = crate::parser::scripting::expr_span_end(&expr);
+                        end_span = expr.span().end;
                         // Wrap in minimal ConditionClause
                         where_clause = Some(Box::new(crate::ast::ConditionClause {
                             node_id: self.id_gen.next(),
@@ -574,7 +522,7 @@ impl<'a> Parser<'a> {
                     Err(_) => {
                         // Error recovery - use parse_expr_with_recovery as fallback
                         let expr = self.parse_expr_with_recovery()?;
-                        end_span = crate::parser::scripting::expr_span_end(&expr);
+                        end_span = expr.span().end;
                         // Wrap in minimal ConditionClause
                         having_clause = Some(Box::new(crate::ast::ConditionClause {
                             node_id: self.id_gen.next(),
@@ -1090,6 +1038,23 @@ impl<'a> Parser<'a> {
 
     /// Parse the actual GROUP BY content (after GROUP keyword is confirmed)
     fn parse_group_by_content(&mut self) -> ParseResult<Option<AstGroupBy>> {
+        self.parse_group_by_content_as(false)
+            .map(|read| read.map(|(group_by, _)| group_by))
+    }
+
+    /// A pipe `AGGREGATE`'s `GROUP [AND ORDER] BY …`, and the span of `AND
+    /// ORDER` where it is written.
+    pub(crate) fn parse_pipe_group_by(
+        &mut self,
+    ) -> ParseResult<Option<(AstGroupBy, Option<Span>)>> {
+        self.parse_group_by_content_as(true)
+    }
+
+    /// `GROUP BY …`, with `GROUP AND ORDER BY` read where `and_order`.
+    fn parse_group_by_content_as(
+        &mut self,
+        and_order: bool,
+    ) -> ParseResult<Option<(AstGroupBy, Option<Span>)>> {
         use crate::error::{ParseError, ParseErrorKind, ParseResultExt};
 
         if let Some(tok) = self.peek() {
@@ -1106,6 +1071,17 @@ impl<'a> Parser<'a> {
         let group_keyword_span = group_tok.span;
         let group_keyword_token_id = self.last_token_id();
         let group_start = group_tok.span;
+        let and_order_span = match and_order.then(|| self.words_end(self.idx, &["AND", "ORDER"])) {
+            Some(Some(past)) => {
+                let span = Span {
+                    start: self.tokens[self.idx].span.start,
+                    end: self.tokens[past - 1].span.end,
+                };
+                self.idx = past;
+                Some(span)
+            }
+            Some(None) | None => None,
+        };
 
         let by_tok = self
             .advance()
@@ -1173,19 +1149,22 @@ impl<'a> Parser<'a> {
                     span_end = span_end.max(last.span.end);
                 }
 
-                return Ok(Some(AstGroupBy {
-                    node_id: self.id_gen.next(),
-                    variant: crate::ast::AstGroupByVariant::All,
-                    syntax_id,
-                    with_modifier: None,
-                    with_modifier_span: None,
-                    prefix_inline_fragments,
-                    suffix_inline_fragments,
-                    span: Span {
-                        start: group_start.start,
-                        end: span_end,
+                return Ok(Some((
+                    AstGroupBy {
+                        node_id: self.id_gen.next(),
+                        variant: crate::ast::AstGroupByVariant::All,
+                        syntax_id,
+                        with_modifier: None,
+                        with_modifier_span: None,
+                        prefix_inline_fragments,
+                        suffix_inline_fragments,
+                        span: Span {
+                            start: group_start.start,
+                            end: span_end,
+                        },
                     },
-                }));
+                    and_order_span,
+                )));
             }
         }
 
@@ -1227,11 +1206,19 @@ impl<'a> Parser<'a> {
                 break;
             }
 
-            // Stop at a dialect-specific clause boundary (e.g. WINDOW in PostgreSQL).
+            // Stop at a dialect-specific clause boundary (e.g. WINDOW in
+            // PostgreSQL), unless a call is written there (`window(ts, '5
+            // minutes')`).
             if self.can_be_identifier_token(expr_tok)
                 && self
                     .dialect
                     .is_clause_boundary_keyword(expr_tok.lexeme(self.source))
+                && !self.tokens.get(self.idx + 1).is_some_and(|t| {
+                    matches!(
+                        t.kind,
+                        TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+                    )
+                })
             {
                 break;
             }
@@ -1334,19 +1321,22 @@ impl<'a> Parser<'a> {
             crate::ast::AstGroupByVariant::Standard(items)
         };
 
-        Ok(Some(AstGroupBy {
-            node_id: self.id_gen.next(),
-            variant,
-            syntax_id,
-            with_modifier,
-            with_modifier_span,
-            prefix_inline_fragments,
-            suffix_inline_fragments,
-            span: Span {
-                start: group_start.start,
-                end: span_end,
+        Ok(Some((
+            AstGroupBy {
+                node_id: self.id_gen.next(),
+                variant,
+                syntax_id,
+                with_modifier,
+                with_modifier_span,
+                prefix_inline_fragments,
+                suffix_inline_fragments,
+                span: Span {
+                    start: group_start.start,
+                    end: span_end,
+                },
             },
-        }))
+            and_order_span,
+        )))
     }
 
     /// Parse one element of a GROUP BY grouping-element list: an ordinary
@@ -1571,47 +1561,11 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["expression".to_string()])?;
 
         let expr = match &expr_tok.kind {
-            // $1, $2, etc. - position references with dollar sign
-            TokenKind::Literal(crate::lexer::LiteralKind::Position) => {
-                let pos_tok = self
-                    .advance()
-                    .ok_or_eof(self.current_span(), vec!["position literal".to_string()])?;
-                let full_span = pos_tok.span;
-                let dollar_span = Span {
-                    start: full_span.start,
-                    end: full_span.start + 1,
-                };
-                let index_span = Span {
-                    start: full_span.start + 1,
-                    end: full_span.end,
-                };
-                AstExpr::PositionRef {
-                    node_id: self.id_gen.next(),
-                    qualifier: None,
-                    dot_span: None,
-                    dollar_span,
-                    index_span,
-                }
-            }
-            // Simple numbers like 1, 2 can also be positional references in GROUP BY
-            TokenKind::Literal(crate::lexer::LiteralKind::Number) => {
-                let num_tok = self
-                    .advance()
-                    .ok_or_eof(self.current_span(), vec!["number literal".to_string()])?;
-                // Parse the number as a positional reference in GROUP BY context
-                // Create a synthetic position reference using the number's span
-                let full_span = num_tok.span;
-                AstExpr::PositionRef {
-                    node_id: self.id_gen.next(),
-                    qualifier: None,
-                    dot_span: None,
-                    dollar_span: Span {
-                        start: full_span.start,
-                        end: full_span.start,  // Empty span for implicit $
-                    },
-                    index_span: full_span,
-                }
-            }
+            // `$1`, or a number: a key that is the integer alone is a
+            // position.
+            TokenKind::Literal(
+                crate::lexer::LiteralKind::Position | crate::lexer::LiteralKind::Number,
+            ) => self.parse_group_key()?,
             // Expressions: parens, identifiers, literals, an ODBC escape
             // (`{fn …}`), and every keyword, which the expression reader takes
             // where one starts an operand (`CASE`, `CAST(…)`, a keyword used
@@ -1648,6 +1602,40 @@ impl<'a> Parser<'a> {
             node_id: self.id_gen.next(),
             expr,
         })
+    }
+
+    /// A grouping key, any expression: an integer written alone is the
+    /// column at that position (`GROUP BY 1`), an [`AstExpr::PositionRef`]
+    /// whose `$` span is empty, as `$1` is one whose `$` is written.
+    pub(crate) fn parse_group_key(&mut self) -> ParseResult<AstExpr> {
+        let expr = self.parse_expr()?;
+        if let AstExpr::Literal {
+            node_id,
+            literal: AstLiteral::Number { span },
+        } = &expr
+        {
+            let alone = self
+                .idx
+                .checked_sub(1)
+                .and_then(|last| self.tokens.get(last))
+                .is_some_and(|tok| {
+                    tok.span == *span
+                        && tok.kind == TokenKind::Literal(crate::lexer::LiteralKind::Number)
+                });
+            if alone {
+                return Ok(AstExpr::PositionRef {
+                    node_id: *node_id,
+                    qualifier: None,
+                    dot_span: None,
+                    dollar_span: Span {
+                        start: span.start,
+                        end: span.start,
+                    },
+                    index_span: *span,
+                });
+            }
+        }
+        Ok(expr)
     }
 
     /// Parse GROUP BY items inside parentheses: CUBE(...) or ROLLUP(...)
@@ -1876,22 +1864,10 @@ impl<'a> Parser<'a> {
 
                                 // Parse ORDER BY items using existing helper
                                 let mut items = Vec::new();
-                                while let Some(item) = self.parse_order_by_item()? {
+                                let mut next = self.parse_order_by_item()?;
+                                while let Some(item) = next {
                                     items.push(Box::new(item));
-
-                                    // Check for comma to continue
-                                    if let Some(tok) = self.peek() {
-                                        if matches!(
-                                            tok.kind,
-                                            TokenKind::Punctuation(
-                                                crate::lexer::Punctuation::Comma
-                                            )
-                                        ) {
-                                            self.advance();
-                                            continue;
-                                        }
-                                    }
-                                    break;
+                                    next = self.order_item_after_comma()?;
                                 }
 
                                 if !items.is_empty() {
@@ -1912,6 +1888,7 @@ impl<'a> Parser<'a> {
                                     Some(AstOrderBy {
                                         node_id: self.id_gen.next(),
                                         items,
+                                        all: None,
                                         prefix_inline_fragments: Vec::new(),
                                         suffix_inline_fragments: Vec::new(),
                                         span,
@@ -1954,14 +1931,14 @@ impl<'a> Parser<'a> {
             .unwrap_or(connect_by_span.start);
         let span_end = if let Some(order_by) = &order_siblings_by {
             if let Some(last_item) = order_by.items.last() {
-                expr_span_end(&last_item.expr)
+                last_item.expr.span().end
             } else if let Some(last_cond) = conditions.last() {
-                expr_span_end(last_cond)
+                last_cond.span().end
             } else {
                 connect_by_span.end
             }
         } else if let Some(last_cond) = conditions.last() {
-            expr_span_end(last_cond)
+            last_cond.span().end
         } else {
             connect_by_span.end
         };
@@ -2090,9 +2067,8 @@ impl<'a> Parser<'a> {
 
                 // Parse order items manually to capture commas
                 let mut items = Vec::new();
-                while let Some(tok) = self.peek() {
-                    // Check stop conditions
-                    if matches!(
+                let clause_follows = self.peek().is_none_or(|tok| {
+                    matches!(
                         tok.kind,
                         TokenKind::Keyword(Keyword::Measures)
                             | TokenKind::Keyword(Keyword::One)
@@ -2101,32 +2077,19 @@ impl<'a> Parser<'a> {
                             | TokenKind::Keyword(Keyword::Pattern)
                             | TokenKind::Keyword(Keyword::Define)
                             | TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-                    ) {
-                        break;
-                    }
-
-                    // Parse order item
-                    if let Some(item) = self.parse_order_by_item()? {
-                        items.push(Box::new(item));
-
-                        // Capture comma
-                        if let Some(comma_tok) = self.peek() {
-                            if matches!(
-                                comma_tok.kind,
-                                TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
-                            ) {
-                                self.advance();
-                                if (order_by_comma_count as usize) < order_by_commas.len() {
-                                    order_by_commas[order_by_comma_count as usize] =
-                                        self.last_token_id();
-                                    order_by_comma_count += 1;
-                                }
-                                continue;
-                            }
-                        }
-                        break;
-                    } else {
-                        break;
+                    )
+                });
+                let mut next = match clause_follows {
+                    true => None,
+                    false => self.parse_order_by_item()?,
+                };
+                while let Some(item) = next {
+                    items.push(Box::new(item));
+                    let comma = self.current_token_id();
+                    next = self.order_item_after_comma()?;
+                    if next.is_some() && (order_by_comma_count as usize) < order_by_commas.len() {
+                        order_by_commas[order_by_comma_count as usize] = comma;
+                        order_by_comma_count += 1;
                     }
                 }
 
@@ -2136,6 +2099,7 @@ impl<'a> Parser<'a> {
                     Some(AstOrderBy {
                         node_id: self.id_gen.next(),
                         items,
+                        all: None,
                         prefix_inline_fragments: Vec::new(),
                         suffix_inline_fragments: Vec::new(),
                         span: Span {
@@ -2637,7 +2601,7 @@ impl<'a> Parser<'a> {
 
             // Parse expression
             let expr = self.parse_expr()?;
-            let expr_end = expr_span_end(&expr);
+            let expr_end = expr.span().end;
 
             let define_span = Span {
                 start: if symbol_start < self.tokens.len() {
@@ -2753,21 +2717,110 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse a single ORDER BY item (expression with optional ASC/DESC and NULLS FIRST/LAST)
-    /// This is shared between window function ORDER BY and SELECT ORDER BY
+    /// This is shared between window function ORDER BY and SELECT ORDER BY.
+    /// `None`, with the tokens it read given back, where no item is here.
     pub(crate) fn parse_order_by_item(&mut self) -> ParseResult<Option<AstOrderItem>> {
+        let (from, errors) = (self.idx, self.recovery_errors.len());
         // Parse expression - handle Jinja blocks via parse_expr() which supports JinjaConditional
         let expr = match self.parse_expr() {
             Ok(e) => e,
-            Err(_) => return Ok(None),
+            Err(e) if e.kind.is_resource_exhaustion() => return Err(e),
+            Err(_) => {
+                self.idx = from;
+                self.recovery_errors.truncate(errors);
+                return Ok(None);
+            }
         };
+        self.order_item_with_suffix(expr)
+            .map(|(item, _)| Some(item))
+    }
 
+    /// The ORDER BY item after the comma at the cursor. `None`, the comma
+    /// left to read, where no comma is here or no item follows it.
+    pub(crate) fn order_item_after_comma(&mut self) -> ParseResult<Option<AstOrderItem>> {
+        let comma = self.idx;
+        if !self.at_comma() {
+            return Ok(None);
+        }
+        self.advance().expect_invariant("comma found by at_comma");
+        let item = self.parse_order_by_item()?;
+        if item.is_none() {
+            self.idx = comma;
+        }
+        Ok(item)
+    }
+
+    fn at_comma(&self) -> bool {
+        self.peek().is_some_and(|tok| {
+            matches!(
+                tok.kind,
+                TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+            )
+        })
+    }
+
+    /// Whether a template ends just before the cursor or starts at it, as
+    /// written or as rendered, or text known only when a script runs does:
+    /// it may hold the comma between two items.
+    fn template_at_boundary(&self) -> bool {
+        let before = self.idx.checked_sub(1).and_then(|i| self.tokens.get(i));
+        let closes = before.is_some_and(|tok| {
+            matches!(
+                tok.kind,
+                TokenKind::JinjaExprClose | TokenKind::JinjaStmtClose
+            )
+        });
+        let opens = self.peek().is_some_and(|tok| {
+            matches!(
+                tok.kind,
+                TokenKind::JinjaExprOpen | TokenKind::JinjaStmtOpen
+            )
+        });
+        closes
+            || opens
+            || before.into_iter().chain(self.peek()).any(|tok| {
+                self.span_overlaps_placeholder(tok.span)
+                    || self.unknown_text.iter().any(|u| u.overlaps(tok.span))
+            })
+    }
+
+    /// `[ASC | DESC] [NULLS {FIRST | LAST}]` at the cursor, after `expr`,
+    /// consumed: the ORDER BY item of `expr` they make, and whether either
+    /// is written.
+    pub(crate) fn order_item_with_suffix(
+        &mut self,
+        expr: AstExpr,
+    ) -> ParseResult<(AstOrderItem, bool)> {
+        let suffix = self.order_suffix(expr.span())?;
+        let span = Span {
+            start: expr.span().start,
+            end: suffix.map_or(expr.span().end, |suffix| suffix.span.end),
+        };
+        Ok((
+            AstOrderItem {
+                node_id: self.id_gen.next(),
+                expr,
+                asc: suffix.and_then(|suffix| suffix.asc),
+                syntax_id: suffix.map(|suffix| suffix.syntax_id),
+                nulls_first: suffix.and_then(|suffix| suffix.nulls_first),
+                span,
+            },
+            suffix.is_some(),
+        ))
+    }
+
+    /// `[ASC | DESC] [NULLS {FIRST | LAST}]` at the cursor, after an item
+    /// written over `item`, consumed: the directions written, and their
+    /// syntax node, which spans the item with them. `None` where neither is
+    /// written.
+    pub(crate) fn order_suffix(&mut self, item: Span) -> ParseResult<Option<AstOrderSuffix>> {
         let mut asc: Option<bool> = None;
         let mut direction_keyword: Option<crate::cst::TokenId> = None;
         let mut nulls_first: Option<bool> = None;
         let mut nulls_keyword: Option<crate::cst::TokenId> = None;
         let mut nulls_order_keyword: Option<crate::cst::TokenId> = None;
-        let mut span_end = expr.span().end;
-
+        let mut suffix_start: Option<u32> = None;
+        let mut span_end = item.end;
         // Parse ASC/DESC - can be a keyword, identifier, or Jinja block
         if let Some(dir_tok) = self.peek() {
             match &dir_tok.kind {
@@ -2778,6 +2831,7 @@ impl<'a> Parser<'a> {
                     let tok = self
                         .advance()
                         .expect_invariant("ASC identifier consumed after peek match");
+                    suffix_start = Some(tok.span.start);
                     asc = Some(true);
                     span_end = tok.span.end;
                 }
@@ -2788,6 +2842,7 @@ impl<'a> Parser<'a> {
                     let tok = self
                         .advance()
                         .expect_invariant("DESC identifier consumed after peek match");
+                    suffix_start = Some(tok.span.start);
                     asc = Some(false);
                     span_end = tok.span.end;
                 }
@@ -2798,7 +2853,7 @@ impl<'a> Parser<'a> {
         // Parse NULLS FIRST/LAST
         if let Some(nulls_tok) = self.peek() {
             if matches!(nulls_tok.kind, TokenKind::Keyword(Keyword::Nulls)) {
-                let _nulls_start = nulls_tok.span.start;
+                suffix_start.get_or_insert(nulls_tok.span.start);
                 nulls_keyword = Some(self.current_token_id());
                 self.advance(); // consume NULLS
 
@@ -2833,33 +2888,28 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let span = Span {
-            start: expr.span().start,
-            end: span_end,
+        let Some(suffix_start) = suffix_start else {
+            return Ok(None);
         };
-
-        // Allocate syntax node if we have any syntax tokens
-        let syntax_id = if direction_keyword.is_some() || nulls_keyword.is_some() {
-            Some(
-                self.syntax_arena
-                    .alloc_order_item(crate::syntax::SyntaxOrderItem {
-                        direction_keyword,
-                        nulls_keyword,
-                        nulls_order_keyword,
-                        span,
-                    }),
-            )
-        } else {
-            None
-        };
-
-        Ok(Some(AstOrderItem {
-            node_id: self.id_gen.next(),
-            expr,
+        let syntax_id = self
+            .syntax_arena
+            .alloc_order_item(crate::syntax::SyntaxOrderItem {
+                direction_keyword,
+                nulls_keyword,
+                nulls_order_keyword,
+                span: Span {
+                    start: item.start,
+                    end: span_end,
+                },
+            });
+        Ok(Some(AstOrderSuffix {
             asc,
-            syntax_id,
             nulls_first,
-            span,
+            syntax_id,
+            span: Span {
+                start: suffix_start,
+                end: span_end.max(suffix_start),
+            },
         }))
     }
 
@@ -2867,35 +2917,73 @@ impl<'a> Parser<'a> {
     /// Parse ORDER BY clause
     /// Supports Jinja templates where consecutive {% if %} blocks represent conditional items
     /// and items following Jinja blocks without explicit commas (comma is inside the block)
+    /// `ALL [ASC | DESC] [NULLS {FIRST | LAST}]` at the current token,
+    /// straight after `ORDER BY`, consumed. `ALL ROWS PER MATCH` is a
+    /// MATCH_RECOGNIZE clause and is left.
+    fn order_by_all(&mut self) -> Option<crate::ast::AstOrderByAll> {
+        let all = self
+            .peek()
+            .filter(|t| matches!(t.kind, TokenKind::Keyword(Keyword::All)))?
+            .span;
+        if self.word_at(self.idx + 1, "ROWS") {
+            return None;
+        }
+        self.idx += 1;
+        let mut end = all.end;
+        let asc = if self.word_at(self.idx, "ASC") {
+            Some(true)
+        } else if self.word_at(self.idx, "DESC") {
+            Some(false)
+        } else {
+            None
+        };
+        if asc.is_some() {
+            end = self.tokens[self.idx].span.end;
+            self.idx += 1;
+        }
+        let nulls_first = if self.words_end(self.idx, &["NULLS", "FIRST"]).is_some() {
+            Some(true)
+        } else if self.words_end(self.idx, &["NULLS", "LAST"]).is_some() {
+            Some(false)
+        } else {
+            None
+        };
+        if nulls_first.is_some() {
+            end = self.tokens[self.idx + 1].span.end;
+            self.idx += 2;
+        }
+        Some(crate::ast::AstOrderByAll {
+            span: Span {
+                start: all.start,
+                end,
+            },
+            asc,
+            nulls_first,
+        })
+    }
+
     pub(crate) fn parse_select_order_by(&mut self) -> ParseResult<Option<AstOrderBy>> {
         use crate::ast::JinjaBlockKind;
 
-        if let Some(tok) = self.peek() {
-            if !matches!(tok.kind, TokenKind::Keyword(Keyword::Order)) {
-                return Ok(None);
-            }
-        } else {
+        if self.words_end(self.idx, &["ORDER", "BY"]).is_none() {
             return Ok(None);
         }
-
-        let order_tok = self
+        let order_start = self
             .advance()
-            .expect_invariant("ORDER keyword consumed after peek match"); // Consume ORDER
-        let order_start = order_tok.span.start;
-
-        let by_tok = self.advance().ok_or_else(|| {
-            ParseError::unexpected_eof(self.current_span(), vec!["BY".to_string()])
-        })?;
-        if !matches!(by_tok.kind, TokenKind::Keyword(Keyword::By)) {
-            return Ok(None);
-        }
+            .expect_invariant("ORDER found by words_end")
+            .span
+            .start;
+        self.advance().expect_invariant("BY found by words_end");
 
         let InlineFragmentCollection {
             fragments: prefix_inline_fragments,
         } = self.collect_leading_inline_fragments();
 
+        let all = self.order_by_all();
         let mut items = Vec::new();
-        while let Some(tok) = self.peek() {
+        // The comma after the last item, until an item follows it.
+        let mut comma: Option<usize> = None;
+        while let Some(tok) = self.peek().filter(|_| all.is_none()) {
             // Stop at clause keywords
             if matches!(
                 tok.kind,
@@ -2944,6 +3032,11 @@ impl<'a> Parser<'a> {
                 break;
             }
 
+            // Stop at a WINDOW clause written after the ordering.
+            if self.named_window_clause_at(self.idx) {
+                break;
+            }
+
             // Stop at Jinja closing/branch delimiters ({% endif %}, {% endfor %}, {% else %}, {% elif %})
             // These belong to an outer Jinja wrapper, not to ORDER BY items
             if let Some(kind) = self.peek_jinja_block_kind() {
@@ -2976,25 +3069,26 @@ impl<'a> Parser<'a> {
             };
             items.push(Box::new(item));
 
-            // Consume optional comma (in Jinja templates, comma may be inside the block)
-            if let Some(next) = self.peek() {
-                if matches!(
-                    next.kind,
-                    TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
-                ) {
-                    self.advance();
-                } else if self.should_stop_scan_at_statement_start(next) {
-                    // No comma: a word that leads a statement starts the
-                    // next one, where statements need no terminator.
-                    break;
-                }
+            // A comma comes before the next item, unless a template may
+            // hold it. No template holds the start of the next statement.
+            comma = self.at_comma().then_some(self.idx);
+            if comma.is_some() {
+                self.advance().expect_invariant("comma found by at_comma");
+            } else if !self.template_at_boundary() || self.at_statement_start() {
+                break;
             }
             // Continue loop - stop conditions checked at start of next iteration
+        }
+        // A comma no item follows is left to read, unless a template may
+        // write the item.
+        if let Some(comma) = comma.filter(|_| !self.template_at_boundary()) {
+            self.idx = comma;
         }
 
         let last_item_end = items
             .last()
             .map(|item| item.span.end)
+            .or(all.map(|all| all.span.end))
             .unwrap_or(order_start);
         let InlineFragmentCollection {
             fragments: trailing,
@@ -3008,6 +3102,7 @@ impl<'a> Parser<'a> {
         Ok(Some(AstOrderBy {
             node_id: self.id_gen.next(),
             items,
+            all,
             prefix_inline_fragments,
             suffix_inline_fragments,
             span: Span {

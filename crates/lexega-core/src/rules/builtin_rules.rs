@@ -172,9 +172,12 @@ mod tests {
     #[test]
     fn builtin_lists_are_the_spec_defaults() {
         let entries = serde_json::from_value(serde_json::json!({
-            "credential_dummies": {"values": [
-                "", "REPLACE_ME", "CHANGEME", "CHANGE_ME", "PLACEHOLDER", "TODO", "DUMMY", "XXX", "TBD"
-            ]},
+            "credential_dummies": {
+                "values": [
+                    "", "REPLACE_ME", "CHANGEME", "CHANGE_ME", "PLACEHOLDER", "TODO", "DUMMY", "XXX", "TBD"
+                ],
+                "patterns": ["<*>"]
+            },
             "credential_references": {"patterns": [
                 "${*}", "{{*}}", "$(*)", "vault:*", "arn:aws:secretsmanager:*", "arn:aws:ssm:*"
             ]},

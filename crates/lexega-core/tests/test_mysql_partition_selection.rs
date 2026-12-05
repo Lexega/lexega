@@ -136,7 +136,7 @@ fn test_partition_selection_field_populated() {
     assert_eq!(ps.span.end, ps.rparen_span.end, "clause span ends at ')'");
     // The table name stays a clean decomposable identifier.
     assert!(
-        tbl.name.parts.is_some(),
+        tbl.source.named().is_some_and(|name| name.parts.is_some()),
         "table name parts must survive partition selection"
     );
 }
@@ -189,14 +189,29 @@ fn test_snowflake_does_not_recognize_partition_selection() {
         snowflake().as_ref(),
     )
     .unwrap_or_else(|e| panic!("script-level parse should not hard-fail: {:?}", e));
-    // Snowflake keeps pre-batch behavior: the tail shears to opaque.
+    // `PARTITION` is no reserved word in Snowflake: it is the table's alias,
+    // and `(p2024)` the alias's column list, not a partition selection.
+    let [stmt] = script.stmts.as_slice() else {
+        panic!("one statement: {:?}", script.stmts);
+    };
+    let table = first_table_ref(stmt);
     assert!(
-        script
-            .stmts
-            .iter()
-            .any(|s| matches!(s, AstStmt::OpaqueContent { .. })),
+        table.partition_selection.is_none(),
         "Snowflake must not adopt MySQL partition selection"
     );
+    let source = "SELECT * FROM orders PARTITION (p2024) WHERE total > 50;";
+    let text = |span: lexega_core::lexer::Span| &source[span.start as usize..span.end as usize];
+    assert_eq!(
+        table.alias.as_ref().map(|a| text(a.span)),
+        Some("PARTITION")
+    );
+    let columns: Vec<&str> = table
+        .alias_columns
+        .iter()
+        .flat_map(|columns| columns.iter())
+        .map(|c| text(c.span))
+        .collect();
+    assert_eq!(columns, ["p2024"]);
 }
 
 #[test]

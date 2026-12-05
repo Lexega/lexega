@@ -223,15 +223,58 @@ fn quoted_identifiers_preserve_raw_and_normalize() {
 }
 
 #[test]
-fn iceberg_table_object_kind_falls_back_to_generic() {
+fn an_iceberg_table_grant_targets_a_table() {
     let _folding = lexega_core::set_normalization_dialect("snowflake");
-    // ObjectKind has no IcebergTable variant; projection lands on
-    // Generic without losing the name.
+    // An Iceberg table is a table, as `CREATE ICEBERG TABLE` publishes it.
     let facts = project_grant("GRANT SELECT ON ICEBERG TABLE db.s.it1 TO ROLE r;");
     let p = facts.privilege.unwrap();
     let target = p.target.unwrap();
-    assert_eq!(target.kind, ObjectKind::Generic);
+    assert_eq!(target.kind, ObjectKind::Table);
     assert_eq!(target.name.canonical, "DB.S.IT1");
+}
+
+#[test]
+fn each_snowflake_object_kind_a_grant_names_is_its_own() {
+    let _folding = lexega_core::set_normalization_dialect("snowflake");
+    for (sql, kind) in [
+        (
+            "GRANT USAGE ON DATA EXCHANGE LISTING mylisting TO ROLE r;",
+            ObjectKind::Listing,
+        ),
+        (
+            "GRANT WRITE ON WORKSPACE d.s.w TO ROLE r;",
+            ObjectKind::Workspace,
+        ),
+        (
+            "GRANT OWNERSHIP ON NOTEBOOK d.s.n TO ROLE r;",
+            ObjectKind::Notebook,
+        ),
+        ("GRANT USAGE ON SECRET d.s.k TO ROLE r;", ObjectKind::Secret),
+        (
+            "GRANT USAGE ON FILE FORMAT d.s.f TO ROLE r;",
+            ObjectKind::FileFormat,
+        ),
+        (
+            "GRANT READ ON GIT REPOSITORY d.s.g TO ROLE r;",
+            ObjectKind::GitRepository,
+        ),
+        (
+            "GRANT USAGE ON CORTEX SEARCH SERVICE d.s.c TO ROLE r;",
+            ObjectKind::CortexSearchService,
+        ),
+        (
+            "GRANT USAGE ON INTEGRATION i TO ROLE r;",
+            ObjectKind::Integration,
+        ),
+        (
+            "GRANT SELECT ON EVENT TABLE d.s.e TO ROLE r;",
+            ObjectKind::Table,
+        ),
+    ] {
+        let facts = project_grant(sql);
+        let target = facts.privilege.unwrap().target.unwrap();
+        assert_eq!(target.kind, kind, "{sql}");
+    }
 }
 
 #[test]
@@ -325,4 +368,26 @@ fn mssql_multi_grantee_grant_projects_all_principals() {
     assert_eq!(p.grantees.len(), 2);
     assert_eq!(p.grantees[0].name.normalized, "U1");
     assert_eq!(p.grantees[1].name.normalized, "U2");
+}
+
+#[test]
+fn mssql_permission_with_no_on_is_on_the_server_or_the_current_database() {
+    let _folding = lexega_core::set_normalization_dialect("mssql");
+    // A server permission ("GRANT Server Permissions") has no target.
+    let server = project_grant_mssql("GRANT IMPERSONATE ANY LOGIN TO l;");
+    assert!(server.privilege.unwrap().target.is_none());
+    // Any other is on the database the statement runs in, unnamed here.
+    let database = project_grant_mssql("GRANT ALTER ANY USER TO u;");
+    let target = database
+        .privilege
+        .unwrap()
+        .target
+        .expect("the current database");
+    assert_eq!(target.kind, ObjectKind::Database);
+    assert_eq!(target.name.name.normalized, "");
+    let revoked = project_revoke_mssql("REVOKE CONTROL FROM u;");
+    assert_eq!(
+        revoked.privilege.unwrap().target.map(|t| t.kind),
+        Some(ObjectKind::Database)
+    );
 }

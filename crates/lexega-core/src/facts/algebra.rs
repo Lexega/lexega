@@ -70,18 +70,17 @@ pub struct RangeContradictionEvent {
     pub source_span: Option<Span>,
 }
 
-/// A contradiction as it serializes: its values masked where a report
-/// prints it and the text of its predicates holds a literal it does not
-/// show (`super::secrets::masked_in_print`).
+/// A contradiction as it serializes: each secret its values hold masked
+/// where a report prints it (`super::secrets::printed_text`).
 impl Serialize for ContradictionEvent {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let masked = super::secrets::masked_in_print(self.source_span);
+        let print = |text: &str| super::secrets::printed_text(self.source_span, text);
         let (a, b) = &self.conflicting_values;
-        let values = match masked {
-            true => (a.masked(), b.masked()),
-            false => (a.clone(), b.clone()),
-        };
+        let values = (
+            a.printed(&print).unwrap_or_else(|| a.clone()),
+            b.printed(&print).unwrap_or_else(|| b.clone()),
+        );
         let mut out = serializer.serialize_struct("ContradictionEvent", 4)?;
         out.serialize_field("column", &self.column)?;
         out.serialize_field("conflicting_values", &values)?;
@@ -91,17 +90,13 @@ impl Serialize for ContradictionEvent {
     }
 }
 
-/// An impossible range as it serializes: its bounds masked where a report
-/// prints it and the text of its predicates holds a literal it does not
-/// show (`super::secrets::masked_in_print`).
+/// An impossible range as it serializes: each secret its bounds hold
+/// masked where a report prints it (`super::secrets::printed_text`).
 impl Serialize for RangeContradictionEvent {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let masked = super::secrets::masked_in_print(self.source_span);
-        let bound = |value: &LiteralValue| match masked {
-            true => value.masked(),
-            false => value.clone(),
-        };
+        let print = |text: &str| super::secrets::printed_text(self.source_span, text);
+        let bound = |value: &LiteralValue| value.printed(&print).unwrap_or_else(|| value.clone());
         let mut out = serializer.serialize_struct("RangeContradictionEvent", 7)?;
         out.serialize_field("column", &self.column)?;
         out.serialize_field("low", &bound(&self.low))?;
@@ -163,21 +158,21 @@ pub struct CrossScopeContradictionEvent {
     pub(crate) upstream_origin: ConstraintOrigin,
 }
 
-/// A cross-scope contradiction as it serializes: the upstream constraint's
-/// values masked where a report prints it and the text they are written
-/// in is masked ([`ConstraintOrigin`]).
+/// A cross-scope contradiction as it serializes: each secret the upstream
+/// constraint's values hold masked where a report prints it
+/// (`ConstraintOrigin::printed`).
 impl Serialize for CrossScopeContradictionEvent {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let mut out = serializer.serialize_struct("CrossScopeContradictionEvent", 5)?;
         out.serialize_field("upstream", &self.upstream)?;
         out.serialize_field("consumer_column", &self.consumer_column)?;
-        match self.upstream_origin.masked_in_print() {
-            true => {
-                out.serialize_field("upstream_constraint", &self.upstream_constraint.masked())?
-            }
-            false => out.serialize_field("upstream_constraint", &self.upstream_constraint)?,
-        }
+        out.serialize_field(
+            "upstream_constraint",
+            &self
+                .upstream_constraint
+                .printed(&|text| self.upstream_origin.printed(text)),
+        )?;
         out.serialize_field("consumer_predicate", &self.consumer_predicate)?;
         out.serialize_field("source_span", &self.source_span)?;
         out.end()
@@ -187,7 +182,7 @@ impl Serialize for CrossScopeContradictionEvent {
 /// Where the source writes the literals a constraint holds, which is no
 /// part of the fact: the text of a statement's CTE or derived table, or
 /// text outside the statement (a model, a relation another statement
-/// made), which is masked wherever a report prints it.
+/// made).
 #[derive(Debug, Clone, Copy, Default)]
 pub enum ConstraintOrigin {
     At(Span),
@@ -211,12 +206,13 @@ impl ConstraintOrigin {
         }
     }
 
-    /// Whether a report masks the constraint's values where it prints
-    /// them.
-    pub(crate) fn masked_in_print(self) -> bool {
+    /// `text`, a value of the constraint, as a report prints it, where that
+    /// differs: each secret it holds masked ([`super::secrets::printed_text`],
+    /// [`super::secrets::printed_elsewhere`]).
+    pub(crate) fn printed(self, text: &str) -> Option<String> {
         match self {
-            Self::At(span) => super::secrets::masked_in_print(Some(span)),
-            Self::Elsewhere => super::secrets::masked_in_print_elsewhere(),
+            Self::At(span) => super::secrets::printed_text(Some(span), text),
+            Self::Elsewhere => super::secrets::printed_elsewhere(text),
         }
     }
 }
@@ -264,17 +260,14 @@ pub enum UpstreamConstraint {
 }
 
 impl UpstreamConstraint {
-    /// This constraint as a report prints it where its source is masked:
-    /// each value masked ([`LiteralValue::masked`]).
-    pub(crate) fn masked(&self) -> UpstreamConstraint {
-        let all = |values: &[LiteralValue]| values.iter().map(LiteralValue::masked).collect();
+    /// This constraint as a report prints it, `print` giving how a text of
+    /// a value prints ([`LiteralValue::printed`]).
+    pub(crate) fn printed(&self, print: &dyn Fn(&str) -> Option<String>) -> UpstreamConstraint {
+        let one = |value: &LiteralValue| value.printed(print).unwrap_or_else(|| value.clone());
+        let all = |values: &[LiteralValue]| values.iter().map(one).collect();
         match self {
-            Self::EqualsLiteral { value } => Self::EqualsLiteral {
-                value: value.masked(),
-            },
-            Self::NotEqualsLiteral { value } => Self::NotEqualsLiteral {
-                value: value.masked(),
-            },
+            Self::EqualsLiteral { value } => Self::EqualsLiteral { value: one(value) },
+            Self::NotEqualsLiteral { value } => Self::NotEqualsLiteral { value: one(value) },
             Self::InSet { values } => Self::InSet {
                 values: all(values),
             },
@@ -289,8 +282,8 @@ impl UpstreamConstraint {
                 low_inclusive,
                 high_inclusive,
             } => Self::Range {
-                low: low.as_ref().map(LiteralValue::masked),
-                high: high.as_ref().map(LiteralValue::masked),
+                low: low.as_ref().map(one),
+                high: high.as_ref().map(one),
                 low_inclusive: *low_inclusive,
                 high_inclusive: *high_inclusive,
             },

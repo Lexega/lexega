@@ -6,6 +6,7 @@
 //! SCHEMA is Identifier, NOT Keyword.
 //! Must use lexeme matching with eq_ignore_ascii_case().
 
+use crate::ast::AstOrWord;
 use crate::ast::{
     AstAlterSchema, AstAlterSchemaAction, AstAlterSchemaActionKind, AstCreateSchema,
     AstCreateSchemaVariant, AstDropSchema, AstStmt, AstTagRef, AstUndropSchema, AstUnknownClause,
@@ -17,6 +18,15 @@ use crate::parser::core::{NamePosition, Parser};
 use crate::parser::tag::TagListShape;
 
 impl<'a> Parser<'a> {
+    /// Whether `tok` is the word a schema statement names its object with:
+    /// `SCHEMA`, or `DATABASE` where the dialect reads it as `SCHEMA`.
+    pub(crate) fn is_schema_word(&self, tok: &crate::lexer::Token) -> bool {
+        let word = tok.lexeme(self.source);
+        matches!(tok.kind, TokenKind::Identifier { .. })
+            && (word.eq_ignore_ascii_case("SCHEMA")
+                || (self.dialect.database_is_schema() && word.eq_ignore_ascii_case("DATABASE")))
+    }
+
     /// Parse CREATE SCHEMA statement.
     ///
     /// Dispatcher resets idx before calling - we MUST consume CREATE.
@@ -30,7 +40,7 @@ impl<'a> Parser<'a> {
         let create_span = create_tok.span;
 
         // Optional OR REPLACE
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
 
         // Optional TRANSIENT
         let transient_span = if let Some(tok) = self.peek_non_trivia() {
@@ -51,11 +61,7 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["SCHEMA".to_string()])?;
 
-        if !matches!(schema_tok.kind, TokenKind::Identifier { .. })
-            || !schema_tok
-                .lexeme(self.source)
-                .eq_ignore_ascii_case("SCHEMA")
-        {
+        if !self.is_schema_word(schema_tok) {
             return Err(ParseError::new(
                 schema_tok.span,
                 ParseErrorKind::InvalidStatement {
@@ -71,8 +77,13 @@ impl<'a> Parser<'a> {
         // Optional IF NOT EXISTS
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
 
-        // Schema name (required) - handles qualified names (db.schema)
-        let name_span = self.parse_qualified_name_span()?;
+        // Schema name - handles qualified names (db.schema). Written with
+        // `AUTHORIZATION owner` alone, the schema is named after its owner;
+        // the clause is read with the properties below.
+        let name_span = match self.schema_owner_without_name_at(self.idx) {
+            Some(owner) => owner,
+            None => self.parse_qualified_name_span()?,
+        };
 
         // Parse variant and remaining clauses
         let mut extras: Vec<AstUnknownClause> = Vec::new();
@@ -89,7 +100,7 @@ impl<'a> Parser<'a> {
         let variant = self.parse_create_schema_variant(&mut extras)?;
 
         // Parse properties AFTER variant (CLONE allows trailing properties)
-        let properties_span = match &variant {
+        let mut properties = match &variant {
             AstCreateSchemaVariant::Standard | AstCreateSchemaVariant::Clone { .. } => {
                 self.parse_schema_properties(&mut extras, &mut authorization)?
             }
@@ -208,6 +219,11 @@ impl<'a> Parser<'a> {
                                     start: with_start,
                                     end: access_tok.span.end,
                                 });
+                                // Snowflake writes the schema's properties
+                                // after WITH MANAGED ACCESS.
+                                properties.extend(
+                                    self.parse_schema_properties(&mut extras, &mut authorization)?,
+                                );
                                 continue;
                             }
                         }
@@ -239,9 +255,32 @@ impl<'a> Parser<'a> {
                 break;
             }
 
-            // COMMENT '...' (both Snowflake and Databricks)
+            // COMMENT [=] '...' (both Snowflake and Databricks): Databricks
+            // writes LOCATION and WITH DBPROPERTIES after it.
             if matches!(tok.kind, TokenKind::Keyword(Keyword::Comment)) {
-                break; // let parse_schema_trailing_clauses handle it
+                let start = tok.span.start;
+                let save_idx = self.idx;
+                self.advance(); // COMMENT
+                if self
+                    .peek_non_trivia()
+                    .is_some_and(|eq| matches!(eq.kind, TokenKind::Operator(Operator::Eq)))
+                {
+                    self.advance(); // =
+                }
+                match self.peek_non_trivia() {
+                    Some(val) if matches!(val.kind, TokenKind::Literal(_)) => {
+                        comment_span = Some(Span {
+                            start,
+                            end: val.span.end,
+                        });
+                        self.advance();
+                        continue;
+                    }
+                    Some(_) | None => {
+                        self.idx = save_idx;
+                        break;
+                    }
+                }
             }
 
             // TAG (...) (Snowflake without WITH prefix)
@@ -263,7 +302,7 @@ impl<'a> Parser<'a> {
 
         // Calculate final span
         let mut span_end = name_span.end;
-        if let Some(s) = &properties_span {
+        if let Some(s) = properties.last() {
             span_end = span_end.max(s.end);
         }
         if let Some(s) = &with_managed_access_span {
@@ -287,8 +326,11 @@ impl<'a> Parser<'a> {
         if let Some(s) = &tag_span {
             span_end = span_end.max(s.end);
         }
+        if let Some(s) = &authorization {
+            span_end = span_end.max(s.end);
+        }
         for extra in &extras {
-            span_end = span_end.max(extra.span.end);
+            span_end = span_end.max(extra.text.span.end);
         }
         // Check variant spans
         match &variant {
@@ -318,18 +360,33 @@ impl<'a> Parser<'a> {
             start: create_span.start,
             end: span_end,
         };
+        // Where the dialect needs no terminator, a schema element written
+        // next is a statement of its own.
+        let elements_follow = self.clauses_bound(self.idx) == self.idx
+            && self
+                .any_words_end(
+                    self.idx,
+                    &[
+                        &["CREATE", "TABLE"],
+                        &["CREATE", "VIEW"],
+                        &["GRANT"],
+                        &["REVOKE"],
+                        &["DENY"],
+                    ],
+                )
+                .is_some();
 
         Ok(AstStmt::CreateSchema(Box::new(AstCreateSchema {
             node_id: self.id_gen.next(),
             span,
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             transient_span,
             schema_span,
             if_not_exists_span,
             name_span,
             variant,
-            properties_span,
+            properties,
             with_managed_access_span,
             managed_location_span,
             location_span,
@@ -339,8 +396,27 @@ impl<'a> Parser<'a> {
             tag_span,
             tags,
             authorization,
+            elements_follow,
             extras,
         })))
+    }
+
+    /// The owner `AUTHORIZATION owner` names at token `i`, where the
+    /// statement ends or its schema elements start after it: a `CREATE
+    /// SCHEMA` that writes no schema name. A schema named `authorization`
+    /// is followed by its own clauses.
+    fn schema_owner_without_name_at(&self, i: usize) -> Option<Span> {
+        if !self.word_at(i, "AUTHORIZATION") {
+            return None;
+        }
+        let (next, owner) = self.principal_span_at(i + 1)?;
+        let ends = self.tokens.get(next).is_none_or(|after| {
+            matches!(
+                after.kind,
+                TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
+            )
+        }) || self.leads_statement(next);
+        ends.then_some(owner)
     }
 
     /// Parse the CREATE SCHEMA variant (CLONE, FROM BACKUP, etc.)
@@ -390,12 +466,16 @@ impl<'a> Parser<'a> {
             if let Some(next) = self.peek_non_trivia() {
                 if next.lexeme(self.source).eq_ignore_ascii_case("BACKUP") {
                     // Consume rest of FROM BACKUP SET ... as unknown
-                    let end = self.consume_until_semi_or_eof()?;
+                    let end = self
+                        .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                        .end;
                     extras.push(AstUnknownClause {
                         introducer: Some(from_tok.span),
-                        span: Span {
-                            start: from_start,
-                            end,
+                        text: crate::ast::UnreadText {
+                            span: Span {
+                                start: from_start,
+                                end,
+                            },
                         },
                         kind: UnknownKind::Clause,
                         node_id: self.id_gen.next(),
@@ -423,11 +503,7 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["SCHEMA".to_string()])?;
 
-        if !matches!(schema_tok.kind, TokenKind::Identifier { .. })
-            || !schema_tok
-                .lexeme(self.source)
-                .eq_ignore_ascii_case("SCHEMA")
-        {
+        if !self.is_schema_word(schema_tok) {
             return Err(ParseError::new(
                 schema_tok.span,
                 ParseErrorKind::InvalidStatement {
@@ -498,11 +574,7 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["SCHEMA".to_string()])?;
 
-        if !matches!(schema_tok.kind, TokenKind::Identifier { .. })
-            || !schema_tok
-                .lexeme(self.source)
-                .eq_ignore_ascii_case("SCHEMA")
-        {
+        if !self.is_schema_word(schema_tok) {
             return Err(ParseError::new(
                 schema_tok.span,
                 ParseErrorKind::InvalidStatement {
@@ -547,11 +619,7 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["SCHEMA".to_string()])?;
 
-        if !matches!(schema_tok.kind, TokenKind::Identifier { .. })
-            || !schema_tok
-                .lexeme(self.source)
-                .eq_ignore_ascii_case("SCHEMA")
-        {
+        if !self.is_schema_word(schema_tok) {
             return Err(ParseError::new(
                 schema_tok.span,
                 ParseErrorKind::InvalidStatement {
@@ -576,9 +644,14 @@ impl<'a> Parser<'a> {
         let mut extras: Vec<AstUnknownClause> = Vec::new();
         let action = self.parse_alter_schema_action(&mut extras)?;
 
+        // The statement holds the text it keeps as written past its action
+        // (`SET RETAIN DROPPED …`, read as an unknown property).
         let span = Span {
             start: alter_span.start,
-            end: action.span.end,
+            end: extras
+                .iter()
+                .map(|extra| extra.text.span.end)
+                .fold(action.span.end, u32::max),
         };
 
         Ok(AstStmt::AlterSchema(Box::new(AstAlterSchema {
@@ -769,6 +842,35 @@ impl<'a> Parser<'a> {
                     });
                 }
 
+                // SET MANAGED LOCATION '<path>' (Databricks)
+                if self.words_end(self.idx, &["MANAGED", "LOCATION"]).is_some() {
+                    self.advance(); // MANAGED
+                    self.advance(); // LOCATION
+                    let path = self
+                        .advance()
+                        .ok_or_eof(self.current_span(), vec!["path string".to_string()])?;
+                    if !path.kind.is_string_literal() {
+                        return Err(crate::error::ParseError::new(
+                            path.span,
+                            crate::error::ParseErrorKind::InvalidStatement {
+                                message: "Expected the managed location's path".to_string(),
+                            },
+                        ));
+                    }
+                    let location_span = path.span;
+                    return Ok(AstAlterSchemaAction {
+                        node_id: self.id_gen.next(),
+                        span: Span {
+                            start: action_start,
+                            end: location_span.end,
+                        },
+                        kind: AstAlterSchemaActionKind::SetManagedLocation {
+                            set_span,
+                            location_span,
+                        },
+                    });
+                }
+
                 // SET MANAGED ACCESS (Snowflake — alternate spelling to ENABLE MANAGED ACCESS)
                 if matches!(next_tok.kind, TokenKind::Identifier { .. })
                     && next_tok.lexeme(self.source).eq_ignore_ascii_case("MANAGED")
@@ -814,7 +916,7 @@ impl<'a> Parser<'a> {
                         .advance()
                         .ok_or_eof(self.current_span(), vec!["TO".to_string()])?;
                     let to_span = to_tok.span;
-                    let principal_span = self.parse_qualified_name_span()?;
+                    let principal_span = self.parse_principal_span()?;
 
                     return Ok(AstAlterSchemaAction {
                         node_id: self.id_gen.next(),
@@ -833,11 +935,17 @@ impl<'a> Parser<'a> {
             }
 
             // Not a special SET action, parse properties (Snowflake SET property = value)
-            let props_span = self.parse_schema_properties(extras, &mut None)?;
-            let mut properties_span = props_span.unwrap_or(Span {
-                start: set_span.end,
-                end: set_span.end,
-            });
+            let properties = self.parse_schema_properties(extras, &mut None)?;
+            let mut properties_span = match (properties.first(), properties.last()) {
+                (Some(first), Some(last)) => Span {
+                    start: first.start,
+                    end: last.end,
+                },
+                (None, _) | (_, None) => Span {
+                    start: set_span.end,
+                    end: set_span.end,
+                },
+            };
             // parse_schema_properties stops at a COMMENT keyword, but a retention
             // (or other) property may follow it — Snowflake allows any property
             // order. Extend the span over the rest of the clause so the retention
@@ -847,8 +955,10 @@ impl<'a> Parser<'a> {
                 self.peek_non_trivia().map(|t| &t.kind),
                 Some(TokenKind::Keyword(Keyword::Comment))
             ) {
-                let clause_end = self.consume_until_semi_or_eof_schema()?;
-                if props_span.is_none() {
+                let clause_end = self
+                    .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                    .end;
+                if properties.is_empty() {
                     properties_span.start = set_span.end;
                 }
                 properties_span.end = properties_span.end.max(clause_end);
@@ -964,24 +1074,13 @@ impl<'a> Parser<'a> {
             }
 
             // Not TAG, parse property list until semi or EOF
-            let mut end = unset_span.end;
-            while let Some(next) = self.peek_non_trivia() {
-                if matches!(next.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-                    break;
-                }
-                end = next.span.end;
-                self.advance();
-            }
-            let properties_span = Span {
-                start: unset_span.end,
-                end,
-            };
+            let properties_span = self.consume_to_statement_end(unset_span.end);
 
             return Ok(AstAlterSchemaAction {
                 node_id: self.id_gen.next(),
                 span: Span {
                     start: action_start,
-                    end,
+                    end: properties_span.end,
                 },
                 kind: AstAlterSchemaActionKind::UnsetProperties {
                     unset_span,
@@ -1125,7 +1224,7 @@ impl<'a> Parser<'a> {
                 .advance()
                 .ok_or_eof(self.current_span(), vec!["TO".to_string()])?;
             let to_span = to_tok.span;
-            let principal_span = self.parse_qualified_name_span()?;
+            let principal_span = self.parse_principal_span()?;
 
             return Ok(AstAlterSchemaAction {
                 node_id: self.id_gen.next(),
@@ -1176,12 +1275,16 @@ impl<'a> Parser<'a> {
         // SET TAG / UNSET TAG
         if matches!(tok.kind, TokenKind::Keyword(Keyword::Tag)) {
             // Consume until statement end
-            let end = self.consume_until_semi_or_eof()?;
+            let end = self
+                .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                .end;
             extras.push(AstUnknownClause {
                 introducer: Some(tok.span),
-                span: Span {
-                    start: action_start,
-                    end,
+                text: crate::ast::UnreadText {
+                    span: Span {
+                        start: action_start,
+                        end,
+                    },
                 },
                 kind: UnknownKind::Clause,
                 node_id: self.id_gen.next(),
@@ -1195,9 +1298,11 @@ impl<'a> Parser<'a> {
                 },
                 kind: AstAlterSchemaActionKind::Unknown(AstUnknownClause {
                     introducer: Some(tok.span),
-                    span: Span {
-                        start: action_start,
-                        end,
+                    text: crate::ast::UnreadText {
+                        span: Span {
+                            start: action_start,
+                            end,
+                        },
                     },
                     kind: UnknownKind::Clause,
                     node_id: self.id_gen.next(),
@@ -1205,34 +1310,21 @@ impl<'a> Parser<'a> {
             });
         }
 
-        // Unknown action - consume rest as extra. T-SQL `TRANSFER [{ OBJECT |
-        // TYPE | XML SCHEMA COLLECTION } ::] name` ends with the name where
-        // the dialect needs no terminator.
-        let bound = tok
-            .lexeme(self.source)
-            .eq_ignore_ascii_case("TRANSFER")
-            .then(|| {
-                let class_end = self
-                    .any_words_end(
-                        self.idx + 1,
-                        &[&["OBJECT"], &["TYPE"], &["XML", "SCHEMA", "COLLECTION"]],
-                    )
-                    .filter(|&k| {
-                        self.tokens.get(k).is_some_and(|t| {
-                            matches!(t.kind, TokenKind::Operator(Operator::ColonColon))
-                        })
-                    })
-                    .map_or(self.idx + 1, |k| k + 1);
-                self.object_name_end(class_end)
-            })
-            .flatten()
-            .map_or(usize::MAX, |end| self.clauses_bound(end));
-        let end = self.consume_until_semi_or_eof_before(bound)?;
+        if let Some(transfer) = self.parse_alter_schema_transfer() {
+            return Ok(transfer);
+        }
+
+        // Unknown action - consume rest as extra.
+        let end = self
+            .record_unparsed_secrets_of(|p| p.consume_statement_text_before(usize::MAX))
+            .end;
         let unknown_clause = AstUnknownClause {
             introducer: Some(tok.span),
-            span: Span {
-                start: action_start,
-                end,
+            text: crate::ast::UnreadText {
+                span: Span {
+                    start: action_start,
+                    end,
+                },
             },
             kind: UnknownKind::Clause,
             node_id: self.id_gen.next(),
@@ -1249,14 +1341,64 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// T-SQL `TRANSFER [{ OBJECT | TYPE | XML SCHEMA COLLECTION } ::] name`
+    /// at the current token, consumed. `None`, and nothing consumed, where
+    /// the current token is not `TRANSFER` or no name follows it.
+    fn parse_alter_schema_transfer(&mut self) -> Option<AstAlterSchemaAction> {
+        use crate::ast::{AstSchemaTransferEntity, AstSchemaTransferEntityKind as E};
+        if !self.word_at(self.idx, "TRANSFER") {
+            return None;
+        }
+        let transfer_span = self.tokens.get(self.idx)?.span;
+        let classes: [(&[&str], E); 3] = [
+            (&["OBJECT"], E::Object),
+            (&["TYPE"], E::Type),
+            (&["XML", "SCHEMA", "COLLECTION"], E::XmlSchemaCollection),
+        ];
+        // The entity type's words, then `::`: the kind and the `::` token.
+        let class = classes.into_iter().find_map(|(words, kind)| {
+            let separator = self.words_end(self.idx + 1, words)?;
+            let token = self.tokens.get(separator)?;
+            matches!(token.kind, TokenKind::Operator(Operator::ColonColon)).then_some((
+                kind,
+                separator,
+                token.span.end,
+            ))
+        });
+        let securable_start = class.map_or(self.idx + 1, |(_, separator, _)| separator + 1);
+        let (next, securable_span) = self.name_span_at(securable_start, NamePosition::Object)?;
+        let entity = match class {
+            Some((kind, _, end)) => Some(AstSchemaTransferEntity {
+                kind,
+                span: Span {
+                    start: self.tokens.get(self.idx + 1)?.span.start,
+                    end,
+                },
+            }),
+            None => None,
+        };
+        self.idx = next;
+        Some(AstAlterSchemaAction {
+            node_id: self.id_gen.next(),
+            span: Span {
+                start: transfer_span.start,
+                end: securable_span.end,
+            },
+            kind: AstAlterSchemaActionKind::Transfer {
+                transfer_span,
+                entity,
+                securable_span,
+            },
+        })
+    }
+
     /// Parse schema properties (DATA_RETENTION_TIME_IN_DAYS = value, etc.)
     fn parse_schema_properties(
         &mut self,
         extras: &mut Vec<AstUnknownClause>,
         authorization: &mut Option<Span>,
-    ) -> ParseResult<Option<Span>> {
-        let mut props_start: Option<u32> = None;
-        let mut props_end: u32 = 0;
+    ) -> ParseResult<Vec<Span>> {
+        let mut properties: Vec<Span> = Vec::new();
 
         while let Some(tok) = self.peek_non_trivia() {
             // Stop conditions
@@ -1281,10 +1423,10 @@ impl<'a> Parser<'a> {
             let prop_start = tok.span.start;
 
             if let Some((s, e)) = self.try_consume_mysql_charset_property()? {
-                if props_start.is_none() {
-                    props_start = Some(s);
-                }
-                props_end = e;
+                properties.push(Span { start: s, end: e });
+                continue;
+            }
+            if self.keep_unread_mysql_charset(extras) {
                 continue;
             }
 
@@ -1319,10 +1461,44 @@ impl<'a> Parser<'a> {
                         let value_tok = self
                             .advance()
                             .ok_or_eof(self.current_span(), vec!["value".to_string()])?;
-                        if props_start.is_none() {
-                            props_start = Some(prop_start);
+                        properties.push(Span {
+                            start: prop_start,
+                            end: value_tok.span.end,
+                        });
+                    }
+                    // `AUTHORIZATION owner`: the schema's owner. Where the
+                    // dialect needs no terminator, the schema elements after
+                    // it are statements of their own; elsewhere they run to
+                    // the statement's end, unread.
+                    "AUTHORIZATION" => {
+                        let introducer = self.advance().expect_invariant(
+                            "AUTHORIZATION: consumed after Identifier match in outer if",
+                        );
+                        match self.principal_span_at(self.idx) {
+                            Some((next, owner)) => {
+                                self.idx = next;
+                                *authorization = Some(owner);
+                            }
+                            None => extras.push(AstUnknownClause {
+                                introducer: Some(introducer.span),
+                                text: crate::ast::UnreadText {
+                                    span: introducer.span,
+                                },
+                                kind: UnknownKind::Property,
+                                node_id: self.id_gen.next(),
+                            }),
                         }
-                        props_end = value_tok.span.end;
+                        if self.idx < self.clauses_bound(self.idx) {
+                            if let Some(elements) = self.consume_statement_rest() {
+                                extras.push(AstUnknownClause {
+                                    introducer: None,
+                                    text: crate::ast::UnreadText { span: elements },
+                                    kind: UnknownKind::Clause,
+                                    node_id: self.id_gen.next(),
+                                });
+                            }
+                        }
+                        break;
                     }
                     _ => {
                         // Unknown property - defensive design
@@ -1333,22 +1509,8 @@ impl<'a> Parser<'a> {
                         if lex_up == "OPTIONS" {
                             self.record_option_list_secrets(self.idx);
                         }
-                        // `AUTHORIZATION owner` ends with the owner's name
-                        // where the dialect needs no terminator; the schema
-                        // elements after it are statements of their own.
-                        let bound = if lex_up == "AUTHORIZATION" {
-                            self.skip_trivia();
-                            if let Some((_, owner)) =
-                                self.name_span_at(self.idx, NamePosition::Object)
-                            {
-                                *authorization = Some(owner);
-                            }
-                            self.clauses_bound(self.object_name_end(self.idx).unwrap_or(self.idx))
-                        } else {
-                            usize::MAX
-                        };
                         // Consume until next known property or stop condition
-                        while let Some(next) = self.peek_non_trivia().filter(|_| self.idx < bound) {
+                        while let Some(next) = self.peek_non_trivia() {
                             if matches!(next.kind, TokenKind::Punctuation(Punctuation::Semi)) {
                                 break;
                             }
@@ -1381,16 +1543,15 @@ impl<'a> Parser<'a> {
                         };
                         extras.push(AstUnknownClause {
                             introducer: Some(unknown_tok.span),
-                            span: Span {
-                                start: prop_start,
-                                end: end_pos,
+                            text: crate::ast::UnreadText {
+                                span: Span {
+                                    start: prop_start,
+                                    end: end_pos,
+                                },
                             },
                             kind: UnknownKind::Property,
                             node_id: self.id_gen.next(),
                         });
-                        if self.idx >= bound {
-                            break;
-                        }
                     }
                 }
             } else {
@@ -1399,14 +1560,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        if let Some(start) = props_start {
-            Ok(Some(Span {
-                start,
-                end: props_end,
-            }))
-        } else {
-            Ok(None)
-        }
+        Ok(properties)
     }
 
     /// Parse trailing COMMENT and TAG clauses for SCHEMA
@@ -1461,21 +1615,16 @@ impl<'a> Parser<'a> {
                 }
 
                 // The parenthesised list, or what follows up to the statement end
-                let mut end = self.current_span().end;
-                if self
+                let end = if self
                     .peek_non_trivia()
                     .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)))
                 {
+                    let end;
                     (end, *tags) = self.parse_tag_assignments_in_parens()?;
+                    end
                 } else {
-                    while let Some(t) = self.peek_non_trivia() {
-                        if matches!(t.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-                            break;
-                        }
-                        end = t.span.end;
-                        self.advance();
-                    }
-                }
+                    self.consume_statement_text().end
+                };
 
                 *tag_span = Some(Span { start, end });
                 continue;
@@ -1485,21 +1634,5 @@ impl<'a> Parser<'a> {
             break;
         }
         Ok(())
-    }
-
-    /// Consume tokens until semicolon or EOF for schema, return end position
-    fn consume_until_semi_or_eof_schema(&mut self) -> ParseResult<u32> {
-        let from = self.idx;
-        let mut end = self.current_span().end;
-        while let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-                break;
-            }
-            end = tok.span.end;
-            self.advance();
-        }
-        // The text is not read: its secrets are recorded as unparsed text's are.
-        self.record_unparsed_secrets(from, self.idx);
-        Ok(end)
     }
 }

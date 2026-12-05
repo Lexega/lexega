@@ -6,6 +6,7 @@
 //! Uses CST token IDs for header keyword emission when available.
 //! Property formatting remains span-based.
 
+use crate::ast::AstOrWord;
 use crate::ast::{AstCreateNetworkPolicy, AstNetworkPolicyPropertyKind};
 use crate::formatter::printer::Printer;
 use crate::formatter::FormatterError;
@@ -28,6 +29,14 @@ pub fn format_create_network_policy(
                 printer.push_keyword_token_id(replace_kw);
             }
         }
+        // OR ALTER, as written
+        if let Some(or_alter) = stmt
+            .or_clause
+            .filter(|clause| clause.word == AstOrWord::Alter)
+        {
+            printer.space();
+            printer.push_keywords_span(or_alter.span);
+        }
         printer.space();
         printer.push_span(s.network_span); // NETWORK is Identifier
         printer.space();
@@ -48,9 +57,12 @@ pub fn format_create_network_policy(
         printer.push_identifier_span_v2(s.policy_name_span);
     } else {
         printer.push_keyword_span(stmt.create_span);
-        if let Some(or_replace_span) = stmt.or_replace_span {
+        if let Some(or_clause) = stmt.or_clause {
             printer.space();
-            printer.push_span(or_replace_span);
+            match or_clause.word {
+                AstOrWord::Replace => printer.push_span(or_clause.span),
+                AstOrWord::Alter | AstOrWord::Refresh => printer.push_keywords_span(or_clause.span),
+            }
         }
         printer.space();
         printer.push_span(stmt.network_span);
@@ -201,7 +213,7 @@ pub fn format_create_network_policy(
 
     // Extras (unknown properties — preserve as-is)
     for extra in &stmt.extras {
-        printer.push_span(extra.span);
+        printer.push_span(extra.text.span);
     }
 
     Ok(())

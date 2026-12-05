@@ -11,14 +11,15 @@
 //!     [BLOCKED_IP_LIST = (...)]
 //!     [COMMENT = '...']
 
+use crate::ast::AstOrWord;
 use crate::ast::AstStmt;
 use crate::ast::{
     AstCreateNetworkPolicy, AstNetworkPolicyProperty, AstNetworkPolicyPropertyKind,
     AstUnknownClause, UnknownKind,
 };
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
-use crate::lexer::{Keyword, LiteralKind, Operator, Punctuation, Span, TokenKind};
-use crate::parser::core::Parser;
+use crate::lexer::{Keyword, Operator, Punctuation, Span, TokenKind};
+use crate::parser::core::{ends_statement, Parser, StatementContext};
 use crate::syntax::SyntaxCreateNetworkPolicy;
 
 impl<'a> Parser<'a> {
@@ -32,44 +33,9 @@ impl<'a> Parser<'a> {
         let create_span = create_tok.span;
         let create_token_id = self.last_token_id();
 
-        // Optional OR REPLACE
-        let (or_span, or_token_id, _replace_span, replace_token_id) =
-            if let Some(tok) = self.peek_non_trivia() {
-                if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                    let or_tok = self.advance().expect_invariant("OR keyword after peek");
-                    let or_span = or_tok.span;
-                    let or_token_id = self.last_token_id();
-
-                    let replace_tok = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["REPLACE".to_string()])?;
-                    if !matches!(replace_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                        return Err(ParseError::new(
-                            replace_tok.span,
-                            ParseErrorKind::InvalidStatement {
-                                message: "Expected REPLACE after OR".to_string(),
-                            },
-                        ));
-                    }
-                    let replace_span = replace_tok.span;
-                    let replace_token_id = self.last_token_id();
-
-                    let or_replace_span = Span {
-                        start: or_span.start,
-                        end: replace_span.end,
-                    };
-                    (
-                        Some(or_replace_span),
-                        Some(or_token_id),
-                        Some(replace_span),
-                        Some(replace_token_id),
-                    )
-                } else {
-                    (None, None, None, None)
-                }
-            } else {
-                (None, None, None, None)
-            };
+        // Optional OR REPLACE or OR ALTER
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
+        let (or_token_id, replace_token_id) = or_clause.replace_tokens();
 
         // NETWORK (Identifier, NOT Keyword!)
         let network_tok = self
@@ -162,66 +128,10 @@ impl<'a> Parser<'a> {
         let policy_name_span = self.parse_qualified_name_span()?;
 
         // Parse properties (all optional)
-        let mut properties = Vec::new();
-        let mut extras = Vec::new();
-
-        while let Some(tok) = self.peek_non_trivia() {
-            // Check if we've reached end of statement
-            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-                break;
-            }
-
-            // Try to parse a property
-            match self.try_parse_network_policy_property() {
-                Ok(prop) => properties.push(prop),
-                Err(_) => {
-                    // Unknown property - defensive design
-                    let start_pos = self.current_span().start;
-                    let unknown_tok = self
-                        .advance()
-                        .expect_invariant("unknown property token after peek");
-
-                    // Consume until next known property or end
-                    while let Some(tok) = self.peek_non_trivia() {
-                        if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-                            break;
-                        }
-                        if matches!(tok.kind, TokenKind::Identifier { .. }) {
-                            let lexeme_upper = tok.lexeme(self.source).to_uppercase();
-                            if lexeme_upper == "ALLOWED_IP_LIST"
-                                || lexeme_upper == "BLOCKED_IP_LIST"
-                                || lexeme_upper == "ALLOWED_NETWORK_RULE_LIST"
-                                || lexeme_upper == "BLOCKED_NETWORK_RULE_LIST"
-                                || lexeme_upper == "COMMENT"
-                            {
-                                break;
-                            }
-                        }
-                        self.advance();
-                    }
-
-                    let end_pos = self.current_span().start;
-                    extras.push(AstUnknownClause {
-                        introducer: Some(unknown_tok.span),
-                        span: Span {
-                            start: start_pos,
-                            end: end_pos,
-                        },
-                        kind: UnknownKind::Property,
-                        node_id: self.id_gen.next(),
-                    });
-                }
-            }
-        }
-
-        // Calculate statement span
-        let stmt_end = if let Some(last_prop) = properties.last() {
-            last_prop.span.end
-        } else if let Some(last_extra) = extras.last() {
-            last_extra.span.end
-        } else {
-            policy_name_span.end
-        };
+        let (properties, extras) = self.network_policy_properties();
+        let stmt_end = self
+            .last_consumed_span()
+            .map_or(policy_name_span.end, |last| last.end);
 
         let stmt_span = Span {
             start: create_span.start,
@@ -249,7 +159,7 @@ impl<'a> Parser<'a> {
             span: stmt_span,
             syntax_id: Some(syntax_id),
             create_span,
-            or_replace_span: or_span,
+            or_clause: or_clause.clause(),
             network_span,
             policy_span,
             if_not_exists_span,
@@ -258,6 +168,49 @@ impl<'a> Parser<'a> {
             extras,
         };
         Ok(AstStmt::CreateNetworkPolicy(Box::new(ast)))
+    }
+
+    /// The network policy properties from the current token up to the end of
+    /// the statement, or to another statement. Text there that is no
+    /// property is kept, up to the next word that names one.
+    pub(crate) fn network_policy_properties(
+        &mut self,
+    ) -> (Vec<AstNetworkPolicyProperty>, Vec<AstUnknownClause>) {
+        const NAMES: &[&[&str]] = &[
+            &["ALLOWED_IP_LIST"],
+            &["BLOCKED_IP_LIST"],
+            &["ALLOWED_NETWORK_RULE_LIST"],
+            &["BLOCKED_NETWORK_RULE_LIST"],
+            &["COMMENT"],
+        ];
+        let ends = |p: &Self, i: usize| {
+            p.tokens.get(i).is_none_or(ends_statement)
+                || p.starts_statement(i, StatementContext::Recovery)
+        };
+        let mut properties = Vec::new();
+        let mut extras = Vec::new();
+        loop {
+            let property = self.try_read(|p| p.try_parse_network_policy_property().ok());
+            if let Some(property) = property {
+                properties.push(property);
+                continue;
+            }
+            let first = self.idx;
+            if ends(self, first) {
+                return (properties, extras);
+            }
+            let mut past = first + 1;
+            while !ends(self, past) && self.any_words_end(past, NAMES).is_none() {
+                past += 1;
+            }
+            self.idx = past;
+            extras.extend(self.tokens_span(first, past).map(|span| AstUnknownClause {
+                introducer: Some(self.tokens[first].span),
+                text: crate::ast::UnreadText { span },
+                kind: UnknownKind::Property,
+                node_id: self.id_gen.next(),
+            }));
+        }
     }
 
     /// Parse a network policy property: ALLOWED_IP_LIST = (...), etc.
@@ -326,7 +279,7 @@ impl<'a> Parser<'a> {
                 // written alone (`ADD ALLOWED_NETWORK_RULE_LIST = 'rule'`).
                 let alone = self
                     .peek_non_trivia()
-                    .filter(|t| matches!(t.kind, TokenKind::Literal(LiteralKind::String)));
+                    .filter(|t| t.kind.is_string_literal());
                 let (list_span, lparen_token, rparen_token, rules) = match alone {
                     Some(rule) => {
                         self.advance();
@@ -373,7 +326,7 @@ impl<'a> Parser<'a> {
                 let comment_tok = self
                     .advance()
                     .ok_or_eof(self.current_span(), vec!["string".to_string()])?;
-                if !matches!(comment_tok.kind, TokenKind::Literal(LiteralKind::String)) {
+                if !comment_tok.kind.is_string_literal() {
                     return Err(ParseError::new(
                         comment_tok.span,
                         ParseErrorKind::UnexpectedToken {
@@ -442,7 +395,7 @@ impl<'a> Parser<'a> {
             let val_tok = self
                 .advance()
                 .ok_or_eof(self.current_span(), vec!["string".to_string()])?;
-            if !matches!(val_tok.kind, TokenKind::Literal(LiteralKind::String)) {
+            if !val_tok.kind.is_string_literal() {
                 return Err(ParseError::new(
                     val_tok.span,
                     ParseErrorKind::UnexpectedToken {

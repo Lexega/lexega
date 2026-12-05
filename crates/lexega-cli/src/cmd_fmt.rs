@@ -23,8 +23,16 @@ use lexega_core::parse_sql_with_dialect;
 
 use super::extension::{Capability, Extension, FormatRenderOptions, FormatRenderer};
 
+use super::cmd_analyze::DIALECT;
 use super::io::{collect_sql_files, has_jinja_syntax, resolve_dialect, strip_bom};
+#[cfg(debug_assertions)]
+use super::options::Table;
+use super::options::{
+    fail, refuse, Arg, Choice, Declaration, Fold, Found, Grammar, Missing, ParseError, Parser,
+    ValueSet, HELP,
+};
 use super::usage::print_fmt_usage;
+use crate::option_table;
 
 #[allow(clippy::too_many_arguments)] // one argument per `fmt` option the batch applies
 pub fn format_batch(
@@ -360,6 +368,313 @@ fn is_glob(path: &str) -> bool {
     path.contains('*') || path.contains('?')
 }
 
+fn compact_style(_: FormatterConfig) -> FormatterConfig {
+    FormatterConfig::compact()
+}
+
+fn readable_style(_: FormatterConfig) -> FormatterConfig {
+    FormatterConfig::readable()
+}
+
+fn ultra_style(_: FormatterConfig) -> FormatterConfig {
+    FormatterConfig::ultra_readable()
+}
+
+fn default_style(_: FormatterConfig) -> FormatterConfig {
+    FormatterConfig::default()
+}
+
+/// The configuration as loaded.
+fn custom_style(config: FormatterConfig) -> FormatterConfig {
+    config
+}
+
+/// The styles `--style` takes, each with how it sets the configuration
+/// loaded from `.lexega.toml`.
+pub const STYLES: ValueSet<fn(FormatterConfig) -> FormatterConfig> = ValueSet::new(
+    Fold::Exact,
+    &[
+        (compact_style, Choice::new("compact").aliases(&["c"])),
+        (readable_style, Choice::new("readable").aliases(&["r"])),
+        (
+            ultra_style,
+            Choice::new("ultra").aliases(&["u", "ultra-readable", "ultra_readable"]),
+        ),
+        (default_style, Choice::new("default").hidden()),
+        (custom_style, Choice::new("custom").hidden()),
+    ],
+);
+
+/// The casings `--keyword-case` takes.
+#[cfg(debug_assertions)]
+const KEYWORD_CASES: ValueSet<lexega_core::KeywordCase> = ValueSet::new(
+    Fold::Lowercase,
+    &[
+        (lexega_core::KeywordCase::Upper, Choice::new("upper")),
+        (lexega_core::KeywordCase::Lower, Choice::new("lower")),
+        (lexega_core::KeywordCase::Title, Choice::new("title")),
+        (lexega_core::KeywordCase::Preserve, Choice::new("preserve")),
+    ],
+);
+
+/// The casings `--identifier-case` takes.
+#[cfg(debug_assertions)]
+const IDENTIFIER_CASES: ValueSet<lexega_core::IdentifierCase> = ValueSet::new(
+    Fold::Lowercase,
+    &[
+        (lexega_core::IdentifierCase::Upper, Choice::new("upper")),
+        (lexega_core::IdentifierCase::Lower, Choice::new("lower")),
+        (
+            lexega_core::IdentifierCase::Preserve,
+            Choice::new("preserve"),
+        ),
+    ],
+);
+
+/// An option of `fmt`, with its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FmtArg {
+    Dialect(String),
+    Stdin,
+    Output(String),
+    Recursive,
+    Write,
+    Jobs(String),
+    #[cfg(debug_assertions)]
+    Config(String),
+    #[cfg(debug_assertions)]
+    NoConfig,
+    Style(String),
+    #[cfg(debug_assertions)]
+    KeywordCase(String),
+    #[cfg(debug_assertions)]
+    IdentifierCase(String),
+    #[cfg(debug_assertions)]
+    AliasAlignMaxWidth(String),
+    #[cfg(debug_assertions)]
+    NormalizeQuotedIdentifiers,
+    Check,
+    VerifyOnly,
+    Quiet,
+    #[cfg(debug_assertions)]
+    Verify,
+    #[cfg(debug_assertions)]
+    NoVerify,
+    DebugTokens,
+    DebugStmts,
+    UseCst,
+    Help,
+    Jinja,
+    RenderJinja,
+    DbtProject(String),
+    DbtProfile(String),
+    LoadMacros,
+    FailOnMissingPackages,
+    Var(String),
+    VarFile(String),
+    #[cfg(debug_assertions)]
+    JinjaPreserve,
+    #[cfg(debug_assertions)]
+    JinjaFormatSql(String),
+    #[cfg(debug_assertions)]
+    JinjaIndentDelim(String),
+    #[cfg(debug_assertions)]
+    JinjaContentIndent(String),
+    /// A formatter setting a debug build takes on the command line.
+    #[cfg(debug_assertions)]
+    Setting(settings::FormatSetting, String),
+}
+
+option_table! {
+    /// The options of `fmt`.
+    pub enum FmtOption for FmtArg in FMT_OPTIONS {
+        Dialect(text) = DIALECT,
+        Stdin = Declaration::flag("--stdin")
+            .help(&["Read SQL from stdin (auto-detected when piped)"]),
+        Output(text) = Declaration::text("--output", "<file>", Missing::SaysWithUsage("--output requires a filename"))
+            .short("-o")
+            .help(&["Write output to file instead of stdout"]),
+        Recursive = Declaration::flag("--recursive")
+            .short("-r")
+            .help(&["Recursively format all *.sql files in directory"]),
+        Write = Declaration::flag("--write")
+            .short("-w")
+            .help(&["Write formatted output back to source files"]),
+        Jobs(text) = Declaration::text("--jobs", "<n>", Missing::SaysWithUsage("--jobs requires a number"))
+            .short("-j")
+            .help(&["Parallel jobs (default: CPU count)"]),
+        #[cfg(debug_assertions)]
+        Config(text) = Declaration::text(
+            "--config",
+            "<file>",
+            Missing::SaysWithUsage("--config requires a path to .lexega.toml"),
+        )
+        .help(&["Use specific .lexega.toml config file"])
+        .debug_builds(),
+        #[cfg(debug_assertions)]
+        NoConfig = Declaration::flag("--no-config")
+            .help(&["Ignore .lexega.toml config file"])
+            .debug_builds(),
+        Style(text) = Declaration::one_of(
+            "--style",
+            "<style>",
+            &STYLES,
+            Missing::SaysWithUsage("--style/--preset requires a style name (compact, readable, ultra)"),
+        )
+        .short("-s")
+        .aliases(&["--preset"])
+        .help(&["Formatting style (compact, readable, ultra)"]),
+        #[cfg(debug_assertions)]
+        KeywordCase(text) = Declaration::one_of(
+            "--keyword-case",
+            "<case>",
+            &KEYWORD_CASES,
+            Missing::SaysWithUsage("--keyword-case requires a value (upper, lower, title, preserve)"),
+        )
+        .help(&["Keyword casing (upper, lower, title, preserve)"])
+        .debug_builds(),
+        #[cfg(debug_assertions)]
+        IdentifierCase(text) = Declaration::one_of(
+            "--identifier-case",
+            "<case>",
+            &IDENTIFIER_CASES,
+            Missing::SaysWithUsage("--identifier-case requires a value (upper, lower, preserve)"),
+        )
+        .help(&["Identifier casing (upper, lower, preserve)"])
+        .debug_builds(),
+        #[cfg(debug_assertions)]
+        AliasAlignMaxWidth(text) = Declaration::text(
+            "--alias-align-max-width",
+            "<n>",
+            Missing::SaysWithUsage("--alias-align-max-width requires a numeric value"),
+        )
+        .help(&["Max width for alias alignment (0=unlimited, default=60)"])
+        .debug_builds(),
+        #[cfg(debug_assertions)]
+        NormalizeQuotedIdentifiers = Declaration::flag("--normalize-quoted-identifiers")
+            .short("-Q")
+            .help(&[
+                "Apply identifier casing to quoted identifiers",
+                "(matches QUOTED_IDENTIFIERS_IGNORE_CASE=TRUE)",
+            ])
+            .debug_builds(),
+        Check = Declaration::flag("--check")
+            .help(&["Check if files would be reformatted (CI mode, exit 0=no changes, 1=would change)"]),
+        VerifyOnly = Declaration::flag("--verify-only")
+            .help(&["Verify formatting safety without writing (exit 0=safe, 1=unsafe)"]),
+        Quiet = Declaration::flag("--quiet")
+            .short("-q")
+            .help(&["Suppress progress output (for scripting)"]),
+        #[cfg(debug_assertions)]
+        Verify = Declaration::flag("--verify")
+            .help(&["Enable verification (always on in release builds)"])
+            .debug_builds(),
+        #[cfg(debug_assertions)]
+        NoVerify = Declaration::flag("--no-verify")
+            .help(&["Skip verification step (faster, less safe)"])
+            .debug_builds(),
+        DebugTokens = Declaration::flag("--debug-tokens")
+            .help(&["Dump lexer tokens and trivia for debugging"])
+            .debug_builds(),
+        DebugStmts = Declaration::flag("--debug-stmts")
+            .help(&["Dump parsed statements with spans and types"])
+            .debug_builds(),
+        UseCst = Declaration::flag("--use-cst")
+            .aliases(&["--v2", "--use-cst-formatter"])
+            .help(&["Accepted: the CST formatter is the only formatter"]),
+        Help = HELP,
+        Jinja = Declaration::flag("--jinja")
+            .help(&["Enable Jinja template support (preserves templates in output)"]),
+        RenderJinja = Declaration::flag("--render-jinja")
+            .aliases(&["--render"])
+            .help(&["Render/execute Jinja templates (converts to pure SQL)"])
+            .offered(Capability::TemplateRendering),
+        DbtProject(text) = Declaration::text(
+            "--dbt-project",
+            "<path>",
+            Missing::SaysWithUsage("--dbt-project requires a directory path"),
+        )
+        .help(&["dbt project to render every file under (default: the one each file is in)"])
+        .offered(Capability::TemplateRendering),
+        DbtProfile(text) = Declaration::text(
+            "--dbt-profile",
+            "<name>",
+            Missing::SaysWithUsage("--dbt-profile requires a profile name"),
+        )
+        .help(&["Use specific dbt profile"])
+        .offered(Capability::TemplateRendering),
+        LoadMacros = Declaration::flag("--load-macros")
+            .help(&["Accepted: the project's macros and dbt_packages/ always load"])
+            .offered(Capability::TemplateRendering),
+        FailOnMissingPackages = Declaration::flag("--fail-on-missing-packages")
+            .help(&["Fail if required dbt package macros are missing"])
+            .offered(Capability::TemplateRendering),
+        Var(text) = Declaration::text("--var", "KEY=VALUE", Missing::SaysWithUsage("--var requires KEY=VALUE"))
+            .help(&["Set Jinja variable (repeatable, auto-enables rendering)"])
+            .offered(Capability::TemplateRendering),
+        VarFile(text) = Declaration::text("--var-file", "<file>", Missing::SaysWithUsage("--var-file requires a filename"))
+            .help(&["Load variables from JSON/YAML"])
+            .offered(Capability::TemplateRendering),
+        #[cfg(debug_assertions)]
+        JinjaPreserve = Declaration::flag("--jinja-preserve")
+            .help(&["Preserve original Jinja block formatting"])
+            .debug_builds(),
+        #[cfg(debug_assertions)]
+        JinjaFormatSql(text) = Declaration::text(
+            "--jinja-format-sql",
+            "<v>",
+            Missing::Says("--jinja-format-sql requires true/false"),
+        )
+        .help(&["Format SQL inside Jinja blocks (true/false)"])
+        .debug_builds(),
+        #[cfg(debug_assertions)]
+        JinjaIndentDelim(text) = Declaration::text(
+            "--jinja-indent-delim",
+            "<v>",
+            Missing::Says("--jinja-indent-delim requires true/false"),
+        )
+        .help(&["Indent {% %} relative to SQL (true/false)"])
+        .debug_builds(),
+        #[cfg(debug_assertions)]
+        JinjaContentIndent(text) = Declaration::text(
+            "--jinja-content-indent",
+            "N",
+            Missing::Says("--jinja-content-indent requires a number"),
+        )
+        .help(&["Extra indent for SQL in Jinja branches"])
+        .debug_builds(),
+    }
+}
+
+/// The formatter settings a debug build's `fmt` takes on the command line.
+#[cfg(debug_assertions)]
+pub(crate) fn format_settings() -> &'static Table<settings::FormatSetting, FmtArg> {
+    &settings::FORMAT_SETTINGS
+}
+
+/// What a `fmt` command line names: an option, or in a debug build a
+/// formatter setting.
+fn find_fmt_arg(arg: &str) -> Option<Found<FmtArg>> {
+    let found = FMT_OPTIONS.find(arg);
+    #[cfg(debug_assertions)]
+    let found = found.or_else(|| settings::FORMAT_SETTINGS.find(arg));
+    found
+}
+
+/// Stop on a command line `fmt` does not take.
+fn refuse_fmt_line(program: &str, ext: &dyn Extension, error: &ParseError<'_>) -> ! {
+    match error {
+        ParseError::Unknown(arg) => {
+            eprintln!("Error: Unknown option: {}", arg);
+            eprintln!("Run '{} fmt --help' for usage information.", program);
+            process::exit(1);
+        }
+        ParseError::Missing { .. } | ParseError::Repeated(_) | ParseError::Refused { .. } => {
+            refuse(error, || print_fmt_usage(program, ext))
+        }
+    }
+}
+
 /// Handle the `fmt` subcommand for SQL formatting
 pub fn handle_fmt_command(args: &[String], ext: &dyn Extension) {
     // Parse arguments (skip program name and "fmt" subcommand)
@@ -368,12 +683,8 @@ pub fn handle_fmt_command(args: &[String], ext: &dyn Extension) {
     let mut style: Option<String> = None;
     #[cfg(debug_assertions)]
     let mut keyword_case: Option<String> = None;
-    #[cfg(not(debug_assertions))]
-    let keyword_case: Option<String> = None;
     #[cfg(debug_assertions)]
     let mut identifier_case: Option<String> = None;
-    #[cfg(not(debug_assertions))]
-    let identifier_case: Option<String> = None;
     #[cfg(debug_assertions)]
     let mut alias_align_max_width: Option<usize> = None;
     #[cfg(not(debug_assertions))]
@@ -439,365 +750,121 @@ pub fn handle_fmt_command(args: &[String], ext: &dyn Extension) {
     // SQL dialect (defaults to Snowflake)
     let mut dialect_name: Option<String> = None;
 
-    // Config overrides from CLI flags
+    // Formatter settings a debug build takes on the command line, applied
+    // in order after everything else.
     #[cfg(debug_assertions)]
-    let mut config_overrides: Vec<(&str, String)> = Vec::new();
-    #[cfg(not(debug_assertions))]
-    let config_overrides: Vec<(&str, String)> = Vec::new();
+    let mut setting_overrides: Vec<(settings::FormatSetting, String)> = Vec::new();
 
-    // Start at index 2 to skip program name and "fmt" subcommand
-    let mut i = 2;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "--stdin" => {
-                use_stdin = true;
-                i += 1;
+    // After the program name and `fmt`.
+    let parser = Parser::new(args, 2, Grammar::NO_END, find_fmt_arg);
+    for arg in parser {
+        let arg = match arg {
+            Ok(Arg::Positional(input)) => {
+                inputs.push(input.to_string());
+                continue;
             }
-            "--output" | "-o" => {
-                if i + 1 >= args.len() {
-                    eprintln!("Error: --output requires a filename");
-                    print_fmt_usage(&args[0], ext);
-                    process::exit(1);
-                }
-                output_file = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--preset" | "--style" | "-s" => {
-                if i + 1 >= args.len() {
-                    eprintln!(
-                        "Error: --style/--preset requires a style name (compact, readable, ultra)"
-                    );
-                    print_fmt_usage(&args[0], ext);
-                    process::exit(1);
-                }
-                style = Some(args[i + 1].clone());
-                i += 2;
-            }
+            Ok(Arg::Option(arg)) => arg,
+            Err(error) => refuse_fmt_line(&args[0], ext, &error),
+        };
+        match arg {
             #[cfg(debug_assertions)]
-            "--keyword-case" => {
-                if i + 1 >= args.len() {
-                    eprintln!(
-                        "Error: --keyword-case requires a value (upper, lower, title, preserve)"
-                    );
-                    print_fmt_usage(&args[0], ext);
-                    process::exit(1);
-                }
-                keyword_case = Some(args[i + 1].clone());
-                i += 2;
-            }
+            FmtArg::Setting(setting, value) => setting_overrides.push((setting, value)),
+            FmtArg::Stdin => use_stdin = true,
+            FmtArg::Output(value) => output_file = Some(value),
+            FmtArg::Style(value) => style = Some(value),
             #[cfg(debug_assertions)]
-            "--identifier-case" => {
-                if i + 1 >= args.len() {
-                    eprintln!("Error: --identifier-case requires a value (upper, lower, preserve)");
-                    print_fmt_usage(&args[0], ext);
-                    process::exit(1);
-                }
-                identifier_case = Some(args[i + 1].clone());
-                i += 2;
-            }
+            FmtArg::KeywordCase(value) => keyword_case = Some(value),
             #[cfg(debug_assertions)]
-            "--alias-align-max-width" => {
-                if i + 1 >= args.len() {
-                    eprintln!("Error: --alias-align-max-width requires a numeric value");
-                    print_fmt_usage(&args[0], ext);
-                    process::exit(1);
-                }
-                match args[i + 1].parse::<usize>() {
-                    Ok(n) => alias_align_max_width = Some(n),
-                    Err(_) => {
-                        eprintln!("Error: --alias-align-max-width must be a number");
-                        process::exit(1);
-                    }
-                }
-                i += 2;
-            }
-            "--check" => {
-                check_mode = true;
-                i += 1;
-            }
-            "--verify-only" => {
-                verify_only_mode = true;
-                i += 1;
-            }
+            FmtArg::IdentifierCase(value) => identifier_case = Some(value),
             #[cfg(debug_assertions)]
-            "--verify" => {
-                verify_mode = true;
-                i += 1;
-            }
-            "--use-cst" | "--v2" | "--use-cst-formatter" => {
-                // v2 formatter is now the default (and only) formatter
-                i += 1;
-            }
-            "--recursive" | "-r" => {
-                recursive = true;
-                i += 1;
-            }
-            "--write" | "-w" => {
-                write_back = true;
-                i += 1;
-            }
-            "--jobs" | "-j" => {
-                if i + 1 >= args.len() {
-                    eprintln!("Error: --jobs requires a number");
-                    print_fmt_usage(&args[0], ext);
-                    process::exit(1);
-                }
-                match args[i + 1].parse::<usize>() {
-                    Ok(n) if n > 0 => jobs = Some(n),
-                    _ => {
-                        eprintln!("Error: --jobs must be a positive number");
-                        process::exit(1);
-                    }
-                }
-                i += 2;
-            }
+            FmtArg::AliasAlignMaxWidth(value) => match value.parse::<usize>() {
+                Ok(n) => alias_align_max_width = Some(n),
+                Err(_) => fail("--alias-align-max-width must be a number"),
+            },
+            FmtArg::Check => check_mode = true,
+            FmtArg::VerifyOnly => verify_only_mode = true,
             #[cfg(debug_assertions)]
-            "--config" => {
-                if i + 1 >= args.len() {
-                    eprintln!("Error: --config requires a path to .lexega.toml");
-                    print_fmt_usage(&args[0], ext);
-                    process::exit(1);
-                }
-                config_file = Some(args[i + 1].clone());
-                i += 2;
-            }
+            FmtArg::Verify => verify_mode = true,
+            // The CST formatter is the only one.
+            FmtArg::UseCst => {}
+            FmtArg::Recursive => recursive = true,
+            FmtArg::Write => write_back = true,
+            FmtArg::Jobs(value) => match value.parse::<usize>() {
+                Ok(n) if n > 0 => jobs = Some(n),
+                _ => fail("--jobs must be a positive number"),
+            },
             #[cfg(debug_assertions)]
-            "--no-config" => {
-                no_config = true;
-                i += 1;
-            }
+            FmtArg::Config(value) => config_file = Some(value),
             #[cfg(debug_assertions)]
-            "--normalize-quoted-identifiers" | "-Q" => {
-                normalize_quoted_identifiers = true;
-                i += 1;
-            }
+            FmtArg::NoConfig => no_config = true,
             #[cfg(debug_assertions)]
-            "--no-verify" => {
-                no_verify = true;
-                i += 1;
-            }
-            "--jinja" => {
-                enable_jinja = true;
-                i += 1;
-            }
-            "--render-jinja" | "--render" => {
-                // Force template rendering even with no explicit variables.
-                // This is useful for `--lint` on rendered SQL.
-                // Keep --render as alias for backward compatibility
+            FmtArg::NormalizeQuotedIdentifiers => normalize_quoted_identifiers = true,
+            #[cfg(debug_assertions)]
+            FmtArg::NoVerify => no_verify = true,
+            FmtArg::Jinja => enable_jinja = true,
+            // Renders the template even with no variable given.
+            FmtArg::RenderJinja => {
                 enable_jinja = true;
                 force_render_jinja = true;
-                i += 1;
             }
             #[cfg(debug_assertions)]
-            "--jinja-preserve" => {
-                jinja_preserve = true;
-                i += 1;
-            }
+            FmtArg::JinjaPreserve => jinja_preserve = true,
             #[cfg(debug_assertions)]
-            "--jinja-format-sql" => {
-                if i + 1 >= args.len() {
-                    eprintln!("Error: --jinja-format-sql requires true/false");
-                    process::exit(1);
-                }
+            FmtArg::JinjaFormatSql(value) => {
                 jinja_format_sql = Some(matches!(
-                    args[i + 1].to_lowercase().as_str(),
+                    value.to_lowercase().as_str(),
                     "true" | "1" | "yes"
                 ));
-                i += 2;
             }
             #[cfg(debug_assertions)]
-            "--jinja-indent-delim" => {
-                if i + 1 >= args.len() {
-                    eprintln!("Error: --jinja-indent-delim requires true/false");
-                    process::exit(1);
-                }
+            FmtArg::JinjaIndentDelim(value) => {
                 jinja_indent_delimiters = Some(matches!(
-                    args[i + 1].to_lowercase().as_str(),
+                    value.to_lowercase().as_str(),
                     "true" | "1" | "yes"
                 ));
-                i += 2;
             }
             #[cfg(debug_assertions)]
-            "--jinja-content-indent" => {
-                if i + 1 >= args.len() {
-                    eprintln!("Error: --jinja-content-indent requires a number");
-                    process::exit(1);
-                }
-                if let Ok(n) = args[i + 1].parse::<usize>() {
-                    jinja_content_indent = Some(n);
-                } else {
-                    eprintln!("Error: --jinja-content-indent requires a number");
-                    process::exit(1);
-                }
-                i += 2;
-            }
-            "--var" => {
-                if i + 1 >= args.len() {
-                    eprintln!("Error: --var requires KEY=VALUE");
-                    print_fmt_usage(&args[0], ext);
-                    process::exit(1);
-                }
-                let pair = &args[i + 1];
-                let parts: Vec<&str> = pair.splitn(2, '=').collect();
-                if parts.len() != 2 {
-                    eprintln!("Error: --var requires KEY=VALUE format (got '{}')", pair);
-                    process::exit(1);
-                }
-                jinja_vars.push((parts[0].to_string(), parts[1].to_string()));
-                i += 2;
-            }
-            "--var-file" => {
-                if i + 1 >= args.len() {
-                    eprintln!("Error: --var-file requires a filename");
-                    print_fmt_usage(&args[0], ext);
-                    process::exit(1);
-                }
-                jinja_var_files.push(args[i + 1].clone());
-                i += 2;
-            }
-            "--dbt-profile" => {
-                if i + 1 >= args.len() {
-                    eprintln!("Error: --dbt-profile requires a profile name");
-                    print_fmt_usage(&args[0], ext);
-                    process::exit(1);
-                }
-                dbt_profile = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--dbt-project" => {
-                if i + 1 >= args.len() {
-                    eprintln!("Error: --dbt-project requires a directory path");
-                    print_fmt_usage(&args[0], ext);
-                    process::exit(1);
-                }
-                dbt_project_path = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--load-macros" => {
-                _load_macros = true;
-                i += 1;
-            }
-            "--fail-on-missing-packages" => {
-                fail_on_missing_packages = true;
-                i += 1;
-            }
-            "--dialect" => {
-                if i + 1 >= args.len() {
-                    eprintln!(
-                        "Error: --dialect requires a value ({})",
-                        super::io::DIALECT_OPTIONS
-                    );
-                    process::exit(1);
-                }
-                dialect_name = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--debug-tokens" => {
+            FmtArg::JinjaContentIndent(value) => match value.parse::<usize>() {
+                Ok(n) => jinja_content_indent = Some(n),
+                Err(_) => fail("--jinja-content-indent requires a number"),
+            },
+            FmtArg::Var(pair) => match pair.split_once('=') {
+                Some((key, value)) => jinja_vars.push((key.to_string(), value.to_string())),
+                None => fail(format!("--var requires KEY=VALUE format (got '{}')", pair)),
+            },
+            FmtArg::VarFile(value) => jinja_var_files.push(value),
+            FmtArg::DbtProfile(value) => dbt_profile = Some(value),
+            FmtArg::DbtProject(value) => dbt_project_path = Some(value),
+            FmtArg::LoadMacros => _load_macros = true,
+            FmtArg::FailOnMissingPackages => fail_on_missing_packages = true,
+            FmtArg::Dialect(value) => dialect_name = Some(value),
+            FmtArg::DebugTokens => {
                 #[cfg(debug_assertions)]
                 {
                     debug_tokens = true;
-                    i += 1;
                 }
-
                 #[cfg(not(debug_assertions))]
                 {
                     eprintln!("Error: --debug-tokens is only available in debug builds.");
                     process::exit(2);
                 }
             }
-            "--debug-stmts" => {
+            FmtArg::DebugStmts => {
                 #[cfg(debug_assertions)]
                 {
                     debug_stmts = true;
-                    i += 1;
                 }
-
                 #[cfg(not(debug_assertions))]
                 {
                     eprintln!("Error: --debug-stmts is only available in debug builds.");
                     process::exit(2);
                 }
             }
-            "--help" | "-h" => {
+            FmtArg::Help => {
                 print_fmt_usage(&args[0], ext);
                 process::exit(0);
             }
-            "--quiet" | "-q" => {
-                quiet_mode = true;
-                i += 1;
-            }
-            // Config options that take values (only available in debug builds)
-            #[cfg(debug_assertions)]
-            opt @ ("--indent-width"
-            | "--max-line-length"
-            | "--comma-style"
-            | "--trailing-comma"
-            | "--clauses-on-newlines"
-            | "--select-items-on-newlines"
-            | "--where-conditions-on-newlines"
-            | "--joins-on-newlines"
-            | "--group-by-items-on-newlines"
-            | "--order-by-items-on-newlines"
-            | "--from-tables-on-newlines"
-            | "--spaces-around-operators"
-            | "--space-after-comma"
-            | "--align-select-items"
-            | "--align-select-aliases"
-            | "--align-joins"
-            | "--align-join-conditions"
-            | "--join-on-clause-on-newline"
-            | "--indent-join-on-clause"
-            | "--boolean-operator-position"
-            | "--align-column-definitions"
-            | "--align-update-set"
-            | "--indent-clauses"
-            | "--indent-subqueries"
-            | "--uppercase-boolean-operators"
-            | "--semicolon-on-newline"
-            | "--indent-case-then"
-            | "--parenthesized-expr-style"
-            | "--normalize-join-keywords"
-            | "--scripting-statement-spacing"
-            | "--compact-simple-select"
-            | "--case-when-aligned"
-            | "--case-style-compact"
-            | "--case-expression-on-newline"
-            | "--in-list-threshold"
-            | "--in-list-items-per-line"
-            | "--in-list-style"
-            | "--window-function-on-newline"
-            | "--partition-by-on-newline"
-            | "--order-by-in-window-on-newline"
-            | "--window-frame-style"
-            | "--cte-name-on-newline"
-            | "--cte-indent-style"
-            | "--subquery-paren-style"
-            | "--flatten-style"
-            | "--copy-into-options-style"
-            | "--match-recognize-format"
-            | "--match-recognize-measures-style"
-            | "--match-recognize-define-style"
-            | "--array-literal-style"
-            | "--match-recognize-on-newline"
-            | "--array-literal-threshold"
-            | "--object-literal-style") => {
-                if i + 1 >= args.len() {
-                    eprintln!("Error: {} requires a value", opt);
-                    process::exit(1);
-                }
-                config_overrides.push((opt, args[i + 1].clone()));
-                i += 2;
-            }
-            arg if arg.starts_with('-') => {
-                eprintln!("Error: Unknown option: {}", arg);
-                eprintln!("Run '{} fmt --help' for usage information.", args[0]);
-                process::exit(1);
-            }
-            _ => {
-                inputs.push(args[i].clone());
-                i += 1;
-            }
+            FmtArg::Quiet => quiet_mode = true,
         }
     }
 
@@ -875,48 +942,36 @@ pub fn handle_fmt_command(args: &[String], ext: &dyn Extension) {
 
     // Apply style preset (overrides config file settings)
     config = match style.as_deref() {
-        Some("compact") | Some("c") => FormatterConfig::compact(),
-        Some("readable") | Some("r") => FormatterConfig::readable(),
-        Some("ultra") | Some("u") | Some("ultra-readable") | Some("ultra_readable") => {
-            FormatterConfig::ultra_readable()
-        }
-        Some("default") => FormatterConfig::default(),
-        Some("custom") => config, // Keep loaded config
-        Some(s) => {
-            eprintln!("Error: Unknown style '{}'. Valid styles: compact, readable, ultra, default, custom", s);
-            process::exit(1);
-        }
+        Some(name) => match STYLES.read(name) {
+            Some(apply) => apply(config),
+            None => fail(format!(
+                "Unknown style '{}'. Valid styles: compact, readable, ultra, default, custom",
+                name
+            )),
+        },
         None => config, // Keep loaded config
     };
 
     // Apply keyword casing override (takes precedence over config file)
+    #[cfg(debug_assertions)]
     if let Some(case) = keyword_case {
-        config.keyword_case = match case.to_lowercase().as_str() {
-            "upper" => lexega_core::KeywordCase::Upper,
-            "lower" => lexega_core::KeywordCase::Lower,
-            "title" => lexega_core::KeywordCase::Title,
-            "preserve" => lexega_core::KeywordCase::Preserve,
-            _ => {
-                eprintln!("Error: Invalid keyword case '{}'. Valid options: upper, lower, title, preserve", case);
-                process::exit(1);
-            }
-        };
+        config.keyword_case = KEYWORD_CASES.read(&case).unwrap_or_else(|| {
+            fail(format!(
+                "Invalid keyword case '{}'. Valid options: upper, lower, title, preserve",
+                case
+            ))
+        });
     }
 
     // Apply identifier casing override (takes precedence over config file)
+    #[cfg(debug_assertions)]
     if let Some(case) = identifier_case {
-        config.identifier_case = match case.to_lowercase().as_str() {
-            "upper" => lexega_core::IdentifierCase::Upper,
-            "lower" => lexega_core::IdentifierCase::Lower,
-            "preserve" => lexega_core::IdentifierCase::Preserve,
-            _ => {
-                eprintln!(
-                    "Error: Invalid identifier case '{}'. Valid options: upper, lower, preserve",
-                    case
-                );
-                process::exit(1);
-            }
-        };
+        config.identifier_case = IDENTIFIER_CASES.read(&case).unwrap_or_else(|| {
+            fail(format!(
+                "Invalid identifier case '{}'. Valid options: upper, lower, preserve",
+                case
+            ))
+        });
     }
 
     // Apply alias alignment width override
@@ -952,7 +1007,7 @@ pub fn handle_fmt_command(args: &[String], ext: &dyn Extension) {
                 eprintln!(
                     "Error: Unknown dialect '{}'. Valid options: {}",
                     name,
-                    super::io::DIALECT_OPTIONS
+                    super::io::dialect_options()
                 );
                 process::exit(1);
             }
@@ -964,263 +1019,10 @@ pub fn handle_fmt_command(args: &[String], ext: &dyn Extension) {
         config.skip_verification = true;
     }
 
-    // Apply all config overrides from CLI flags
-    for (flag, value) in config_overrides {
-        let bool_value = matches!(value.to_lowercase().as_str(), "true" | "1" | "yes");
-
-        match flag {
-            "--indent-width" => {
-                if let Ok(n) = value.parse::<usize>() {
-                    config.indent_style = lexega_core::IndentStyle::Spaces(n);
-                }
-            }
-            "--max-line-length" => {
-                if let Ok(v) = value.parse::<usize>() {
-                    config.max_line_length = v;
-                }
-            }
-            "--trailing-comma" => {
-                config.trailing_commas = bool_value;
-            }
-            "--clauses-on-newlines" => {
-                config.clauses_on_newlines = bool_value;
-            }
-            "--select-items-on-newlines" => {
-                config.select_items_on_newlines = bool_value;
-            }
-            "--where-conditions-on-newlines" => {
-                config.where_conditions_on_newlines = bool_value;
-            }
-            "--joins-on-newlines" => {
-                config.joins_on_newlines = bool_value;
-            }
-            "--group-by-items-on-newlines" => {
-                config.group_by_items_on_newlines = bool_value;
-            }
-            "--order-by-items-on-newlines" => {
-                config.order_by_items_on_newlines = bool_value;
-            }
-            "--from-tables-on-newlines" => {
-                config.from_tables_on_newlines = bool_value;
-            }
-            "--spaces-around-operators" => {
-                config.spaces_around_operators = bool_value;
-            }
-            "--space-after-comma" => {
-                config.space_after_comma = bool_value;
-            }
-            "--align-select-items" | "--align-select-aliases" => {
-                config.align_select_aliases = bool_value;
-            }
-            "--align-joins" => {
-                config.align_joins = bool_value;
-            }
-            "--align-join-conditions" => {
-                config.align_join_conditions = bool_value;
-            }
-            "--join-on-clause-on-newline" => {
-                config.join_on_clause_on_newline = bool_value;
-            }
-            "--indent-join-on-clause" => {
-                config.indent_join_on_clause = bool_value;
-            }
-            "--boolean-operator-position" => {
-                use lexega_core::BooleanOperatorPosition;
-                config.boolean_operator_position = match value.to_lowercase().as_str() {
-                    "end" | "e" => BooleanOperatorPosition::End,
-                    "start" | "s" => BooleanOperatorPosition::Start,
-                    _ => BooleanOperatorPosition::End,
-                };
-            }
-            "--align-column-definitions" => {
-                config.align_column_definitions = bool_value;
-            }
-            "--align-update-set" => {
-                config.align_update_set = bool_value;
-            }
-            "--indent-clauses" => {
-                // Map to multiple indent flags
-                config.indent_select_items = bool_value;
-                config.indent_from_tables = bool_value;
-                config.indent_group_by_items = bool_value;
-                config.indent_order_by_items = bool_value;
-            }
-            "--indent-subqueries" => {
-                config.indent_subqueries = bool_value;
-            }
-            "--uppercase-boolean-operators" => {
-                config.uppercase_boolean_operators = bool_value;
-            }
-            "--semicolon-on-newline" => {
-                config.semicolon_on_newline = bool_value;
-            }
-            "--indent-case-then" => {
-                config.indent_case_then = bool_value;
-            }
-            "--parenthesized-expr-style" => {
-                use lexega_core::ParenthesizedExprStyle;
-                config.parenthesized_expr_style = match value.to_lowercase().as_str() {
-                    "compact" | "c" => ParenthesizedExprStyle::Compact,
-                    "expanded" | "e" => ParenthesizedExprStyle::Expanded,
-                    _ => ParenthesizedExprStyle::Compact,
-                };
-            }
-            "--normalize-join-keywords" => {
-                config.normalize_join_keywords = bool_value;
-            }
-            "--scripting-statement-spacing" => {
-                config.scripting_statement_spacing = bool_value;
-            }
-            "--compact-simple-select" => {
-                config.compact_simple_select = bool_value;
-            }
-            "--case-when-aligned" => {
-                config.case_when_aligned = bool_value;
-            }
-            "--case-style-compact" => {
-                config.case_style_compact = bool_value;
-            }
-            "--case-expression-on-newline" => {
-                config.case_expression_on_newline = bool_value;
-            }
-            "--in-list-threshold" => {
-                if let Ok(n) = value.parse::<usize>() {
-                    config.in_list_threshold = n;
-                }
-            }
-            "--in-list-items-per-line" => {
-                if let Ok(n) = value.parse::<usize>() {
-                    config.in_list_items_per_line = n;
-                }
-            }
-            "--in-list-style" => {
-                // Map to in_list_items_per_line: 0 = inline (compact), N = items per line
-                match value.to_lowercase().as_str() {
-                    "compact" | "c" => config.in_list_items_per_line = 5,
-                    "oneperline" | "one-per-line" | "o" => config.in_list_items_per_line = 1,
-                    _ => {}
-                }
-            }
-            "--window-function-on-newline" => {
-                config.window_function_on_newline = bool_value;
-            }
-            "--indent-window-function-clauses" => {
-                config.indent_window_function_clauses = bool_value;
-            }
-            "--partition-by-on-newline" => {
-                config.partition_by_on_newline = bool_value;
-            }
-            "--order-by-in-window-on-newline" => {
-                config.order_by_in_window_on_newline = bool_value;
-            }
-            "--window-frame-style" => {
-                use lexega_core::WindowFrameStyle;
-                config.window_frame_style = match value.to_lowercase().as_str() {
-                    "compact" | "c" => WindowFrameStyle::Compact,
-                    "expanded" | "e" => WindowFrameStyle::Expanded,
-                    _ => WindowFrameStyle::Compact,
-                };
-            }
-            "--cte-name-on-newline" => {
-                config.cte_name_on_newline = bool_value;
-            }
-            "--cte-indent-style" => {
-                use lexega_core::CteIndentStyle;
-                config.cte_indent_style = match value.to_lowercase().as_str() {
-                    "standard" | "s" => CteIndentStyle::Standard,
-                    "flushleft" | "flush-left" | "f" => CteIndentStyle::FlushLeft,
-                    "doubleindent" | "double-indent" | "d" => CteIndentStyle::DoubleIndent,
-                    _ => CteIndentStyle::Standard,
-                };
-            }
-            "--subquery-paren-style" => {
-                use lexega_core::SubqueryParenStyle;
-                config.subquery_paren_style = match value.to_lowercase().as_str() {
-                    "sameline" | "same-line" | "s" => SubqueryParenStyle::SameLine,
-                    "newline" | "new-line" | "n" => SubqueryParenStyle::NewLine,
-                    "newlineclosing" | "new-line-closing" | "c" => {
-                        SubqueryParenStyle::NewLineClosing
-                    }
-                    _ => SubqueryParenStyle::SameLine,
-                };
-            }
-            "--flatten-style" => {
-                use lexega_core::FlattenStyle;
-                config.flatten_style = match value.to_lowercase().as_str() {
-                    "inline" | "i" => FlattenStyle::Inline,
-                    "stacked" | "s" => FlattenStyle::Stacked,
-                    _ => FlattenStyle::Inline,
-                };
-            }
-            "--copy-into-options-style" => {
-                use lexega_core::CopyIntoOptionsStyle;
-                config.copy_into_options_style = match value.to_lowercase().as_str() {
-                    "inline" | "i" => CopyIntoOptionsStyle::Inline,
-                    "stacked" | "s" => CopyIntoOptionsStyle::Stacked,
-                    "grouped" | "g" => CopyIntoOptionsStyle::Grouped,
-                    _ => CopyIntoOptionsStyle::Stacked,
-                };
-            }
-            "--match-recognize-format" => {
-                use lexega_core::MatchRecognizeFormat;
-                config.match_recognize_format = match value.to_lowercase().as_str() {
-                    "compact" | "c" => MatchRecognizeFormat::Compact,
-                    "expanded" | "e" => MatchRecognizeFormat::Expanded,
-                    _ => MatchRecognizeFormat::Compact,
-                };
-            }
-            "--match-recognize-on-newline" => {
-                config.match_recognize_on_newline = bool_value;
-            }
-            "--match-recognize-measures-style" => {
-                use lexega_core::MatchRecognizeMeasuresStyle;
-                config.match_recognize_measures_style = match value.to_lowercase().as_str() {
-                    "inline" | "i" => MatchRecognizeMeasuresStyle::Inline,
-                    "oneperline" | "one-per-line" | "o" => MatchRecognizeMeasuresStyle::OnePerLine,
-                    "threshold" | "t" => MatchRecognizeMeasuresStyle::Threshold(3),
-                    _ => MatchRecognizeMeasuresStyle::Threshold(3),
-                };
-            }
-            "--match-recognize-define-style" => {
-                use lexega_core::MatchRecognizeDefineStyle;
-                config.match_recognize_define_style = match value.to_lowercase().as_str() {
-                    "inline" | "i" => MatchRecognizeDefineStyle::Inline,
-                    "oneperline" | "one-per-line" | "o" => MatchRecognizeDefineStyle::OnePerLine,
-                    "threshold" | "t" => MatchRecognizeDefineStyle::Threshold(2),
-                    _ => MatchRecognizeDefineStyle::Threshold(2),
-                };
-            }
-            "--array-literal-style" => {
-                use lexega_core::ArrayLiteralStyle;
-                config.array_literal_style = match value.to_lowercase().as_str() {
-                    "inline" | "i" => ArrayLiteralStyle::Inline,
-                    "multiline" | "m" => ArrayLiteralStyle::Multiline,
-                    _ => ArrayLiteralStyle::Inline,
-                };
-            }
-            "--array-literal-threshold" => {
-                if let Ok(n) = value.parse::<usize>() {
-                    config.array_literal_threshold = n;
-                }
-            }
-            "--object-literal-style" => {
-                use lexega_core::ObjectLiteralStyle;
-                config.object_literal_style = match value.to_lowercase().as_str() {
-                    "inline" | "i" => ObjectLiteralStyle::Inline,
-                    "multiline" | "m" => ObjectLiteralStyle::Multiline,
-                    _ => ObjectLiteralStyle::Inline,
-                };
-            }
-            "--comma-style" => {
-                use lexega_core::CommaStyle;
-                config.comma_style = match value.to_lowercase().as_str() {
-                    "trailing" | "t" => CommaStyle::Trailing,
-                    "leading" | "l" => CommaStyle::Leading,
-                    _ => CommaStyle::Trailing,
-                };
-            }
-            _ => {} // Ignore unknown config options
-        }
+    // Apply the formatter settings given on the command line.
+    #[cfg(debug_assertions)]
+    for (setting, value) in setting_overrides {
+        settings::apply(&mut config, setting, &value);
     }
 
     // The run's one reading of the dbt projects it finds on disk.
@@ -1702,6 +1504,274 @@ pub fn handle_fmt_command(args: &[String], ext: &dyn Extension) {
             print!("{}", formatted);
         } else {
             println!("{}", formatted);
+        }
+    }
+}
+
+/// The formatter settings a debug build takes on the command line, for
+/// tests: `.lexega.toml` sets them otherwise.
+#[cfg(debug_assertions)]
+pub(crate) mod settings {
+    use lexega_core::formatter::config::FormatterConfig;
+
+    use super::FmtArg;
+    use crate::option_table;
+    use crate::options::{Declaration, Missing};
+
+    /// Why help leaves the settings out.
+    const UNLISTED: &str = "a formatter setting for tests; .lexega.toml sets it";
+
+    /// A setting that takes a number; another value leaves it as it is.
+    const fn number(long: &'static str) -> Declaration {
+        Declaration::text(long, "<n>", Missing::RequiresValue).unlisted(UNLISTED)
+    }
+
+    /// A setting that is on for `true`, `1` or `yes`, and off for any other
+    /// value.
+    const fn boolean(long: &'static str) -> Declaration {
+        Declaration::text(long, "<true|false>", Missing::RequiresValue).unlisted(UNLISTED)
+    }
+
+    /// A setting that takes one of `styles`; another value gives the
+    /// setting's default style.
+    const fn choice(long: &'static str, styles: &'static str) -> Declaration {
+        Declaration::text(long, styles, Missing::RequiresValue).unlisted(UNLISTED)
+    }
+
+    option_table! {
+        /// The formatter settings of `fmt`, each read as text.
+        pub enum FormatSetting for FmtArg::Setting in FORMAT_SETTINGS {
+            IndentWidth(text) = number("--indent-width"),
+            MaxLineLength(text) = number("--max-line-length"),
+            CommaStyle(text) = choice("--comma-style", "<trailing|leading>"),
+            TrailingComma(text) = boolean("--trailing-comma"),
+            ClausesOnNewlines(text) = boolean("--clauses-on-newlines"),
+            SelectItemsOnNewlines(text) = boolean("--select-items-on-newlines"),
+            WhereConditionsOnNewlines(text) = boolean("--where-conditions-on-newlines"),
+            JoinsOnNewlines(text) = boolean("--joins-on-newlines"),
+            GroupByItemsOnNewlines(text) = boolean("--group-by-items-on-newlines"),
+            OrderByItemsOnNewlines(text) = boolean("--order-by-items-on-newlines"),
+            FromTablesOnNewlines(text) = boolean("--from-tables-on-newlines"),
+            SpacesAroundOperators(text) = boolean("--spaces-around-operators"),
+            SpaceAfterComma(text) = boolean("--space-after-comma"),
+            AlignSelectAliases(text) = boolean("--align-select-aliases").aliases(&["--align-select-items"]),
+            AlignJoins(text) = boolean("--align-joins"),
+            AlignJoinConditions(text) = boolean("--align-join-conditions"),
+            JoinOnClauseOnNewline(text) = boolean("--join-on-clause-on-newline"),
+            IndentJoinOnClause(text) = boolean("--indent-join-on-clause"),
+            BooleanOperatorPosition(text) = choice("--boolean-operator-position", "<end|start>"),
+            AlignColumnDefinitions(text) = boolean("--align-column-definitions"),
+            AlignUpdateSet(text) = boolean("--align-update-set"),
+            IndentClauses(text) = boolean("--indent-clauses"),
+            IndentSubqueries(text) = boolean("--indent-subqueries"),
+            UppercaseBooleanOperators(text) = boolean("--uppercase-boolean-operators"),
+            SemicolonOnNewline(text) = boolean("--semicolon-on-newline"),
+            IndentCaseThen(text) = boolean("--indent-case-then"),
+            ParenthesizedExprStyle(text) = choice("--parenthesized-expr-style", "<compact|expanded>"),
+            NormalizeJoinKeywords(text) = boolean("--normalize-join-keywords"),
+            ScriptingStatementSpacing(text) = boolean("--scripting-statement-spacing"),
+            CompactSimpleSelect(text) = boolean("--compact-simple-select"),
+            CaseWhenAligned(text) = boolean("--case-when-aligned"),
+            CaseStyleCompact(text) = boolean("--case-style-compact"),
+            CaseExpressionOnNewline(text) = boolean("--case-expression-on-newline"),
+            InListThreshold(text) = number("--in-list-threshold"),
+            InListItemsPerLine(text) = number("--in-list-items-per-line"),
+            InListStyle(text) = choice("--in-list-style", "<compact|oneperline>"),
+            WindowFunctionOnNewline(text) = boolean("--window-function-on-newline"),
+            PartitionByOnNewline(text) = boolean("--partition-by-on-newline"),
+            OrderByInWindowOnNewline(text) = boolean("--order-by-in-window-on-newline"),
+            WindowFrameStyle(text) = choice("--window-frame-style", "<compact|expanded>"),
+            CteNameOnNewline(text) = boolean("--cte-name-on-newline"),
+            CteIndentStyle(text) = choice("--cte-indent-style", "<standard|flushleft|doubleindent>"),
+            SubqueryParenStyle(text) = choice("--subquery-paren-style", "<sameline|newline|newlineclosing>"),
+            FlattenStyle(text) = choice("--flatten-style", "<inline|stacked>"),
+            CopyIntoOptionsStyle(text) = choice("--copy-into-options-style", "<inline|stacked|grouped>"),
+            MatchRecognizeFormat(text) = choice("--match-recognize-format", "<compact|expanded>"),
+            MatchRecognizeMeasuresStyle(text) = choice("--match-recognize-measures-style", "<inline|oneperline|threshold>"),
+            MatchRecognizeDefineStyle(text) = choice("--match-recognize-define-style", "<inline|oneperline|threshold>"),
+            ArrayLiteralStyle(text) = choice("--array-literal-style", "<inline|multiline>"),
+            MatchRecognizeOnNewline(text) = boolean("--match-recognize-on-newline"),
+            ArrayLiteralThreshold(text) = number("--array-literal-threshold"),
+            ObjectLiteralStyle(text) = choice("--object-literal-style", "<inline|multiline>"),
+        }
+    }
+
+    /// Set `setting` of `config` to `value`. A number that does not parse
+    /// leaves the setting as it is; a word a style does not name gives the
+    /// style's default.
+    pub(super) fn apply(config: &mut FormatterConfig, setting: FormatSetting, value: &str) {
+        let value = value.to_lowercase();
+        let value = value.as_str();
+        let on = matches!(value, "true" | "1" | "yes");
+        match setting {
+            FormatSetting::IndentWidth => {
+                if let Ok(n) = value.parse::<usize>() {
+                    config.indent_style = lexega_core::IndentStyle::Spaces(n);
+                }
+            }
+            FormatSetting::MaxLineLength => {
+                if let Ok(n) = value.parse::<usize>() {
+                    config.max_line_length = n;
+                }
+            }
+            FormatSetting::TrailingComma => config.trailing_commas = on,
+            FormatSetting::ClausesOnNewlines => config.clauses_on_newlines = on,
+            FormatSetting::SelectItemsOnNewlines => config.select_items_on_newlines = on,
+            FormatSetting::WhereConditionsOnNewlines => config.where_conditions_on_newlines = on,
+            FormatSetting::JoinsOnNewlines => config.joins_on_newlines = on,
+            FormatSetting::GroupByItemsOnNewlines => config.group_by_items_on_newlines = on,
+            FormatSetting::OrderByItemsOnNewlines => config.order_by_items_on_newlines = on,
+            FormatSetting::FromTablesOnNewlines => config.from_tables_on_newlines = on,
+            FormatSetting::SpacesAroundOperators => config.spaces_around_operators = on,
+            FormatSetting::SpaceAfterComma => config.space_after_comma = on,
+            FormatSetting::AlignSelectAliases => config.align_select_aliases = on,
+            FormatSetting::AlignJoins => config.align_joins = on,
+            FormatSetting::AlignJoinConditions => config.align_join_conditions = on,
+            FormatSetting::JoinOnClauseOnNewline => config.join_on_clause_on_newline = on,
+            FormatSetting::IndentJoinOnClause => config.indent_join_on_clause = on,
+            FormatSetting::BooleanOperatorPosition => {
+                use lexega_core::BooleanOperatorPosition;
+                config.boolean_operator_position = match value {
+                    "start" | "s" => BooleanOperatorPosition::Start,
+                    _ => BooleanOperatorPosition::End,
+                };
+            }
+            FormatSetting::AlignColumnDefinitions => config.align_column_definitions = on,
+            FormatSetting::AlignUpdateSet => config.align_update_set = on,
+            FormatSetting::IndentClauses => {
+                config.indent_select_items = on;
+                config.indent_from_tables = on;
+                config.indent_group_by_items = on;
+                config.indent_order_by_items = on;
+            }
+            FormatSetting::IndentSubqueries => config.indent_subqueries = on,
+            FormatSetting::UppercaseBooleanOperators => config.uppercase_boolean_operators = on,
+            FormatSetting::SemicolonOnNewline => config.semicolon_on_newline = on,
+            FormatSetting::IndentCaseThen => config.indent_case_then = on,
+            FormatSetting::ParenthesizedExprStyle => {
+                use lexega_core::ParenthesizedExprStyle;
+                config.parenthesized_expr_style = match value {
+                    "expanded" | "e" => ParenthesizedExprStyle::Expanded,
+                    _ => ParenthesizedExprStyle::Compact,
+                };
+            }
+            FormatSetting::NormalizeJoinKeywords => config.normalize_join_keywords = on,
+            FormatSetting::ScriptingStatementSpacing => config.scripting_statement_spacing = on,
+            FormatSetting::CompactSimpleSelect => config.compact_simple_select = on,
+            FormatSetting::CaseWhenAligned => config.case_when_aligned = on,
+            FormatSetting::CaseStyleCompact => config.case_style_compact = on,
+            FormatSetting::CaseExpressionOnNewline => config.case_expression_on_newline = on,
+            FormatSetting::InListThreshold => {
+                if let Ok(n) = value.parse::<usize>() {
+                    config.in_list_threshold = n;
+                }
+            }
+            FormatSetting::InListItemsPerLine => {
+                if let Ok(n) = value.parse::<usize>() {
+                    config.in_list_items_per_line = n;
+                }
+            }
+            // Items per line: five for compact, one for one per line; any
+            // other word leaves it as it is.
+            FormatSetting::InListStyle => match value {
+                "compact" | "c" => config.in_list_items_per_line = 5,
+                "oneperline" | "one-per-line" | "o" => config.in_list_items_per_line = 1,
+                _ => {}
+            },
+            FormatSetting::WindowFunctionOnNewline => config.window_function_on_newline = on,
+            FormatSetting::PartitionByOnNewline => config.partition_by_on_newline = on,
+            FormatSetting::OrderByInWindowOnNewline => config.order_by_in_window_on_newline = on,
+            FormatSetting::WindowFrameStyle => {
+                use lexega_core::WindowFrameStyle;
+                config.window_frame_style = match value {
+                    "expanded" | "e" => WindowFrameStyle::Expanded,
+                    _ => WindowFrameStyle::Compact,
+                };
+            }
+            FormatSetting::CteNameOnNewline => config.cte_name_on_newline = on,
+            FormatSetting::CteIndentStyle => {
+                use lexega_core::CteIndentStyle;
+                config.cte_indent_style = match value {
+                    "flushleft" | "flush-left" | "f" => CteIndentStyle::FlushLeft,
+                    "doubleindent" | "double-indent" | "d" => CteIndentStyle::DoubleIndent,
+                    _ => CteIndentStyle::Standard,
+                };
+            }
+            FormatSetting::SubqueryParenStyle => {
+                use lexega_core::SubqueryParenStyle;
+                config.subquery_paren_style = match value {
+                    "newline" | "new-line" | "n" => SubqueryParenStyle::NewLine,
+                    "newlineclosing" | "new-line-closing" | "c" => {
+                        SubqueryParenStyle::NewLineClosing
+                    }
+                    _ => SubqueryParenStyle::SameLine,
+                };
+            }
+            FormatSetting::FlattenStyle => {
+                use lexega_core::FlattenStyle;
+                config.flatten_style = match value {
+                    "stacked" | "s" => FlattenStyle::Stacked,
+                    _ => FlattenStyle::Inline,
+                };
+            }
+            FormatSetting::CopyIntoOptionsStyle => {
+                use lexega_core::CopyIntoOptionsStyle;
+                config.copy_into_options_style = match value {
+                    "inline" | "i" => CopyIntoOptionsStyle::Inline,
+                    "grouped" | "g" => CopyIntoOptionsStyle::Grouped,
+                    _ => CopyIntoOptionsStyle::Stacked,
+                };
+            }
+            FormatSetting::MatchRecognizeFormat => {
+                use lexega_core::MatchRecognizeFormat;
+                config.match_recognize_format = match value {
+                    "expanded" | "e" => MatchRecognizeFormat::Expanded,
+                    _ => MatchRecognizeFormat::Compact,
+                };
+            }
+            FormatSetting::MatchRecognizeOnNewline => config.match_recognize_on_newline = on,
+            FormatSetting::MatchRecognizeMeasuresStyle => {
+                use lexega_core::MatchRecognizeMeasuresStyle;
+                config.match_recognize_measures_style = match value {
+                    "inline" | "i" => MatchRecognizeMeasuresStyle::Inline,
+                    "oneperline" | "one-per-line" | "o" => MatchRecognizeMeasuresStyle::OnePerLine,
+                    _ => MatchRecognizeMeasuresStyle::Threshold(3),
+                };
+            }
+            FormatSetting::MatchRecognizeDefineStyle => {
+                use lexega_core::MatchRecognizeDefineStyle;
+                config.match_recognize_define_style = match value {
+                    "inline" | "i" => MatchRecognizeDefineStyle::Inline,
+                    "oneperline" | "one-per-line" | "o" => MatchRecognizeDefineStyle::OnePerLine,
+                    _ => MatchRecognizeDefineStyle::Threshold(2),
+                };
+            }
+            FormatSetting::ArrayLiteralStyle => {
+                use lexega_core::ArrayLiteralStyle;
+                config.array_literal_style = match value {
+                    "multiline" | "m" => ArrayLiteralStyle::Multiline,
+                    _ => ArrayLiteralStyle::Inline,
+                };
+            }
+            FormatSetting::ArrayLiteralThreshold => {
+                if let Ok(n) = value.parse::<usize>() {
+                    config.array_literal_threshold = n;
+                }
+            }
+            FormatSetting::ObjectLiteralStyle => {
+                use lexega_core::ObjectLiteralStyle;
+                config.object_literal_style = match value {
+                    "multiline" | "m" => ObjectLiteralStyle::Multiline,
+                    _ => ObjectLiteralStyle::Inline,
+                };
+            }
+            FormatSetting::CommaStyle => {
+                use lexega_core::CommaStyle;
+                config.comma_style = match value {
+                    "leading" | "l" => CommaStyle::Leading,
+                    _ => CommaStyle::Trailing,
+                };
+            }
         }
     }
 }

@@ -12,6 +12,7 @@
 //! and literal values — `ALTER TAG … UNSET MASKING POLICY` names which
 //! protections every tagged column loses.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     AstAlterTag, AstAlterTagActionKind, AstCreateTag, AstDrop, AstTagAllowedValues,
     AstTagUnsetProperty, AstUndropTag, NodeId,
@@ -48,8 +49,8 @@ pub struct TagTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct TagOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -60,15 +61,20 @@ pub struct TagOptions {
 pub enum TagAlterActionIr {
     RenameTo {
         new_name: String,
+        /// Where the new name is written.
+        span: Span,
     },
     SetAllowedValues {
-        values: Vec<String>,
+        /// Each value, dequoted, and where it is written.
+        values: Vec<(String, Span)>,
     },
     AddAllowedValues {
-        values: Vec<String>,
+        /// Each value, dequoted, and where it is written.
+        values: Vec<(String, Span)>,
     },
     DropAllowedValues {
-        values: Vec<String>,
+        /// Each value, dequoted, and where it is written.
+        values: Vec<(String, Span)>,
     },
     UnsetAllowedValues,
     SetPropagate {
@@ -121,8 +127,7 @@ pub fn lower_create_tag_to_tag_plan(s: &AstCreateTag, source: &str) -> TagPlan {
         action: TagAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: TagOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         alter_actions: actions,
@@ -142,6 +147,7 @@ pub fn lower_alter_tag_to_tag_plan(s: &AstAlterTag, source: &str) -> TagPlan {
         K::RenameTo { new_name_span, .. } => {
             actions.push(TagAlterActionIr::RenameTo {
                 new_name: span_text(source, *new_name_span).trim().to_string(),
+                span: *new_name_span,
             });
         }
         K::AddAllowedValues { values, .. } => {
@@ -221,8 +227,7 @@ pub fn lower_alter_tag_to_tag_plan(s: &AstAlterTag, source: &str) -> TagPlan {
         action: TagAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: TagOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         alter_actions: actions,
@@ -242,8 +247,7 @@ pub fn lower_drop_tag_to_tag_plan(s: &AstDrop, source: &str) -> TagPlan {
             .as_ref()
             .map(|name| target_from_name(source, name)),
         options: TagOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         alter_actions: Vec::new(),
@@ -265,11 +269,16 @@ pub fn lower_undrop_tag_to_tag_plan(s: &AstUndropTag, source: &str) -> TagPlan {
 }
 
 /// The value of each ALLOWED_VALUES string literal.
-fn literal_values(values: &AstTagAllowedValues, source: &str) -> Vec<String> {
+fn literal_values(values: &AstTagAllowedValues, source: &str) -> Vec<(String, Span)> {
     values
         .value_spans
         .iter()
-        .map(|span| super::span_extract::literal_value_or_text(span_text(source, *span)))
+        .map(|span| {
+            (
+                super::span_extract::literal_value_or_text(span_text(source, *span)),
+                *span,
+            )
+        })
         .collect()
 }
 

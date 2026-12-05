@@ -69,15 +69,14 @@ pub enum TableMaintenanceKind {
     UncacheTable,
 }
 
-/// Structural facts about a `VACUUM` statement. Currently the
-/// retention-hour count from `RETAIN <n> HOURS`; `None` when omitted
-/// (PostgreSQL VACUUM, or Delta VACUUM that takes the default).
-/// DBX-VACUUM-ZERO predicates `retain_hours == 0`; DBX-VACUUM-LOWRET
-/// predicates `retain_hours < 168` (which subsumes ZERO — both rules
-/// fire on `RETAIN 0 HOURS`).
+/// Structural facts about a `VACUUM` statement: the retention-hour count
+/// from `RETAIN <n> HOURS`, `None` when omitted (PostgreSQL VACUUM, or
+/// Delta VACUUM that takes the default), and whether `DRY RUN` makes it
+/// list the files it would delete instead of deleting them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct VacuumOptions {
     pub retain_hours: Option<u64>,
+    pub dry_run: bool,
 }
 
 /// Structural facts about a `CACHE TABLE` statement. `lazy` is `true`
@@ -103,6 +102,7 @@ pub fn lower_vacuum_to_table_maintenance_plan(s: &AstVacuum, source: &str) -> Ta
         target: s.table_name.map(|sp| target_from_span(source, sp)),
         vacuum: Some(VacuumOptions {
             retain_hours: s.retain_hours,
+            dry_run: s.dry_run,
         }),
         cache: None,
         repair: None,

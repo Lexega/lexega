@@ -15,6 +15,7 @@
 //! arm projects an "Unimplemented" plan, matching the structural
 //! invariant that every dispatched plan has a facts projection.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     AlterPgPolicyAction, AstAlterAggregationPolicy, AstAlterAggregationPolicyActionKind,
     AstAlterAuthenticationPolicy, AstAlterAuthenticationPolicyActionKind, AstAlterJoinPolicy,
@@ -47,12 +48,10 @@ pub struct PolicyPlan {
     /// Span of the policy name identifier (CREATE / ALTER / DROP all
     /// carry one).
     pub policy_name_span: Span,
-    /// `IF NOT EXISTS` (CREATE only).
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     /// `IF EXISTS` (ALTER / DROP only).
     pub if_exists: bool,
-    /// `OR REPLACE` (CREATE only).
-    pub or_replace: bool,
 
     /// `ALTER … RENAME TO <new_name>` — span of the new name. `None`
     /// for CREATE / DROP / ALTER without RENAME.
@@ -229,9 +228,8 @@ pub fn lower_create_password_policy_to_policy_plan(
         action: PolicyAction::Create,
         policy_kind: PolicyKindIr::Password,
         policy_name_span: p.policy_name_span,
-        if_not_exists: p.if_not_exists_span.is_some(),
+        disposition: CreateDisposition::of(p.or_clause, p.if_not_exists_span.is_some()),
         if_exists: false,
-        or_replace: p.or_replace_span.is_some(),
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -280,9 +278,8 @@ pub fn lower_alter_password_policy_to_policy_plan(
         action: PolicyAction::Alter,
         policy_kind: PolicyKindIr::Password,
         policy_name_span: p.name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         renamed_to_span,
         set_tag_action_spans,
         unset_tag_action_spans,
@@ -399,9 +396,8 @@ pub fn lower_drop_password_policy_to_policy_plan(p: &AstDropPasswordPolicy) -> P
         action: PolicyAction::Drop,
         policy_kind: PolicyKindIr::Password,
         policy_name_span: p.policy_name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -419,18 +415,22 @@ pub fn lower_drop_password_policy_to_policy_plan(p: &AstDropPasswordPolicy) -> P
 // Session policy lowering.
 // ─────────────────────────────────────────────────────────────────────
 
-/// Session-policy structured payload. Mirrors the Snowflake CREATE /
-/// ALTER SESSION POLICY surface: two integer timeouts plus the two
-/// secondary-role list flags (presence-only — the public schema does
-/// not yet expose individual role names).
+/// Session-policy structured payload: the Snowflake CREATE / ALTER
+/// SESSION POLICY settings the statement writes.
 #[derive(Debug, Clone, Default)]
 pub struct SessionPolicyShape {
     pub session_idle_timeout_mins: Option<u32>,
     pub session_ui_idle_timeout_mins: Option<u32>,
-    /// Whether `ALLOWED_SECONDARY_ROLES = (...)` was set.
-    pub has_allowed_secondary_roles: bool,
-    /// Whether `BLOCKED_SECONDARY_ROLES = (...)` was set.
-    pub has_blocked_secondary_roles: bool,
+    pub session_max_lifespan_mins: Option<u32>,
+    pub session_ui_max_lifespan_mins: Option<u32>,
+    /// The roles `ALLOWED_SECONDARY_ROLES = ( … )` lists, as written, each
+    /// with where it is written.
+    pub allowed_secondary_roles: Option<Vec<(String, Span)>>,
+    /// The roles `BLOCKED_SECONDARY_ROLES = ( … )` lists, as written.
+    pub blocked_secondary_roles: Option<Vec<(String, Span)>>,
+    /// The text of `AGENT_RESTRICTED_SESSION_SCOPE`, and where its string
+    /// is written.
+    pub agent_restricted_session_scope: Option<(String, Span)>,
     pub unset_fields: Vec<SessionPolicyFieldIr>,
 }
 
@@ -439,8 +439,36 @@ pub struct SessionPolicyShape {
 pub enum SessionPolicyFieldIr {
     SessionIdleTimeoutMins,
     SessionUiIdleTimeoutMins,
+    SessionMaxLifespanMins,
+    SessionUiMaxLifespanMins,
     AllowedSecondaryRoles,
     BlockedSecondaryRoles,
+    AgentRestrictedSessionScope,
+}
+
+impl SessionPolicyFieldIr {
+    fn of(setting: crate::ast::AstSessionPolicySetting) -> Self {
+        use crate::ast::{AstSessionPolicyMinutes as M, AstSessionPolicySetting as S};
+        match setting {
+            S::Minutes(M::IdleTimeout) => Self::SessionIdleTimeoutMins,
+            S::Minutes(M::UiIdleTimeout) => Self::SessionUiIdleTimeoutMins,
+            S::Minutes(M::MaxLifespan) => Self::SessionMaxLifespanMins,
+            S::Minutes(M::UiMaxLifespan) => Self::SessionUiMaxLifespanMins,
+            S::AllowedSecondaryRoles => Self::AllowedSecondaryRoles,
+            S::BlockedSecondaryRoles => Self::BlockedSecondaryRoles,
+            S::AgentRestrictedSessionScope => Self::AgentRestrictedSessionScope,
+        }
+    }
+}
+
+/// The text of each role span, with the span.
+fn role_texts(spans: &[Span], source: &str) -> Vec<(String, Span)> {
+    spans
+        .iter()
+        .filter_map(|span| {
+            crate::ir::utils::slice_span(source, *span).map(|text| (text.trim().to_string(), *span))
+        })
+        .collect()
 }
 
 /// Lower a typed [`AstCreateSessionPolicy`] into a [`PolicyPlan`].
@@ -455,18 +483,23 @@ pub fn lower_create_session_policy_to_policy_plan(
             "SESSION_UI_IDLE_TIMEOUT_MINS",
             source,
         ),
-        has_allowed_secondary_roles: find_property_value_span(
+        session_max_lifespan_mins: pwd_int(&p.properties, "SESSION_MAX_LIFESPAN_MINS", source),
+        session_ui_max_lifespan_mins: pwd_int(
             &p.properties,
-            "ALLOWED_SECONDARY_ROLES",
+            "SESSION_UI_MAX_LIFESPAN_MINS",
             source,
-        )
-        .is_some(),
-        has_blocked_secondary_roles: find_property_value_span(
-            &p.properties,
-            "BLOCKED_SECONDARY_ROLES",
-            source,
-        )
-        .is_some(),
+        ),
+        allowed_secondary_roles: p
+            .allowed_secondary_roles
+            .as_deref()
+            .map(|spans| role_texts(spans, source)),
+        blocked_secondary_roles: p
+            .blocked_secondary_roles
+            .as_deref()
+            .map(|spans| role_texts(spans, source)),
+        agent_restricted_session_scope: p.agent_restricted_session_scope.clone().zip(
+            find_property_value_span(&p.properties, "AGENT_RESTRICTED_SESSION_SCOPE", source),
+        ),
         unset_fields: Vec::new(),
     };
 
@@ -479,9 +512,8 @@ pub fn lower_create_session_policy_to_policy_plan(
         action: PolicyAction::Create,
         policy_kind: PolicyKindIr::Session,
         policy_name_span: p.policy_name_span,
-        if_not_exists: p.if_not_exists_span.is_some(),
+        disposition: CreateDisposition::of(p.or_clause, p.if_not_exists_span.is_some()),
         if_exists: false,
-        or_replace: p.or_replace_span.is_some(),
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -514,37 +546,34 @@ pub fn lower_alter_session_policy_to_policy_plan(
             A::RenameTo { new_name_span, .. } => {
                 renamed_to_span = Some(*new_name_span);
             }
-            A::SetSessionIdleTimeoutMins { value_span, .. } => {
-                shape.session_idle_timeout_mins = parse_int(*value_span);
+            A::SetMinutes {
+                minutes,
+                value_span,
+                ..
+            } => {
+                use crate::ast::AstSessionPolicyMinutes as M;
+                let value = parse_int(*value_span);
+                match minutes {
+                    M::IdleTimeout => shape.session_idle_timeout_mins = value,
+                    M::UiIdleTimeout => shape.session_ui_idle_timeout_mins = value,
+                    M::MaxLifespan => shape.session_max_lifespan_mins = value,
+                    M::UiMaxLifespan => shape.session_ui_max_lifespan_mins = value,
+                }
             }
-            A::SetSessionUiIdleTimeoutMins { value_span, .. } => {
-                shape.session_ui_idle_timeout_mins = parse_int(*value_span);
+            A::SetAgentRestrictedSessionScope {
+                value, value_span, ..
+            } => {
+                shape.agent_restricted_session_scope =
+                    value.clone().map(|text| (text, *value_span));
             }
-            A::SetAllowedSecondaryRoles { .. } => {
-                shape.has_allowed_secondary_roles = true;
+            A::SetAllowedSecondaryRoles { values, .. } => {
+                shape.allowed_secondary_roles = Some(role_texts(values, source));
             }
-            A::SetBlockedSecondaryRoles { .. } => {
-                shape.has_blocked_secondary_roles = true;
+            A::SetBlockedSecondaryRoles { values, .. } => {
+                shape.blocked_secondary_roles = Some(role_texts(values, source));
             }
-            A::UnsetSessionIdleTimeoutMins { .. } => {
-                shape
-                    .unset_fields
-                    .push(SessionPolicyFieldIr::SessionIdleTimeoutMins);
-            }
-            A::UnsetSessionUiIdleTimeoutMins { .. } => {
-                shape
-                    .unset_fields
-                    .push(SessionPolicyFieldIr::SessionUiIdleTimeoutMins);
-            }
-            A::UnsetAllowedSecondaryRoles { .. } => {
-                shape
-                    .unset_fields
-                    .push(SessionPolicyFieldIr::AllowedSecondaryRoles);
-            }
-            A::UnsetBlockedSecondaryRoles { .. } => {
-                shape
-                    .unset_fields
-                    .push(SessionPolicyFieldIr::BlockedSecondaryRoles);
+            A::UnsetSetting { setting, .. } => {
+                shape.unset_fields.push(SessionPolicyFieldIr::of(*setting));
             }
             A::SetTag {
                 assignments_span, ..
@@ -567,9 +596,8 @@ pub fn lower_alter_session_policy_to_policy_plan(
         action: PolicyAction::Alter,
         policy_kind: PolicyKindIr::Session,
         policy_name_span: p.name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         renamed_to_span,
         set_tag_action_spans,
         unset_tag_action_spans,
@@ -586,9 +614,8 @@ pub fn lower_drop_session_policy_to_policy_plan(p: &AstDropSessionPolicy) -> Pol
         action: PolicyAction::Drop,
         policy_kind: PolicyKindIr::Session,
         policy_name_span: p.policy_name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -709,9 +736,8 @@ pub fn lower_create_network_policy_to_policy_plan(
         action: PolicyAction::Create,
         policy_kind: PolicyKindIr::Network,
         policy_name_span: p.policy_name_span,
-        if_not_exists: p.if_not_exists_span.is_some(),
+        disposition: CreateDisposition::of(p.or_clause, p.if_not_exists_span.is_some()),
         if_exists: false,
-        or_replace: p.or_replace_span.is_some(),
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -771,9 +797,8 @@ pub fn lower_alter_network_policy_to_policy_plan(
         action: PolicyAction::Alter,
         policy_kind: PolicyKindIr::Network,
         policy_name_span: p.name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         renamed_to_span,
         set_tag_action_spans,
         unset_tag_action_spans,
@@ -790,9 +815,8 @@ pub fn lower_drop_network_policy_to_policy_plan(p: &AstDropNetworkPolicy) -> Pol
         action: PolicyAction::Drop,
         policy_kind: PolicyKindIr::Network,
         policy_name_span: p.policy_name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -903,9 +927,8 @@ pub fn lower_create_authentication_policy_to_policy_plan(
         action: PolicyAction::Create,
         policy_kind: PolicyKindIr::Authentication,
         policy_name_span: p.policy_name_span,
-        if_not_exists: p.if_not_exists_span.is_some(),
+        disposition: CreateDisposition::of(p.or_clause, p.if_not_exists_span.is_some()),
         if_exists: false,
-        or_replace: p.or_replace_span.is_some(),
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -970,9 +993,8 @@ pub fn lower_alter_authentication_policy_to_policy_plan(
         action: PolicyAction::Alter,
         policy_kind: PolicyKindIr::Authentication,
         policy_name_span: p.name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         renamed_to_span,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -991,9 +1013,8 @@ pub fn lower_drop_authentication_policy_to_policy_plan(
         action: PolicyAction::Drop,
         policy_kind: PolicyKindIr::Authentication,
         policy_name_span: p.policy_name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -1041,9 +1062,8 @@ pub fn lower_create_aggregation_policy_to_policy_plan(
         action: PolicyAction::Create,
         policy_kind: PolicyKindIr::Aggregation,
         policy_name_span: p.policy_name_span,
-        if_not_exists: p.if_not_exists_span.is_some(),
+        disposition: CreateDisposition::of(p.or_clause, p.if_not_exists_span.is_some()),
         if_exists: false,
-        or_replace: p.or_replace_span.is_some(),
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -1090,9 +1110,8 @@ pub fn lower_alter_aggregation_policy_to_policy_plan(
         action: PolicyAction::Alter,
         policy_kind: PolicyKindIr::Aggregation,
         policy_name_span: p.name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         renamed_to_span,
         set_tag_action_spans,
         unset_tag_action_spans,
@@ -1109,9 +1128,8 @@ pub fn lower_drop_aggregation_policy_to_policy_plan(p: &AstDropAggregationPolicy
         action: PolicyAction::Drop,
         policy_kind: PolicyKindIr::Aggregation,
         policy_name_span: p.policy_name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: false,
-        or_replace: false,
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -1268,9 +1286,8 @@ pub fn lower_create_projection_policy_to_policy_plan(
         action: PolicyAction::Create,
         policy_kind: PolicyKindIr::Projection,
         policy_name_span: p.policy_name_span,
-        if_not_exists: p.if_not_exists_span.is_some(),
+        disposition: CreateDisposition::of(p.or_clause, p.if_not_exists_span.is_some()),
         if_exists: false,
-        or_replace: p.or_replace_span.is_some(),
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -1319,9 +1336,8 @@ pub fn lower_alter_projection_policy_to_policy_plan(
         action: PolicyAction::Alter,
         policy_kind: PolicyKindIr::Projection,
         policy_name_span: p.name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         renamed_to_span,
         set_tag_action_spans,
         unset_tag_action_spans,
@@ -1338,9 +1354,8 @@ pub fn lower_drop_projection_policy_to_policy_plan(p: &AstDropProjectionPolicy) 
         action: PolicyAction::Drop,
         policy_kind: PolicyKindIr::Projection,
         policy_name_span: p.policy_name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: false,
-        or_replace: false,
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -1477,9 +1492,8 @@ pub fn lower_create_join_policy_to_policy_plan(
         action: PolicyAction::Create,
         policy_kind: PolicyKindIr::JoinPolicy,
         policy_name_span: p.policy_name_span,
-        if_not_exists: p.if_not_exists_span.is_some(),
+        disposition: CreateDisposition::of(p.or_clause, p.if_not_exists_span.is_some()),
         if_exists: false,
-        or_replace: p.or_replace_span.is_some(),
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -1523,9 +1537,8 @@ pub fn lower_alter_join_policy_to_policy_plan(p: &AstAlterJoinPolicy, source: &s
         action: PolicyAction::Alter,
         policy_kind: PolicyKindIr::JoinPolicy,
         policy_name_span: p.name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         renamed_to_span,
         set_tag_action_spans,
         unset_tag_action_spans,
@@ -1542,9 +1555,8 @@ pub fn lower_drop_join_policy_to_policy_plan(p: &AstDropJoinPolicy) -> PolicyPla
         action: PolicyAction::Drop,
         policy_kind: PolicyKindIr::JoinPolicy,
         policy_name_span: p.policy_name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -1697,9 +1709,8 @@ pub fn lower_create_masking_policy_to_policy_plan(
         action: PolicyAction::Create,
         policy_kind: PolicyKindIr::Masking,
         policy_name_span: p.policy_name_span,
-        if_not_exists: p.if_not_exists_span.is_some(),
+        disposition: CreateDisposition::of(p.or_clause, p.if_not_exists_span.is_some()),
         if_exists: false,
-        or_replace: p.or_replace_span.is_some(),
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -1759,9 +1770,8 @@ pub fn lower_alter_masking_policy_to_policy_plan(
         action: PolicyAction::Alter,
         policy_kind: PolicyKindIr::Masking,
         policy_name_span: p.name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         renamed_to_span,
         set_tag_action_spans,
         unset_tag_action_spans,
@@ -1778,9 +1788,8 @@ pub fn lower_drop_masking_policy_to_policy_plan(p: &AstDropMaskingPolicy) -> Pol
         action: PolicyAction::Drop,
         policy_kind: PolicyKindIr::Masking,
         policy_name_span: p.policy_name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: false,
-        or_replace: false,
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -1900,9 +1909,8 @@ pub fn lower_create_row_access_policy_to_policy_plan(
         action: PolicyAction::Create,
         policy_kind: PolicyKindIr::RowAccess,
         policy_name_span: p.policy_name_span,
-        if_not_exists: p.if_not_exists_span.is_some(),
+        disposition: CreateDisposition::of(p.or_clause, p.if_not_exists_span.is_some()),
         if_exists: false,
-        or_replace: p.or_replace_span.is_some(),
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -1962,9 +1970,8 @@ pub fn lower_alter_row_access_policy_to_policy_plan(
         action: PolicyAction::Alter,
         policy_kind: PolicyKindIr::RowAccess,
         policy_name_span: p.name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         renamed_to_span,
         set_tag_action_spans,
         unset_tag_action_spans,
@@ -1981,9 +1988,8 @@ pub fn lower_drop_row_access_policy_to_policy_plan(p: &AstDropRowAccessPolicy) -
         action: PolicyAction::Drop,
         policy_kind: PolicyKindIr::RowAccess,
         policy_name_span: p.policy_name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -2045,9 +2051,8 @@ pub fn lower_create_pg_policy_to_policy_plan(p: &AstCreatePgPolicy, _source: &st
         action: PolicyAction::Create,
         policy_kind: PolicyKindIr::RowAccess,
         policy_name_span: p.policy_name,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: false,
-        or_replace: false,
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -2088,9 +2093,8 @@ pub fn lower_alter_pg_policy_to_policy_plan(p: &AstAlterPgPolicy, _source: &str)
         action: PolicyAction::Alter,
         policy_kind: PolicyKindIr::RowAccess,
         policy_name_span: p.policy_name,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: false,
-        or_replace: false,
         renamed_to_span,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -2108,9 +2112,8 @@ pub fn lower_drop_pg_policy_to_policy_plan(p: &AstDropPgPolicy) -> PolicyPlan {
         action: PolicyAction::Drop,
         policy_kind: PolicyKindIr::RowAccess,
         policy_name_span: p.policy_name,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists,
-        or_replace: false,
         renamed_to_span: None,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
@@ -2121,5 +2124,115 @@ pub fn lower_drop_pg_policy_to_policy_plan(p: &AstDropPgPolicy) -> PolicyPlan {
         },
         node_id: p.node_id,
         span: p.span,
+    }
+}
+
+/// A Databricks attribute-based access policy: `CREATE [OR REPLACE]
+/// POLICY` or `DROP POLICY`, on a securable.
+#[derive(Debug, Clone)]
+pub struct AbacPolicyPlan {
+    pub action: AbacPolicyAction,
+    pub name_span: Span,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
+    pub securable: crate::ast::AstAbacSecurableKind,
+    pub securable_name: Option<crate::ir::ddl_plan::DdlTarget>,
+    /// What a created policy does; `None` for `DROP`.
+    pub kind: Option<AbacPolicyKindIr>,
+    /// The function of a row filter or column mask.
+    pub function: Option<crate::ir::ddl_plan::DdlTarget>,
+    /// The principals `TO` names.
+    pub principals: Vec<crate::ir::privilege_plan::PrivilegeGrantee>,
+    /// The principals `EXCEPT` exempts.
+    pub except: Vec<crate::ir::privilege_plan::PrivilegeGrantee>,
+    /// The privileges a grant policy grants.
+    pub privileges: Option<crate::ir::privilege_plan::PrivilegeSet>,
+    pub node_id: NodeId,
+    pub span: Span,
+}
+
+/// What a statement does to a Databricks policy: Databricks has no `ALTER
+/// POLICY`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbacPolicyAction {
+    Create,
+    Drop,
+}
+
+/// What a Databricks policy does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbacPolicyKindIr {
+    RowFilter,
+    ColumnMask,
+    Grant,
+}
+
+/// The plan of a Databricks `CREATE POLICY`.
+pub fn lower_create_abac_policy_to_plan(
+    command: &crate::ast::AstDbxCommand,
+    policy: &crate::ast::AstAbacPolicy,
+    source: &str,
+) -> AbacPolicyPlan {
+    use crate::ast::AstAbacPolicyKind;
+    let target =
+        |name: &crate::ast::AstObjectRef| crate::ir::lower_ddl::target_from_name(name, source);
+    let (kind, function, privileges) = match &policy.kind {
+        AstAbacPolicyKind::RowFilter { function } => {
+            (AbacPolicyKindIr::RowFilter, target(function), None)
+        }
+        AstAbacPolicyKind::ColumnMask { function, .. } => {
+            (AbacPolicyKindIr::ColumnMask, target(function), None)
+        }
+        AstAbacPolicyKind::Grant { privileges } => (
+            AbacPolicyKindIr::Grant,
+            None,
+            Some(crate::ir::privilege_plan::lower_privilege_list(privileges)),
+        ),
+    };
+    let grantees = |grantees: &[crate::ast::AstGrantee]| {
+        grantees
+            .iter()
+            .map(crate::ir::privilege_plan::lower_grantee)
+            .collect()
+    };
+    AbacPolicyPlan {
+        action: AbacPolicyAction::Create,
+        name_span: policy.name,
+        disposition: CreateDisposition::of(policy.or_clause, false),
+        securable: policy.on.kind,
+        securable_name: policy.on.name.as_ref().and_then(target),
+        kind: Some(kind),
+        function,
+        principals: grantees(&policy.principals),
+        except: grantees(&policy.except),
+        privileges,
+        node_id: command.node_id,
+        span: command.span,
+    }
+}
+
+/// The plan of a Databricks `DROP POLICY <name> ON <securable>`.
+pub fn lower_drop_abac_policy_to_plan(
+    command: &crate::ast::AstDbxCommand,
+    name: Span,
+    on: &crate::ast::AstAbacSecurable,
+    source: &str,
+) -> AbacPolicyPlan {
+    AbacPolicyPlan {
+        action: AbacPolicyAction::Drop,
+        name_span: name,
+        disposition: CreateDisposition::Create,
+        securable: on.kind,
+        securable_name: on
+            .name
+            .as_ref()
+            .and_then(|name| crate::ir::lower_ddl::target_from_name(name, source)),
+        kind: None,
+        function: None,
+        principals: Vec::new(),
+        except: Vec::new(),
+        privileges: None,
+        node_id: command.node_id,
+        span: command.span,
     }
 }

@@ -4,7 +4,10 @@
 //! Test that reserved keywords can be used as identifiers when double-quoted
 //! Based on Snowflake documentation on identifiers
 
-use lexega_syntax::{ast::*, parse_stmt_from_str};
+use lexega_syntax::{
+    ast::*, dialect, format_sql_with_config, parse_sql_with_dialect, parse_stmt_from_str,
+    verify_formatting_safe_with_dialect, DialectRef, FormatterConfig,
+};
 
 // Helper to unwrap ProjectionItem to SelectItem for tests
 fn as_select_item(item: &ProjectionItem) -> &AstSelectItem {
@@ -172,5 +175,173 @@ fn test_real_snowflake_query_keyword_as_table_alias() {
             assert_eq!(items.len(), 1, "Expected one column in projection");
         }
         _ => panic!("Expected column projection"),
+    }
+}
+
+// A `CREATE TABLE` column may be named by a keyword: the column's name is
+// the item's first word, whatever the word, and the formatter writes it.
+// A word that leads a constraint leads one where what follows continues
+// it, or where the dialect reserves the word.
+
+fn dialects() -> [(&'static str, DialectRef); 7] {
+    [
+        ("snowflake", dialect::snowflake()),
+        ("bigquery", dialect::bigquery()),
+        ("postgres", dialect::postgres()),
+        ("databricks", dialect::databricks()),
+        ("mysql", dialect::mysql()),
+        ("mssql", dialect::mssql()),
+        ("redshift", dialect::redshift()),
+    ]
+}
+
+fn dialect_named(name: &str) -> DialectRef {
+    dialects()
+        .into_iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, d)| d)
+        .unwrap_or_else(|| panic!("no dialect {name}"))
+}
+
+fn table_in(name: &str, dialect: &DialectRef, sql: &str) -> AstCreateTable {
+    let script =
+        parse_sql_with_dialect(sql, &**dialect).unwrap_or_else(|e| panic!("{name}: {sql}: {e:?}"));
+    let [AstStmt::CreateTable(table)] = <[AstStmt; 1]>::try_from(script.stmts)
+        .unwrap_or_else(|stmts| panic!("{name}: {sql}: expected one statement, got {stmts:?}"))
+    else {
+        panic!("{name}: {sql}: not read as CREATE TABLE");
+    };
+    *table
+}
+
+/// The names of the table's columns, as written.
+fn column_names<'a>(sql: &'a str, table: &AstCreateTable) -> Vec<&'a str> {
+    table
+        .columns
+        .iter()
+        .map(|column| {
+            let span = column
+                .name_span
+                .unwrap_or_else(|| panic!("{sql}: a column with no name"));
+            &sql[span.start as usize..span.end as usize]
+        })
+        .collect()
+}
+
+/// `sql` formats, keeps every token, and formats to the same text again.
+fn formats_stably(name: &str, dialect: &DialectRef, sql: &str) {
+    let config = FormatterConfig {
+        dialect: dialect.clone(),
+        ..Default::default()
+    };
+    let formatted =
+        format_sql_with_config(sql, &config).unwrap_or_else(|e| panic!("{name}: {sql}: {e:?}"));
+    verify_formatting_safe_with_dialect(sql, &formatted, &**dialect)
+        .unwrap_or_else(|e| panic!("{name}: {sql}: {e}\n{formatted}"));
+    let again = format_sql_with_config(&formatted, &config)
+        .unwrap_or_else(|e| panic!("{name}: {formatted}: {e:?}"));
+    assert_eq!(again, formatted, "{name}: {sql}: formats differently twice");
+}
+
+#[test]
+fn a_keyword_names_a_column_in_every_dialect() {
+    let words = [
+        "row",
+        "value",
+        "values",
+        "key",
+        "first",
+        "after",
+        "comment",
+        "cluster",
+        "partition",
+        "exclude",
+    ];
+    for (name, dialect) in dialects() {
+        for word in words {
+            // MySQL and T-SQL reserve `KEY`: it leads an index definition.
+            if matches!(name, "mysql" | "mssql") && word == "key" {
+                continue;
+            }
+            for sql in [
+                format!("CREATE TABLE t (a INT, {word} INT, b INT)"),
+                format!("CREATE TABLE t ({word} VARCHAR(10) NOT NULL, b INT)"),
+                format!("CREATE TABLE t (a INT, {word} INT DEFAULT 0)"),
+            ] {
+                let table = table_in(name, &dialect, &sql);
+                let names = column_names(&sql, &table);
+                assert!(
+                    names.contains(&word),
+                    "{name}: {sql}: columns {names:?}, constraints {}",
+                    table.constraints.len()
+                );
+                assert!(table.constraints.is_empty(), "{name}: {sql}");
+                formats_stably(name, &dialect, &sql);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_constraint_word_names_a_column_where_the_dialect_does_not_reserve_it() {
+    let cases = [
+        (
+            "snowflake",
+            "CREATE TABLE t (primary INT, foreign INT, constraint INT)",
+            vec!["primary", "foreign", "constraint"],
+        ),
+        (
+            "bigquery",
+            "CREATE TABLE t (primary INT, unique INT, check INT, foreign INT, constraint INT, key INT, index INT)",
+            vec!["primary", "unique", "check", "foreign", "constraint", "key", "index"],
+        ),
+        (
+            "databricks",
+            "CREATE TABLE t (primary INT, unique STRING, check INT, foreign INT, constraint INT)",
+            vec!["primary", "unique", "check", "foreign", "constraint"],
+        ),
+    ];
+    for (name, sql, expected) in cases {
+        let dialect = dialect_named(name);
+        let table = table_in(name, &dialect, sql);
+        assert_eq!(column_names(sql, &table), expected, "{name}: {sql}");
+        assert!(table.constraints.is_empty(), "{name}: {sql}");
+        formats_stably(name, &dialect, sql);
+    }
+}
+
+#[test]
+fn a_constraint_is_read_as_one_in_every_dialect() {
+    let constraints = [
+        "PRIMARY KEY (a)",
+        "CONSTRAINT pk PRIMARY KEY (a)",
+        "UNIQUE (a)",
+        "CONSTRAINT u UNIQUE (a)",
+        "CHECK (a > 0)",
+        "CONSTRAINT c CHECK (a > 0)",
+        "FOREIGN KEY (a) REFERENCES u (b)",
+        "CONSTRAINT fk FOREIGN KEY (a) REFERENCES u (b)",
+    ];
+    for (name, dialect) in dialects() {
+        for constraint in constraints {
+            let sql = format!("CREATE TABLE t (a INT, b INT, {constraint})");
+            let table = table_in(name, &dialect, &sql);
+            assert_eq!(column_names(&sql, &table), ["a", "b"], "{name}: {sql}");
+            assert_eq!(table.constraints.len(), 1, "{name}: {sql}");
+            formats_stably(name, &dialect, &sql);
+        }
+    }
+}
+
+#[test]
+fn a_template_block_before_a_column_is_written() {
+    let snowflake = dialect::snowflake();
+    for sql in [
+        "CREATE TABLE t (a INT, {% if x %} b INT, {% endif %} c INT)",
+        "CREATE TABLE t (a INT, {% if x %} row INT, {% endif %} c INT)",
+    ] {
+        let table = table_in("snowflake", &snowflake, sql);
+        assert_eq!(column_names(sql, &table).len(), 3, "{sql}");
+        formats_stably("snowflake", &snowflake, sql);
     }
 }

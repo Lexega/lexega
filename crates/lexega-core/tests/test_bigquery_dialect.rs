@@ -813,6 +813,391 @@ fn test_bq_risk_analysis_basic() {
     );
 }
 
+// A block whose ORDER BY writes an aggregate or a window call reads its
+// table in every dialect.
+#[test]
+fn an_order_by_aggregate_keeps_the_tables_read() {
+    use lexega_core::dialect::{databricks, mssql, postgres};
+    for dialect in [
+        bigquery(),
+        snowflake(),
+        postgres(),
+        mssql(),
+        databricks(),
+        mysql(),
+    ] {
+        for sql in [
+            "SELECT k, COUNT(*) AS n FROM t GROUP BY k ORDER BY COUNT(*) DESC",
+            "SELECT k FROM t GROUP BY k ORDER BY MAX(x) - MIN(x)",
+            "SELECT k, x FROM t ORDER BY ROW_NUMBER() OVER (PARTITION BY k ORDER BY x)",
+        ] {
+            let config = lexega_core::analyzer::AnalysisConfig {
+                dialect: Some(dialect.clone()),
+                trace_mode: true,
+                ..Default::default()
+            };
+            let report = lexega_core::api::analyze_risk_with_policy_config(sql, &config)
+                .expect("analysis should succeed");
+            let query = report
+                .statement_traces
+                .iter()
+                .find_map(|trace| trace.facts.as_ref()?.query.as_ref())
+                .expect("query facts");
+            assert_eq!(query.reads_table.len(), 1, "{}: {sql}", dialect.name());
+        }
+    }
+}
+
+// A pipe query reads and writes what the select blocks it makes do, in
+// BigQuery and Databricks alike.
+#[test]
+fn pipe_queries_read_and_write_as_their_blocks_do() {
+    let databricks = lexega_core::dialect::databricks();
+    for dialect in [bigquery(), databricks] {
+        for (sql, reads, writes) in [
+            (
+                "FROM customer |> LEFT OUTER JOIN orders ON c_custkey = o_custkey \
+                 |> AGGREGATE COUNT(o_orderkey) c_count GROUP BY c_custkey \
+                 |> AGGREGATE COUNT(*) AS custdist GROUP BY c_count",
+                vec!["customer", "orders"],
+                vec![],
+            ),
+            (
+                "INSERT INTO dst FROM src |> WHERE id > 0 |> SELECT id",
+                vec!["src"],
+                vec!["dst"],
+            ),
+            (
+                "CREATE TABLE t2 AS SELECT * FROM t |> WHERE x > 1",
+                vec!["t"],
+                vec!["t2"],
+            ),
+            ("SELECT * FROM (FROM t |> SELECT a) AS s", vec!["t"], vec![]),
+            // The input's WITH names a table its operators read.
+            (
+                "WITH a AS (SELECT 1 AS x) SELECT * FROM t |> JOIN a USING (x)",
+                vec!["t"],
+                vec![],
+            ),
+            (
+                "FROM t |> AGGREGATE SUM(x) AS s DESC NULLS LAST GROUP BY k",
+                vec!["t"],
+                vec![],
+            ),
+            // A table function given the input as its first argument.
+            (
+                "FROM t |> WHERE a > 1 |> CALL ds.tvf(1) AS x |> SELECT x.b",
+                vec!["t"],
+                vec![],
+            ),
+            // A CTE is read by the operators after its `WITH` only.
+            (
+                "FROM c |> WITH c AS (SELECT 1 AS k) |> WHERE k > 0",
+                vec!["c"],
+                vec![],
+            ),
+        ] {
+            let config = lexega_core::analyzer::AnalysisConfig {
+                dialect: Some(dialect.clone()),
+                trace_mode: true,
+                ..Default::default()
+            };
+            let report = lexega_core::api::analyze_risk_with_policy_config(sql, &config)
+                .expect("analysis should succeed");
+            assert_eq!(report.summary.statements_skipped, 0, "{sql}");
+            let query = report
+                .statement_traces
+                .iter()
+                .find_map(|trace| trace.facts.as_ref()?.query.as_ref())
+                .expect("query facts");
+            let names = |tables: &[lexega_core::facts::query::TableEvent]| -> Vec<String> {
+                tables
+                    .iter()
+                    .map(|access| access.table.name.normalized.to_ascii_lowercase())
+                    .collect()
+            };
+            assert_eq!(names(&query.reads_table), reads, "{sql}");
+            assert_eq!(names(&query.writes_table), writes, "{sql}");
+        }
+    }
+}
+
+// A chain of a hundred operators, each WHERE over the SELECT before it a
+// block of its own, is analyzed whole on a thread with the stack a parse
+// needs.
+#[test]
+fn a_long_pipe_chain_is_analyzed_whole() {
+    let mut sql = String::from("FROM t");
+    for i in 0..50 {
+        sql.push_str(&format!(" |> WHERE c{i} > 0 |> SELECT c{}, x", i + 1));
+    }
+    for dialect in [bigquery(), lexega_core::dialect::databricks()] {
+        let sql = sql.clone();
+        let report = std::thread::Builder::new()
+            .stack_size(lexega_core::MIN_PARSE_STACK_BYTES)
+            .spawn(move || {
+                let config = lexega_core::analyzer::AnalysisConfig {
+                    dialect: Some(dialect),
+                    trace_mode: true,
+                    ..Default::default()
+                };
+                lexega_core::api::analyze_risk_with_policy_config(&sql, &config)
+                    .expect("analysis should succeed")
+            })
+            .expect("spawns")
+            .join()
+            .expect("does not overflow");
+        assert_eq!(report.summary.statements_skipped, 0);
+        assert!(
+            report.analysis_limitations.is_empty(),
+            "{:?}",
+            report.analysis_limitations
+        );
+        let query = report
+            .statement_traces
+            .iter()
+            .find_map(|trace| trace.facts.as_ref()?.query.as_ref())
+            .expect("query facts");
+        assert_eq!(query.reads_table.len(), 1);
+        // The outer block's, and a derived table's for each block below.
+        assert_eq!(query.scopes.len(), 50);
+    }
+}
+
+/// The query facts of `sql` in `dialect`, with every field that places
+/// text in the statement left out.
+fn query_facts_apart_from_places(sql: &str, dialect: &lexega_core::dialect::DialectRef) -> String {
+    fn strip(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                fields.retain(|key, _| !key.contains("span"));
+                fields.values_mut().for_each(strip);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {}
+        }
+    }
+    let config = lexega_core::analyzer::AnalysisConfig {
+        dialect: Some(dialect.clone()),
+        trace_mode: true,
+        ..Default::default()
+    };
+    let report = lexega_core::api::analyze_risk_with_policy_config(sql, &config)
+        .expect("analysis should succeed");
+    assert_eq!(report.summary.statements_skipped, 0, "{sql}");
+    let query = report
+        .statement_traces
+        .iter()
+        .find_map(|trace| trace.facts.as_ref()?.query.as_ref())
+        .expect("query facts");
+    let mut value = serde_json::to_value(query).expect("query facts serialize");
+    strip(&mut value);
+    serde_json::to_string_pretty(&value).expect("facts print")
+}
+
+// Each pipe operator's facts are those of the select blocks SQL writes for
+// it, in BigQuery and Databricks alike.
+#[test]
+fn a_pipe_query_has_the_facts_of_its_select_blocks() {
+    let databricks = lexega_core::dialect::databricks();
+    for dialect in [bigquery(), databricks] {
+        for (pipe, blocks) in [
+            (
+                "FROM t |> WHERE a > 0 |> SELECT a, b",
+                "SELECT a, b FROM t WHERE a > 0",
+            ),
+            (
+                "FROM t |> SELECT a |> WHERE a > 1",
+                "SELECT * FROM (SELECT a FROM t) WHERE a > 1",
+            ),
+            (
+                "FROM t |> SELECT DISTINCT a, b",
+                "SELECT DISTINCT a, b FROM t",
+            ),
+            (
+                "FROM t |> EXTEND a + 1 AS b, c * 2 AS d",
+                "SELECT *, a + 1 AS b, c * 2 AS d FROM t",
+            ),
+            (
+                "FROM t |> WHERE a > 0 |> DROP a, b",
+                "SELECT * EXCEPT (a, b) FROM t WHERE a > 0",
+            ),
+            ("FROM t |> DISTINCT", "SELECT DISTINCT * FROM t"),
+            (
+                "FROM t |> SET a = a + 1",
+                "SELECT * REPLACE (a + 1 AS a) FROM t",
+            ),
+            (
+                "FROM t |> WHERE a > 0 |> TABLESAMPLE SYSTEM (10 PERCENT)",
+                "SELECT * FROM (SELECT * FROM t WHERE a > 0) TABLESAMPLE SYSTEM (10 PERCENT)",
+            ),
+            (
+                "FROM t |> AGGREGATE COUNT(*) AS n",
+                "SELECT COUNT(*) AS n FROM t",
+            ),
+            // A sort an `AGGREGATE` asks for reads an item's output.
+            (
+                "FROM t |> AGGREGATE SUM(x) AS s, MAX(y) AS m GROUP BY k, j",
+                "SELECT k, j, SUM(x) AS s, MAX(y) AS m FROM t GROUP BY k, j",
+            ),
+            (
+                "FROM t |> AGGREGATE SUM(x) AS s GROUP AND ORDER BY k AS key",
+                "SELECT k AS key, SUM(x) AS s FROM t GROUP BY k ORDER BY key",
+            ),
+            (
+                "FROM t |> AGGREGATE SUM(x) AS s DESC GROUP BY k",
+                "SELECT k, SUM(x) AS s FROM t GROUP BY k ORDER BY s DESC",
+            ),
+            (
+                "FROM t |> ORDER BY a DESC, b |> LIMIT 10 OFFSET 5",
+                "SELECT * FROM t ORDER BY a DESC, b LIMIT 10 OFFSET 5",
+            ),
+            (
+                "FROM t |> LIMIT 3 |> ORDER BY a",
+                "SELECT * FROM (SELECT * FROM t LIMIT 3) ORDER BY a",
+            ),
+            (
+                "FROM t |> JOIN u ON t.id = u.id |> WHERE u.x > 0",
+                "SELECT * FROM t JOIN u ON t.id = u.id WHERE u.x > 0",
+            ),
+            (
+                "FROM t |> LEFT JOIN u USING (id) |> AGGREGATE COUNT(*) AS n GROUP BY k",
+                "SELECT k, COUNT(*) AS n FROM t LEFT JOIN u USING (id) GROUP BY k",
+            ),
+            (
+                "FROM t, u |> WHERE t.id = u.id |> SELECT t.x, u.y",
+                "SELECT t.x, u.y FROM t, u WHERE t.id = u.id",
+            ),
+            (
+                "FROM t |> UNION ALL (SELECT * FROM u)",
+                "SELECT * FROM t UNION ALL (SELECT * FROM u)",
+            ),
+            (
+                "FROM t |> UNION DISTINCT (SELECT * FROM u), (SELECT * FROM v)",
+                "SELECT * FROM t UNION DISTINCT (SELECT * FROM u) UNION DISTINCT (SELECT * FROM v)",
+            ),
+            (
+                "FROM t |> AS u |> SELECT u.c",
+                "SELECT u.c FROM (SELECT * FROM t) AS u",
+            ),
+            (
+                "SELECT a, b FROM t WHERE c > 0 |> AGGREGATE SUM(a) AS s GROUP BY b",
+                "SELECT b, SUM(a) AS s FROM (SELECT a, b FROM t WHERE c > 0) GROUP BY b",
+            ),
+            // A `WITH` over a set operation scopes the set operation.
+            (
+                "WITH a AS (SELECT 1 AS x) SELECT * FROM a |> UNION ALL (SELECT * FROM a)",
+                "WITH a AS (SELECT 1 AS x) SELECT * FROM (SELECT * FROM a) \
+                 UNION ALL (SELECT * FROM a)",
+            ),
+            (
+                "FROM t |> SELECT a |> SELECT a + 1 AS b |> SELECT b * 2 AS c",
+                "SELECT b * 2 AS c FROM (SELECT a + 1 AS b FROM (SELECT a FROM t))",
+            ),
+            (
+                "FROM t |> EXTEND ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) AS rn \
+                 |> SELECT a, rn",
+                "SELECT a, rn FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) AS rn \
+                 FROM t)",
+            ),
+            (
+                "WITH a AS (SELECT 1 AS x) SELECT * FROM t |> JOIN a USING (x)",
+                "WITH a AS (SELECT 1 AS x) SELECT * FROM (SELECT * FROM t) JOIN a USING (x)",
+            ),
+            (
+                "SELECT * FROM t WHERE a IN (FROM u |> SELECT a)",
+                "SELECT * FROM t WHERE a IN (SELECT a FROM u)",
+            ),
+            (
+                "INSERT INTO dst FROM src |> WHERE id > 0 |> SELECT id",
+                "INSERT INTO dst SELECT id FROM src WHERE id > 0",
+            ),
+        ] {
+            assert_same_facts(pipe, blocks, &dialect);
+        }
+    }
+    // BigQuery reads a query as a table function's argument.
+    assert_same_facts(
+        "FROM t |> WHERE a > 1 |> CALL tvf(1) AS x |> SELECT x.b",
+        "SELECT x.b FROM tvf(SELECT * FROM t WHERE a > 1, 1) AS x",
+        &bigquery(),
+    );
+    // The forms one dialect writes.
+    let databricks = lexega_core::dialect::databricks();
+    for (pipe, blocks, dialect) in [
+        (
+            "FROM t |> SELECT AS STRUCT a, b",
+            "SELECT AS STRUCT a, b FROM t",
+            bigquery(),
+        ),
+        (
+            "FROM t |> EXTEND SUM(x) OVER w AS s WINDOW w AS (PARTITION BY k)",
+            "SELECT *, SUM(x) OVER w AS s FROM t WINDOW w AS (PARTITION BY k)",
+            bigquery(),
+        ),
+        (
+            "FROM t |> AGGREGATE SUM(x) AS s GROUP BY ()",
+            "SELECT SUM(x) AS s FROM t GROUP BY ()",
+            bigquery(),
+        ),
+        (
+            "FROM t |> SELECT k, SUM(x) AS s GROUP BY k",
+            "SELECT k, SUM(x) AS s FROM t GROUP BY k",
+            databricks.clone(),
+        ),
+        (
+            "FROM t |> SELECT k, SUM(x) AS s GROUP BY 1",
+            "SELECT k, SUM(x) AS s FROM t GROUP BY 1",
+            databricks.clone(),
+        ),
+        (
+            "FROM t |> SEMI JOIN u ON t.id = u.id",
+            "SELECT * FROM t SEMI JOIN u ON t.id = u.id",
+            databricks.clone(),
+        ),
+        // Databricks runs a `SET`'s assignments in order.
+        (
+            "FROM t |> SET a = a + 1, b = a * 2",
+            "SELECT * REPLACE (a * 2 AS b) FROM (SELECT * REPLACE (a + 1 AS a) FROM t)",
+            databricks.clone(),
+        ),
+        (
+            "FROM t |> SET a = a + 1, b = a * 2",
+            "SELECT * REPLACE (a + 1 AS a, a * 2 AS b) FROM t",
+            bigquery(),
+        ),
+    ] {
+        assert_same_facts(pipe, blocks, &dialect);
+    }
+}
+
+/// Asserts that `pipe` and `blocks` have the same query facts apart from
+/// places, naming the first line where they differ.
+fn assert_same_facts(pipe: &str, blocks: &str, dialect: &lexega_core::dialect::DialectRef) {
+    let piped = query_facts_apart_from_places(pipe, dialect);
+    let written = query_facts_apart_from_places(blocks, dialect);
+    if piped == written {
+        return;
+    }
+    let (piped, written): (Vec<&str>, Vec<&str>) =
+        (piped.lines().collect(), written.lines().collect());
+    let at = piped
+        .iter()
+        .zip(&written)
+        .position(|(a, b)| a != b)
+        .unwrap_or(piped.len().min(written.len()));
+    let from = at.saturating_sub(12);
+    panic!(
+        "{}: {pipe}\n--- pipe from line {from}:\n{}\n--- blocks:\n{}",
+        dialect.name(),
+        piped[from..(at + 6).min(piped.len())].join("\n"),
+        written[from..(at + 6).min(written.len())].join("\n"),
+    );
+}
+
 #[test]
 fn test_bq_risk_analysis_cross_join() {
     let sql = "SELECT a.*, b.* FROM table_a a CROSS JOIN table_b b";

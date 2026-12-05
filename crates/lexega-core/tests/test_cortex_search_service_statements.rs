@@ -142,6 +142,51 @@ fn test_no_embedding_model_is_none() {
     );
 }
 
+/// The fact records of `sql`, in source order.
+fn records(sql: &str) -> Vec<lexega_core::facts::StatementFacts> {
+    let config = lexega_core::analyzer::AnalysisConfig {
+        trace_mode: true,
+        ..Default::default()
+    };
+    lexega_core::api::analyze_risk_with_policy_config(sql, &config)
+        .expect("analyzes")
+        .statement_traces
+        .into_iter()
+        .filter_map(|trace| trace.facts)
+        .collect()
+}
+
+#[test]
+fn a_suspend_or_resume_names_the_layer_it_acts_on() {
+    for (sql, actions) in [
+        (
+            "ALTER CORTEX SEARCH SERVICE css SUSPEND INDEXING;",
+            serde_json::json!([{ "kind": "suspend", "scope": "indexing" }]),
+        ),
+        (
+            "ALTER CORTEX SEARCH SERVICE css RESUME SERVING;",
+            serde_json::json!([{ "kind": "resume", "scope": "serving" }]),
+        ),
+        (
+            "ALTER CORTEX SEARCH SERVICE css SUSPEND;",
+            serde_json::json!([{ "kind": "suspend" }]),
+        ),
+    ] {
+        let records = records(sql);
+        assert_eq!(records.len(), 1, "{sql}: one statement: {records:#?}");
+        let service = records[0]
+            .ddl
+            .as_ref()
+            .and_then(|ddl| ddl.cortex_search_service.as_ref())
+            .unwrap_or_else(|| panic!("{sql}: cortex search service facts"));
+        assert_eq!(
+            serde_json::to_value(&service.actions).expect("serializes"),
+            actions,
+            "{sql}"
+        );
+    }
+}
+
 #[test]
 fn test_forms_format_safe() {
     assert_formats_safe(CREATE_FULL);

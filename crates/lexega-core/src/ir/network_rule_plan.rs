@@ -14,6 +14,7 @@
 //! so the typed values are the exposure surface. Which destinations
 //! are acceptable is YAML policy.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     AstAlterNetworkRule, AstAlterNetworkRuleActionKind, AstCreateNetworkRule, AstDrop,
     AstObjectProperty, NodeId,
@@ -33,11 +34,13 @@ pub struct NetworkRulePlan {
     /// `SNOWFLAKE_MANAGED_STORAGE_VOLUME`, `EGRESS`.
     pub mode: Option<String>,
     /// `VALUE_LIST = (…)` entries, unquoted and trimmed.
-    pub value_list: Vec<String>,
+    /// Each `VALUE_LIST` entry, dequoted, and where it is written.
+    pub value_list: Vec<(String, Span)>,
     /// A `VALUE_LIST` assignment was present (CREATE or ALTER SET).
     pub had_set_value_list: bool,
     /// Other property names written by `ALTER … SET` (upper-cased;
-    /// TYPE / MODE / VALUE_LIST / COMMENT excluded).
+    /// VALUE_LIST and MODE, which have slots of their own, excluded), or
+    /// by `CREATE` beside TYPE, MODE, VALUE_LIST and COMMENT.
     pub set_property_names: Vec<String>,
     /// Property names removed by `ALTER … UNSET` (upper-cased).
     pub unset_property_names: Vec<String>,
@@ -52,6 +55,52 @@ pub enum NetworkRuleAction {
     Drop,
 }
 
+/// How a statement gives its network rule a `MODE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkRuleModeGiven {
+    /// `MODE = <value>` written (upper-cased).
+    Written(String),
+    /// A `CREATE` that writes no `MODE`: Snowflake's default, `INGRESS`.
+    Default,
+}
+
+impl NetworkRuleModeGiven {
+    /// The `MODE` given, upper-cased.
+    pub fn mode(&self) -> &str {
+        match self {
+            Self::Written(mode) => mode,
+            Self::Default => "INGRESS",
+        }
+    }
+}
+
+/// Where the `MODE` of the network rule a statement acts on is known from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkRuleModeKnown {
+    /// The statement gives it.
+    Given(NetworkRuleModeGiven),
+    /// The statements before it in the script leave the rule with it.
+    Earlier(String),
+    /// Neither says.
+    Unknown,
+}
+
+impl NetworkRulePlan {
+    /// The `MODE` the statement gives its rule: the one it writes, else
+    /// the default where it creates the rule. `None` for an `ALTER` that
+    /// sets none and for a `DROP`.
+    pub fn mode_given(&self) -> Option<NetworkRuleModeGiven> {
+        match (&self.mode, self.action) {
+            (Some(mode), NetworkRuleAction::Create | NetworkRuleAction::Alter) => {
+                Some(NetworkRuleModeGiven::Written(mode.clone()))
+            }
+            (None, NetworkRuleAction::Create) => Some(NetworkRuleModeGiven::Default),
+            (None, NetworkRuleAction::Alter | NetworkRuleAction::Drop)
+            | (Some(_), NetworkRuleAction::Drop) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NetworkRuleTarget {
     pub name: String,
@@ -60,8 +109,8 @@ pub struct NetworkRuleTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct NetworkRuleOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -74,15 +123,16 @@ pub fn lower_create_network_rule_to_network_rule_plan(
         action: NetworkRuleAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: NetworkRuleOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         rule_type: upper_text(source, s.type_value_span),
         mode: upper_text(source, s.mode_value_span),
         value_list: s
-            .value_list_span
-            .map(|sp| split_value_list(source, sp))
+            .properties
+            .iter()
+            .find(|prop| prop.value_span.is_some() && prop.value_span == s.value_list_span)
+            .map(|prop| value_list(source, prop))
             .unwrap_or_default(),
         had_set_value_list: s.value_list_span.is_some(),
         set_property_names: Vec::new(),
@@ -105,8 +155,7 @@ pub fn lower_alter_network_rule_to_network_rule_plan(
         action: NetworkRuleAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: NetworkRuleOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         rule_type: None,
@@ -128,9 +177,7 @@ pub fn lower_alter_network_rule_to_network_rule_plan(
                 match name.as_str() {
                     "VALUE_LIST" => {
                         plan.had_set_value_list = true;
-                        if let Some(sp) = prop.value_span {
-                            plan.value_list = split_value_list(source, sp);
-                        }
+                        plan.value_list = value_list(source, prop);
                     }
                     "MODE" => {
                         plan.mode = prop
@@ -138,7 +185,6 @@ pub fn lower_alter_network_rule_to_network_rule_plan(
                             .and_then(|sp| slice_span(source, sp))
                             .map(|t| t.trim().to_ascii_uppercase());
                     }
-                    "COMMENT" => {}
                     _ => plan.set_property_names.push(name),
                 }
             }
@@ -167,8 +213,7 @@ pub fn lower_drop_network_rule_to_network_rule_plan(s: &AstDrop, source: &str) -
             .as_ref()
             .map(|name| target_from_span(source, name.span)),
         options: NetworkRuleOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         rule_type: None,
@@ -197,15 +242,15 @@ fn fold_other_properties(plan: &mut NetworkRulePlan, properties: &[AstObjectProp
 
 /// Split a parenthesized literal list (`('a', 'b')`) into the values of
 /// its entries.
-fn split_value_list(source: &str, span: Span) -> Vec<String> {
-    slice_span(source, span)
-        .unwrap_or("")
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .split(',')
-        .map(crate::ir::span_extract::literal_value_or_text)
-        .filter(|s| !s.is_empty())
+/// Each entry of a `VALUE_LIST` property's list, dequoted, with where it
+/// is written.
+fn value_list(source: &str, prop: &crate::ast::AstObjectProperty) -> Vec<(String, Span)> {
+    prop.items
+        .iter()
+        .filter_map(|&item| {
+            let value = crate::ir::span_extract::literal_value_or_text(slice_span(source, item)?);
+            (!value.is_empty()).then_some((value, item))
+        })
         .collect()
 }
 

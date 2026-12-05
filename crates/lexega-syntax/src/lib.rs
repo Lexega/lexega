@@ -8,6 +8,9 @@
 //! - **AST / CST**: AST for structure, CST for text.
 //! - **Formatter**: emits from CST tokens, never regenerating text.
 
+/// The Business Source License 1.1 this crate is made available under.
+pub const LICENSE: &str = include_str!("../LICENSE");
+
 pub mod ast;
 pub mod context;
 pub mod cst;
@@ -57,7 +60,7 @@ pub fn try_parse_stmt_from_str(src: &str) -> ParseResult<AstStmt> {
     // This catches cases like malformed CASE expressions where parsing continued
     // but the expression was replaced with an Error node
     if let Some(err) = parser.get_recovery_errors().first() {
-        return Err(err.clone());
+        return Err((*err).clone());
     }
 
     // CRITICAL SAFETY CHECKS:
@@ -695,10 +698,7 @@ fn reads_as_one_with(left: &TokenKind, right: &TokenKind) -> bool {
             kind: IdentifierKind::Unquoted | IdentifierKind::DollarQuoteDelimiter,
             ..
         }
-    ) && matches!(
-        right,
-        TokenKind::Literal(LiteralKind::String | LiteralKind::StringFragment)
-    );
+    ) && right.is_string_text();
     prefixes_string || (ends_in_word_character(left) && starts_with_word_character(right))
 }
 

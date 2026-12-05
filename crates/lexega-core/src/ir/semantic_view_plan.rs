@@ -12,6 +12,7 @@
 //! tools) plus which model blocks it declares; whether exposing a given table is
 //! acceptable is YAML.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     types::AstSemanticViewAction, AstAlterSemanticView, AstCreateSemanticView, AstDrop, NodeId,
 };
@@ -71,8 +72,8 @@ pub struct SemanticViewTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct SemanticViewOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -96,8 +97,7 @@ pub fn lower_create_semantic_view_to_semantic_view_plan(
         action: SemanticViewAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: SemanticViewOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         base_tables,
@@ -120,8 +120,7 @@ pub fn lower_alter_semantic_view_to_semantic_view_plan(
         action: SemanticViewAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: SemanticViewOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         base_tables: Vec::new(),
@@ -148,8 +147,7 @@ pub fn lower_drop_semantic_view_to_semantic_view_plan(
             .as_ref()
             .map(|name| target_from_span(source, name.span)),
         options: SemanticViewOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         base_tables: Vec::new(),

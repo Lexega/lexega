@@ -159,7 +159,8 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::CreateDatashare
         | K::AlterDatashare
         | K::StageGet
-        | K::MssqlBackup => C::DataEgress,
+        | K::MssqlBackup
+        | K::DbxInsertDirectory => C::DataEgress,
 
         // Bulk data entering / relocating.
         K::BulkInsert
@@ -181,7 +182,8 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::DropFileFormat
         | K::StagePut
         | K::MssqlRestore
-        | K::DbxClone => C::DataMovement,
+        | K::DbxClone
+        | K::DbxSync => C::DataMovement,
 
         // Who can do / connect as what.
         K::Grant
@@ -270,6 +272,9 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         K::CreateSecurityIntegration
         | K::AlterSecurityIntegration
         | K::DropSecurityIntegration
+        | K::CreateCatalogIntegration
+        | K::AlterCatalogIntegration
+        | K::DropCatalogIntegration
         | K::CreateConnection
         | K::AlterConnection
         | K::DropConnection
@@ -365,7 +370,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::CreateFlow => C::Orchestration,
 
         // Maintenance / optimization.
-        K::PgRefreshMatview
+        K::Refresh
         | K::PgReindex
         | K::PgCluster
         | K::MssqlDbcc
@@ -379,7 +384,21 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::DbxDescribeHistory
         | K::DbxRepairTable
         | K::DbxCacheTable
-        | K::DbxUncacheTable => C::Maintenance,
+        | K::DbxUncacheTable
+        | K::DbxCreateWidget
+        | K::DbxRemoveWidget
+        | K::DbxCacheSelect
+        | K::DbxClearCache
+        | K::DbxConvertToDelta
+        | K::DbxReorg
+        | K::DbxGenerate => C::Maintenance,
+        K::DbxCreateRecipient | K::DbxAlterRecipient | K::DbxAlterProvider => C::DataEgress,
+        K::DbxAddJar | K::DbxAddFile | K::DbxAddArchive => C::Operations,
+        K::DbxListJar | K::DbxListFile | K::DbxListArchive => C::Operations,
+        K::DbxCreatePolicy | K::DbxDropPolicy => C::DataProtection,
+        K::DbxFsckRepair => C::Maintenance,
+        K::DbxRepairPrivileges => C::AccessControl,
+        K::DbxLoadData => C::DataMovement,
 
         // Session / transaction / scripting control-flow mechanics.
         K::Use
@@ -414,7 +433,9 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::DeclareHandler
         | K::DoBlock
         | K::PgLockTable
-        | K::PgSet
+        | K::SetParameter
+        | K::ResetParameter
+        | K::ShowParameter
         | K::PgDiscard
         | K::PgListen
         | K::PgNotify
@@ -429,8 +450,23 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::Kill
         | K::AlterInstance
         | K::XaTransaction
-        | K::AlterSession
         | K::StageRemove
+        | K::DeclareCondition
+        | K::Signal
+        | K::Resignal
+        | K::Raise
+        | K::GetDiagnostics
+        | K::Return
+        | K::Break
+        | K::Continue
+        | K::Assign
+        | K::Null
+        | K::Await
+        | K::Cancel
+        | K::Goto
+        | K::Label
+        | K::DropVariable
+        | K::UnlockTables
         | K::StageList => C::Operations,
 
         // Classification, comments, audit, data-quality metadata.
@@ -443,7 +479,12 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::DropDataMetricFunction
         | K::MssqlCreateAudit
         | K::MssqlAlterAudit
-        | K::MssqlDropAudit => C::GovernanceMetadata,
+        | K::MssqlDropAudit
+        | K::MssqlCreateEventSession
+        | K::MssqlAlterEventSession
+        | K::MssqlCreateEventNotification
+        | K::DbxSetTag
+        | K::DbxUnsetTag => C::GovernanceMetadata,
 
         // Table / view / index / sequence / type design.
         K::CreateTable
@@ -453,6 +494,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::RenameTable
         | K::CloneTable
         | K::UndropTable
+        | K::UndropVolume
         | K::CreateView
         | K::AlterView
         | K::DropView
@@ -485,7 +527,8 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::BqDropSearchIndex
         | K::BqCreateVectorIndex
         | K::BqAlterVectorIndex
-        | K::BqDropVectorIndex => C::SchemaDesign,
+        | K::BqDropVectorIndex
+        | K::MssqlCreateRule => C::SchemaDesign,
 
         // Stored logic.
         K::CreateProcedure
@@ -493,6 +536,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::DropProcedure
         | K::CreateFunction
         | K::AlterFunction
+        | K::AlterRoutine
         | K::DropFunction
         | K::CreateExternalFunction
         | K::CreateTrigger
@@ -537,12 +581,23 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::CreateNotebook
         | K::AlterNotebook
         | K::DropNotebook
+        | K::CreateSnapshot
+        | K::AlterSnapshot
+        | K::DropSnapshot
+        | K::DropObject
+        | K::CreateContact
+        | K::AlterContact
+        | K::DropContact
         | K::CreateSemanticView
         | K::AlterSemanticView
         | K::DropSemanticView
         | K::CreateCortexSearchService
         | K::AlterCortexSearchService
         | K::DropCortexSearchService
+        | K::CreateMcpServer
+        | K::DropMcpServer
+        | K::CreateExternalMcpServer
+        | K::DropExternalMcpServer
         | K::CreateApplication
         | K::AlterApplication
         | K::DropApplication

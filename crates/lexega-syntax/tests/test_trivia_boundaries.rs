@@ -12,7 +12,24 @@
 /// These tests rely on the formatter's built-in verification (SpanTracker) which
 /// validates that all source bytes are accounted for. If any comments were lost,
 /// the formatter would fail during span validation.
-use lexega_syntax::{format_sql_with_config, parse_stmt_from_str, FormatterConfig};
+use lexega_syntax::{
+    format_sql_with_config, parse_sql, parse_stmt_from_str, verify_formatting_safe, AstStmt,
+    FormatterConfig, MIN_PARSE_STACK_BYTES,
+};
+
+/// Formats `sql` and asserts the result holds its tokens and comments, and
+/// each of `comments` once, as written.
+fn assert_comments_kept(sql: &str, comments: &[&str]) {
+    let formatted = format_sql_with_config(sql, &FormatterConfig::default()).expect("formats");
+    verify_formatting_safe(sql, &formatted).unwrap_or_else(|e| panic!("{e}\n{formatted}"));
+    for comment in comments {
+        assert_eq!(
+            formatted.matches(comment).count(),
+            1,
+            "`{comment}` once in:\n{formatted}"
+        );
+    }
+}
 
 // ============================================================================
 // EOF and Trailing Comment Tests
@@ -736,4 +753,101 @@ SELECT /* select */ * /* star */ FROM /* from */ source /* source */
 
     // Verify output is valid SQL
     parse_stmt_from_str(&formatted).expect("formatted output should parse");
+}
+
+// ============================================================================
+// Tokens the formatter prints from the source
+// ============================================================================
+
+#[test]
+fn a_comment_inside_and_after_a_join_using_list_is_kept() {
+    assert_comments_kept(
+        "select a from t join s using (k /* after k */, /* before j */ j) -- after the list\n\
+         where a > 0",
+        &["/* after k */", "/* before j */", "-- after the list"],
+    );
+    // A join a template block holds.
+    assert_comments_kept(
+        "select a from t\n{% if flag %}\njoin s using (k) -- in the block\n{% endif %}\n",
+        &["-- in the block"],
+    );
+}
+
+#[test]
+fn a_comment_after_a_within_group_aggregate_is_kept() {
+    assert_comments_kept(
+        "select listagg(a, ',') within group (order by a /* key */, b desc) l -- after the alias\n\
+         from t order by l",
+        &["/* key */", "-- after the alias"],
+    );
+    assert_comments_kept(
+        "select listagg(a, ',') within group (order by a) filter (where a > 0 /* kept */) l\n\
+         from t",
+        &["/* kept */"],
+    );
+    // FILTER alone: the comment inside is printed once.
+    assert_comments_kept(
+        "select count(*) filter (where a > 0 /* inside */) n -- after\nfrom t",
+        &["/* inside */", "-- after"],
+    );
+}
+
+#[test]
+fn a_comment_after_a_set_operations_order_by_is_kept() {
+    assert_comments_kept(
+        "select a from t union select a from s order by 1 -- after the order\n",
+        &["-- after the order"],
+    );
+    assert_comments_kept(
+        "select a from t union all select a from s order by 1 /* o */ limit 5 -- after the limit\n\
+         ;\nselect b from u order by b;",
+        &["/* o */", "-- after the limit"],
+    );
+    // The last operand ends before the clauses the set operation takes.
+    let sql = "select a from t union select a from s order by 1 limit 5";
+    let script = parse_sql(sql).expect("parses");
+    let Some(AstStmt::SetSelect(set)) = script.stmts.first() else {
+        panic!("a set operation: {:?}", script.stmts);
+    };
+    let right = set.right.span();
+    assert_eq!(
+        &sql[right.start as usize..right.end as usize],
+        "select a from s"
+    );
+    assert!(set.order_by.is_some() && set.limit.is_some());
+}
+
+#[test]
+fn a_query_too_deeply_nested_to_read_is_kept_from_its_first_token() {
+    std::thread::Builder::new()
+        .stack_size(MIN_PARSE_STACK_BYTES)
+        .spawn(|| {
+            let query = format!("SELECT {}1{} AS c FROM t", "(".repeat(250), ")".repeat(250));
+            for sql in [
+                format!("CREATE DYNAMIC TABLE d TARGET_LAG = '1 hour' WAREHOUSE = w AS {query};"),
+                format!("CREATE TASK k WAREHOUSE = w AS {query};"),
+                format!("ALTER TASK k MODIFY AS {query};"),
+                format!(
+                    "CREATE ALERT a WAREHOUSE = w SCHEDULE = '1 minute' \
+                     IF (EXISTS (SELECT 1)) THEN {query};"
+                ),
+                format!("ALTER ALERT a MODIFY ACTION {query};"),
+            ] {
+                let script = parse_sql(&sql).expect("parses");
+                let unread = script.stmts[0].unread();
+                let at = sql.find("SELECT (").expect("the query") as u32;
+                assert_eq!(
+                    unread.first().map(|s| (s.start, s.end)),
+                    Some((at, sql.len() as u32 - 1)),
+                    "{sql}"
+                );
+                let formatted =
+                    format_sql_with_config(&sql, &FormatterConfig::default()).expect("formats");
+                verify_formatting_safe(&sql, &formatted)
+                    .unwrap_or_else(|e| panic!("{e}\n{formatted}"));
+            }
+        })
+        .expect("spawn")
+        .join()
+        .expect("the test thread");
 }

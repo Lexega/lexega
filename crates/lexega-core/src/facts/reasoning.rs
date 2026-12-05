@@ -217,6 +217,19 @@ pub struct ParameterRun {
     /// How the routine runs the text of the argument written to it; `None`
     /// where it runs none of it.
     pub run: Option<ArgumentRun>,
+    /// Whether the routine writes the argument, or passes it on, where a
+    /// secret's value goes, by the evidence a reading of its own script
+    /// finds: an argument bound to it is a secret.
+    pub secret: bool,
+}
+
+/// A column whose values a script reads back and runs as SQL text
+/// ([`crate::columns_run`]): the table it is of, as the script names it,
+/// and its name as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunColumn {
+    pub table: crate::context::node_metadata::TableRef,
+    pub column: String,
 }
 
 /// How a routine runs the text of an argument it is called with.
@@ -241,7 +254,9 @@ pub struct PredicateNullWitness {
     pub drops_padded_row: bool,
     pub aggregate_derived: bool,
     pub inequality_compared: bool,
-    pub null_literal_compared: bool,
+    /// The operators that compare the column with a literal `NULL`, each
+    /// once, in the order the predicate writes them.
+    pub null_literal_operators: Vec<crate::ir::scalar::ComparisonOp>,
     pub inner_join_key_protected: bool,
 }
 
@@ -294,6 +309,14 @@ pub struct DynamicBodyOutcome {
     /// What each statement of a body acts on, with the span of the
     /// statement that runs the body.
     pub subjects: Vec<(crate::lexer::token::Span, crate::analyzer::StatementSubject)>,
+    /// The span in the script's text of each secret a body's analysis found
+    /// in the text the script writes it from: every report of the script
+    /// masks it (`crate::facts::secrets::Secrets`).
+    pub secrets: Vec<crate::lexer::token::Span>,
+    /// The span in the script's text of each variable or parameter whose
+    /// value a body's text takes where one of its statements takes a
+    /// secret: what it holds is the secret.
+    pub secret_references: Vec<crate::lexer::token::Span>,
 }
 
 impl DynamicBodyOutcome {
@@ -303,6 +326,8 @@ impl DynamicBodyOutcome {
             tables_read: std::collections::HashSet::new(),
             tables_written: std::collections::HashSet::new(),
             subjects: Vec::new(),
+            secrets: Vec::new(),
+            secret_references: Vec::new(),
         }
     }
 }
@@ -452,6 +477,11 @@ pub trait Reasoning {
     /// definition of.
     fn routines_elsewhere(&self, name: &[IdentKey]) -> Vec<RoutineRun>;
 
+    /// Each column whose values another script of the run reads back and
+    /// runs as SQL text; none where the provider reads no other script. A
+    /// string a statement stores there is SQL text the run runs.
+    fn columns_run_elsewhere(&self) -> Vec<RunColumn>;
+
     /// What the rows of either of two relations meet in a column, the
     /// rows of the one meeting `first` there and those of the other
     /// `second`: no constraint where reasoning has no answer.
@@ -475,6 +505,16 @@ pub trait QueryReasoning {
     /// Base-source columns the column's value is drawn from, through
     /// every CTE / derived-table / set-op pass-through.
     fn lineage_roots(&self, col: ColumnId) -> Option<&BTreeSet<ColumnId>>;
+
+    /// The source columns the column's value is made from: those
+    /// [`Self::lineage_roots`] gives, but for the clauses that only pick or
+    /// order the rows a call is computed over (a window call's `PARTITION
+    /// BY`, `ORDER BY` and frame offsets; an aggregate's `FILTER`, `WITHIN
+    /// GROUP` and the ordering of its arguments; the values a pivot cell is
+    /// picked by). A column of a table, a model or a table function is
+    /// made from itself, and so is one lowering could not attribute.
+    /// `None` where reasoning has no answer.
+    fn value_sources(&self, col: ColumnId) -> Option<BTreeSet<ColumnId>>;
 
     /// Whether the columns of `on` (those the join's `ON` equates) that
     /// the input of `join` carrying `column` carries hold a key of that
@@ -689,6 +729,10 @@ impl Reasoning for RecognitionOnly {
         Vec::new()
     }
 
+    fn columns_run_elsewhere(&self) -> Vec<RunColumn> {
+        Vec::new()
+    }
+
     fn rows_of_either(
         &self,
         _first: &IrColumnConstraints,
@@ -714,6 +758,10 @@ impl QueryReasoning for NoQueryReasoning {
     }
 
     fn lineage_roots(&self, _col: ColumnId) -> Option<&BTreeSet<ColumnId>> {
+        None
+    }
+
+    fn value_sources(&self, _col: ColumnId) -> Option<BTreeSet<ColumnId>> {
         None
     }
 

@@ -39,6 +39,7 @@
 //! | INITIALIZE | Identifier | Property name |
 //! | ICEBERG | Identifier | Optional modifier |
 
+use crate::ast::AstOrWord;
 use crate::ast::{
     AstAlterDynamicTable, AstAlterDynamicTableAction, AstAlterDynamicTableActionKind,
     AstCreateDynamicTable, AstObjectRef, AstStmt, AstTagRef, AstUnknownClause, UnknownKind,
@@ -63,35 +64,9 @@ pub(crate) fn try_parse_create_dynamic_table(p: &mut Parser<'_>) -> ParseResult<
     let mut span = create_span;
 
     // Optional OR REPLACE or OR ALTER
-    let mut or_replace_span: Option<Span> = None;
-    let mut or_alter_span: Option<Span> = None;
-    if let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-            let or_tok = p
-                .advance()
-                .expect_invariant("OR keyword consumed after match");
-            if let Some(next) = p.peek_non_trivia() {
-                if matches!(next.kind, TokenKind::Keyword(Keyword::Replace)) {
-                    let replace = p
-                        .advance()
-                        .expect_invariant("REPLACE keyword consumed after match");
-                    or_replace_span = Some(Span {
-                        start: or_tok.span.start,
-                        end: replace.span.end,
-                    });
-                    span.end = replace.span.end;
-                } else if next.lexeme(p.source).eq_ignore_ascii_case("ALTER") {
-                    let alter = p
-                        .advance()
-                        .expect_invariant("ALTER identifier consumed after lexeme check");
-                    or_alter_span = Some(Span {
-                        start: or_tok.span.start,
-                        end: alter.span.end,
-                    });
-                    span.end = alter.span.end;
-                }
-            }
-        }
+    let or_clause = p.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
+    if let Some(clause) = or_clause.span {
+        span.end = clause.end;
     }
 
     // Optional TRANSIENT
@@ -193,6 +168,29 @@ pub(crate) fn try_parse_create_dynamic_table(p: &mut Parser<'_>) -> ParseResult<
     let name = p.parse_object_ref()?;
     span.end = name.span.end;
 
+    // CLONE <source> [ { AT | BEFORE } ( … ) ]
+    let mut clone_span: Option<Span> = None;
+    let mut clone_source: Option<AstObjectRef> = None;
+    let mut clone_time_travel = None;
+    if let Some(clone_tok) = p
+        .peek_non_trivia()
+        .filter(|t| t.lexeme(p.source).eq_ignore_ascii_case("CLONE"))
+    {
+        let clone_start = clone_tok.span.start;
+        p.advance();
+        let source = p.parse_object_ref()?;
+        span.end = source.span.end;
+        clone_time_travel = p.parse_time_travel_clause()?;
+        if let Some(time_travel) = &clone_time_travel {
+            span.end = span.end.max(time_travel_end(time_travel));
+        }
+        clone_span = Some(Span {
+            start: clone_start,
+            end: span.end,
+        });
+        clone_source = Some(source);
+    }
+
     // Optional column definitions ( col1 TYPE, col2 TYPE, ... )
     let mut columns_span: Option<Span> = None;
     if let Some(tok) = p.peek_non_trivia() {
@@ -249,8 +247,9 @@ pub(crate) fn try_parse_create_dynamic_table(p: &mut Parser<'_>) -> ParseResult<
         let lexeme = &tok.lexeme(p.source);
 
         if lexeme.eq_ignore_ascii_case("TARGET_LAG") {
-            target_lag_span = Some(parse_property_clause(p)?);
-            span.end = target_lag_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            target_lag_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("WAREHOUSE") {
             let clause = p.parse_property(PropertyValue::Name)?;
             warehouse_span = Some(clause.span);
@@ -262,28 +261,35 @@ pub(crate) fn try_parse_create_dynamic_table(p: &mut Parser<'_>) -> ParseResult<
             init_warehouse = clause.name;
             span.end = clause.span.end;
         } else if lexeme.eq_ignore_ascii_case("REFRESH_MODE") {
-            refresh_mode_span = Some(parse_property_clause(p)?);
-            span.end = refresh_mode_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            refresh_mode_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("INITIALIZE") {
-            initialize_span = Some(parse_property_clause(p)?);
-            span.end = initialize_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            initialize_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("CLUSTER") {
             // CLUSTER BY (...)
-            cluster_by_span = Some(parse_cluster_by_clause(p)?);
-            span.end = cluster_by_span.as_ref().unwrap().end;
+            let parsed = parse_cluster_by_clause(p)?;
+            span.end = parsed.end;
+            cluster_by_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("DATA_RETENTION_TIME_IN_DAYS") {
-            data_retention_span = Some(parse_property_clause(p)?);
-            span.end = data_retention_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            data_retention_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("MAX_DATA_EXTENSION_TIME_IN_DAYS") {
-            max_data_extension_span = Some(parse_property_clause(p)?);
-            span.end = max_data_extension_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            max_data_extension_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("COMMENT") {
-            comment_span = Some(parse_property_clause(p)?);
-            span.end = comment_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            comment_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("COPY") {
             // COPY GRANTS
-            copy_grants_span = Some(parse_copy_grants(p)?);
-            span.end = copy_grants_span.as_ref().unwrap().end;
+            let parsed = parse_copy_grants(p)?;
+            span.end = parsed.end;
+            copy_grants_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("ROW")
             || (lexeme.eq_ignore_ascii_case("WITH") && p.row_access_policy_at(p.idx).is_some())
         {
@@ -308,16 +314,19 @@ pub(crate) fn try_parse_create_dynamic_table(p: &mut Parser<'_>) -> ParseResult<
             span.end = clause.end;
         } else if lexeme.eq_ignore_ascii_case("REQUIRE") {
             // REQUIRE USER
-            require_user_span = Some(parse_require_user(p)?);
-            span.end = require_user_span.as_ref().unwrap().end;
+            let parsed = parse_require_user(p)?;
+            span.end = parsed.end;
+            require_user_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("IMMUTABLE") {
             // IMMUTABLE WHERE (...)
-            immutable_where_span = Some(parse_immutable_where(p)?);
-            span.end = immutable_where_span.as_ref().unwrap().end;
+            let parsed = parse_immutable_where(p)?;
+            span.end = parsed.end;
+            immutable_where_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("BACKFILL") {
             // BACKFILL FROM ...
-            backfill_from_span = Some(parse_backfill_from(p)?);
-            span.end = backfill_from_span.as_ref().unwrap().end;
+            let parsed = parse_backfill_from(p)?;
+            span.end = parsed.end;
+            backfill_from_span = Some(parsed);
         } else {
             // Unknown option - skip to next recognizable token
             // This provides defensive parsing for future Snowflake additions
@@ -338,65 +347,68 @@ pub(crate) fn try_parse_create_dynamic_table(p: &mut Parser<'_>) -> ParseResult<
         }
     });
 
-    // AS keyword and query
-    let as_span: Option<Span>;
-    let query: Result<Box<AstStmt>, Span>;
+    // AS keyword and query; a clone has none.
+    let mut as_span: Option<Span> = None;
+    let mut query: Option<Result<Box<AstStmt>, crate::ast::UnreadText>> = None;
 
-    if let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::As)) {
-            let as_tok = p
-                .advance()
-                .expect_invariant("AS keyword consumed after match");
-            as_span = Some(as_tok.span);
-            span.end = as_tok.span.end;
+    let as_next = p
+        .peek_non_trivia()
+        .filter(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::As)));
+    if as_next.is_some() || clone_span.is_none() {
+        if let Some(tok) = p.peek_non_trivia() {
+            if matches!(tok.kind, TokenKind::Keyword(Keyword::As)) {
+                let as_tok = p
+                    .advance()
+                    .expect_invariant("AS keyword consumed after match");
+                as_span = Some(as_tok.span);
+                span.end = as_tok.span.end;
 
-            // Parse the SELECT statement
-            match p.parse_statement() {
-                Ok(stmt) => {
-                    span.end = stmt.span().end;
-                    query = Ok(Box::new(stmt));
+                // Parse the SELECT statement
+                match p.try_read(|p| p.parse_statement().ok()) {
+                    Some(stmt) => {
+                        span.end = stmt.span().end;
+                        query = Some(Ok(Box::new(stmt)));
+                    }
+                    None => {
+                        // The query as written, from its first token.
+                        let text = p.record_unparsed_secrets_of(|p| p.consume_statement_text());
+                        query = Some(Err(crate::ast::UnreadText { span: text }));
+                        span.end = text.end;
+                    }
                 }
-                Err(_) => {
-                    // Capture unparseable query as span
-                    let query_start = p.current_span().start;
-                    let query_end = skip_to_statement_end(p);
-                    query = Err(Span {
-                        start: query_start,
-                        end: query_end,
-                    });
-                    span.end = query_end;
-                }
+            } else {
+                // No AS keyword - error or incomplete statement
+                return Err(ParseError::new(
+                    tok.span,
+                    ParseErrorKind::InvalidStatement {
+                        message: "CREATE DYNAMIC TABLE requires AS <query>".to_string(),
+                    },
+                ));
             }
         } else {
-            // No AS keyword - error or incomplete statement
             return Err(ParseError::new(
-                tok.span,
+                span,
                 ParseErrorKind::InvalidStatement {
                     message: "CREATE DYNAMIC TABLE requires AS <query>".to_string(),
                 },
             ));
         }
-    } else {
-        return Err(ParseError::new(
-            span,
-            ParseErrorKind::InvalidStatement {
-                message: "CREATE DYNAMIC TABLE requires AS <query>".to_string(),
-            },
-        ));
     }
 
     let node = AstCreateDynamicTable {
         node_id: p.id_gen.next(),
         span,
         create_span,
-        or_replace_span,
-        or_alter_span,
+        or_clause: or_clause.clause(),
         transient_span,
         dynamic_span,
         iceberg_span,
         table_span,
         if_not_exists_span,
         name,
+        clone_span,
+        clone_source,
+        clone_time_travel,
         columns_span,
         target_lag_span,
         warehouse_span,
@@ -426,6 +438,15 @@ pub(crate) fn try_parse_create_dynamic_table(p: &mut Parser<'_>) -> ParseResult<
     };
 
     Ok(AstStmt::CreateDynamicTable(Box::new(node)))
+}
+
+/// Where a time travel clause ends.
+fn time_travel_end(clause: &crate::ast::AstTimeTravelClause) -> u32 {
+    match clause {
+        crate::ast::AstTimeTravelClause::SnowflakeAtBefore(at) => at.span.end,
+        crate::ast::AstTimeTravelClause::ForSystemTime(system_time) => system_time.span.end,
+        crate::ast::AstTimeTravelClause::DatabricksAsOf(as_of) => as_of.span.end,
+    }
 }
 
 /// Skip to matching closing paren, return end position
@@ -767,24 +788,6 @@ fn is_dynamic_table_boundary(lexeme: &str) -> bool {
         || lexeme.eq_ignore_ascii_case("BACKFILL")
 }
 
-/// Skip to end of statement (semicolon or EOF)
-fn skip_to_statement_end(p: &mut Parser<'_>) -> u32 {
-    let from = p.idx;
-    let mut end = p.current_span().end;
-    while let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-            break;
-        }
-        let t = p
-            .advance()
-            .expect_invariant("token consumed after peek in skip_to_statement_end");
-        end = t.span.end;
-    }
-    // The text is not read: its secrets are recorded as unparsed text's are.
-    p.record_unparsed_secrets(from, p.idx);
-    end
-}
-
 // ============================================================================
 // ALTER DYNAMIC TABLE
 // ============================================================================
@@ -998,14 +1001,17 @@ fn parse_alter_dynamic_table_action(
         parse_action_alter_column_adt(p)?
     } else {
         // Unknown action - consume as span and add to extras for defensive parsing
-        let span = consume_until_semi_adt(p)?;
+        let span =
+            p.record_unparsed_secrets_of(|p| p.consume_to_statement_end(p.current_span().start));
         extras.push(AstUnknownClause {
             introducer: Some(tok.span),
-            span,
+            text: crate::ast::UnreadText { span },
             kind: UnknownKind::Clause,
             node_id: p.id_gen.next(),
         });
-        AstAlterDynamicTableActionKind::Unknown { span }
+        AstAlterDynamicTableActionKind::Unknown {
+            text: crate::ast::UnreadText { span },
+        }
     };
 
     let end = get_action_end(&kind, start);
@@ -1206,7 +1212,8 @@ fn parse_action_set_adt(p: &mut Parser<'_>) -> ParseResult<AstAlterDynamicTableA
     }
 
     // Generic SET properties
-    let properties_span = consume_until_semi_adt(p)?;
+    let properties_span =
+        p.record_unparsed_secrets_of(|p| p.consume_to_statement_end(p.current_span().start));
     Ok(AstAlterDynamicTableActionKind::Set {
         set_span: set_tok.span,
         properties_span,
@@ -1337,7 +1344,8 @@ fn parse_action_unset_adt(p: &mut Parser<'_>) -> ParseResult<AstAlterDynamicTabl
     }
 
     // Generic UNSET properties
-    let properties_span = consume_until_semi_adt(p)?;
+    let properties_span =
+        p.record_unparsed_secrets_of(|p| p.consume_to_statement_end(p.current_span().start));
     Ok(AstAlterDynamicTableActionKind::Unset {
         unset_span: unset_tok.span,
         properties_span,
@@ -1451,11 +1459,13 @@ fn parse_action_drop_adt(p: &mut Parser<'_>) -> ParseResult<AstAlterDynamicTable
     }
 
     // Unknown DROP action
-    let span = consume_until_semi_adt(p)?;
+    let span = p.record_unparsed_secrets_of(|p| p.consume_to_statement_end(p.current_span().start));
     Ok(AstAlterDynamicTableActionKind::Unknown {
-        span: Span {
-            start: drop_tok.span.start,
-            end: span.end,
+        text: crate::ast::UnreadText {
+            span: Span {
+                start: drop_tok.span.start,
+                end: span.end,
+            },
         },
     })
 }
@@ -1509,11 +1519,13 @@ fn parse_action_add_adt(p: &mut Parser<'_>) -> ParseResult<AstAlterDynamicTableA
     }
 
     // Unknown ADD action
-    let span = consume_until_semi_adt(p)?;
+    let span = p.record_unparsed_secrets_of(|p| p.consume_to_statement_end(p.current_span().start));
     Ok(AstAlterDynamicTableActionKind::Unknown {
-        span: Span {
-            start: add_tok.span.start,
-            end: span.end,
+        text: crate::ast::UnreadText {
+            span: Span {
+                start: add_tok.span.start,
+                end: span.end,
+            },
         },
     })
 }
@@ -1753,11 +1765,13 @@ fn parse_action_alter_column_adt(
     }
 
     // Unknown column action
-    let span = consume_until_semi_adt(p)?;
+    let span = p.record_unparsed_secrets_of(|p| p.consume_to_statement_end(p.current_span().start));
     Ok(AstAlterDynamicTableActionKind::Unknown {
-        span: Span {
-            start: alter_span.start,
-            end: span.end,
+        text: crate::ast::UnreadText {
+            span: Span {
+                start: alter_span.start,
+                end: span.end,
+            },
         },
     })
 }
@@ -1790,7 +1804,8 @@ fn parse_search_optimization_after_keyword(
         if on.lexeme(p.source).eq_ignore_ascii_case("ON") {
             let on_tok = p.advance().expect_invariant("ON consumed");
             // Consume until semicolon or EOF
-            let end_span = consume_until_semi_adt(p)?;
+            let end_span = p
+                .record_unparsed_secrets_of(|p| p.consume_to_statement_end(p.current_span().start));
             Some(Span {
                 start: on_tok.span.start,
                 end: end_span.end,
@@ -1829,27 +1844,6 @@ fn parse_search_optimization_after_keyword(
         }),
         _ => unreachable!("Invalid keyword type"),
     }
-}
-
-/// Consume until semicolon or EOF, return span
-fn consume_until_semi_adt(p: &mut Parser<'_>) -> ParseResult<Span> {
-    let from = p.idx;
-    let start = p.current_span().start;
-    let mut end = start;
-
-    while let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-            break;
-        }
-        let t = p
-            .advance()
-            .expect_invariant("token consumed in consume_until_semi_adt");
-        end = t.span.end;
-    }
-
-    // The text is not read: its secrets are recorded as unparsed text's are.
-    p.record_unparsed_secrets(from, p.idx);
-    Ok(Span { start, end })
 }
 
 /// Consume balanced parentheses, return span including parens
@@ -2020,6 +2014,8 @@ fn get_action_end(kind: &AstAlterDynamicTableActionKind, _fallback: u32) -> u32 
             .as_ref()
             .map(|s| s.end)
             .unwrap_or(optimization_span.end),
-        AstAlterDynamicTableActionKind::Unknown { span } => span.end,
+        AstAlterDynamicTableActionKind::Unknown {
+            text: crate::ast::UnreadText { span },
+        } => span.end,
     }
 }

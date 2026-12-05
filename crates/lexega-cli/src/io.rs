@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use lexega_core::analyzer::{FileChange, GoverningFile, GoverningFileChange};
 use lexega_core::catalog::{
     CatalogColumn, CatalogError, CatalogIndex, CatalogProvider, CatalogSnapshot, ColumnTagOverlay,
 };
@@ -30,35 +31,147 @@ use lexega_core::dialect::DialectRef;
 use lexega_core::ir::SessionContext;
 use lexega_core::template::context::LexegaConfig;
 use lexega_core::template::{
-    lexically_normal, macro_path_owner, CommandLineOnlyKey, MacroPathOwner, ProjectTree,
-    ProjectsOnDisk, SnowsqlConfigRead, SubstitutionConfig, SubstitutionSettings,
+    lexically_normal, macro_path_owner, project_root_above, CommandLineOnlyKey, MacroPathOwner,
+    ProjectTree, ProjectsOnDisk, SnowsqlConfigRead, SubstitutionConfig, SubstitutionSettings,
     SubstitutionSyntax, VariableContext, VariableSource, PROJECT_FILE,
 };
 use serde::de::DeserializeOwned;
 use walkdir::WalkDir;
 
+use crate::options::{Choice, Fold, ValueSet};
+
 /// A SQL file's text, read as its byte-order mark says (UTF-8, or UTF-16
 /// of either byte order), and the encoding to write it back in.
-pub fn read_sql_file(path: &Path) -> Result<lexega_core::extract::SourceText, String> {
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    lexega_core::extract::decode_source(&bytes).map_err(|e| format!("the file is {}", e))
+pub fn read_sql_file(path: &Path) -> Result<lexega_core::extract::SourceText, ReadError> {
+    let bytes = fs::read(path).map_err(ReadError::Io)?;
+    lexega_core::extract::decode_source(&bytes).map_err(ReadError::NotText)
+}
+
+/// Why a file's text could not be read.
+#[derive(Debug)]
+pub enum ReadError {
+    /// The file could not be read.
+    Io(std::io::Error),
+    /// Its bytes are not text.
+    NotText(lexega_core::extract::SourceDecodeError),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadError::Io(e) => e.fmt(f),
+            ReadError::NotText(e) => write!(f, "the file is {}", e),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+/// The sentence a report gives for a file whose bytes are not text, read
+/// from the working tree or from a commit.
+pub(crate) fn not_text_reason(e: &lexega_core::extract::SourceDecodeError) -> String {
+    format!("The file is {e}")
 }
 
 pub use lexega_core::extract::strip_bom;
 
-/// Canonical dialect list for user-facing "Unknown dialect" errors and
-/// help text. Keep in sync with `lexega_core::dialect::dialect_from_name`.
-pub const DIALECT_OPTIONS: &str =
-    "snowflake, postgresql, bigquery, mysql, mssql, databricks, redshift";
+/// The dialects `--dialect` names, as `lexega_core::dialect::dialect_from_name`
+/// reads them, each with the function that makes it.
+pub const DIALECTS: ValueSet<fn() -> DialectRef> = ValueSet::new(
+    Fold::AsciiLowercase,
+    &[
+        (
+            lexega_core::dialect::snowflake,
+            Choice::new("snowflake").aliases(&["sf"]),
+        ),
+        (
+            lexega_core::dialect::postgres,
+            Choice::new("postgresql").aliases(&["postgres", "pg"]),
+        ),
+        (
+            lexega_core::dialect::bigquery,
+            Choice::new("bigquery").aliases(&["bq"]),
+        ),
+        (lexega_core::dialect::mysql, Choice::new("mysql")),
+        (
+            lexega_core::dialect::mssql,
+            Choice::new("mssql").aliases(&["tsql", "sqlserver"]),
+        ),
+        (
+            lexega_core::dialect::databricks,
+            Choice::new("databricks").aliases(&["dbx", "spark", "sparksql"]),
+        ),
+        (
+            lexega_core::dialect::redshift,
+            Choice::new("redshift").aliases(&["rs"]),
+        ),
+    ],
+);
 
-/// Resolve a dialect name string to a DialectRef.
-///
-/// Accepts: "snowflake" (default), "postgresql"/"postgres"/"pg", "mysql", "bigquery"/"bq",
-/// "mssql"/"tsql"/"sqlserver", "redshift"/"rs".
-/// Returns None for unrecognized values (caller should print error and exit).
-pub fn resolve_dialect(name: &str) -> Option<DialectRef> {
-    lexega_core::dialect::dialect_from_name(name)
+/// The dialects, as an "Unknown dialect" error and help list them.
+pub fn dialect_options() -> String {
+    DIALECTS.listed().join(", ")
 }
+
+/// The dialect `name` names, if any.
+pub fn resolve_dialect(name: &str) -> Option<DialectRef> {
+    DIALECTS.read(name).map(|dialect| dialect())
+}
+
+/// The dialect a dbt project's SQL is read in where the run gives none:
+/// that of its profile's adapter `adapter`
+/// ([`lexega_core::template::profile::adapter_dialect`]); `None` where no
+/// dialect reads it.
+pub fn dialect_of_adapter(adapter: &str) -> Option<DialectRef> {
+    lexega_core::template::profile::adapter_dialect(adapter).and_then(resolve_dialect)
+}
+
+/// What the run says of reading the dbt project at `root`, whose profile's
+/// adapter is `adapter`, in `dialect` (`None`: no dialect reads it, so the
+/// default): nothing where its adapter's dialect is the default one, which
+/// the run would read it in anyway.
+pub fn adapter_dialect_note(
+    root: &Path,
+    adapter: &str,
+    dialect: Option<&DialectRef>,
+) -> Option<String> {
+    match dialect {
+        Some(dialect) if dialect.name() == dialect_key(&None) => None,
+        Some(dialect) => Some(format!(
+            "Reading the dbt project at {} as {}, its profile's adapter `{adapter}`; --dialect reads it as another.",
+            root.display(),
+            dialect.name(),
+        )),
+        None => Some(format!(
+            "⚠️  The dbt project at {} uses the adapter `{adapter}`, which no dialect of this build reads: its SQL was read as Snowflake. --dialect reads it as another.",
+            root.display(),
+        )),
+    }
+}
+
+/// The catalog providers `--provider` names, as
+/// `lexega_core::catalog_provider_by_name` reads them, by their names.
+pub const CATALOG_PROVIDERS: ValueSet<&str> = ValueSet::new(
+    Fold::AsciiLowercase,
+    &[
+        ("snowflake", Choice::new("snowflake").aliases(&["sf"])),
+        (
+            "postgresql",
+            Choice::new("postgresql").aliases(&["postgres", "pg"]),
+        ),
+        ("bigquery", Choice::new("bigquery").aliases(&["bq"])),
+        (
+            "databricks",
+            Choice::new("databricks").aliases(&["dbx", "unity"]),
+        ),
+        ("mysql", Choice::new("mysql")),
+        (
+            "mssql",
+            Choice::new("mssql").aliases(&["sqlserver", "sql_server"]),
+        ),
+        ("redshift", Choice::new("redshift").aliases(&["rs"])),
+    ],
+);
 
 /// Resolve a URI to file content.
 ///
@@ -246,13 +359,16 @@ fn read_catalog_snapshot(uri: &str) -> Result<CatalogSnapshot, String> {
 
 /// The catalog provider named `name`.
 fn catalog_provider_named(name: &str) -> Result<Arc<dyn CatalogProvider>, String> {
-    lexega_core::catalog_provider_by_name(name).ok_or_else(|| {
-        let valid = lexega_core::builtin_catalog_provider_names().join(", ");
-        format!(
-            "Unknown catalog provider '{}'. Valid providers: {}",
-            name, valid
-        )
-    })
+    CATALOG_PROVIDERS
+        .read(name)
+        .and_then(lexega_core::catalog_provider_by_name)
+        .ok_or_else(|| {
+            let valid = CATALOG_PROVIDERS.listed().join(", ");
+            format!(
+                "Unknown catalog provider '{}'. Valid providers: {}",
+                name, valid
+            )
+        })
 }
 
 /// The provider a catalog is indexed with and its column tags are matched
@@ -266,6 +382,10 @@ fn index_provider(
         .or_else(|| snapshot_names.and_then(lexega_core::catalog_provider_by_name))
         .unwrap_or_else(lexega_core::default_catalog_provider)
 }
+
+/// A catalog index for one dialect, by the dialect's name, or why it
+/// cannot be built.
+type DialectIndex = (String, Result<Arc<CatalogIndex>, String>);
 
 /// A session's catalog, indexed under each dialect the session analyses in.
 ///
@@ -283,9 +403,12 @@ pub struct SessionCatalogs {
     loaded_under: String,
     loaded: Arc<CatalogIndex>,
     /// The index of each other dialect selected, or why it cannot be built.
-    others: Vec<(String, Result<Arc<CatalogIndex>, String>)>,
+    others: Vec<DialectIndex>,
     /// Which of `others` is selected; `None` is `loaded`.
     current: Option<usize>,
+    /// The index of each dialect a file was read in that `others` does not
+    /// hold, built the first time ([`Self::index_for`]), or why it cannot be.
+    by_file: std::sync::Mutex<Vec<DialectIndex>>,
 }
 
 /// What a session's catalog is made from.
@@ -367,7 +490,32 @@ impl SessionCatalogs {
             loaded: Arc::new(loaded),
             others: Vec::new(),
             current: None,
+            by_file: std::sync::Mutex::default(),
         }
+    }
+
+    /// `dialect`'s index, for a file read in it: the loaded one, one
+    /// selected before, or one built the first time it is asked for.
+    pub fn index_for(&self, dialect: &Option<DialectRef>) -> Result<Arc<CatalogIndex>, String> {
+        let name = dialect_key(dialect);
+        if name == self.loaded_under {
+            return Ok(Arc::clone(&self.loaded));
+        }
+        if let Some((_, index)) = self.others.iter().find(|(other, _)| other == name) {
+            return index.clone();
+        }
+        let mut built = self
+            .by_file
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some((_, index)) = built.iter().find(|(other, _)| other == name) {
+            return index.clone();
+        }
+        let index = build_index(&self.source, &self.provider, &self.loaded_under, dialect)
+            .map(Arc::new)
+            .map_err(|e| format!("Failed to load catalog: Catalog index error under {name}: {e}"));
+        built.push((name.to_string(), index.clone()));
+        index
     }
 
     /// Make `dialect`'s index the one [`Self::current`] hands out, building
@@ -1661,6 +1809,34 @@ pub fn resolve_default_schema(flag: Option<&str>) -> Result<Option<SessionContex
         .transpose()
 }
 
+/// The database and schema a run's statements start in: each part the run
+/// gives (`given`, [`resolve_default_schema`]), else the dbt profile's
+/// (`profile`).
+pub fn session_parts(
+    given: Option<&SessionContext>,
+    profile: (Option<String>, Option<String>),
+) -> (Option<String>, Option<String>) {
+    let (profile_db, profile_schema) = profile;
+    (
+        given.and_then(|session| session.db.clone()).or(profile_db),
+        given
+            .and_then(|session| session.schema.clone())
+            .or(profile_schema),
+    )
+}
+
+/// The root of the dbt project the file at `file` is in, found by walking
+/// up from its directory ([`project_root_above`]): the one detection of the
+/// project a file belongs to. `None` outside every project. `projects` is
+/// the run's reading of the projects.
+pub fn project_of(file: &Path, projects: &ProjectsOnDisk) -> Result<Option<PathBuf>, String> {
+    let file = dunce::canonicalize(file)
+        .or_else(|_| std::path::absolute(file))
+        .map_err(|e| format!("Cannot locate '{}': {}", file.display(), e))?;
+    let dir = file.parent().unwrap_or(&file);
+    Ok(project_root_above(dir, projects))
+}
+
 /// How to give on the command line what `key` would have set.
 fn command_line_spelling(key: CommandLineOnlyKey) -> &'static str {
     match key {
@@ -1710,16 +1886,75 @@ pub fn load_struct_from_json_or_yaml<T: DeserializeOwned>(
     uri: &str,
 ) -> Result<T, Box<dyn std::error::Error>> {
     let content = resolve_uri(uri)?;
+    Ok(parse_struct_from_json_or_yaml(uri, &content)?)
+}
 
+/// Why the text of a JSON or YAML file did not give the struct it is read
+/// as.
+#[derive(Debug)]
+pub enum StructuredTextError {
+    /// The text is not YAML.
+    Yaml(serde_yaml_ng::Error),
+    /// The text is not JSON, or its value is not the struct.
+    Json(serde_json::Error),
+}
+
+impl std::fmt::Display for StructuredTextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StructuredTextError::Yaml(e) => e.fmt(f),
+            StructuredTextError::Json(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for StructuredTextError {}
+
+/// The struct `content`, the text of the file `uri` names, holds: YAML
+/// where `uri` names a YAML file ([`is_yaml_uri`]), JSON otherwise.
+pub fn parse_struct_from_json_or_yaml<T: DeserializeOwned>(
+    uri: &str,
+    content: &str,
+) -> Result<T, StructuredTextError> {
     if is_yaml_uri(uri) {
         // Parse to YAML Value first, then convert to JSON value.
         // This avoids relying on serde_yaml_ng generic parsing support.
-        let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&content)?;
-        let json_value = yaml_to_json(value);
-        Ok(serde_json::from_value(json_value)?)
+        let value: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(content).map_err(StructuredTextError::Yaml)?;
+        serde_json::from_value(yaml_to_json(value)).map_err(StructuredTextError::Json)
     } else {
-        Ok(serde_json::from_str(&content)?)
+        serde_json::from_str(content).map_err(StructuredTextError::Json)
     }
+}
+
+/// Why a value was not written as YAML.
+#[derive(Debug)]
+pub enum YamlWriteError {
+    /// The value has no JSON document, such as a map whose keys are not
+    /// text.
+    Json(serde_json::Error),
+    /// The YAML writer refused the document.
+    Yaml(serde_yaml_ng::Error),
+}
+
+impl std::fmt::Display for YamlWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            YamlWriteError::Json(e) => e.fmt(f),
+            YamlWriteError::Yaml(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for YamlWriteError {}
+
+/// `value` as YAML: the document its JSON holds, each enum variant a field
+/// as JSON writes it and never a YAML tag (`!name`), so a YAML reader that
+/// knows none of Lexega's types reads what the JSON output holds. Every
+/// YAML output is written with it.
+pub fn yaml_text<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, YamlWriteError> {
+    let document = serde_json::to_value(value).map_err(YamlWriteError::Json)?;
+    serde_yaml_ng::to_string(&document).map_err(YamlWriteError::Yaml)
 }
 
 /// Why a file a scan found is left unread.
@@ -1740,22 +1975,35 @@ pub enum SkipReason {
 impl std::fmt::Display for SkipReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SkipReason::MacroDirectory(owner) => {
-                let project = slash_separated(&owner.root().join(PROJECT_FILE));
-                match owner {
-                    MacroPathOwner::Project(_) => write!(f, "in a macro path of {project}")?,
-                    MacroPathOwner::InstalledPackage(_) => {
-                        write!(f, "in the macro path of a package {project} installs")?
-                    }
-                }
-                write!(f, ": macro definitions, not statements")
-            }
+            SkipReason::MacroDirectory(owner) => macro_owner(owner).fmt(f),
             SkipReason::SymbolicLink => {
                 write!(f, "symbolic link: a directory scan does not follow links")
             }
             SkipReason::UnreadableDirectory => write!(f, "a directory the scan could not read"),
         }
     }
+}
+
+/// `owner` as a coverage ledger names it: by its project file, as reports
+/// name it.
+pub(crate) fn macro_owner(owner: &MacroPathOwner) -> lexega_core::analyzer::MacroOwner {
+    lexega_core::analyzer::MacroOwner {
+        project_file: slash_separated(&owner.root().join(PROJECT_FILE)),
+        installed_package: match owner {
+            MacroPathOwner::Project(_) => false,
+            MacroPathOwner::InstalledPackage(_) => true,
+        },
+    }
+}
+
+/// The dbt project whose path makes `path` a macro file, as `owner` finds
+/// it: dbt reads only the `.sql` files of a macro path, so a file of
+/// another SQL name there is SQL.
+pub(crate) fn macro_file_owner(
+    path: &Path,
+    owner: impl FnOnce(&Path) -> Option<MacroPathOwner>,
+) -> Option<MacroPathOwner> {
+    has_sql_extension(path).then(|| owner(path)).flatten()
 }
 
 /// A file a scan found and left unread.
@@ -1799,6 +2047,172 @@ pub(crate) fn has_sql_extension(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
 }
 
+/// The extensions of the files a run reads as SQL by default, matched in
+/// any case.
+const SQL_EXTENSIONS: &[&str] = &[
+    "sql", "pgsql", "psql", "tsql", "ddl", "dml", "prc", "vw", "udf", "fnc", "trg", "hql",
+];
+
+/// The endings of the SQL templates a run reads as SQL by default, matched
+/// in any case: read as a `.sql` file holding Jinja is.
+const SQL_TEMPLATE_ENDINGS: &[&str] = &[".sql.j2", ".sql.jinja"];
+
+/// Whether a run reads `path` as SQL by its name alone.
+pub(crate) fn has_sql_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    SQL_TEMPLATE_ENDINGS
+        .iter()
+        .any(|ending| lower.ends_with(ending))
+        || Path::new(&lower)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| SQL_EXTENSIONS.contains(&ext))
+}
+
+/// Which files a run reads as SQL: those `has_sql_name` names, those a
+/// `[files] read_as_sql` glob of `.lexega.toml` matches, and those named
+/// outright.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SqlNames {
+    /// Each glob, with the directory its paths are from: in the working
+    /// tree an absolute directory, for a range one from the repository root.
+    globs: Vec<(PathBuf, glob::Pattern)>,
+    /// The files named outright, as the caller names paths.
+    named: std::collections::BTreeSet<PathBuf>,
+    /// What a run notes of reading its `.lexega.toml`: a base commit's that
+    /// could not be read or parsed.
+    notes: Vec<String>,
+}
+
+/// How a `read_as_sql` glob matches: `*` within one directory, `**/` at any
+/// depth.
+const GLOB_MATCH: glob::MatchOptions = glob::MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: true,
+    require_literal_leading_dot: false,
+};
+
+impl SqlNames {
+    /// The files a run of the working tree reads as SQL: the globs of the
+    /// `.lexega.toml` nearest the working directory. An unreadable or
+    /// malformed file, or a glob that does not parse, is an error.
+    pub fn of_working_tree() -> Result<Self, String> {
+        let mut names = Self::default();
+        if let Some((config_path, config)) = discover_lexega_config()? {
+            let dir = written_absolute(config_path.parent().unwrap_or(Path::new(".")));
+            names.globs = globs_of(&config_path.display().to_string(), &dir, &config)?;
+        }
+        Ok(names)
+    }
+
+    /// The files a run of a commit range reads as SQL: the globs of the
+    /// `.lexega.toml` at `base` and at `head` together, at the path of the
+    /// one nearest the working directory, else at the repository root; and
+    /// each of `paths`, path arguments as `git diff` reads them, that names
+    /// a file rather than a directory or a pattern. A base's file that
+    /// cannot be read or parsed gives no glob, and a note says so, so a
+    /// change can fix it; a head's is an error.
+    pub fn of_range(base: &str, head: &str, paths: &[String]) -> Result<Self, String> {
+        let prefix = super::git::working_prefix().map_err(|e| e.to_string())?;
+        let config_path = match discover_lexega_config()? {
+            Some((found, _)) => super::git::get_git_repo_root()
+                .and_then(|root| {
+                    absolute(&found)
+                        .strip_prefix(absolute(&root))
+                        .ok()
+                        .map(Path::to_path_buf)
+                })
+                .unwrap_or_else(|| PathBuf::from(".lexega.toml")),
+            None => PathBuf::from(".lexega.toml"),
+        };
+        let mut names = Self::default();
+        let dir = config_path.parent().unwrap_or(Path::new("")).to_path_buf();
+        let at = slash_separated(&config_path);
+        for (commit, is_base) in [(base, true), (head, false)] {
+            let label = format!("{} at {}", at, commit);
+            let globs = match super::git::read_file_at_commit(commit, &at) {
+                Ok(text) => toml::from_str::<LexegaConfig>(&text)
+                    .map_err(|e| format!("Failed to parse {}: {}", label, e))
+                    .and_then(|config| globs_of(&label, &dir, &config)),
+                Err(super::git::FileAtCommitError::Absent(_)) => Ok(Vec::new()),
+                Err(super::git::FileAtCommitError::Unreadable(reason)) => {
+                    Err(format!("Failed to read {}: {}", label, reason))
+                }
+            };
+            match globs {
+                Ok(globs) => names.globs.extend(globs),
+                Err(e) if is_base => names.notes.push(format!(
+                    "{}. The base commit's [files] read_as_sql patterns were not used.",
+                    e.trim_end()
+                )),
+                Err(e) => return Err(e),
+            }
+        }
+        names.named = paths
+            .iter()
+            .filter(|path| !path.contains(['*', '?', '[']))
+            .map(|path| lexically_normal(&Path::new(&prefix).join(path)))
+            .collect();
+        Ok(names)
+    }
+
+    /// What the run notes of reading its `.lexega.toml`.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    /// Whether a run of the working tree reads the file at `path` as SQL.
+    pub(crate) fn reads_from_tree(&self, path: &Path) -> bool {
+        self.is_sql(&written_absolute(path))
+    }
+
+    /// Whether a run reads `path` as SQL: in the working tree an absolute
+    /// path, for a range one from the repository root.
+    pub fn is_sql(&self, path: &Path) -> bool {
+        has_sql_name(path)
+            || self.named.contains(&lexically_normal(path))
+            || self.globs.iter().any(|(dir, pattern)| {
+                path.strip_prefix(dir)
+                    .is_ok_and(|relative| pattern.matches_path_with(relative, GLOB_MATCH))
+            })
+    }
+}
+
+/// The `read_as_sql` globs of `config`, read from `label`, each matched
+/// against paths from `dir`.
+fn globs_of(
+    label: &str,
+    dir: &Path,
+    config: &LexegaConfig,
+) -> Result<Vec<(PathBuf, glob::Pattern)>, String> {
+    config
+        .files
+        .as_ref()
+        .map(|files| files.read_as_sql.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|written| {
+            glob::Pattern::new(written)
+                .map(|pattern| (dir.to_path_buf(), pattern))
+                .map_err(|e| {
+                    format!(
+                        "{}: [files] read_as_sql '{}' is not a glob: {}",
+                        label, written, e
+                    )
+                })
+        })
+        .collect()
+}
+
+/// `path` from the root of the file system as written, without `.` or
+/// `..` parts and following no link.
+fn written_absolute(path: &Path) -> PathBuf {
+    lexically_normal(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
 /// Absolute form of a file a scan will read (dunce strips `\\?\` on Windows).
 pub(crate) fn absolute(path: &Path) -> PathBuf {
     dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -1834,9 +2248,20 @@ impl ReportedPaths {
     /// otherwise. The path is read as written, then with its directory
     /// resolved; a symbolic link it names is never followed.
     pub(crate) fn name(&self, path: &Path) -> String {
-        let (Some(cwd), Some(root)) = (self.cwd.as_deref(), self.root.as_deref()) else {
-            return slash_separated(&lexically_normal(path));
-        };
+        if let Some(relative) = self.path_from_root(path) {
+            return relative;
+        }
+        match self.cwd.as_deref() {
+            Some(cwd) => slash_separated(&lexically_normal(&cwd.join(path))),
+            None => slash_separated(&lexically_normal(path)),
+        }
+    }
+
+    /// `path`'s path from the run's root, as [`name`](Self::name) writes
+    /// it, where it lies under the root; `None` where it does not, or the
+    /// working directory cannot be read.
+    pub(crate) fn path_from_root(&self, path: &Path) -> Option<String> {
+        let (cwd, root) = (self.cwd.as_deref()?, self.root.as_deref()?);
         let written = lexically_normal(&cwd.join(path));
         let resolved = match (written.parent(), written.file_name()) {
             (Some(dir), Some(name)) => Some(absolute(dir).join(name)),
@@ -1848,15 +2273,14 @@ impl ReportedPaths {
                 .filter(|relative| !relative.as_os_str().is_empty())
                 .map(Path::to_path_buf)
         };
-        let shown = under(&written)
+        under(&written)
             .or_else(|| resolved.as_deref().and_then(under))
-            .unwrap_or(written);
-        slash_separated(&shown)
+            .map(|relative| slash_separated(&relative))
     }
 }
 
 /// `path` as text with `/` between its parts on every platform.
-fn slash_separated(path: &Path) -> String {
+pub fn slash_separated(path: &Path) -> String {
     let text = path.display().to_string();
     if std::path::MAIN_SEPARATOR == '/' {
         text
@@ -1908,16 +2332,39 @@ pub fn collect_sql_files(
     recursive: bool,
     projects: &ProjectsOnDisk,
 ) -> Vec<FoundFiles> {
+    collect_files_read_as_sql(paths, recursive, projects, has_sql_extension)
+}
+
+/// [`collect_sql_files`], reading as SQL the files `names` says.
+pub fn collect_sql_files_named(
+    paths: &[&str],
+    recursive: bool,
+    projects: &ProjectsOnDisk,
+    names: &SqlNames,
+) -> Vec<FoundFiles> {
+    collect_files_read_as_sql(paths, recursive, projects, |path: &Path| {
+        names.reads_from_tree(path)
+    })
+}
+
+/// The files under each of `paths` that `is_sql` says a run reads as SQL,
+/// as [`collect_sql_files`] finds them.
+fn collect_files_read_as_sql(
+    paths: &[&str],
+    recursive: bool,
+    projects: &ProjectsOnDisk,
+    is_sql: impl Fn(&Path) -> bool,
+) -> Vec<FoundFiles> {
     let walks: Vec<(FoundFiles, Vec<WalkedFile>)> = paths
         .iter()
-        .map(|path| walk_sql_files(path, recursive, projects))
+        .map(|path| walk_sql_files(path, recursive, projects, &is_sql))
         .collect();
     let names = ReportedPaths::new();
     walks
         .into_iter()
         .map(|(mut found, walked)| {
             for WalkedFile { path, file } in walked {
-                match macro_path_owner(projects, &file) {
+                match macro_file_owner(&file, |file| macro_path_owner(projects, file)) {
                     Some(owner) => {
                         let owner = reported_owner(owner, &names);
                         found.skip(path, SkipReason::MacroDirectory(owner));
@@ -1957,6 +2404,7 @@ fn walk_sql_files(
     path: &str,
     recursive: bool,
     projects: &ProjectsOnDisk,
+    is_sql: &impl Fn(&Path) -> bool,
 ) -> (FoundFiles, Vec<WalkedFile>) {
     let mut found = FoundFiles::default();
     let mut walked_files = Vec::new();
@@ -1973,7 +2421,7 @@ fn walk_sql_files(
                             continue;
                         }
                     };
-                    if !has_sql_extension(&entry) {
+                    if !is_sql(&entry) {
                         continue;
                     }
                     match fs::symlink_metadata(&entry) {
@@ -2005,7 +2453,7 @@ fn walk_sql_files(
                     }
                     continue;
                 }
-                if !has_sql_extension(entry_path) {
+                if !is_sql(entry_path) {
                     continue;
                 }
                 let file_type = entry.file_type();
@@ -2021,7 +2469,7 @@ fn walk_sql_files(
         } else {
             for entry in list_directory(path_obj, &mut found) {
                 let entry_path = entry.path();
-                if !has_sql_extension(&entry_path) {
+                if !is_sql(&entry_path) {
                     continue;
                 }
                 match entry.file_type() {
@@ -2122,7 +2570,8 @@ pub fn strict_mode_or_exit(flag: Option<lexega_core::StrictMode>) -> lexega_core
 /// custom rules `custom` holds, loaded from the file it names, layered over
 /// them. Says on stderr what each custom entry under a former id does: it
 /// applies to the built-in rule that absorbed the id, or, with no built-in
-/// rules, is reported under that rule's id.
+/// rules, is reported under that rule's id; and that a `masking:` the file
+/// sets does nothing.
 pub fn rule_corpus(
     custom: Option<(&str, lexega_core::rules::LoadedRuleset)>,
     builtins: bool,
@@ -2130,6 +2579,11 @@ pub fn rule_corpus(
     let Some((uri, loaded)) = custom else {
         return lexega_core::rules::build_v1_rule_corpus(Default::default(), builtins);
     };
+    if loaded.sets_masking() {
+        eprintln!(
+            "Note: `masking:` in {uri} no longer does anything: reports print values as written and mask only a value that is a secret. You can delete it."
+        );
+    }
     let overrides = loaded.former_id_overrides().to_vec();
     let corpus = lexega_core::rules::build_v1_rule_corpus(loaded, builtins)?;
     for entry in &overrides {
@@ -2155,23 +2609,216 @@ pub fn rule_corpus(
 /// partial overrides — built-in merging, partial-override resolution,
 /// and `--no-builtin` handling happen at the CLI seam via [`rule_corpus`].
 pub fn load_custom_rules(uri: &str) -> Result<lexega_core::rules::LoadedRuleset, String> {
+    let parse = custom_rules_parser(uri)?;
+    let content = resolve_uri(uri)
+        .map_err(|e| format!("Failed to load custom rules from '{}': {}", uri, e))?;
+    parse(&content).map_err(|e| format!("Failed to parse v1 rules from '{}': {}", uri, e))
+}
+
+/// The custom rules `rules` holds, read as [`load_custom_rules`] reads the
+/// file `rules.uri` names.
+pub fn parse_custom_rules(
+    rules: &GoverningText,
+) -> Result<lexega_core::rules::LoadedRuleset, String> {
+    let parse = custom_rules_parser(&rules.uri)?;
+    parse(&rules.text).map_err(|e| format!("Failed to parse v1 rules from '{}': {}", rules.uri, e))
+}
+
+/// A parser of a custom rules file's text.
+type RulesParser =
+    fn(&str) -> Result<lexega_core::rules::LoadedRuleset, lexega_core::rules::LoadError>;
+
+/// How a custom rules file is parsed, by `uri`'s extension.
+fn custom_rules_parser(uri: &str) -> Result<RulesParser, String> {
     use lexega_core::rules::{load_v1_rules, load_v1_rules_from_json, load_v1_rules_from_toml};
 
     let lower = uri.to_lowercase();
-    let load: fn(&str) -> Result<_, _> = if lower.ends_with(".yaml") || lower.ends_with(".yml") {
-        load_v1_rules
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        Ok(load_v1_rules)
     } else if lower.ends_with(".json") {
-        |text| load_v1_rules_from_json(text.as_bytes())
+        Ok(|text| load_v1_rules_from_json(text.as_bytes()))
     } else if lower.ends_with(".toml") {
-        load_v1_rules_from_toml
+        Ok(load_v1_rules_from_toml)
     } else {
-        return Err(
-            "Custom rules file must have a .yaml, .yml, .json or .toml extension".to_string(),
-        );
+        Err("Custom rules file must have a .yaml, .yml, .json or .toml extension".to_string())
+    }
+}
+
+/// A governing file ([`GoverningFile`]) as a run read it.
+#[derive(Debug, Clone)]
+pub struct GoverningText {
+    /// The file as the command line names it: what messages call it, and
+    /// what its format is read from.
+    pub uri: String,
+    /// The text the run is judged by.
+    pub text: String,
+    /// How the run's commit range changes the file; `None` for a run over
+    /// no range, and for a file the range leaves as it is or neither of
+    /// its commits has.
+    pub change: Option<GoverningFileChange>,
+}
+
+/// Why a governing file could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoverningReadError {
+    /// The file as given, a URI or a path neither commit of the range has,
+    /// could not be read.
+    Given(String),
+    /// A commit of the range has something at the file's path that cannot
+    /// be read as a file.
+    AtCommit {
+        path: String,
+        commit: String,
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for GoverningReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GoverningReadError::Given(reason) => f.write_str(reason),
+            GoverningReadError::AtCommit {
+                path,
+                commit,
+                reason,
+            } => write!(f, "{path} cannot be read as {commit} has it: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for GoverningReadError {}
+
+/// Read the governing file `uri` names. A run over `range` reads a file the
+/// repository has at the range's base as the base has it, so a change is
+/// not judged by terms it rewrites, and says how the range changes it. Any
+/// other file is read as given, as a run of the base would read it: a URI,
+/// a path outside the repository, and a path the base does not have, such
+/// as a file the operator's pipeline writes or one the range adds.
+pub fn read_governing_file(
+    file: GoverningFile,
+    uri: &str,
+    range: Option<&super::git::CommitRange>,
+) -> Result<GoverningText, GoverningReadError> {
+    use super::git::{read_file_at_commit, FileAtCommitError};
+
+    let given = || {
+        resolve_uri(uri)
+            .map(|text| GoverningText {
+                uri: uri.to_string(),
+                text,
+                change: None,
+            })
+            .map_err(|e| GoverningReadError::Given(e.to_string()))
     };
-    let content = resolve_uri(uri)
-        .map_err(|e| format!("Failed to load custom rules from '{}': {}", uri, e))?;
-    load(&content).map_err(|e| format!("Failed to parse v1 rules from '{}': {}", uri, e))
+    let Some(range) = range else {
+        return given();
+    };
+    if is_cloud_uri(uri) || is_web_uri(uri) {
+        return given();
+    }
+    // A range run is in a repository, whose root is the run's root.
+    let Some(path) = ReportedPaths::new().path_from_root(Path::new(uri)) else {
+        return given();
+    };
+    let at = |commit: &str| match read_file_at_commit(commit, &path) {
+        Ok(text) => Ok(Some(text)),
+        Err(FileAtCommitError::Absent(_)) => Ok(None),
+        Err(FileAtCommitError::Unreadable(reason)) => Err(GoverningReadError::AtCommit {
+            path: path.clone(),
+            commit: commit.to_string(),
+            reason: reason.to_string(),
+        }),
+    };
+    let changed = |change| {
+        Some(GoverningFileChange {
+            file,
+            path: path.clone(),
+            change,
+        })
+    };
+    // Something at the head that is not a readable file is not the base's
+    // version, and is a file the range adds where the base has none.
+    let head = at(&range.head);
+    match at(&range.base)? {
+        Some(base) => {
+            let change = match head {
+                Ok(Some(head)) if head == base => None,
+                Ok(Some(_)) | Err(_) => changed(FileChange::Modified),
+                Ok(None) => changed(FileChange::Removed),
+            };
+            Ok(GoverningText {
+                uri: uri.to_string(),
+                text: base,
+                change,
+            })
+        }
+        None => {
+            let change = match head {
+                Ok(Some(_)) | Err(_) => changed(FileChange::Added),
+                Ok(None) => None,
+            };
+            given().map(|given| GoverningText { change, ..given })
+        }
+    }
+}
+
+/// The files that govern a run, as it is judged by them.
+#[derive(Debug, Default)]
+pub struct GoverningFiles {
+    pub policy: Option<GoverningText>,
+    pub exceptions: Option<GoverningText>,
+    pub custom_rules: Option<GoverningText>,
+    /// How the run's commit range changes the files named, in that order.
+    pub changes: Vec<GoverningFileChange>,
+}
+
+/// Read the files `policy`, `exceptions` and `custom_rules` name, each as
+/// [`read_governing_file`] reads it, or exit with code 1 saying why one
+/// could not be read.
+pub fn read_governing_files_or_exit(
+    policy: Option<&str>,
+    exceptions: Option<&str>,
+    custom_rules: Option<&str>,
+    range: Option<&super::git::CommitRange>,
+) -> GoverningFiles {
+    let read = |file: GoverningFile, uri: Option<&str>| {
+        uri.map(|uri| read_governing_file_or_exit(file, uri, range))
+    };
+    let policy = read(GoverningFile::Policy, policy);
+    let exceptions = read(GoverningFile::Exceptions, exceptions);
+    let custom_rules = read(GoverningFile::CustomRules, custom_rules);
+    let changes = [&policy, &exceptions, &custom_rules]
+        .into_iter()
+        .flatten()
+        .filter_map(|read| read.change.clone())
+        .collect();
+    GoverningFiles {
+        policy,
+        exceptions,
+        custom_rules,
+        changes,
+    }
+}
+
+/// [`read_governing_file`], or exit with code 1 saying why the file could
+/// not be read.
+fn read_governing_file_or_exit(
+    file: GoverningFile,
+    uri: &str,
+    range: Option<&super::git::CommitRange>,
+) -> GoverningText {
+    read_governing_file(file, uri, range).unwrap_or_else(|e| {
+        match file {
+            GoverningFile::Policy => eprintln!("Error reading policy file '{}': {}", uri, e),
+            GoverningFile::Exceptions => {
+                eprintln!("Error reading exceptions file '{}': {}", uri, e)
+            }
+            GoverningFile::CustomRules => eprintln!(
+                "Error loading custom rules from '{uri}': Failed to load custom rules from '{uri}': {e}"
+            ),
+        }
+        std::process::exit(1);
+    })
 }
 
 #[cfg(test)]
@@ -2193,7 +2840,7 @@ mod tests {
     use super::*;
 
     /// One table, declared with a quoted mixed-case name.
-    const QUOTED_NAME_CATALOG: &str = r#"{"schema_version": 2, "generated_at": "2026-01-01T00:00:00Z", "source": "test", "databases": [{"name": "ANALYTICS", "schemas": [{"name": "PUBLIC", "tables": [{"name": {"name": "MyTable", "case_sensitive": true}, "kind": "Table", "columns": [{"name": "ID", "data_type": "NUMBER", "nullable": false}]}]}]}]}"#;
+    const QUOTED_NAME_CATALOG: &str = r#"{"schema_version": 2, "generated_at": "2026-01-01T00:00:00Z", "source": "test", "databases": [{"name": "ANALYTICS", "schemas": [{"name": "PUBLIC", "tables": [{"name": {"name": "MyTable", "case_sensitive": true}, "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID", "data_type": "NUMBER", "nullable": false}]}]}]}]}"#;
 
     fn catalog_file() -> (tempfile::TempDir, String) {
         let dir = tempfile::TempDir::new().expect("temp dir");

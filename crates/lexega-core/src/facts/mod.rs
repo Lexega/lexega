@@ -14,7 +14,7 @@
 //! - [`expr`]          — `Expr` AST and supporting variant payloads.
 //! - [`query`]         — `QueryFacts`, `ScopeFacts`, `JoinEvent`, `PredicateEvent`,
 //!   `ProjectionEvent`, `AggregateEvent`, `WindowEvent`, etc.
-//! - [`ddl`]           — `DdlFacts`, `AlterChange` + sub-types, `DdlOptions`.
+//! - [`ddl`]           — `DdlFacts`, `DdlOptions` and the per-object facts.
 //! - [`privilege`]     — `PrivilegeFacts`, `Privilege`, `PrivilegeChangeKind`.
 //! - [`policy`]        — `PolicyFacts`, `PolicyVariantFacts` + 8 variant structs.
 //! - [`algebra`]       — `AlgebraFacts` + sub-events.
@@ -61,6 +61,7 @@ pub(crate) mod secrets;
 pub mod security_policy;
 pub mod service_master_key;
 pub mod statement;
+pub mod url;
 pub mod use_stmt;
 
 // ─────────────────────────────────────────────────────────────────────
@@ -84,17 +85,14 @@ pub use category::{category_of_kind, RuleCategory};
 pub use comment::{CommentOnFacts, CommentTargetKind};
 pub use dbcc::MssqlDbccFacts;
 pub use ddl::{
-    AddColumnFacts, AddConstraintFacts, AlterChange, AttachMaskingPolicyFacts,
-    AttachRowAccessPolicyFacts, ColumnModifyChange, ColumnReference, CommentTarget,
-    ConstraintAlteration, ConstraintKind, DdlAction, DdlFacts, DdlOptions, FunctionAlterAction,
-    FunctionAlterActionKind, FunctionBodyFacts, FunctionBodyStatementKind, FunctionFacts,
-    FunctionPropertiesFacts, FunctionPropertyKey, GeneratedKind, IdentitySpec, ModifyKind,
-    OpaqueAlterReason, ProcedureAlterAction, ProcedureAlterActionKind, ProcedureBodyFacts,
+    ColumnReference, DdlAction, DdlFacts, DdlOptions, FunctionAlterAction, FunctionAlterActionKind,
+    FunctionBodyFacts, FunctionBodyStatementKind, FunctionFacts, FunctionPropertiesFacts,
+    FunctionPropertyKey, ProcedureAlterAction, ProcedureAlterActionKind, ProcedureBodyFacts,
     ProcedureBodyStatementKind, ProcedureExecuteAsMode, ProcedureFacts, ProcedurePropertiesFacts,
-    ProcedurePropertyKey, ReferentialAction, SearchOptimizationConfig, SearchOptimizationKind,
-    StageCredentialOption, StageDdlFacts, StorageCredentialChangeKind, StorageCredentialFacts,
-    StorageCredentialKindFacts, StorageCredentialLiteral, StorageCredentialProviderFacts,
-    StorageCredentialProviderVariantFacts, TimeTravelClause,
+    ProcedurePropertyKey, ReferentialAction, SettingFacts, SettingValueKind, StageDdlFacts,
+    StorageCredentialChangeKind, StorageCredentialFacts, StorageCredentialKindFacts,
+    StorageCredentialLiteral, StorageCredentialProviderFacts,
+    StorageCredentialProviderVariantFacts, TimeTravelClause, TimeTravelPoint, TimeTravelPosition,
 };
 pub use diff::{
     ClauseKind, ConstraintFactArm, ConstraintFactSet, CteFact, DiffContext, DiffEvent, DiffFacts,
@@ -115,8 +113,9 @@ pub use identity::{
     IdentName, ObjectKind, ObjectRef, PrincipalKind, PrincipalRef, ScopeIdentity, TableRef,
 };
 pub use integration::{
-    ApiIntegrationVariantFacts, ExternalAccessIntegrationVariantFacts, IntegrationFacts,
-    IntegrationKind, IntegrationVariantFacts, StorageIntegrationVariantFacts,
+    ApiIntegrationVariantFacts, CatalogIntegrationVariantFacts,
+    ExternalAccessIntegrationVariantFacts, IntegrationFacts, IntegrationKind,
+    IntegrationVariantFacts, StorageIntegrationVariantFacts,
 };
 pub use key_backup::{
     BackupKeyObject as KeyBackupObjectFacts, KeyBackupAction as KeyBackupActionFacts,
@@ -166,4 +165,5 @@ pub use service_master_key::{
     MssqlServiceMasterKeyFacts, ServiceMasterKeyOperation as ServiceMasterKeyOperationFacts,
 };
 pub use statement::{RiskLevel, StatementFacts, StatementKind};
+pub use url::UrlFacts;
 pub use use_stmt::{UseFacts, UseStatementKind, UseTargetFacts};

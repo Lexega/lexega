@@ -151,7 +151,11 @@ fn test_account_password_redacted() {
         !json.contains("smk_secret_qq"),
         "service-account password leaked into report"
     );
-    let display = redact_secrets_for_display(sql, &dialect::mssql());
+    let display = redact_secrets_for_display(
+        sql,
+        &dialect::mssql(),
+        &lexega_core::template::WithheldTexts::default(),
+    );
     assert!(
         !display.contains("smk_secret_qq"),
         "service-account password leaked into display surface: {display}"

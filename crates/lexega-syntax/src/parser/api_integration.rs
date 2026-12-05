@@ -14,6 +14,7 @@
 //! - COMMENT is Keyword(Comment), TAG is Keyword(Tag)
 //! - Must use lexeme matching with eq_ignore_ascii_case()
 
+use crate::ast::AstOrWord;
 use crate::ast::AstStmt;
 use crate::ast::{
     AstAlterApiIntegration, AstAlterApiIntegrationAction, AstAlterApiIntegrationActionKind,
@@ -42,41 +43,8 @@ impl<'a> Parser<'a> {
         let start = create_span.start;
 
         // Optional: OR REPLACE
-        let (or_keyword, replace_keyword, or_replace_span) =
-            if let Some(tok) = self.peek_non_trivia() {
-                if matches!(&tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                    let or_tok = self
-                        .advance()
-                        .expect_invariant("OR keyword in CREATE API INTEGRATION");
-                    let or_token_id = self.last_token_id();
-
-                    let replace_tok = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["REPLACE".to_string()])?;
-                    if !matches!(replace_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                        return Err(ParseError::new(
-                            replace_tok.span,
-                            ParseErrorKind::InvalidStatement {
-                                message: "Expected REPLACE after OR".to_string(),
-                            },
-                        ));
-                    }
-                    let replace_token_id = self.last_token_id();
-                    let or_replace_span = Span {
-                        start: or_tok.span.start,
-                        end: replace_tok.span.end,
-                    };
-                    (
-                        Some(or_token_id),
-                        Some(replace_token_id),
-                        Some(or_replace_span),
-                    )
-                } else {
-                    (None, None, None)
-                }
-            } else {
-                (None, None, None)
-            };
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
+        let (or_keyword, replace_keyword) = or_clause.replace_tokens();
 
         // API keyword (Identifier, NOT Keyword!)
         let api_tok = self
@@ -169,6 +137,7 @@ impl<'a> Parser<'a> {
         let mut comment_span: Option<Span> = None;
         let mut allowed_authentication_secrets_span: Option<Span> = None;
         let mut api_user_authentication_span: Option<Span> = None;
+        let mut api_user_authentication: Vec<crate::ast::AstObjectProperty> = Vec::new();
         let mut tls_trusted_certificates_span: Option<Span> = None;
         let mut use_privatelink_endpoint_span: Option<Span> = None;
         let mut extras: Vec<AstUnknownClause> = Vec::new();
@@ -358,10 +327,21 @@ impl<'a> Parser<'a> {
                             let _eq = self
                                 .advance()
                                 .ok_or_eof(self.current_span(), vec!["=".to_string()])?;
-                            let val = self
-                                .advance()
-                                .ok_or_eof(self.current_span(), vec!["value".to_string()])?;
-                            end = val.span.end;
+                            match crate::parser::snowflake_account_ddl::walk_parenthesized_properties(
+                                self,
+                            )? {
+                                Some((properties, list)) => {
+                                    api_user_authentication = properties;
+                                    end = list.end;
+                                }
+                                None => {
+                                    let val = self.advance().ok_or_eof(
+                                        self.current_span(),
+                                        vec!["value".to_string()],
+                                    )?;
+                                    end = val.span.end;
+                                }
+                            }
                             api_user_authentication_span = Some(Span {
                                 start: prop_start,
                                 end,
@@ -395,9 +375,11 @@ impl<'a> Parser<'a> {
                                             start: prop_start,
                                             end: tok.span.end,
                                         }),
-                                        span: Span {
-                                            start: prop_start,
-                                            end,
+                                        text: crate::ast::UnreadText {
+                                            span: Span {
+                                                start: prop_start,
+                                                end,
+                                            },
                                         },
                                         kind: UnknownKind::Property,
                                         node_id: self.id_gen.next(),
@@ -464,7 +446,7 @@ impl<'a> Parser<'a> {
             span: stmt_span,
             syntax_id: Some(syntax_id),
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             api_span,
             integration_span,
@@ -481,6 +463,7 @@ impl<'a> Parser<'a> {
             comment_span,
             allowed_authentication_secrets_span,
             api_user_authentication_span,
+            api_user_authentication,
             tls_trusted_certificates_span,
             use_privatelink_endpoint_span,
             extras,
@@ -608,6 +591,35 @@ impl<'a> Parser<'a> {
                             .advance()
                             .ok_or_eof(self.current_span(), vec!["=".to_string()])?;
                         let eq_span = eq_tok.span;
+
+                        // `API_USER_AUTHENTICATION = ( … )`: a property list,
+                        // read as CREATE reads it.
+                        let user_authentication = match lexeme_upper == "API_USER_AUTHENTICATION" {
+                            true => {
+                                crate::parser::snowflake_account_ddl::walk_parenthesized_properties(
+                                    self,
+                                )?
+                            }
+                            false => None,
+                        };
+                        if let Some((properties, list)) = user_authentication {
+                            actions.push(AstAlterApiIntegrationAction {
+                                node_id: self.id_gen.next(),
+                                span: Span {
+                                    start: action_start,
+                                    end: list.end,
+                                },
+                                syntax_id: None,
+                                kind: AstAlterApiIntegrationActionKind::SetUserAuthentication {
+                                    set_span: Some(set_span),
+                                    property_span,
+                                    eq_span: Some(eq_span),
+                                    value_span: list,
+                                    properties,
+                                },
+                            });
+                            continue;
+                        }
 
                         // Handle list values for some properties
                         let value_start;

@@ -33,21 +33,35 @@ use super::literal::DataType;
 pub struct IdentName {
     pub raw: String,
     pub normalized: String,
-    /// Where the source writes the text the name is made of, where that
-    /// text may hold a string literal (`IDENTIFIER('…')`, a select item
-    /// named by its expression): a report prints the name masked where
-    /// such a literal is not shown.
-    #[serde(skip)]
+    /// What the name is, and where the source writes its text
+    /// ([`TextOrigin`]).
+    #[serde(skip, default = "TextOrigin::printed")]
     pub(crate) origin: TextOrigin,
 }
 
-/// Where the source writes the text a fact string is made of, where that
-/// text may hold a string literal: a report prints the string masked
-/// where such a literal is not shown
-/// (`super::secrets::masked_in_print`). It is no part of the fact: two
-/// facts that differ only in it are equal.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TextOrigin(pub(crate) Option<Span>);
+/// What a fact string is, and where the statement writes it, as a report
+/// decides whether to print it. Every string built from the statement's
+/// text names its role and the span it is read from; none has a default.
+/// It is no part of the fact: two facts that differ only in it are equal.
+#[derive(Debug, Clone, Copy)]
+pub enum TextOrigin {
+    /// A value the statement writes at this span — data it compares,
+    /// stores or passes on, a URL, a path, free text: printed with each
+    /// secret it holds masked (`super::secrets::printed_text`).
+    Value(Span),
+    /// A name whose text is the text at this span — an object's, a
+    /// column's, a role's, a key's, a type's or a documented kind's —
+    /// written as an identifier or as a string: printed as written. A name
+    /// is never a secret.
+    Name(Span),
+    /// A name read out of the string at this span, which holds other text
+    /// too (a specification's YAML): printed as a [`Self::Name`] is.
+    NameIn(Span),
+    /// Text the engine or a catalog makes, which no statement writes.
+    Plain,
+    /// Read back from a printed fact, masked already where it was printed.
+    Printed,
+}
 
 impl PartialEq for TextOrigin {
     fn eq(&self, _: &Self) -> bool {
@@ -62,24 +76,46 @@ impl std::hash::Hash for TextOrigin {
 }
 
 /// A fact string the source writes, with where it writes it
-/// ([`TextOrigin`]): serialized as the string, masked where a report
-/// prints it and the text there holds a string literal that is not shown.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Deserialize)]
+/// ([`TextOrigin`]): serialized as the string, each secret it holds masked
+/// where a report prints it (`TextOrigin::printed_text`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(transparent)]
 pub struct WrittenText {
     pub text: String,
-    #[serde(skip)]
+    #[serde(skip, default = "TextOrigin::printed")]
     pub(crate) origin: TextOrigin,
 }
 
 impl WrittenText {
-    /// `text`, made of the text the source writes at `origin`.
+    /// `text`, a value the statement writes at `origin`
+    /// ([`TextOrigin::Value`]).
     pub(crate) fn at(text: String, origin: Span) -> Self {
         Self {
             text,
-            origin: TextOrigin::at(origin),
+            origin: TextOrigin::Value(origin),
         }
+    }
+
+    /// `text`, a name the statement writes at `origin` ([`TextOrigin::Name`]).
+    pub(crate) fn name(text: String, origin: Span) -> Self {
+        Self {
+            text,
+            origin: TextOrigin::Name(origin),
+        }
+    }
+
+    /// `text`, which the engine or a catalog makes ([`TextOrigin::Plain`]).
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            origin: TextOrigin::Plain,
+        }
+    }
+
+    /// `text`, made of what `origin` says.
+    pub fn of(text: String, origin: TextOrigin) -> Self {
+        Self { text, origin }
     }
 
     pub fn as_str(&self) -> &str {
@@ -96,9 +132,9 @@ impl std::ops::Deref for WrittenText {
 
 impl Serialize for WrittenText {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.origin.masked_in_print() {
-            true => serializer.serialize_str(super::MASKED_VALUE),
-            false => serializer.serialize_str(&self.text),
+        match self.origin.printed_text(&self.text) {
+            Some(printed) => serializer.serialize_str(&printed),
+            None => serializer.serialize_str(&self.text),
         }
     }
 }
@@ -106,19 +142,39 @@ impl Serialize for WrittenText {
 /// Read back from a serialized fact, where it is never written.
 impl<'de> Deserialize<'de> for TextOrigin {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        serde::de::IgnoredAny::deserialize(deserializer).map(|_| Self::default())
+        serde::de::IgnoredAny::deserialize(deserializer).map(|_| Self::Printed)
     }
 }
 
 impl TextOrigin {
-    /// Made of the text the source writes at `span`.
-    pub(crate) fn at(span: Span) -> Self {
-        Self(Some(span))
+    /// Read back from a printed fact; the default of a field serde skips.
+    pub(crate) fn printed() -> Self {
+        Self::Printed
     }
 
-    /// Whether a report masks the string where it prints it.
-    pub(crate) fn masked_in_print(self) -> bool {
-        super::secrets::masked_in_print(self.0)
+    /// The span the text is read from, where the statement writes it.
+    pub(crate) fn span(self) -> Option<Span> {
+        match self {
+            Self::Value(span) | Self::Name(span) | Self::NameIn(span) => Some(span),
+            Self::Plain | Self::Printed => None,
+        }
+    }
+
+    /// `text`, a fact string with this origin, as a report prints it,
+    /// where that differs: a value holding a secret, each secret it holds
+    /// masked ([`super::secrets::printed_text`]). A name, and text the
+    /// engine makes, print as they are.
+    pub(crate) fn printed_text(self, text: &str) -> Option<String> {
+        match self {
+            Self::Value(span) => super::secrets::printed_text(Some(span), text),
+            Self::Name(_) | Self::NameIn(_) | Self::Plain | Self::Printed => None,
+        }
+    }
+
+    /// Whether a report masks any of `text`, a fact string with this
+    /// origin, where it prints it ([`Self::printed`]).
+    pub(crate) fn masked_in_print(self, text: &str) -> bool {
+        self.printed_text(text).is_some()
     }
 }
 
@@ -126,12 +182,10 @@ impl Serialize for IdentName {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         // A column's name may be its expression's text, numbers and all.
-        let masked = self.origin.masked_in_print();
         let text = |text: &str| -> String {
-            match masked {
-                true => super::MASKED_VALUE.to_string(),
-                false => text.to_string(),
-            }
+            self.origin
+                .printed_text(text)
+                .unwrap_or_else(|| text.to_string())
         };
         let mut out = serializer.serialize_struct("IdentName", 2)?;
         out.serialize_field("raw", &text(&self.raw))?;
@@ -141,37 +195,47 @@ impl Serialize for IdentName {
 }
 
 impl IdentName {
-    /// Build from a raw spelling. Calls
-    /// to compute the normalized form.
-    pub fn new(raw: impl Into<String>) -> Self {
+    /// The name `raw` spells, made of what `origin` says; its normalized
+    /// form folded as the dialect in force folds a name.
+    pub fn of(raw: impl Into<String>, origin: TextOrigin) -> Self {
         let raw = raw.into();
         let normalized = crate::ir::normalize::normalize_identifier(&raw);
         Self {
             raw,
             normalized,
-            origin: TextOrigin::default(),
+            origin,
         }
     }
 
-    /// Build from a pre-normalized pair.
-    pub fn from_parts(raw: impl Into<String>, normalized: impl Into<String>) -> Self {
+    /// The name `raw` spells, which the engine or a catalog makes
+    /// ([`TextOrigin::Plain`]).
+    pub fn plain(raw: impl Into<String>) -> Self {
+        Self::of(raw, TextOrigin::Plain)
+    }
+
+    /// The name `raw` spells, which the statement writes at `origin`
+    /// ([`TextOrigin::Name`]).
+    pub(crate) fn written(raw: impl Into<String>, origin: Span) -> Self {
+        Self::of(raw, TextOrigin::Name(origin))
+    }
+
+    /// The name, which the statement writes at `origin` ([`TextOrigin::Name`]).
+    pub(crate) fn written_at(mut self, origin: Span) -> Self {
+        self.origin = TextOrigin::Name(origin);
+        self
+    }
+
+    /// Build from a pre-normalized pair, made of what `origin` says.
+    pub fn from_parts(
+        raw: impl Into<String>,
+        normalized: impl Into<String>,
+        origin: TextOrigin,
+    ) -> Self {
         Self {
             raw: raw.into(),
             normalized: normalized.into(),
-            origin: TextOrigin::default(),
+            origin,
         }
-    }
-
-    /// The name, made of the text the source writes at `origin`.
-    pub(crate) fn written_at(mut self, origin: Span) -> Self {
-        self.origin = TextOrigin(Some(origin));
-        self
-    }
-}
-
-impl From<&str> for IdentName {
-    fn from(s: &str) -> Self {
-        Self::new(s)
     }
 }
 
@@ -195,6 +259,29 @@ pub(crate) fn join_canonical<'a>(parts: impl IntoIterator<Item = &'a str>) -> St
         }
     }
     out
+}
+
+/// The parts of a name `join_canonical` wrote: split at each dot outside
+/// quotes, a quoted part unquoted.
+pub fn split_canonical(name: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    let mut quoted = false;
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, quoted) {
+            ('"', true) if chars.peek() == Some(&'"') => {
+                chars.next();
+                part.push('"');
+            }
+            ('"', true) => quoted = false,
+            ('"', false) if part.is_empty() => quoted = true,
+            ('.', false) => parts.push(std::mem::take(&mut part)),
+            (c, _) => part.push(c),
+        }
+    }
+    parts.push(part);
+    parts
 }
 
 /// `written`, a qualified name as a rule or a list writes it, in the form
@@ -240,11 +327,97 @@ pub struct TableRef {
     #[serde(default)]
     pub written: String,
     pub source_span: Option<Span>,
+    /// Why the reference names no table the check knows, where it names
+    /// none: which table it is is known only when the statement runs, and
+    /// no catalog entry, policy or exception scoped to tables is matched
+    /// against it. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<UnknownTable>,
+    /// What the reference is, and where the source writes its text
+    /// ([`TextOrigin`]).
+    #[serde(skip, default = "TextOrigin::printed")]
+    pub(crate) origin: TextOrigin,
+}
+
+/// Why a table reference names no table the check knows.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "cause", rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(rename = "UnknownTable"))]
+pub enum UnknownTable {
+    /// The statement computes the name when it runs, as `IDENTIFIER(:p)`
+    /// does when no value for `:p` is given. `name` and `written` hold the
+    /// reference as written, and the table has no schema or database.
+    NamedAtRunTime,
+    /// The name leaves out `parts` for the session to give, and the
+    /// session's value for each is not known where the statement is
+    /// checked, as after an earlier call's `USE` on a server whose calls
+    /// may or may not keep it. The parts the name writes are kept; the
+    /// others are absent.
+    SessionPartUnknown { parts: Vec<NamePart> },
+    /// The files at a path, read or written as a table in a data source
+    /// format (Databricks ``delta.`s3://lake/orders` ``): no table of the
+    /// catalog. `schema` is the format and `name` the path, and the session
+    /// gives no part.
+    FilePath,
+}
+
+/// A part of a relation's name the session may give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(rename = "NamePart"))]
+pub enum NamePart {
+    /// The first of three name levels: a database, a Databricks catalog.
+    Database,
+    Schema,
+}
+
+impl NamePart {
+    /// The name part of the session part `part`.
+    pub(crate) fn of(part: crate::ir::SessionPart) -> Self {
+        match part {
+            crate::ir::SessionPart::Database => NamePart::Database,
+            crate::ir::SessionPart::Schema => NamePart::Schema,
+        }
+    }
+}
+
+impl UnknownTable {
+    /// The cause the plan's `unknown` gives.
+    pub(crate) fn of(unknown: &crate::context::node_metadata::UnknownName) -> Self {
+        use crate::context::node_metadata::UnknownName;
+        match unknown {
+            UnknownName::AtRunTime => UnknownTable::NamedAtRunTime,
+            UnknownName::SessionParts(parts) => UnknownTable::SessionPartUnknown {
+                parts: parts.iter().copied().map(NamePart::of).collect(),
+            },
+            UnknownName::FilePath => UnknownTable::FilePath,
+        }
+    }
+
+    /// The plan's `unknown` this cause gives back.
+    pub(crate) fn name(&self) -> crate::context::node_metadata::UnknownName {
+        use crate::context::node_metadata::UnknownName;
+        match self {
+            UnknownTable::NamedAtRunTime => UnknownName::AtRunTime,
+            UnknownTable::SessionPartUnknown { parts } => UnknownName::SessionParts(
+                parts
+                    .iter()
+                    .map(|part| match part {
+                        NamePart::Database => crate::ir::SessionPart::Database,
+                        NamePart::Schema => crate::ir::SessionPart::Schema,
+                    })
+                    .collect(),
+            ),
+            UnknownTable::FilePath => UnknownName::FilePath,
+        }
+    }
 }
 
 /// A table reference as it serializes: its text masked whole where a
-/// report prints it and the text the source writes it with holds a string
-/// literal that is not shown (`super::secrets::masked_in_print`).
+/// report prints it and it is a value holding a secret
+/// (`TextOrigin::masked_in_print`); a name prints as written.
 impl Serialize for TableRef {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
@@ -253,12 +426,12 @@ impl Serialize for TableRef {
             raw: &'static str,
             normalized: &'static str,
         }
-        let masked = super::secrets::name_masked_in_print(self.source_span);
+        let masked = self.origin.masked_in_print(&self.written);
         let part = Masked {
             raw: super::MASKED_VALUE,
             normalized: super::MASKED_VALUE,
         };
-        let fields = 6 + usize::from(self.server.is_some());
+        let fields = 6 + usize::from(self.server.is_some()) + usize::from(self.unknown.is_some());
         let mut out = serializer.serialize_struct("TableRef", fields)?;
         match masked {
             true => {
@@ -285,6 +458,10 @@ impl Serialize for TableRef {
             }
         }
         out.serialize_field("source_span", &self.source_span)?;
+        match &self.unknown {
+            Some(unknown) => out.serialize_field("unknown", unknown)?,
+            None => out.skip_field("unknown")?,
+        }
         out.end()
     }
 }
@@ -293,13 +470,14 @@ impl TableRef {
     /// Construct from raw parts; computes `canonical` from normalized
     /// components. The result has no linked-server component; use
     /// [`Self::with_server`] for a four-part reference.
+    /// Its `source_span` is `origin`'s span.
     pub fn new(
-        name: impl Into<IdentName>,
+        name: IdentName,
         schema: Option<IdentName>,
         database: Option<IdentName>,
-        source_span: Option<Span>,
+        origin: TextOrigin,
     ) -> Self {
-        let name = name.into();
+        let source_span = origin.span();
         let canonical = Self::compute_canonical(None, &database, &schema, &name);
         let written = Self::compute_written(None, &database, &schema, &name);
         Self {
@@ -310,7 +488,67 @@ impl TableRef {
             canonical,
             written,
             source_span,
+            unknown: None,
+            origin,
         }
+    }
+
+    /// The reference `written`, whose name the statement computes when it
+    /// runs ([`UnknownTable::NamedAtRunTime`]).
+    pub fn named_when_run(written: IdentName, origin: TextOrigin) -> Self {
+        Self {
+            unknown: Some(UnknownTable::NamedAtRunTime),
+            ..Self::new(written, None, None, origin)
+        }
+    }
+
+    /// The relation as a statement's relational lowering names the ones it
+    /// reads and writes, `sql` being the text it is written in: a name the
+    /// statement computes when it runs (`IDENTIFIER(:t)` with no value for
+    /// `:t`) is that, with no part a session gives; any other takes the
+    /// parts it omits from `session` ([`crate::ir::SessionContext::place`]),
+    /// and names no table the check knows where `session` does not know one
+    /// of them.
+    pub(crate) fn placed_in(&self, sql: &str, session: &crate::ir::SessionContext) -> Self {
+        if self.unknown.is_some() {
+            return self.clone();
+        }
+        let written = self
+            .source_span
+            .and_then(|span| crate::ir::utils::slice_span(sql, span));
+        if written.is_some_and(crate::ir::utils::written_at_run_time) {
+            return Self::named_when_run(self.name.clone(), self.origin);
+        }
+        // The files at a path: no part comes from the session.
+        if written
+            .and_then(crate::ir::utils::file_path_table)
+            .is_some()
+        {
+            return Self {
+                unknown: Some(UnknownTable::FilePath),
+                ..self.clone()
+            };
+        }
+        let mut database = self.database.as_ref().map(|part| part.raw.clone());
+        let mut schema = self.schema.as_ref().map(|part| part.raw.clone());
+        let unknown = session.unknown_left_out(&database, &schema);
+        session.place(&mut database, &mut schema);
+        let part = |kept: &Option<IdentName>, placed: Option<String>| {
+            kept.clone().or_else(|| placed.map(IdentName::plain))
+        };
+        let mut placed = Self::new(
+            self.name.clone(),
+            part(&self.schema, schema),
+            part(&self.database, database),
+            self.origin,
+        )
+        .with_server(self.server.clone());
+        if !unknown.is_empty() {
+            placed.unknown = Some(UnknownTable::SessionPartUnknown {
+                parts: unknown.into_iter().map(NamePart::of).collect(),
+            });
+        }
+        placed
     }
 
     /// Attach a linked-server component (T-SQL four-part reference) and
@@ -369,6 +607,9 @@ impl TableRef {
 #[cfg_attr(feature = "schema", schemars(rename = "ColumnReference"))]
 pub struct ColumnRef {
     pub name: IdentName,
+    /// The table, model or DML target the column belongs to, where the
+    /// engine knows it. `None` for a column of a CTE, a subquery or an
+    /// expression, and for one no source is known to hold.
     pub table: Option<TableRef>,
     pub source_span: Option<Span>,
     /// Catalog-driven type when known.
@@ -425,16 +666,22 @@ pub enum ObjectKind {
     Tag,
     Procedure,
     Function,
+    /// PostgreSQL's routine: a function, a procedure or an aggregate, as
+    /// `ALTER ROUTINE` names it.
+    Routine,
     Trigger,
     Stage,
     FileFormat,
     Pipe,
+    /// A Databricks pipeline flow (`CREATE FLOW`).
+    Flow,
     Stream,
     ApiIntegration,
     StorageIntegration,
     ExternalAccessIntegration,
     NotificationIntegration,
     SecurityIntegration,
+    CatalogIntegration,
     Warehouse,
     Task,
     Alert,
@@ -445,6 +692,14 @@ pub enum ObjectKind {
     Role,
     User,
     Share,
+    /// A Databricks Delta Sharing recipient: an organization shares are
+    /// granted to.
+    Recipient,
+    /// A Databricks Delta Sharing provider: an organization that shares
+    /// with this account.
+    Provider,
+    /// A Databricks attribute-based access policy (`CREATE POLICY`).
+    AccessPolicy,
     Account,
     /// The current session, targeted by `ALTER SESSION SET/UNSET <param>`
     /// (the runtime-scoped analog of an account).
@@ -476,8 +731,16 @@ pub enum ObjectKind {
     ExternalLocation,
     /// UC storage credential targeted by `ON STORAGE CREDENTIAL <name>`.
     StorageCredential,
+    /// UC service credential targeted by `ON SERVICE CREDENTIAL <name>`.
+    ServiceCredential,
     /// UC metastore-tier scope targeted by `ON METASTORE`.
     Metastore,
+    /// Databricks `ON ANY FILE`: reading and writing storage paths
+    /// directly. It has no name.
+    AnyFile,
+    /// Databricks `ON ANONYMOUS FUNCTION`: running functions not stored in
+    /// the catalog. It has no name.
+    AnonymousFunction,
     /// Redshift datashare (cross-account / cross-cluster data-sharing object).
     Datashare,
     /// Secondary access structure on a relation (`CREATE/ALTER/DROP INDEX`).
@@ -491,8 +754,208 @@ pub enum ObjectKind {
     /// Named alias for a base object (`CREATE/DROP SYNONYM`); the alias can point
     /// at a four-part `server.database.schema.object` (linked-server) referent.
     Synonym,
+    /// Snowflake data exchange listing (`ON DATA EXCHANGE LISTING <name>`).
+    Listing,
+    /// Snowflake notebook.
+    Notebook,
+    /// Snowflake workspace.
+    Workspace,
+    /// Snowflake Cortex agent.
+    Agent,
+    /// Snowflake Cortex extension.
+    CortexExtension,
+    /// Snowflake Cortex Search service.
+    CortexSearchService,
+    /// Snowflake dataset.
+    Dataset,
+    /// Snowflake dbt project object.
+    DbtProject,
+    /// Snowflake DCM project.
+    DcmProject,
+    /// Snowflake ML experiment.
+    Experiment,
+    /// Snowflake gateway.
+    Gateway,
+    /// Snowflake Git repository clone.
+    GitRepository,
+    /// Snowflake image repository.
+    ImageRepository,
+    /// Snowflake maintenance policy.
+    MaintenancePolicy,
+    /// Snowflake MCP server.
+    McpServer,
+    ExternalMcpServer,
+    /// Snowflake model registry model.
+    Model,
+    /// Snowflake model monitor.
+    ModelMonitor,
+    /// Snowflake packages policy.
+    PackagesPolicy,
+    /// Snowflake privacy policy.
+    PrivacyPolicy,
+    /// Snowflake restricted session scope.
+    RestrictedSessionScope,
+    /// Snowflake snapshot.
+    Snapshot,
+    /// Snowflake snapshot policy.
+    SnapshotPolicy,
+    /// Snowflake snapshot set.
+    SnapshotSet,
+    /// Snowflake storage lifecycle policy.
+    StorageLifecyclePolicy,
+    /// Snowflake Native App application service.
+    ApplicationService,
+    /// Snowflake artifact repository.
+    ArtifactRepository,
+    /// Snowflake contact.
+    Contact,
+    /// Snowflake organization profile.
+    OrganizationProfile,
+    /// Snowflake Native App application.
+    Application,
+    /// Snowflake Native App application package.
+    ApplicationPackage,
+    /// Snowflake compute pool.
+    ComputePool,
+    /// Snowflake external volume.
+    ExternalVolume,
+    /// A connection: Snowflake's for client redirection and replication, or a Databricks connection to an external system.
+    Connection,
+    /// Snowflake Snowpark Container Services service.
+    Service,
+    /// Snowflake Streamlit app.
+    Streamlit,
+    /// Snowflake semantic view.
+    SemanticView,
+    /// An integration whose type the statement does not name (`ON INTEGRATION <name>`).
+    Integration,
     /// Object-agnostic actions (BEGIN, COMMIT, USE, etc.).
     Generic,
+}
+
+impl From<&crate::ast::AstObjectKind> for ObjectKind {
+    /// The kind of object the words of a statement name. A kind that is a
+    /// table (`ICEBERG TABLE`) is a table; the kind of table it is, where
+    /// facts carry one, is read apart.
+    fn from(kind: &crate::ast::AstObjectKind) -> Self {
+        use crate::ast::AstObjectKind as A;
+        match kind {
+            A::Table
+            | A::IcebergTable
+            | A::HybridTable
+            | A::EventTable
+            | A::InteractiveTable
+            | A::OnlineFeatureTable => ObjectKind::Table,
+            A::View => ObjectKind::View,
+            A::MaterializedView => ObjectKind::MaterializedView,
+            A::DynamicTable => ObjectKind::DynamicTable,
+            A::ExternalTable => ObjectKind::ExternalTable,
+            A::Schema => ObjectKind::Schema,
+            A::Database => ObjectKind::Database,
+            A::Warehouse => ObjectKind::Warehouse,
+            A::User => ObjectKind::User,
+            A::Role => ObjectKind::Role,
+            A::Share => ObjectKind::Share,
+            A::Account | A::ManagedAccount => ObjectKind::Account,
+            A::Stage => ObjectKind::Stage,
+            A::Function | A::TableFunction => ObjectKind::Function,
+            A::Procedure => ObjectKind::Procedure,
+            A::Sequence => ObjectKind::Sequence,
+            A::Stream => ObjectKind::Stream,
+            A::Task => ObjectKind::Task,
+            A::Pipe => ObjectKind::Pipe,
+            A::Tag => ObjectKind::Tag,
+            A::NetworkRule => ObjectKind::NetworkRule,
+            A::Alert => ObjectKind::Alert,
+            A::MaskingPolicy => ObjectKind::MaskingPolicy,
+            A::RowAccessPolicy => ObjectKind::RowAccessPolicy,
+            A::AggregationPolicy => ObjectKind::AggregationPolicy,
+            A::AuthenticationPolicy => ObjectKind::AuthenticationPolicy,
+            A::PasswordPolicy => ObjectKind::PasswordPolicy,
+            A::NetworkPolicy => ObjectKind::NetworkPolicy,
+            A::SessionPolicy => ObjectKind::SessionPolicy,
+            A::ProjectionPolicy => ObjectKind::ProjectionPolicy,
+            A::Catalog => ObjectKind::Catalog,
+            A::Volume => ObjectKind::Volume,
+            A::ExternalLocation => ObjectKind::ExternalLocation,
+            A::StorageCredential => ObjectKind::StorageCredential,
+            A::ServiceCredential => ObjectKind::ServiceCredential,
+            A::Metastore => ObjectKind::Metastore,
+            A::Application => ObjectKind::Application,
+            A::ApplicationPackage => ObjectKind::ApplicationPackage,
+            A::ResourceMonitor => ObjectKind::ResourceMonitor,
+            A::ComputePool => ObjectKind::ComputePool,
+            A::ExternalVolume => ObjectKind::ExternalVolume,
+            A::Connection => ObjectKind::Connection,
+            A::FailoverGroup => ObjectKind::FailoverGroup,
+            A::ReplicationGroup => ObjectKind::ReplicationGroup,
+            A::FileFormat => ObjectKind::FileFormat,
+            A::DataMetricFunction => ObjectKind::DataMetricFunction,
+            A::Secret => ObjectKind::Secret,
+            A::Service => ObjectKind::Service,
+            A::Streamlit => ObjectKind::Streamlit,
+            A::SemanticView => ObjectKind::SemanticView,
+            A::Integration => ObjectKind::Integration,
+            A::SecurityIntegration => ObjectKind::SecurityIntegration,
+            A::CatalogIntegration => ObjectKind::CatalogIntegration,
+            A::Listing => ObjectKind::Listing,
+            A::Notebook => ObjectKind::Notebook,
+            A::Workspace => ObjectKind::Workspace,
+            A::Agent => ObjectKind::Agent,
+            A::CortexExtension => ObjectKind::CortexExtension,
+            A::CortexSearchService => ObjectKind::CortexSearchService,
+            A::Dataset => ObjectKind::Dataset,
+            A::DbtProject => ObjectKind::DbtProject,
+            A::DcmProject => ObjectKind::DcmProject,
+            A::Experiment => ObjectKind::Experiment,
+            A::Gateway => ObjectKind::Gateway,
+            A::GitRepository => ObjectKind::GitRepository,
+            A::ImageRepository => ObjectKind::ImageRepository,
+            A::JoinPolicy => ObjectKind::JoinPolicy,
+            A::MaintenancePolicy => ObjectKind::MaintenancePolicy,
+            A::McpServer => ObjectKind::McpServer,
+            A::ExternalMcpServer => ObjectKind::ExternalMcpServer,
+            A::Model => ObjectKind::Model,
+            A::ModelMonitor => ObjectKind::ModelMonitor,
+            A::PackagesPolicy => ObjectKind::PackagesPolicy,
+            A::PrivacyPolicy => ObjectKind::PrivacyPolicy,
+            A::RestrictedSessionScope => ObjectKind::RestrictedSessionScope,
+            A::Snapshot => ObjectKind::Snapshot,
+            A::SnapshotPolicy => ObjectKind::SnapshotPolicy,
+            A::SnapshotSet => ObjectKind::SnapshotSet,
+            A::StorageLifecyclePolicy => ObjectKind::StorageLifecyclePolicy,
+            A::ApplicationService => ObjectKind::ApplicationService,
+            A::ArtifactRepository => ObjectKind::ArtifactRepository,
+            A::Contact => ObjectKind::Contact,
+            A::OrganizationProfile => ObjectKind::OrganizationProfile,
+            A::Trigger => ObjectKind::Trigger,
+            A::Index => ObjectKind::Index,
+            A::Type => ObjectKind::PgType,
+            A::Domain => ObjectKind::PgDomain,
+            A::Extension => ObjectKind::PgExtension,
+            A::Publication => ObjectKind::PgPublication,
+            A::Subscription => ObjectKind::PgSubscription,
+            A::Rule => ObjectKind::PgRule,
+            A::StreamingTable | A::ForeignTable => ObjectKind::Table,
+            A::ForeignCatalog => ObjectKind::Catalog,
+            A::ForeignSchema => ObjectKind::Schema,
+            A::Provider => ObjectKind::Provider,
+            A::Recipient => ObjectKind::Recipient,
+            A::Credential => ObjectKind::StorageCredential,
+            A::Tablespace
+            | A::Variable
+            | A::Column
+            | A::ExternalMetadata
+            | A::ModelService
+            | A::ModelProviderService
+            | A::McpService
+            | A::AgentService
+            | A::Skill
+            | A::IamRole
+            | A::SchemaObject
+            | A::Other { .. } => ObjectKind::Generic,
+        }
+    }
 }
 
 impl ObjectKind {
@@ -510,16 +973,19 @@ impl ObjectKind {
             Self::Tag => "tag",
             Self::Procedure => "procedure",
             Self::Function => "function",
+            Self::Routine => "routine",
             Self::Trigger => "trigger",
             Self::Stage => "stage",
             Self::FileFormat => "file format",
             Self::Pipe => "pipe",
+            Self::Flow => "flow",
             Self::Stream => "stream",
             Self::ApiIntegration => "API integration",
             Self::StorageIntegration => "storage integration",
             Self::ExternalAccessIntegration => "external access integration",
             Self::NotificationIntegration => "notification integration",
             Self::SecurityIntegration => "security integration",
+            Self::CatalogIntegration => "catalog integration",
             Self::Warehouse => "warehouse",
             Self::Task => "task",
             Self::Alert => "alert",
@@ -530,6 +996,9 @@ impl ObjectKind {
             Self::Role => "role",
             Self::User => "user",
             Self::Share => "share",
+            Self::Recipient => "recipient",
+            Self::Provider => "provider",
+            Self::AccessPolicy => "access policy",
             Self::Account => "account",
             Self::Session => "session",
             Self::MaskingPolicy => "masking policy",
@@ -554,13 +1023,54 @@ impl ObjectKind {
             Self::Volume => "volume",
             Self::ExternalLocation => "external location",
             Self::StorageCredential => "storage credential",
+            Self::ServiceCredential => "service credential",
             Self::Metastore => "metastore",
+            Self::AnyFile => "any file",
+            Self::AnonymousFunction => "anonymous function",
             Self::Datashare => "datashare",
             Self::Index => "index",
             Self::Group => "group",
             Self::ExternalSchema => "external schema",
             Self::FailoverGroup => "failover group",
             Self::Synonym => "synonym",
+            Self::Listing => "listing",
+            Self::Notebook => "notebook",
+            Self::Workspace => "workspace",
+            Self::Agent => "agent",
+            Self::CortexExtension => "Cortex extension",
+            Self::CortexSearchService => "Cortex Search service",
+            Self::Dataset => "dataset",
+            Self::DbtProject => "dbt project",
+            Self::DcmProject => "DCM project",
+            Self::Experiment => "experiment",
+            Self::Gateway => "gateway",
+            Self::GitRepository => "Git repository",
+            Self::ImageRepository => "image repository",
+            Self::MaintenancePolicy => "maintenance policy",
+            Self::McpServer => "MCP server",
+            Self::ExternalMcpServer => "external MCP server",
+            Self::Model => "model",
+            Self::ModelMonitor => "model monitor",
+            Self::PackagesPolicy => "packages policy",
+            Self::PrivacyPolicy => "privacy policy",
+            Self::RestrictedSessionScope => "restricted session scope",
+            Self::Snapshot => "snapshot",
+            Self::SnapshotPolicy => "snapshot policy",
+            Self::SnapshotSet => "snapshot set",
+            Self::StorageLifecyclePolicy => "storage lifecycle policy",
+            Self::ApplicationService => "application service",
+            Self::ArtifactRepository => "artifact repository",
+            Self::Contact => "contact",
+            Self::OrganizationProfile => "organization profile",
+            Self::Application => "application",
+            Self::ApplicationPackage => "application package",
+            Self::ComputePool => "compute pool",
+            Self::ExternalVolume => "external volume",
+            Self::Connection => "connection",
+            Self::Service => "service",
+            Self::Streamlit => "Streamlit app",
+            Self::SemanticView => "semantic view",
+            Self::Integration => "integration",
             Self::Generic => "object",
         }
     }
@@ -573,6 +1083,22 @@ impl ObjectKind {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", schemars(rename = "PrincipalReference"))]
 pub struct PrincipalRef {
+    /// What the principal is, as the statement writes it. A SQL Server
+    /// grantee, or the principal `AS` names, is written by name alone: its
+    /// kind is that of the principal of its name in the namespace the
+    /// statement's securable puts it, the database's (users, roles and
+    /// application roles) for a statement on a schema, the database (a
+    /// database permission written with no `ON` included), a user, a role
+    /// or a schema object, the server's (logins and server roles) for a
+    /// server permission and the new owner of a database. That principal is
+    /// the one the last `CREATE` or `DROP` of the name before the statement
+    /// at the script's top level leaves; where the script has none, one SQL
+    /// Server has built in (`public`, `dbo`, `guest`, the fixed database and
+    /// server roles), else the one the run's other scripts create, read
+    /// together. Otherwise, on another securable and where the scripts
+    /// create principals of the name of more than one kind, `unknown`. A
+    /// MySQL account (`'name'@'host'`) is a user or a role: `unknown`. A
+    /// server role is a `role`.
     pub kind: PrincipalKind,
     pub name: IdentName,
     pub source_span: Option<Span>,
@@ -584,11 +1110,28 @@ pub struct PrincipalRef {
 pub enum PrincipalKind {
     User,
     Role,
+    /// A group of users: Redshift `GROUP g`, a Databricks group.
+    Group,
+    /// A Databricks service principal, named by its application id.
+    ServicePrincipal,
     Public,
     Share,
+    /// A Databricks Delta Sharing recipient (`TO RECIPIENT r`).
+    Recipient,
     Application,
     Database,
+    /// A Snowflake application role, or a SQL Server application role
+    /// (`CREATE APPLICATION ROLE`).
     ApplicationRole,
+    /// A principal whose kind neither the statement nor what it is read
+    /// with shows: a SQL Server grantee that no statement before it, no
+    /// principal SQL Server has built in and no other script of the run
+    /// makes, which may be a user, a role or an application role (or a
+    /// login or a server role); a MySQL account, a user or a role.
+    Unknown,
+    /// A SQL Server login, a server principal: a grantee of a server
+    /// permission, or the new owner of a database, a `CREATE LOGIN` names.
+    Login,
     /// Dialect-specific principal kinds. Predicates can match by raw
     /// identifier when none of the kinds above apply.
     Other(IdentName),

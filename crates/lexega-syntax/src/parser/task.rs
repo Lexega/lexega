@@ -68,13 +68,15 @@
 //! | '5 MINUTES' | Literal(String) | Schedule values |
 //! | $$...$$| Dollar quote tokens | For CONFIG JSON |
 
+use crate::ast::AstOrWord;
 use crate::ast::{
     AstAlterTask, AstAlterTaskAction, AstAlterTaskActionKind, AstCreateTask, AstDropTask,
     AstObjectRef, AstStmt, AstTagRef, AstUnknownClause, UnknownKind,
 };
+use crate::ast::{AstExpr, UnreadText};
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Punctuation, Span, TokenKind};
-use crate::parser::core::{parse_property_clause, NamePosition, Parser, PropertyValue};
+use crate::parser::core::{parse_property_clause, Parser, PropertyValue};
 use crate::parser::tag::TagListShape;
 
 /// Known task property names (all are Identifiers in lexer).
@@ -112,35 +114,9 @@ pub(crate) fn try_parse_create_task(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
     let mut span = create_span;
 
     // Optional OR REPLACE or OR ALTER
-    let mut or_replace_span: Option<Span> = None;
-    let mut or_alter_span: Option<Span> = None;
-    if let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-            let or_tok = p
-                .advance()
-                .expect_invariant("OR keyword consumed after match");
-            if let Some(next) = p.peek_non_trivia() {
-                if matches!(next.kind, TokenKind::Keyword(Keyword::Replace)) {
-                    let replace = p
-                        .advance()
-                        .expect_invariant("REPLACE keyword consumed after match");
-                    or_replace_span = Some(Span {
-                        start: or_tok.span.start,
-                        end: replace.span.end,
-                    });
-                    span.end = replace.span.end;
-                } else if next.lexeme(p.source).eq_ignore_ascii_case("ALTER") {
-                    let alter = p
-                        .advance()
-                        .expect_invariant("ALTER identifier consumed after lexeme check");
-                    or_alter_span = Some(Span {
-                        start: or_tok.span.start,
-                        end: alter.span.end,
-                    });
-                    span.end = alter.span.end;
-                }
-            }
-        }
+    let or_clause = p.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
+    if let Some(clause) = or_clause.span {
+        span.end = clause.end;
     }
 
     // TASK keyword (Identifier, NOT a Keyword)
@@ -222,6 +198,7 @@ pub(crate) fn try_parse_create_task(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
     let mut after_span: Option<Span> = None;
     let mut after: Vec<AstObjectRef> = Vec::new();
     let mut when_span: Option<Span> = None;
+    let mut when: Option<Result<Box<AstExpr>, UnreadText>> = None;
     let mut execute_as_span: Option<Span> = None;
     let mut execute_as_user: Option<Span> = None;
     let mut as_span: Option<Span> = None;
@@ -256,8 +233,10 @@ pub(crate) fn try_parse_create_task(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
 
         // WHEN keyword - condition clause
         if matches!(tok.kind, TokenKind::Keyword(Keyword::When)) {
-            when_span = Some(parse_when_clause(p)?);
-            span.end = when_span.as_ref().unwrap().end;
+            let (clause, read) = parse_when_clause(p)?;
+            when_span = Some(clause);
+            when = Some(read);
+            span.end = clause.end;
             continue;
         }
 
@@ -299,8 +278,9 @@ pub(crate) fn try_parse_create_task(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
 
         // COMMENT keyword
         if matches!(tok.kind, TokenKind::Keyword(Keyword::Comment)) {
-            comment_span = Some(parse_property_clause(p)?);
-            span.end = comment_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            comment_span = Some(parsed);
             continue;
         }
 
@@ -311,59 +291,69 @@ pub(crate) fn try_parse_create_task(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
             warehouse = clause.name;
             span.end = clause.span.end;
         } else if lexeme.eq_ignore_ascii_case("SCHEDULE") {
-            schedule_span = Some(parse_property_clause(p)?);
-            span.end = schedule_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            schedule_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("CONFIG") {
-            config_span = Some(parse_config_clause(p)?);
-            span.end = config_span.as_ref().unwrap().end;
+            let parsed = parse_config_clause(p)?;
+            span.end = parsed.end;
+            config_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("ALLOW_OVERLAPPING_EXECUTION") {
-            allow_overlapping_execution_span = Some(parse_property_clause(p)?);
-            span.end = allow_overlapping_execution_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            allow_overlapping_execution_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("OVERLAP_POLICY") {
-            overlap_policy_span = Some(parse_property_clause(p)?);
-            span.end = overlap_policy_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            overlap_policy_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("USER_TASK_TIMEOUT_MS") {
-            user_task_timeout_ms_span = Some(parse_property_clause(p)?);
-            span.end = user_task_timeout_ms_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            user_task_timeout_ms_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("SUSPEND_TASK_AFTER_NUM_FAILURES") {
-            suspend_task_after_num_failures_span = Some(parse_property_clause(p)?);
-            span.end = suspend_task_after_num_failures_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            suspend_task_after_num_failures_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("ERROR_INTEGRATION") {
-            error_integration_span = Some(parse_property_clause(p)?);
-            span.end = error_integration_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            error_integration_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("SUCCESS_INTEGRATION") {
-            success_integration_span = Some(parse_property_clause(p)?);
-            span.end = success_integration_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            success_integration_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("LOG_LEVEL") {
-            log_level_span = Some(parse_property_clause(p)?);
-            span.end = log_level_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            log_level_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("FINALIZE") {
-            finalize_span = Some(parse_property_clause(p)?);
-            span.end = finalize_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            finalize_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("TASK_AUTO_RETRY_ATTEMPTS") {
-            task_auto_retry_attempts_span = Some(parse_property_clause(p)?);
-            span.end = task_auto_retry_attempts_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            task_auto_retry_attempts_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("USER_TASK_MINIMUM_TRIGGER_INTERVAL_IN_SECONDS") {
-            user_task_minimum_trigger_interval_span = Some(parse_property_clause(p)?);
-            span.end = user_task_minimum_trigger_interval_span
-                .as_ref()
-                .unwrap()
-                .end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            user_task_minimum_trigger_interval_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("TARGET_COMPLETION_INTERVAL") {
-            target_completion_interval_span = Some(parse_property_clause(p)?);
-            span.end = target_completion_interval_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            target_completion_interval_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("SERVERLESS_TASK_MIN_STATEMENT_SIZE") {
-            serverless_task_min_span = Some(parse_property_clause(p)?);
-            span.end = serverless_task_min_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            serverless_task_min_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("SERVERLESS_TASK_MAX_STATEMENT_SIZE") {
-            serverless_task_max_span = Some(parse_property_clause(p)?);
-            span.end = serverless_task_max_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            serverless_task_max_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE") {
-            user_task_managed_initial_warehouse_size_span = Some(parse_property_clause(p)?);
-            span.end = user_task_managed_initial_warehouse_size_span
-                .as_ref()
-                .unwrap()
-                .end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            user_task_managed_initial_warehouse_size_span = Some(parsed);
         } else if is_known_session_parameter(lexeme) {
             // Session parameter like TIMEZONE, QUERY_TAG, etc.
             let param_span = parse_property_clause(p)?;
@@ -376,7 +366,7 @@ pub(crate) fn try_parse_create_task(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
             extras.push(AstUnknownClause {
                 node_id: p.id_gen.next(),
                 introducer: Some(introducer_span),
-                span: prop_span,
+                text: crate::ast::UnreadText { span: prop_span },
                 kind: UnknownKind::Property,
             });
             span.end = prop_span.end;
@@ -384,7 +374,7 @@ pub(crate) fn try_parse_create_task(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
     }
 
     // Handle body (AS <sql>) or CLONE
-    let mut body: Option<Result<Box<AstStmt>, Span>> = None;
+    let mut body: Option<Result<Box<AstStmt>, crate::ast::UnreadText>> = None;
 
     if clone_span.is_none() {
         // Expect AS keyword and body
@@ -397,20 +387,16 @@ pub(crate) fn try_parse_create_task(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
                 span.end = as_tok.span.end;
 
                 // Parse the SQL statement body
-                match p.parse_statement() {
-                    Ok(stmt) => {
+                match p.try_read(|p| p.parse_statement().ok()) {
+                    Some(stmt) => {
                         span.end = stmt.span().end;
                         body = Some(Ok(Box::new(stmt)));
                     }
-                    Err(_) => {
-                        // Capture unparseable body as span
-                        let body_start = p.current_span().start;
-                        let body_end = skip_to_statement_end(p);
-                        body = Some(Err(Span {
-                            start: body_start,
-                            end: body_end,
-                        }));
-                        span.end = body_end;
+                    None => {
+                        // The body as written, from its first token.
+                        let text = p.record_unparsed_secrets_of(|p| p.consume_statement_text());
+                        body = Some(Err(crate::ast::UnreadText { span: text }));
+                        span.end = text.end;
                     }
                 }
             } else if !matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
@@ -429,8 +415,7 @@ pub(crate) fn try_parse_create_task(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
         node_id: p.id_gen.next(),
         span,
         create_span,
-        or_replace_span,
-        or_alter_span,
+        or_clause: or_clause.clause(),
         task_span,
         if_not_exists_span,
         name_span,
@@ -459,6 +444,7 @@ pub(crate) fn try_parse_create_task(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
         after_span,
         after,
         when_span,
+        when,
         execute_as_span,
         execute_as_user,
         as_span,
@@ -529,23 +515,6 @@ pub(crate) fn try_parse_execute_task_stmt(p: &mut Parser<'_>) -> ParseResult<Ast
         name,
         retry_last_span,
     })))
-}
-
-fn skip_to_statement_end(p: &mut Parser<'_>) -> u32 {
-    let from = p.idx;
-    let mut end = p.current_span().end;
-    while let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-            break;
-        }
-        let t = p
-            .advance()
-            .expect_invariant("token consumed during skip_to_statement_end");
-        end = t.span.end;
-    }
-    // The text is not read: its secrets are recorded as unparsed text's are.
-    p.record_unparsed_secrets(from, p.idx);
-    end
 }
 
 /// Skip to matching closing paren, return end position
@@ -671,36 +640,68 @@ fn parse_after_clause(p: &mut Parser<'_>) -> ParseResult<(Span, Vec<AstObjectRef
     Ok((Span { start, end }, names))
 }
 
-/// Parse WHEN <condition> clause
-fn parse_when_clause(p: &mut Parser<'_>) -> ParseResult<Span> {
+/// Parse WHEN <condition> clause: its span, and the condition it holds.
+fn parse_when_clause(p: &mut Parser<'_>) -> ParseResult<(Span, Result<Box<AstExpr>, UnreadText>)> {
     let when_tok = p
         .advance()
         .ok_or_eof(p.current_span(), vec!["WHEN".to_string()])?;
-    let start = when_tok.span.start;
-    let mut end = when_tok.span.end;
+    let (condition_span, condition) = read_condition(p, when_tok.span.end, true)?;
+    Ok((
+        Span {
+            start: when_tok.span.start,
+            end: condition_span.end,
+        },
+        condition,
+    ))
+}
 
-    // Parse condition expression until AS, semicolon, or statement end
-    // The condition can be complex (function calls, parens, etc.)
+/// Read the condition after a `WHEN` ending at `after_when`, up to the
+/// statement end (and, with `until_as`, the `AS` that starts the body): an
+/// expression where the text is one, else its text unread.
+fn read_condition(
+    p: &mut Parser<'_>,
+    after_when: u32,
+    until_as: bool,
+) -> ParseResult<(Span, Result<Box<AstExpr>, UnreadText>)> {
+    let start = p.peek_non_trivia().map_or(after_when, |t| t.span.start);
+    let from = p.idx;
+    let parsed = p.try_read(|p| {
+        let expr = p.parse_expr_without_recovery()?;
+        p.peek_non_trivia()
+            .is_none_or(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Eof | TokenKind::Punctuation(Punctuation::Semi)
+                ) || (until_as && matches!(t.kind, TokenKind::Keyword(Keyword::As)))
+            })
+            .then_some(expr)
+    });
+    if let Some(expr) = parsed {
+        // Secrets in the condition are masked as in text kept as written.
+        p.record_unparsed_secrets(from, p.idx);
+        let end = p.last_consumed_span().map_or(after_when, |last| last.end);
+        return Ok((Span { start, end }, Ok(Box::new(expr))));
+    }
+    let mut end = after_when;
     while let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::As)) {
+        if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi))
+            || (until_as && matches!(tok.kind, TokenKind::Keyword(Keyword::As)))
+        {
             break;
         }
-        if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-            break;
-        }
-
         if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
             p.advance();
             end = skip_to_matching_paren(p)?;
         } else {
             let t = p
                 .advance()
-                .expect_invariant("condition token consumed during parse_when_clause");
+                .expect_invariant("condition token consumed during read_condition");
             end = t.span.end;
         }
     }
-
-    Ok(Span { start, end })
+    p.record_unparsed_secrets(from, p.idx);
+    let span = Span { start, end };
+    Ok((span, Err(UnreadText { span })))
 }
 
 /// Parse [WITH] TAG (...) clause
@@ -784,11 +785,8 @@ fn parse_execute_as_clause(p: &mut Parser<'_>) -> ParseResult<(Span, Option<Span
                         .expect_invariant("USER identifier consumed after lexeme check");
                     let _user_end = user_tok.span.end;
                     // Expect user name
-                    user = p.take_name_span(NamePosition::Object);
-                    let name_span = match user {
-                        Some(read) => read,
-                        None => p.parse_qualified_name_span()?,
-                    };
+                    let name_span = p.parse_principal_span()?;
+                    user = Some(name_span);
                     end = name_span.end;
                 }
             }
@@ -1054,17 +1052,10 @@ fn parse_alter_task_action(
         // MODIFY AS or MODIFY WHEN
         parse_modify_action(p)?
     } else {
-        // Unknown action - preserve as extra
-        let unknown_span = skip_to_statement_end_span(p);
-        extras.push(AstUnknownClause {
-            node_id: p.id_gen.next(),
-            introducer: Some(tok.span),
-            span: unknown_span,
-            kind: UnknownKind::Clause,
-        });
-        // Return a dummy resume action (will be overridden by extras)
-        AstAlterTaskActionKind::Resume {
-            resume_span: unknown_span,
+        AstAlterTaskActionKind::Unknown {
+            text: crate::ast::UnreadText {
+                span: p.record_unparsed_secrets_of(|p| p.consume_statement_text()),
+            },
         }
     };
 
@@ -1072,6 +1063,7 @@ fn parse_alter_task_action(
     let action_span = Span {
         start: action_start,
         end: match &kind {
+            AstAlterTaskActionKind::Unknown { text } => text.span.end,
             AstAlterTaskActionKind::Resume { resume_span } => resume_span.end,
             AstAlterTaskActionKind::Suspend { suspend_span } => suspend_span.end,
             AstAlterTaskActionKind::AddAfter {
@@ -1094,7 +1086,7 @@ fn parse_alter_task_action(
             AstAlterTaskActionKind::UnsetFinalize { finalize_span, .. } => finalize_span.end,
             AstAlterTaskActionKind::ModifyAs { body, .. } => match body {
                 Ok(stmt) => stmt.span().end,
-                Err(span) => span.end,
+                Err(text) => text.span.end,
             },
             AstAlterTaskActionKind::ModifyWhen { condition_span, .. } => condition_span.end,
             AstAlterTaskActionKind::RemoveWhen { when_span, .. } => when_span.end,
@@ -1414,19 +1406,19 @@ fn parse_modify_action(p: &mut Parser<'_>) -> ParseResult<AstAlterTaskActionKind
         let as_span = as_tok.span;
 
         // Parse the SQL statement body
-        match p.parse_statement() {
-            Ok(stmt) => Ok(AstAlterTaskActionKind::ModifyAs {
+        match p.try_read(|p| p.parse_statement().ok()) {
+            Some(stmt) => Ok(AstAlterTaskActionKind::ModifyAs {
                 modify_span,
                 as_span,
                 body: Ok(Box::new(stmt)),
             }),
-            Err(_) => {
-                // Capture unparseable body as span
-                let body_span = skip_to_statement_end_span(p);
+            None => {
+                // The body as written, from its first token.
+                let body_span = p.record_unparsed_secrets_of(|p| p.consume_statement_text());
                 Ok(AstAlterTaskActionKind::ModifyAs {
                     modify_span,
                     as_span,
-                    body: Err(body_span),
+                    body: Err(crate::ast::UnreadText { span: body_span }),
                 })
             }
         }
@@ -1437,17 +1429,13 @@ fn parse_modify_action(p: &mut Parser<'_>) -> ParseResult<AstAlterTaskActionKind
             .expect_invariant("WHEN keyword consumed after match in parse_modify_action");
         let when_span = when_tok.span;
 
-        // Parse condition until semicolon (function call like SYSTEM$STREAM_HAS_DATA)
-        let condition_start = p.current_span().start;
-        let condition_end = skip_to_statement_end_pos(p);
+        let (condition_span, condition) = read_condition(p, when_span.end, false)?;
 
         Ok(AstAlterTaskActionKind::ModifyWhen {
             modify_span,
             when_span,
-            condition_span: Span {
-                start: condition_start,
-                end: condition_end,
-            },
+            condition_span,
+            condition,
         })
     } else {
         Err(ParseError::new(
@@ -1495,29 +1483,4 @@ fn parse_alter_task_property(
     }
 
     Ok(Span { start, end })
-}
-
-/// Skip to statement end and return span
-fn skip_to_statement_end_span(p: &mut Parser<'_>) -> Span {
-    let start = p.current_span().start;
-    let end = skip_to_statement_end_pos(p);
-    Span { start, end }
-}
-
-/// Skip to statement end (semicolon or EOF), return end position
-fn skip_to_statement_end_pos(p: &mut Parser<'_>) -> u32 {
-    let from = p.idx;
-    let mut end = p.current_span().end;
-    while let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-            break;
-        }
-        let t = p
-            .advance()
-            .expect_invariant("token consumed during skip_to_statement_end_pos");
-        end = t.span.end;
-    }
-    // The text is not read: its secrets are recorded as unparsed text's are.
-    p.record_unparsed_secrets(from, p.idx);
-    end
 }

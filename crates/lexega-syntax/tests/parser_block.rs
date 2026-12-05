@@ -346,7 +346,7 @@ END;
             assert_eq!(body.len(), 1);
             match &body[0] {
                 AstStmt::For(f) => {
-                    let loop_var_span = f.loop_var_span;
+                    let loop_var_span = f.loop_var_span.expect("loop variable");
                     let range_or_cursor_span = f.range_or_cursor_span;
                     let for_body = &f.body;
                     let loop_var = &src[loop_var_span.start as usize..loop_var_span.end as usize];
@@ -391,7 +391,7 @@ END;
             assert_eq!(body.len(), 1);
             match &body[0] {
                 AstStmt::For(f) => {
-                    let loop_var_span = f.loop_var_span;
+                    let loop_var_span = f.loop_var_span.expect("loop variable");
                     let range_or_cursor_span = f.range_or_cursor_span;
                     let for_body = &f.body;
                     let loop_var = &src[loop_var_span.start as usize..loop_var_span.end as usize];
@@ -442,7 +442,7 @@ END;
             assert_eq!(body.len(), 1);
             match &body[0] {
                 AstStmt::For(f) => {
-                    let loop_var_span = f.loop_var_span;
+                    let loop_var_span = f.loop_var_span.expect("loop variable");
                     let range_or_cursor_span = f.range_or_cursor_span;
                     let for_body = &f.body;
                     let loop_var = &src[loop_var_span.start as usize..loop_var_span.end as usize];
@@ -1418,7 +1418,7 @@ fn parse_pipe_chain_of_selects() {
                 AstStmt::Select(sel) => {
                     assert_eq!(sel.from.len(), 1, "expected single FROM source");
                     let tbl = &sel.from[0];
-                    let span = tbl.name.span;
+                    let span = tbl.source.span();
                     let text = &src[span.start as usize..span.end as usize];
                     assert_eq!(text, "$1");
                 }
@@ -1455,7 +1455,7 @@ fn parse_pipe_chain_three_stage_with_from_position_refs() {
                     idx + 1
                 );
                 let tbl = &sel.from[0];
-                let span = tbl.name.span;
+                let span = tbl.source.span();
                 let text = &src[span.start as usize..span.end as usize];
                 let expected = if idx == 1 { "$1" } else { "$2" };
                 assert_eq!(
@@ -1727,7 +1727,7 @@ fn parse_flow_stmt_pipe_into_create_table_ctas() {
                     let query_result = ct.ctas_query.as_ref().expect("expected CTAS query");
                     let span = match query_result {
                         Ok(stmt) => stmt.span(),
-                        Err(span) => *span,
+                        Err(text) => text.span,
                     };
                     let text = &src[span.start as usize..span.end as usize];
                     assert!(text.contains("SELECT * FROM $1"));
@@ -2230,7 +2230,8 @@ END;
             };
             assert_eq!(sel.from.len(), 1, "expected single FROM source");
             let tbl = &sel.from[0];
-            let src_text = &src[tbl.name.span.start as usize..tbl.name.span.end as usize];
+            let tbl_span = tbl.source.span();
+            let src_text = &src[tbl_span.start as usize..tbl_span.end as usize];
             assert_eq!(src_text.trim(), "IDENTIFIER(:table_name)");
         }
         _ => panic!("expected top-level block for IDENTIFIER FROM test"),
@@ -2335,7 +2336,9 @@ fn parse_create_table_basic() {
         AstStmt::CreateTable(ct) => {
             let kw_text = &src[ct.keyword_span.start as usize..ct.keyword_span.end as usize];
             assert_eq!(kw_text.to_ascii_uppercase(), "CREATE");
-            assert!(ct.or_replace_span.is_none());
+            assert!(ct
+                .or_clause
+                .is_none_or(|c| c.word != lexega_syntax::ast::AstOrWord::Replace));
             assert!(ct.temp_kind_span.is_none());
             let table_kw_text =
                 &src[ct.table_keyword_span.start as usize..ct.table_keyword_span.end as usize];
@@ -2361,7 +2364,11 @@ fn parse_create_table_with_or_replace_temp_and_comment() {
     match &script.stmts[0] {
         AstStmt::CreateTable(ct) => {
             // OR REPLACE span
-            let or_rep = ct.or_replace_span.expect("expected OR REPLACE span");
+            let or_rep = ct
+                .or_clause
+                .filter(|c| c.word == lexega_syntax::ast::AstOrWord::Replace)
+                .map(|c| c.span)
+                .expect("expected OR REPLACE span");
             let or_rep_text = &src[or_rep.start as usize..or_rep.end as usize];
             assert_eq!(or_rep_text.to_ascii_uppercase(), "OR REPLACE");
 
@@ -2374,7 +2381,8 @@ fn parse_create_table_with_or_replace_temp_and_comment() {
             let opts_span = ct.table_options_span.expect("expected table options span");
             let opts_text = &src[opts_span.start as usize..opts_span.end as usize];
             assert_eq!(opts_text, "COMMENT = 'foo'");
-            let comment_span = ct.table_comment_span.expect("expected COMMENT option span");
+            let comment = ct.comment.expect("expected COMMENT option");
+            let comment_span = comment.span;
             let comment_text = &src[comment_span.start as usize..comment_span.end as usize];
             assert_eq!(comment_text, "COMMENT = 'foo'");
         }
@@ -4288,9 +4296,13 @@ END;
         AstStmt::CreateProcedure(proc_stmt) => {
             let span = proc_stmt.span;
             let name_span = proc_stmt.name_span;
-            let params_span = proc_stmt.params_span;
-            let returns_span = proc_stmt.returns_span;
-            let body_span = proc_stmt.body_span;
+            let params_span = proc_stmt.params_span.expect("a parameter list");
+            let returns_span = proc_stmt.returns_span.expect("RETURNS is written");
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             // Verify all spans are present and non-empty
             assert!(span.end > span.start, "procedure span should be non-empty");
             assert!(
@@ -4378,7 +4390,11 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
-            let body_span = proc_stmt.body_span;
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             // Verify body contains the scripting constructs
             let body_text = &src[body_span.start as usize..body_span.end as usize];
             // Note: result is in DECLARE section, so body only has IF and assignments
@@ -4415,7 +4431,11 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
-            let body_span = proc_stmt.body_span;
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let body_text = &src[body_span.start as usize..body_span.end as usize];
             assert!(
                 body_text.to_uppercase().contains("WHILE"),
@@ -4449,7 +4469,11 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
-            let body_span = proc_stmt.body_span;
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let body_text = &src[body_span.start as usize..body_span.end as usize];
             assert!(
                 body_text.to_uppercase().contains("INSERT"),
@@ -4486,7 +4510,11 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
-            let body_span = proc_stmt.body_span;
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let body_text = &src[body_span.start as usize..body_span.end as usize];
             assert!(
                 body_text.to_uppercase().contains("EXCEPTION"),
@@ -4516,7 +4544,7 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
-            let returns_span = proc_stmt.returns_span;
+            let returns_span = proc_stmt.returns_span.expect("RETURNS is written");
             let returns_text = &src[returns_span.start as usize..returns_span.end as usize];
             assert!(
                 returns_text.to_uppercase().contains("TABLE"),
@@ -4679,9 +4707,17 @@ END;
     match &script.stmts[0] {
         AstStmt::CreateFunction(func_stmt) => {
             let name_span = func_stmt.name_span;
-            let params_span = func_stmt.params_span;
-            let returns_span = func_stmt.returns.expect("RETURNS is written").span;
-            let body_span = func_stmt.body_span;
+            let params_span = func_stmt.routine().expect("a routine").params_span;
+            let returns_span = func_stmt
+                .routine()
+                .expect("a routine")
+                .returns
+                .expect("RETURNS is written")
+                .span;
+            let body_span = func_stmt
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let name = &src[name_span.start as usize..name_span.end as usize];
             assert_eq!(name, "add_two");
 
@@ -4744,7 +4780,12 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateFunction(func_stmt) => {
-            let returns_span = func_stmt.returns.expect("RETURNS is written").span;
+            let returns_span = func_stmt
+                .routine()
+                .expect("a routine")
+                .returns
+                .expect("RETURNS is written")
+                .span;
             let returns_text = &src[returns_span.start as usize..returns_span.end as usize];
             assert!(
                 returns_text.to_uppercase().contains("TABLE"),
@@ -4838,7 +4879,11 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
-            let body_span = proc_stmt.body_span;
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let body = &src[body_span.start as usize..body_span.end as usize];
             assert!(
                 body.to_uppercase().contains("EXECUTE IMMEDIATE"),
@@ -4894,7 +4939,11 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
-            let body_span = proc_stmt.body_span;
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let body = &src[body_span.start as usize..body_span.end as usize];
             // Verify all features are present in the parsed body
             assert!(
@@ -4940,7 +4989,12 @@ END;
     match &script.stmts[0] {
         AstStmt::CreateFunction(func_stmt) => {
             let name_span = func_stmt.name_span;
-            let returns_span = func_stmt.returns.expect("RETURNS is written").span;
+            let returns_span = func_stmt
+                .routine()
+                .expect("a routine")
+                .returns
+                .expect("RETURNS is written")
+                .span;
             let name = &src[name_span.start as usize..name_span.end as usize];
             assert_eq!(name, "get_filtered_data");
 
@@ -4978,7 +5032,11 @@ END;
 
     match &script.stmts[0] {
         AstStmt::CreateProcedure(proc_stmt) => {
-            let body_span = proc_stmt.body_span;
+            let body_span = proc_stmt
+                .code
+                .body()
+                .and_then(|body| body.span)
+                .expect("a body with text");
             let body_text = &src[body_span.start as usize..body_span.end as usize];
             assert!(
                 body_text.to_uppercase().contains("CURSOR"),
@@ -5150,7 +5208,7 @@ fn a_compound_statement_missing_its_header_keyword_holds_the_header_as_an_error_
                 return &b.body;
             }
             if let AstStmt::CreateProcedure(c) = s {
-                if let Some(AstStmt::Block(b)) = c.body_stmt.as_deref() {
+                if let Some(AstStmt::Block(b)) = c.code.body().and_then(|b| b.stmt.as_deref()) {
                     return &b.body;
                 }
             }
@@ -5279,7 +5337,9 @@ fn a_compound_statement_missing_its_header_keyword_holds_the_header_as_an_error_
         );
         assert_eq!(end.is_some(), closed, "{src}");
         assert!(
-            !block.iter().any(|s| matches!(s, AstStmt::Error { .. })),
+            !block
+                .iter()
+                .any(|s| matches!(s, AstStmt::OpaqueContent { .. } | AstStmt::Error { .. })),
             "nothing else is an error: {src}: {block:?}"
         );
     }
@@ -5453,10 +5513,11 @@ fn a_repeat_loop_keeps_its_until_condition() {
             } else if let AstStmt::Block(b) = s {
                 first_repeat(&b.decls).or_else(|| first_repeat(&b.body))
             } else if let AstStmt::CreateProcedure(p) = s {
-                p.body_stmt
-                    .as_deref()
+                p.code
+                    .body()
+                    .and_then(|body| body.stmt.as_deref())
                     .and_then(|body| first_repeat(std::slice::from_ref(body)))
-                    .or_else(|| first_repeat(&p.body_statements))
+                    .or_else(|| first_repeat(p.code.statements()))
             } else {
                 None
             }
@@ -5530,10 +5591,11 @@ fn a_simple_case_statement_keeps_its_operand() {
                     .as_deref()
                     .and_then(|body| first_case(std::slice::from_ref(body)))
             } else if let AstStmt::CreateProcedure(p) = s {
-                p.body_stmt
-                    .as_deref()
+                p.code
+                    .body()
+                    .and_then(|body| body.stmt.as_deref())
                     .and_then(|body| first_case(std::slice::from_ref(body)))
-                    .or_else(|| first_case(&p.body_statements))
+                    .or_else(|| first_case(p.code.statements()))
             } else {
                 None
             }
@@ -5802,6 +5864,9 @@ fn performs(stmts: &[AstStmt]) -> Vec<&lexega_syntax::ast::AstPerform> {
     fn body(b: &Option<Box<AstStmt>>) -> &[AstStmt] {
         b.as_deref().map(std::slice::from_ref).unwrap_or_default()
     }
+    fn routine_body(b: Option<&lexega_syntax::ast::AstRoutineBody>) -> &[AstStmt] {
+        b.map_or(&[], |b| body(&b.stmt))
+    }
     let mut found = Vec::new();
     for stmt in stmts {
         if let AstStmt::Perform(p) = stmt {
@@ -5809,9 +5874,9 @@ fn performs(stmts: &[AstStmt]) -> Vec<&lexega_syntax::ast::AstPerform> {
         } else if let AstStmt::DoBlock(d) = stmt {
             found.extend(performs(body(&d.body_stmt)));
         } else if let AstStmt::CreateFunction(f) = stmt {
-            found.extend(performs(body(&f.body_stmt)));
+            found.extend(performs(routine_body(f.body())));
         } else if let AstStmt::CreateProcedure(p) = stmt {
-            found.extend(performs(body(&p.body_stmt)));
+            found.extend(performs(routine_body(p.code.body())));
         } else if let AstStmt::Block(b) = stmt {
             found.extend(performs(&b.body));
         } else if let AstStmt::If(i) = stmt {
@@ -6010,7 +6075,11 @@ fn a_statement_gives_the_bodies_it_holds_in_the_order_written() {
     let AstStmt::CreateProcedure(p) = &routine else {
         panic!("a procedure: {routine:?}");
     };
-    let body = p.body_stmt.as_deref().expect("a body");
+    let body = p
+        .code
+        .body()
+        .and_then(|body| body.stmt.as_deref())
+        .expect("a body");
     let AstStmt::Block(b) = body else {
         panic!("a block body: {body:?}");
     };
@@ -6293,18 +6362,17 @@ fn a_plpgsql_exit_or_continue_when_reads_its_condition_and_label() {
                CONTINUE WHEN r.id < 0; EXIT outerloop WHEN r.id > 10; EXIT; END LOOP; \
                SELECT id FROM u INTO v; END $$;";
     let script = parse_sql_with_dialect(sql, &*pg).expect("parses");
-    let tokens = lexega_syntax::lexer::tokenize_with_dialect(sql, &*pg).tokens;
     let all = every_statement(&script.stmts);
     let exits: Vec<(Option<String>, bool, Option<String>)> = all
         .iter()
         .filter_map(|s| match s {
             AstStmt::Break {
-                label_token,
+                label_span,
                 condition,
                 when_span,
                 ..
             } => Some((
-                label_token.map(|t| text(sql, tokens[t.0 as usize].span)),
+                label_span.map(|span| text(sql, span)),
                 when_span.is_some(),
                 condition.as_ref().map(|c| text(sql, c.span())),
             )),

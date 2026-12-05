@@ -382,7 +382,7 @@ fn every_alter_view_action_reaches_the_view_facts() {
             "ALTER VIEW v SET DATA_METRIC_SCHEDULE = '5 MINUTE';",
             A::DataMetricFunction,
         ),
-        ("ALTER VIEW v OWNER TO bob;", A::Unknown),
+        ("ALTER VIEW v OWNER TO bob;", A::OwnerTo),
         (
             "ALTER MATERIALIZED VIEW mv SET OPTIONS (enable_refresh = true);",
             A::SetOptions,

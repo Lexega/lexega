@@ -13,6 +13,7 @@
 //! replaces an existing registry (`or_replace`, carried in generic
 //! `ddl.options`), and the ALTER action taken.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     types::AstImageRepositoryAction, AstAlterImageRepository, AstCreateImageRepository, AstDrop,
     NodeId,
@@ -54,8 +55,8 @@ pub struct ImageRepositoryTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct ImageRepositoryOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -68,8 +69,7 @@ pub fn lower_create_image_repository_to_image_repository_plan(
         action: ImageRepositoryAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: ImageRepositoryOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         actions: Vec::new(),
@@ -87,8 +87,7 @@ pub fn lower_alter_image_repository_to_image_repository_plan(
         action: ImageRepositoryAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: ImageRepositoryOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         actions: vec![classify_alter_action(s.action)],
@@ -110,8 +109,7 @@ pub fn lower_drop_image_repository_to_image_repository_plan(
             .as_ref()
             .map(|name| target_from_span(source, name.span)),
         options: ImageRepositoryOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         actions: Vec::new(),

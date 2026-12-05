@@ -3,10 +3,8 @@
 
 //! The shapes BigQuery names are written in, each read whole as the name it is.
 
-mod name_shapes;
-
+use crate::name_shapes::reads_whole;
 use lexega_syntax::dialect;
-use name_shapes::reads_whole;
 
 #[test]
 fn bigquery_drop_table_function_function_name() {

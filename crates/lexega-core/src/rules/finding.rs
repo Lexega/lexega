@@ -18,7 +18,7 @@ use crate::lexer::token::Span;
 /// A finding fires when a rule's predicate matches a statement's facts.
 /// Carries the rule id, the matching evidence, the source span, and the
 /// rendered message.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct Finding {
@@ -29,6 +29,51 @@ pub struct Finding {
     pub message: String,
     /// Populated when running with `--explain-findings`; omitted otherwise.
     pub explanation: Option<RuleExplanation>,
+    /// The message with every name in its folded form, where a rule's
+    /// template rendered it ([`FoldedMessage`]); `None` for a finding no
+    /// rule rendered. Never serialized.
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub folded_message: Option<FoldedMessage>,
+}
+
+/// Two findings are equal as they serialize: the folded message, which is
+/// never serialized, is no part of it.
+impl PartialEq for Finding {
+    fn eq(&self, other: &Self) -> bool {
+        let Finding {
+            rule_id,
+            evidence,
+            source_span,
+            risk_level,
+            message,
+            explanation,
+            folded_message: _,
+        } = self;
+        *rule_id == other.rule_id
+            && *evidence == other.evidence
+            && *source_span == other.source_span
+            && *risk_level == other.risk_level
+            && *message == other.message
+            && *explanation == other.explanation
+    }
+}
+
+/// A finding's message rendered by the same template with every name in
+/// its folded form: an identifier by its `normalized`, a table by its
+/// `canonical`. Two analyses compare a finding by it, so a name spelled
+/// another way changes no finding. Never printed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FoldedMessage(String);
+
+impl FoldedMessage {
+    pub(crate) fn new(text: String) -> Self {
+        Self(text)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// Evidence the predicate gathered while matching. For predicates with
@@ -72,17 +117,26 @@ pub struct RuleExplanation {
 }
 
 /// How many findings a rule raises when it matches a statement.
+///
+/// A rule that sets no `emission` raises `per_witness` when its
+/// `triggers` use `each:` anywhere, inside `all_of`, `any_of`, `not`,
+/// `exists`, `all`, `none` or another `each:`. Any other rule raises
+/// `once`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum EmissionMode {
-    /// One finding per matching statement (default). All items that
-    /// contributed to the match are reported as evidence on that one
-    /// finding.
+    /// One finding per matching statement. The finding is placed at the
+    /// first item the match found, or at the statement when that item
+    /// has no place. Every item the match found is its evidence. The
+    /// default for a rule whose `triggers` use no `each:`.
     #[default]
     Once,
-    /// One finding per matching item. Use this when the rule has an
-    /// `each:` clause and you want a separate finding for every item
-    /// the rule visits.
+    /// One finding per item an `each:` matches, placed at that item.
+    /// When one `each:` is inside another, the inner one's items are the
+    /// findings. Items found by `exists` or `all` are evidence only. A
+    /// match with no `each:` item, such as an `each:` under `not` or
+    /// `none`, raises one finding. The default for a rule whose
+    /// `triggers` use `each:`.
     PerWitness,
 }

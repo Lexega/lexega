@@ -435,6 +435,36 @@ pub enum LiteralKind {
     Null,
 }
 
+impl LiteralKind {
+    /// A whole string literal.
+    pub fn is_string(&self) -> bool {
+        match self {
+            LiteralKind::String => true,
+            LiteralKind::StringFragment
+            | LiteralKind::Number
+            | LiteralKind::Position
+            | LiteralKind::Parameter
+            | LiteralKind::Money
+            | LiteralKind::Boolean
+            | LiteralKind::Null => false,
+        }
+    }
+
+    /// A piece of a string literal a template splits.
+    pub fn is_string_fragment(&self) -> bool {
+        match self {
+            LiteralKind::StringFragment => true,
+            LiteralKind::String
+            | LiteralKind::Number
+            | LiteralKind::Position
+            | LiteralKind::Parameter
+            | LiteralKind::Money
+            | LiteralKind::Boolean
+            | LiteralKind::Null => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IdentifierKind {
     Unquoted,
@@ -545,6 +575,71 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
+    /// The kind of literal the token is; `None` for a token that is no
+    /// literal.
+    pub fn literal_kind(&self) -> Option<&LiteralKind> {
+        match self {
+            TokenKind::Literal(kind) => Some(kind),
+            TokenKind::Keyword(_)
+            | TokenKind::Identifier { .. }
+            | TokenKind::Operator(_)
+            | TokenKind::Punctuation(_)
+            | TokenKind::LineComment
+            | TokenKind::BlockComment
+            | TokenKind::JinjaComment
+            | TokenKind::JinjaExprOpen
+            | TokenKind::JinjaExprClose
+            | TokenKind::JinjaStmtOpen
+            | TokenKind::JinjaStmtClose
+            | TokenKind::JinjaPipe
+            | TokenKind::JinjaTilde
+            | TokenKind::JinjaDoubleStar
+            | TokenKind::JinjaDoubleSlash
+            | TokenKind::JinjaDoubleEq
+            | TokenKind::JinjaAnd
+            | TokenKind::JinjaOr
+            | TokenKind::JinjaNot
+            | TokenKind::JinjaIn
+            | TokenKind::JinjaIs
+            | TokenKind::JinjaTrue
+            | TokenKind::JinjaFalse
+            | TokenKind::JinjaNull
+            | TokenKind::JinjaIf
+            | TokenKind::JinjaElif
+            | TokenKind::JinjaElse
+            | TokenKind::JinjaEndIf
+            | TokenKind::JinjaFor
+            | TokenKind::JinjaEndFor
+            | TokenKind::JinjaSet
+            | TokenKind::JinjaEndSet
+            | TokenKind::JinjaDocs
+            | TokenKind::JinjaEndDocs
+            | TokenKind::JinjaFilter
+            | TokenKind::JinjaEndFilter
+            | TokenKind::JinjaCall
+            | TokenKind::JinjaEndCall
+            | TokenKind::Placeholder
+            | TokenKind::Eof
+            | TokenKind::Unknown => None,
+        }
+    }
+
+    /// A whole string literal: `'text'`.
+    pub fn is_string_literal(&self) -> bool {
+        self.literal_kind().is_some_and(LiteralKind::is_string)
+    }
+
+    /// A piece of a string literal a template splits.
+    pub fn is_string_fragment(&self) -> bool {
+        self.literal_kind()
+            .is_some_and(LiteralKind::is_string_fragment)
+    }
+
+    /// A string literal, whole or a piece of one.
+    pub fn is_string_text(&self) -> bool {
+        self.is_string_literal() || self.is_string_fragment()
+    }
+
     /// Returns true if this token can be used as an identifier AFTER a dot.
     /// After a dot (e.g., `schema.ORDER`), Snowflake allows ANY keyword to be
     /// used as an identifier since the context makes it unambiguous.

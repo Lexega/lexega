@@ -14,6 +14,7 @@
 //! - Property names (AUTHENTICATION_METHODS, CLIENT_TYPES, etc.) are Identifiers
 //! - Must use lexeme matching with eq_ignore_ascii_case()
 
+use crate::ast::AstOrWord;
 use crate::ast::AstStmt;
 use crate::ast::{
     AstAlterAuthenticationPolicy, AstAlterAuthenticationPolicyAction,
@@ -41,45 +42,11 @@ impl<'a> Parser<'a> {
         let create_token_id = self.last_token_id();
 
         // Optional OR REPLACE or OR ALTER
-        let mut or_replace_span = None;
-        let mut or_alter_span = None;
-        let mut or_token_id = None;
-        let mut replace_token_id = None;
-        let mut alter_token_in_create_id = None;
-
-        if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                let or_tok = self
-                    .advance()
-                    .expect_invariant("OR keyword available after peek");
-                or_token_id = Some(self.last_token_id());
-
-                let next_tok = self
-                    .advance()
-                    .ok_or_eof(self.current_span(), vec!["REPLACE or ALTER".to_string()])?;
-
-                if matches!(next_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                    replace_token_id = Some(self.last_token_id());
-                    or_replace_span = Some(Span {
-                        start: or_tok.span.start,
-                        end: next_tok.span.end,
-                    });
-                } else if matches!(next_tok.kind, TokenKind::Keyword(Keyword::Alter)) {
-                    alter_token_in_create_id = Some(self.last_token_id());
-                    or_alter_span = Some(Span {
-                        start: or_tok.span.start,
-                        end: next_tok.span.end,
-                    });
-                } else {
-                    return Err(ParseError::new(
-                        next_tok.span,
-                        ParseErrorKind::InvalidStatement {
-                            message: "Expected REPLACE or ALTER after OR".to_string(),
-                        },
-                    ));
-                }
-            }
-        }
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
+        let or_alter_span = or_clause.or_alter();
+        let or_token_id = or_clause.or_token;
+        let replace_token_id = or_clause.or_replace().and(or_clause.word_token);
+        let alter_token_in_create_id = or_clause.or_alter().and(or_clause.word_token);
 
         // AUTHENTICATION (Identifier, NOT Keyword!)
         let auth_tok = self
@@ -259,9 +226,11 @@ impl<'a> Parser<'a> {
                             let end_pos = self.consume_unknown_property()?;
                             extras.push(AstUnknownClause {
                                 introducer: Some(unknown_tok.span),
-                                span: Span {
-                                    start: prop_start,
-                                    end: end_pos,
+                                text: crate::ast::UnreadText {
+                                    span: Span {
+                                        start: prop_start,
+                                        end: end_pos,
+                                    },
                                 },
                                 kind: UnknownKind::Property,
                                 node_id: self.id_gen.next(),
@@ -323,8 +292,7 @@ impl<'a> Parser<'a> {
             span: stmt_span,
             syntax_id: Some(syntax_id),
             create_span,
-            or_replace_span,
-            or_alter_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             authentication_span,
             policy_span,
@@ -736,8 +704,6 @@ impl<'a> Parser<'a> {
         let prop_tok = self
             .peek_non_trivia()
             .ok_or_eof(self.current_span(), vec!["property name".to_string()])?;
-        #[allow(unused_variables)]
-        let prop_start = prop_tok.span.start;
 
         match &prop_tok.kind {
             TokenKind::Identifier { .. } => {

@@ -23,6 +23,50 @@ pub use lexega_syntax::dialect::{
 use std::cell::{Cell, RefCell};
 
 thread_local! {
+    // How the thread reads `{{`, `{%` and `{#` in the text it lexes.
+    static JINJA_READING: Cell<lexega_syntax::lexer::JinjaDelimiters> =
+        const { Cell::new(lexega_syntax::lexer::JinjaDelimiters::Blocks) };
+}
+
+/// The thread reading `{{`, `{%` and `{#` as one text says, for as long as
+/// this value lives ([`read_jinja_as`]).
+pub struct JinjaReading {
+    before: lexega_syntax::lexer::JinjaDelimiters,
+}
+
+/// Read `{{`, `{%` and `{#` as `jinja` says on this thread until the value
+/// returned is dropped: the reading of the text an analysis reads
+/// ([`crate::template::RenderArtifacts::jinja_delimiters`]).
+pub fn read_jinja_as(jinja: lexega_syntax::lexer::JinjaDelimiters) -> JinjaReading {
+    let before = JINJA_READING.with(|reading| reading.replace(jinja));
+    JinjaReading { before }
+}
+
+impl Drop for JinjaReading {
+    fn drop(&mut self) {
+        let before = self.before;
+        let _ = JINJA_READING.try_with(|reading| reading.set(before));
+    }
+}
+
+/// How the thread reads `{{`, `{%` and `{#` now: as Jinja blocks outside
+/// every reading opened.
+pub fn jinja_reading_in_force() -> lexega_syntax::lexer::JinjaDelimiters {
+    JINJA_READING
+        .try_with(Cell::get)
+        .unwrap_or(lexega_syntax::lexer::JinjaDelimiters::Blocks)
+}
+
+/// `source` tokenized in `dialect`, reading `{{`, `{%` and `{#` as the
+/// thread does ([`jinja_reading_in_force`]).
+pub fn tokenize_in_force(
+    source: &str,
+    dialect: &dyn lexega_syntax::dialect::Dialect,
+) -> lexega_syntax::lexer::LexResult {
+    lexega_syntax::lexer::tokenize_with_jinja(source, dialect, jinja_reading_in_force())
+}
+
+thread_local! {
     // The dialect scopes the thread is inside, outermost first, and the id
     // its next scope gets. An id is never given twice on a thread. A scope
     // still open when its thread ends is not ended: its provider's hold is

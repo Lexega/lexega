@@ -68,7 +68,7 @@ impl<'a> Parser<'a> {
             if peek_lexeme_eq(self, "ROLE") || peek_lexeme_eq(self, "USER") {
                 self.advance();
             }
-            self.parse_name_list_into(&mut for_roles)?;
+            self.parse_name_list_into(&mut for_roles, true)?;
         }
 
         // Optional `IN SCHEMA schema [, …]`.
@@ -78,7 +78,7 @@ impl<'a> Parser<'a> {
             if peek_lexeme_eq(self, "SCHEMA") {
                 self.advance();
             }
-            self.parse_name_list_into(&mut in_schemas)?;
+            self.parse_name_list_into(&mut in_schemas, false)?;
         }
 
         // `GRANT …` or `REVOKE [ GRANT OPTION FOR ] …`.
@@ -132,14 +132,19 @@ impl<'a> Parser<'a> {
         )))
     }
 
-    /// Parse a comma-separated list of qualified names into `out`.
-    fn parse_name_list_into(&mut self, out: &mut Vec<Span>) -> ParseResult<()> {
-        out.push(self.parse_qualified_name_span()?);
-        while self.peek_is_comma() {
+    /// Parse a comma-separated list of names into `out`: principals'
+    /// names where `principals`, else qualified names.
+    fn parse_name_list_into(&mut self, out: &mut Vec<Span>, principals: bool) -> ParseResult<()> {
+        loop {
+            out.push(match principals {
+                true => self.parse_principal_span()?,
+                false => self.parse_qualified_name_span()?,
+            });
+            if !self.peek_is_comma() {
+                return Ok(());
+            }
             self.advance(); // comma
-            out.push(self.parse_qualified_name_span()?);
         }
-        Ok(())
     }
 
     /// Whether the next significant token is the given keyword.

@@ -46,67 +46,37 @@ pub struct V1RulesFile {
     )]
     pub lists: Option<V1Lists>,
     /// List of rule entries. Rules are evaluated in the order they
-    /// appear in the file. May be omitted in a file that holds `lists:`
-    /// or `masking:`.
+    /// appear in the file. May be omitted in a file that holds `lists:`.
     #[serde(default)]
     pub rules: Option<Vec<V1RuleEntry>>,
-    /// What a report may print of the values a statement writes, beyond
-    /// what the engine knows holds no secret.
+    /// Has no effect: a report prints what it quotes as written and masks
+    /// only a value with evidence that it is a secret. Read so that a file
+    /// written for an earlier version still loads; a run says it does
+    /// nothing.
     #[serde(default)]
     pub masking: Option<MaskingPolicy>,
 }
 
-/// The organization's masking policy: the catalog classifications that
-/// mark a column as holding no secret. Empty unless a rule file says
-/// otherwise, so nothing is printed that the engine does not know holds
-/// no secret.
+/// Has no effect: a rule file's `masking:` section is read and ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct MaskingPolicy {
-    /// The catalog tags marking a column that holds no secret. A string a
-    /// statement writes into, or compares with, a column the catalog
-    /// gives one of these tags is printed, unless the column's name is a
-    /// credential's.
+    /// Has no effect.
     #[serde(default)]
     pub shown_column_tags: Vec<ShownColumnTag>,
 }
 
-/// A catalog tag that marks a column as holding no secret.
+/// Has no effect: a rule file's `masking:` section is read and ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ShownColumnTag {
-    /// The tag's name, matched in any case; written with its schema, or
-    /// database and schema (`governance.tags.sensitivity`), it matches the
-    /// tag of that place only.
+    /// Has no effect.
     pub tag: String,
-    /// The value the tag holds, matched exactly; any value where omitted.
+    /// Has no effect.
     #[serde(default)]
     pub value: Option<String>,
-}
-
-impl ShownColumnTag {
-    /// Whether `tag`, a tag a catalog records on a column, is this one.
-    pub fn marks(&self, tag: &crate::catalog::CatalogTag) -> bool {
-        let fold = |part: &str| crate::ir::normalize::normalize_identifier(part);
-        let mut parts = self.tag.rsplit('.');
-        let name = parts.next().unwrap_or("");
-        let schema = parts.next();
-        let database = parts.next();
-        let agrees = |written: Option<&str>, recorded: Option<&str>| match (written, recorded) {
-            (Some(written), Some(recorded)) => fold(written) == fold(recorded),
-            (Some(_), None) => false,
-            (None, Some(_) | None) => true,
-        };
-        fold(name) == fold(&tag.tag_name)
-            && agrees(schema, tag.tag_schema.as_deref())
-            && agrees(database, tag.tag_database.as_deref())
-            && self
-                .value
-                .as_deref()
-                .is_none_or(|value| tag.tag_value.as_deref() == Some(value))
-    }
 }
 
 /// The `lists:` map as written, in file order, so a repeated list name
@@ -246,8 +216,11 @@ pub struct V1RuleEntry {
     /// `triggers`).
     #[serde(default)]
     pub enabled: Option<bool>,
-    /// How many findings a matched statement raises. Defaults to
-    /// `once`. Cannot be set when overriding a built-in.
+    /// How many findings a matched statement raises: `once` or
+    /// `per_witness`. A rule that leaves it unset raises `per_witness`
+    /// when its `triggers` use `each:` anywhere: one finding at each item
+    /// the `each:` matches. Any other rule raises `once`. Cannot be set
+    /// when overriding a built-in, which keeps the built-in's.
     #[serde(default)]
     pub emission: Option<EmissionMode>,
     /// When `true`, every finding this rule raises is kept on its own
@@ -328,11 +301,23 @@ mod schema_gen {
     /// then each list's element type) and a line per path. A path to a
     /// list of objects ends ` >Type`, its element type; a path whose
     /// children are not known (recursive types, maps, free-form values)
-    /// ends ` *`.
+    /// ends ` *`. A path to a value, or a list of values, of a closed set
+    /// ends ` =Type`, and a block per such type (`%Type`) lists its
+    /// values, one per line. A type with a data variant beside its unit
+    /// variants is no closed set: a string can match the data variant.
     pub fn fact_path_table() -> String {
         let settings = schemars::gen::SchemaSettings::draft07();
         let mut generator = settings.into_generator();
         let output = enumerate_paths(&mut generator);
+        // A mixed enum is recorded with no values.
+        fn closed<'a>(
+            enum_ref: &'a Option<String>,
+            enum_types: &BTreeMap<String, Vec<String>>,
+        ) -> Option<&'a str> {
+            enum_ref
+                .as_deref()
+                .filter(|name| enum_types.get(*name).is_some_and(|v| !v.is_empty()))
+        }
         let mut out = String::from(
             "# The fact paths a rule may name. Generated by `generate_schema`; do not edit.\n",
         );
@@ -343,7 +328,12 @@ mod schema_gen {
             for (path, kind) in paths {
                 out.push_str(path);
                 match kind {
-                    LeafKind::Scalar { .. } | LeafKind::VecOfScalar { .. } => {}
+                    LeafKind::Scalar { enum_ref } | LeafKind::VecOfScalar { enum_ref } => {
+                        if let Some(name) = closed(enum_ref, &output.enum_types) {
+                            out.push_str(" =");
+                            out.push_str(name);
+                        }
+                    }
                     LeafKind::VecOfStruct {
                         element_type: Some(element),
                     } => {
@@ -354,6 +344,18 @@ mod schema_gen {
                         out.push_str(" *");
                     }
                 }
+                out.push('\n');
+            }
+        }
+        for (name, values) in &output.enum_types {
+            if values.is_empty() {
+                continue;
+            }
+            out.push('%');
+            out.push_str(name);
+            out.push('\n');
+            for value in values {
+                out.push_str(value);
                 out.push('\n');
             }
         }
@@ -699,9 +701,10 @@ mod schema_gen {
         let mut s = description(&format!(
             "Match against a list of `{0}` items. Pick exactly one: \
              `exists` (at least one item matches), `all` (every item \
-             matches), `none` (no item matches), `each` (emit one \
-             finding per matching item), or `count` (compare the number \
-             of items).",
+             matches), `none` (no item matches), `each` (at least one \
+             item matches, and the rule raises one finding per matching \
+             item unless it sets `emission: once`), or `count` (compare \
+             the number of items).",
             type_name
         ));
         s.subschemas = Some(Box::new(SubschemaValidation {
@@ -754,9 +757,10 @@ mod schema_gen {
         let mut s = description(
             "Match against a list-valued field. Pick exactly one: \
              `exists` (at least one item matches), `all` (every item \
-             matches), `none` (no item matches), `each` (emit one \
-             finding per matching item), or `count` (compare the number \
-             of items).",
+             matches), `none` (no item matches), `each` (at least one \
+             item matches, and the rule raises one finding per matching \
+             item unless it sets `emission: once`), or `count` (compare \
+             the number of items).",
         );
         s.subschemas = Some(Box::new(SubschemaValidation {
             one_of: Some(one_of),
@@ -1190,7 +1194,7 @@ mod schema_gen {
         output
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // the walk's position and the tables it fills, passed down each level
     fn walk(
         prefix: &str,
         schema: &Schema,
@@ -1356,7 +1360,12 @@ mod schema_gen {
     /// reference any variant's values still validate.
     fn merge_leaf(a: LeafKind, b: LeafKind) -> LeafKind {
         match (a, b) {
-            (LeafKind::Opaque, x) | (x, LeafKind::Opaque) => x,
+            // A value of any shape in one branch is of no one enum.
+            (LeafKind::Opaque, x) | (x, LeafKind::Opaque) => match x {
+                LeafKind::Scalar { .. } => LeafKind::Scalar { enum_ref: None },
+                LeafKind::VecOfScalar { .. } => LeafKind::VecOfScalar { enum_ref: None },
+                other @ (LeafKind::VecOfStruct { .. } | LeafKind::Opaque) => other,
+            },
             (LeafKind::Scalar { enum_ref: r1 }, LeafKind::Scalar { enum_ref: r2 }) => {
                 LeafKind::Scalar {
                     enum_ref: if r1 == r2 { r1 } else { None },

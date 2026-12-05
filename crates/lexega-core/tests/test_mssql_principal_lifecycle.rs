@@ -5,8 +5,7 @@
 //! substrate: `ALTER [SERVER] ROLE ... ADD/DROP MEMBER`, `ALTER LOGIN`
 //! (enable/disable/password), `DROP LOGIN`, `CREATE [SERVER|APPLICATION]
 //! ROLE`, and `ALTER AUTHORIZATION` ownership transfer on the privilege
-//! substrate. Typed-statement counterparts of the proc-based rules in
-//! `test_mssql_role_member_spconfig_rules.rs`.
+//! substrate: the typed-statement counterparts of the proc-based rules.
 
 use lexega_core::analyzer::{AnalysisConfig, RiskLevel, RuleMatch};
 use lexega_core::api::analyze_risk_with_policy_config;

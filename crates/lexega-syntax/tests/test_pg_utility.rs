@@ -51,6 +51,28 @@ fn test_create_index_basic() {
     format_and_verify(sql);
 }
 
+// Snowflake's hybrid-table index: `CREATE OR REPLACE INDEX … INCLUDE (…)`.
+#[test]
+fn test_create_or_replace_index() {
+    for sql in [
+        "CREATE OR REPLACE INDEX vidx ON mytable (val);",
+        "CREATE OR REPLACE INDEX idx3 ON db.s.t (a) INCLUDE (b, c);",
+    ] {
+        assert!(
+            parses_as(sql, |s| matches!(
+                s,
+                AstStmt::CreateIndex(index) if index.or_clause.is_some_and(|c| c.word == lexega_syntax::ast::AstOrWord::Replace)
+            )),
+            "{sql}"
+        );
+        assert_eq!(format_and_verify(sql).trim_end(), sql);
+    }
+    assert!(parses_as("CREATE INDEX i ON t (a);", |s| matches!(
+        s,
+        AstStmt::CreateIndex(index) if index.or_clause.is_none_or(|c| c.word != lexega_syntax::ast::AstOrWord::Replace)
+    )));
+}
+
 #[test]
 fn test_create_unique_index() {
     let sql = "CREATE UNIQUE INDEX idx_email ON users (email)";
@@ -349,6 +371,109 @@ fn test_create_type_shell() {
     let sql = "CREATE TYPE box";
     assert!(parses_as(sql, |s| matches!(s, AstStmt::CreateType(_))));
     format_and_verify(sql);
+}
+
+/// A T-SQL table type keeps every token formatted, the first column's
+/// name, written against the parenthesis, included.
+#[test]
+fn test_create_type_as_table_tsql() {
+    let config = FormatterConfig {
+        dialect: lexega_syntax::dialect::mssql(),
+        ..Default::default()
+    };
+    for sql in [
+        "CREATE TYPE dbo.rf_tt AS TABLE (id INT NOT NULL);",
+        "CREATE TYPE [dbo].[order_lines] AS TABLE\n(\n    [line_id] INT NOT NULL PRIMARY KEY,\n    [amount] DECIMAL(10, 2) NULL\n);\nGO\n",
+        "CREATE TYPE dbo.tt AS TABLE (/* key */ id INT, amount DECIMAL(10,2));",
+    ] {
+        let formatted = format_sql_with_config(sql, &config)
+            .unwrap_or_else(|e| panic!("Failed to format:\n{sql}\nError: {e:?}"));
+        lexega_syntax::verify_formatting_safe_with_dialect(sql, &formatted, config.dialect.as_ref())
+            .unwrap_or_else(|e| panic!("Safety check failed:\n{sql}\n→\n{formatted}\nError: {e}"));
+    }
+}
+
+/// A T-SQL alias type, `CREATE TYPE name FROM base_type [NULL | NOT NULL]`,
+/// is one statement read whole: the base type with its length or
+/// precision, and the nullability. The statement after it is its own.
+#[test]
+fn test_create_type_alias_tsql() {
+    let mssql = lexega_syntax::dialect::mssql();
+    let config = FormatterConfig {
+        dialect: mssql.clone(),
+        ..Default::default()
+    };
+    let at = |sql: &str, span: lexega_syntax::Span| {
+        sql[span.start as usize..span.end as usize].to_string()
+    };
+    for (name, base, nullability) in [
+        ("dbo.code", "NVARCHAR(10)", Some("NOT NULL")),
+        ("dbo.code", "NVARCHAR(10)", Some("NULL")),
+        ("[dbo].[Money Amount]", "DECIMAL(19, 4)", None),
+        ("ssn", "varchar(11)", Some("not null")),
+        ("dbo.flag", "bit", Some("NOT NULL")),
+        ("dbo.name", "sysname", None),
+        ("dbo.blob", "varbinary(max)", Some("NULL")),
+        ("dbo.code2", "[dbo].[code]", None),
+    ] {
+        let tail = nullability.map_or(String::new(), |n| format!(" {n}"));
+        let statement = format!("CREATE TYPE {name} FROM {base}{tail}");
+        for sql in [
+            format!("{statement};"),
+            format!("{statement}\nGO\n"),
+            format!("{statement}\nSELECT 1"),
+            format!("{statement} -- alias\nCREATE TABLE t (c {name})"),
+        ] {
+            let script = lexega_syntax::parse_sql_with_dialect(&sql, &*mssql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            assert!(
+                !script
+                    .stmts
+                    .iter()
+                    .any(|stmt| matches!(stmt, AstStmt::OpaqueContent { .. })),
+                "{sql}: {:?}",
+                script.stmts
+            );
+            assert_eq!(
+                script.stmts.len(),
+                if sql.ends_with(';') { 1 } else { 2 },
+                "{sql}: {:?}",
+                script.stmts
+            );
+            let Some(AstStmt::CreateType(created)) = script.stmts.first() else {
+                panic!("{sql}: {:?}", script.stmts);
+            };
+            assert_eq!(at(&sql, created.type_name), name, "{sql}");
+            assert_eq!(at(&sql, created.span), statement, "{sql}");
+            let alias = created.alias.unwrap_or_else(|| panic!("{sql}: no alias"));
+            assert_eq!(at(&sql, alias.base_type_span), base, "{sql}");
+            assert_eq!(
+                alias.nullability.map(|n| (at(&sql, n.span), n.not_null)),
+                nullability.map(|n| (n.to_string(), n.to_ascii_uppercase().starts_with("NOT"))),
+                "{sql}"
+            );
+            let formatted = format_sql_with_config(&sql, &config)
+                .unwrap_or_else(|e| panic!("Failed to format:\n{sql}\nError: {e:?}"));
+            lexega_syntax::verify_formatting_safe_with_dialect(
+                &sql,
+                &formatted,
+                config.dialect.as_ref(),
+            )
+            .unwrap_or_else(|e| panic!("Safety check failed:\n{sql}\n→\n{formatted}\nError: {e}"));
+        }
+    }
+    // No other form is an alias.
+    for sql in [
+        "CREATE TYPE dbo.rf_tt AS TABLE (id INT NOT NULL);",
+        "CREATE TYPE dbo.shell;",
+    ] {
+        let script = lexega_syntax::parse_sql_with_dialect(sql, &*mssql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let Some(AstStmt::CreateType(created)) = script.stmts.first() else {
+            panic!("{sql}: {:?}", script.stmts);
+        };
+        assert!(created.alias.is_none(), "{sql}");
+    }
 }
 
 #[test]

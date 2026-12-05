@@ -9,12 +9,13 @@
 //! (rename / tag / comment) plus a closed `IntegrationPlanVariant`
 //! enum carrying per-kind structural fields.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
-    AstAlterApiIntegration, AstAlterApiIntegrationActionKind, AstAlterExternalAccessIntegration,
-    AstAlterExternalAccessIntegrationActionKind, AstAlterNotificationIntegration,
-    AstAlterNotificationIntegrationActionKind, AstAlterSecurityIntegration,
-    AstAlterSecurityIntegrationActionKind, AstAlterStorageIntegration,
-    AstAlterStorageIntegrationActionKind, AstCreateApiIntegration,
+    AstAlterApiIntegration, AstAlterApiIntegrationActionKind, AstAlterCatalogIntegration,
+    AstAlterExternalAccessIntegration, AstAlterExternalAccessIntegrationActionKind,
+    AstAlterNotificationIntegration, AstAlterNotificationIntegrationActionKind,
+    AstAlterSecurityIntegration, AstAlterSecurityIntegrationActionKind, AstAlterStorageIntegration,
+    AstAlterStorageIntegrationActionKind, AstCreateApiIntegration, AstCreateCatalogIntegration,
     AstCreateExternalAccessIntegration, AstCreateNotificationIntegration,
     AstCreateSecurityIntegration, AstCreateStorageIntegration, AstDrop, AstDropApiIntegration,
     AstDropExternalAccessIntegration, AstDropNotificationIntegration, AstDropStorageIntegration,
@@ -35,9 +36,9 @@ pub struct IntegrationPlan {
     /// `ExternalAccess` variant today (other integration kinds have no
     /// rename surface in their typed AST).
     pub renamed_to_name_span: Option<Span>,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
-    pub or_replace: bool,
     pub set_tag_action_spans: Vec<Span>,
     pub unset_tag_action_spans: Vec<Span>,
     pub comment: PolicyCommentAction,
@@ -60,6 +61,7 @@ pub enum IntegrationKindIr {
     ExternalAccess,
     Notification,
     Security,
+    Catalog,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +71,7 @@ pub enum IntegrationPlanVariant {
     ExternalAccess(ExternalAccessIntegrationShape),
     Notification(NotificationIntegrationShape),
     Security(SecurityIntegrationShape),
+    Catalog(CatalogIntegrationShape),
     DropOnly,
 }
 
@@ -89,20 +92,41 @@ pub struct SecurityIntegrationShape {
     /// Property name/value pairs from CREATE bodies and `ALTER … SET`
     /// (names upper-cased; TYPE / ENABLED / COMMENT excluded — they
     /// have dedicated slots).
-    pub set_properties: Vec<SecurityIntegrationPropertyIr>,
+    pub set_properties: Vec<IntegrationPropertyIr>,
     /// `ALTER … UNSET` property names (upper-cased; ENABLED excluded).
     pub unset_properties: Vec<String>,
     /// `RENAME TO <new_name>` observed.
     pub had_rename: bool,
 }
 
-/// One `<name> = <value>` pair in a security-integration body.
+/// One `<name> = <value>` pair in an integration body.
 #[derive(Debug, Clone)]
-pub struct SecurityIntegrationPropertyIr {
+pub struct IntegrationPropertyIr {
     /// Upper-cased property name as written.
     pub name: String,
-    /// Raw value text (trimmed); `None` for value-less keywords.
+    /// Where the name is written.
+    pub name_span: Span,
+    /// Raw value text (trimmed); `None` for value-less keywords and for a
+    /// list of properties.
     pub value: Option<String>,
+    /// Where the value is written.
+    pub value_span: Option<Span>,
+    /// The properties of a value written as a list of them.
+    pub properties: Vec<IntegrationPropertyIr>,
+}
+
+/// Catalog-integration structured payload.
+#[derive(Debug, Clone, Default)]
+pub struct CatalogIntegrationShape {
+    /// `CATALOG_SOURCE = <value>` (upper-cased).
+    pub catalog_source: Option<String>,
+    /// `TABLE_FORMAT = <value>` (upper-cased).
+    pub table_format: Option<String>,
+    /// CREATE-time `ENABLED = TRUE | FALSE`. `None` = clause absent.
+    pub enabled_on_create: Option<bool>,
+    /// The other properties, CREATE body or `ALTER … SET` (CATALOG_SOURCE /
+    /// TABLE_FORMAT / ENABLED / COMMENT excluded).
+    pub set_properties: Vec<IntegrationPropertyIr>,
 }
 
 /// Notification-integration structured payload. Today the SNW-NOTIFINTG-*
@@ -139,11 +163,15 @@ pub struct ApiIntegrationShape {
     pub had_set_azure_ad_application_id: bool,
     pub had_set_allowed_prefixes: bool,
     pub had_set_blocked_prefixes: bool,
+    /// The properties of `API_USER_AUTHENTICATION = ( … )`.
+    pub user_authentication: Vec<IntegrationPropertyIr>,
 }
 
 /// Storage-integration structured payload.
 #[derive(Debug, Clone, Default)]
 pub struct StorageIntegrationShape {
+    /// `ALTER … SET ACTIVE = '<location>'`: the location made active.
+    pub set_active_location: Option<(String, Span)>,
     pub enabled_on_create: Option<bool>,
     pub had_set_enabled_to_true: bool,
     pub had_set_enabled_to_false: bool,
@@ -208,6 +236,7 @@ pub fn lower_create_api_integration_to_integration_plan(
         has_api_key_on_create: p.api_key_span.is_some(),
         has_allowed_prefixes_on_create: p.api_allowed_prefixes_span.is_some(),
         has_blocked_prefixes_on_create: p.api_blocked_prefixes_span.is_some(),
+        user_authentication: property_pairs(&p.api_user_authentication, &[], source),
         ..ApiIntegrationShape::default()
     };
     let comment = match p.comment_span {
@@ -219,9 +248,8 @@ pub fn lower_create_api_integration_to_integration_plan(
         integration_kind: IntegrationKindIr::Api,
         name_span: p.integration_name_span,
         renamed_to_name_span: None,
-        if_not_exists: p.if_not_exists_span.is_some(),
+        disposition: CreateDisposition::of(p.or_clause, p.if_not_exists_span.is_some()),
         if_exists: false,
-        or_replace: p.or_replace_span.is_some(),
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
         comment,
@@ -265,6 +293,9 @@ pub fn lower_alter_api_integration_to_integration_plan(
             A::SetAllowedAuthenticationSecrets { .. } => {
                 // No rule consumer today.
             }
+            A::SetUserAuthentication { properties, .. } => {
+                shape.user_authentication = property_pairs(properties, &[], source);
+            }
             A::SetOther { .. } => {
                 // Property outside the recognized set: intentionally maps to no
                 // shape flag. Mapping it to a specific action (e.g.
@@ -287,9 +318,8 @@ pub fn lower_alter_api_integration_to_integration_plan(
         integration_kind: IntegrationKindIr::Api,
         name_span: p.name_span,
         renamed_to_name_span: None,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         set_tag_action_spans,
         unset_tag_action_spans,
         comment,
@@ -307,9 +337,8 @@ pub fn lower_drop_api_integration_to_integration_plan(
         integration_kind: IntegrationKindIr::Api,
         name_span: p.integration_name_span,
         renamed_to_name_span: None,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
         comment: PolicyCommentAction::Unchanged,
@@ -341,9 +370,8 @@ pub fn lower_create_storage_integration_to_integration_plan(
         integration_kind: IntegrationKindIr::Storage,
         name_span: p.integration_name_span,
         renamed_to_name_span: None,
-        if_not_exists: p.if_not_exists_span.is_some(),
+        disposition: CreateDisposition::of(p.or_clause, p.if_not_exists_span.is_some()),
         if_exists: false,
-        or_replace: p.or_replace_span.is_some(),
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
         comment,
@@ -381,6 +409,14 @@ pub fn lower_alter_storage_integration_to_integration_plan(
             A::SetAwsObjectAcl { .. } => {}  // No rule consumer today.
             A::SetAzureTenantId { .. } => shape.had_set_azure_tenant = true,
             A::SetUsePrivatelinkEndpoint { .. } => {}
+            A::SetActive { value_span, .. } => {
+                shape.set_active_location = slice_span(source, *value_span).map(|text| {
+                    (
+                        crate::ir::span_extract::literal_value_or_name(text.trim()),
+                        *value_span,
+                    )
+                });
+            }
             A::SetComment { value_span, .. } => {
                 comment = PolicyCommentAction::Set {
                     value_span: *value_span,
@@ -399,9 +435,8 @@ pub fn lower_alter_storage_integration_to_integration_plan(
         integration_kind: IntegrationKindIr::Storage,
         name_span: p.name_span,
         renamed_to_name_span: None,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         set_tag_action_spans,
         unset_tag_action_spans,
         comment,
@@ -419,9 +454,8 @@ pub fn lower_drop_storage_integration_to_integration_plan(
         integration_kind: IntegrationKindIr::Storage,
         name_span: p.integration_name_span,
         renamed_to_name_span: None,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
         comment: PolicyCommentAction::Unchanged,
@@ -453,9 +487,8 @@ pub fn lower_create_external_access_integration_to_integration_plan(
         integration_kind: IntegrationKindIr::ExternalAccess,
         name_span: p.integration_name_span,
         renamed_to_name_span: None,
-        if_not_exists: p.if_not_exists_span.is_some(),
+        disposition: CreateDisposition::of(p.or_clause, p.if_not_exists_span.is_some()),
         if_exists: false,
-        or_replace: p.or_replace_span.is_some(),
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
         comment,
@@ -531,9 +564,8 @@ pub fn lower_alter_external_access_integration_to_integration_plan(
         integration_kind: IntegrationKindIr::ExternalAccess,
         name_span: p.name_span,
         renamed_to_name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         set_tag_action_spans,
         unset_tag_action_spans,
         comment,
@@ -551,9 +583,8 @@ pub fn lower_drop_external_access_integration_to_integration_plan(
         integration_kind: IntegrationKindIr::ExternalAccess,
         name_span: p.integration_name_span,
         renamed_to_name_span: None,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
         comment: PolicyCommentAction::Unchanged,
@@ -589,9 +620,8 @@ pub fn lower_create_notification_integration_to_integration_plan(
         integration_kind: IntegrationKindIr::Notification,
         name_span: p.integration_name_span,
         renamed_to_name_span: None,
-        if_not_exists: p.if_not_exists_span.is_some(),
+        disposition: CreateDisposition::of(p.or_clause, p.if_not_exists_span.is_some()),
         if_exists: false,
-        or_replace: p.or_replace_span.is_some(),
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
         comment,
@@ -647,9 +677,8 @@ pub fn lower_alter_notification_integration_to_integration_plan(
         integration_kind: IntegrationKindIr::Notification,
         name_span: p.name_span,
         renamed_to_name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         set_tag_action_spans,
         unset_tag_action_spans,
         comment,
@@ -667,9 +696,8 @@ pub fn lower_drop_notification_integration_to_integration_plan(
         integration_kind: IntegrationKindIr::Notification,
         name_span: p.integration_name_span,
         renamed_to_name_span: None,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
         comment: PolicyCommentAction::Unchanged,
@@ -695,7 +723,7 @@ pub fn lower_create_security_integration_to_integration_plan(
     let shape = SecurityIntegrationShape {
         integration_type,
         enabled_on_create,
-        set_properties: security_property_pairs(&p.properties, source),
+        set_properties: property_pairs(&p.properties, &["TYPE", "ENABLED", "COMMENT"], source),
         ..SecurityIntegrationShape::default()
     };
     let comment = match p.comment_span {
@@ -707,9 +735,8 @@ pub fn lower_create_security_integration_to_integration_plan(
         integration_kind: IntegrationKindIr::Security,
         name_span: p.name_span,
         renamed_to_name_span: None,
-        if_not_exists: p.if_not_exists_span.is_some(),
+        disposition: CreateDisposition::of(p.or_clause, p.if_not_exists_span.is_some()),
         if_exists: false,
-        or_replace: p.or_replace_span.is_some(),
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
         comment,
@@ -744,13 +771,7 @@ pub fn lower_alter_security_integration_to_integration_plan(
                         continue;
                     }
                 }
-                shape.set_properties.push(SecurityIntegrationPropertyIr {
-                    name,
-                    value: prop
-                        .value_span
-                        .and_then(|sp| slice_span(source, sp))
-                        .map(|t| t.trim().to_string()),
-                });
+                shape.set_properties.push(property_ir(prop, name, source));
             }
         }
         A::Unset {
@@ -781,9 +802,8 @@ pub fn lower_alter_security_integration_to_integration_plan(
         integration_kind: IntegrationKindIr::Security,
         name_span: p.name_span,
         renamed_to_name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: p.if_exists_span.is_some(),
-        or_replace: false,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
         comment: PolicyCommentAction::Unchanged,
@@ -793,18 +813,20 @@ pub fn lower_alter_security_integration_to_integration_plan(
     }
 }
 
-/// Lower a generic [`AstDrop`] whose object type is SECURITY INTEGRATION
-/// (no typed drop AST exists for this kind). The caller gates on the
-/// object type.
+/// Lower a generic [`AstDrop`] of a `SECURITY INTEGRATION`.
 pub fn lower_drop_security_integration_to_integration_plan(s: &AstDrop) -> IntegrationPlan {
+    drop_integration_plan(s, IntegrationKindIr::Security)
+}
+
+/// The plan of a generic [`AstDrop`] of an integration of `kind`.
+fn drop_integration_plan(s: &AstDrop, kind: IntegrationKindIr) -> IntegrationPlan {
     IntegrationPlan {
         action: IntegrationAction::Drop,
-        integration_kind: IntegrationKindIr::Security,
+        integration_kind: kind,
         name_span: s.target_name.as_ref().map_or(s.span, |name| name.span),
         renamed_to_name_span: None,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         if_exists: s.if_exists_span.is_some(),
-        or_replace: false,
         set_tag_action_spans: Vec::new(),
         unset_tag_action_spans: Vec::new(),
         comment: PolicyCommentAction::Unchanged,
@@ -814,30 +836,145 @@ pub fn lower_drop_security_integration_to_integration_plan(s: &AstDrop) -> Integ
     }
 }
 
-/// Resolve CREATE-body property pairs, excluding the three names that
-/// have dedicated typed slots (TYPE / ENABLED / COMMENT).
-fn security_property_pairs(
+/// The properties of an integration body, each with the list a value
+/// writes, except those named in `excluded`, which have typed slots.
+fn property_pairs(
     properties: &[AstObjectProperty],
+    excluded: &[&str],
     source: &str,
-) -> Vec<SecurityIntegrationPropertyIr> {
+) -> Vec<IntegrationPropertyIr> {
     properties
         .iter()
         .filter_map(|prop| {
             let name = slice_span(source, prop.name_span)?
                 .trim()
                 .to_ascii_uppercase();
-            if matches!(name.as_str(), "TYPE" | "ENABLED" | "COMMENT") {
-                return None;
-            }
-            Some(SecurityIntegrationPropertyIr {
-                name,
-                value: prop
-                    .value_span
-                    .and_then(|sp| slice_span(source, sp))
-                    .map(|t| t.trim().to_string()),
-            })
+            (!excluded.contains(&name.as_str())).then(|| property_ir(prop, name, source))
         })
         .collect()
+}
+
+/// One property named `name`. A value that is a list of properties is
+/// kept as that list, not as its text.
+fn property_ir(prop: &AstObjectProperty, name: String, source: &str) -> IntegrationPropertyIr {
+    let properties = property_pairs(&prop.properties, &[], source);
+    let value_span = prop.value_span.filter(|_| prop.properties.is_empty());
+    IntegrationPropertyIr {
+        name,
+        name_span: prop.name_span,
+        value: value_span
+            .and_then(|sp| slice_span(source, sp))
+            .map(|t| t.trim().to_string()),
+        value_span,
+        properties,
+    }
+}
+
+/// The value of the property `name` among `properties`, upper-cased and
+/// trimmed.
+fn upper_property_value(
+    properties: &[AstObjectProperty],
+    name: &str,
+    source: &str,
+) -> Option<String> {
+    properties
+        .iter()
+        .find(|prop| {
+            slice_span(source, prop.name_span).is_some_and(|n| n.trim().eq_ignore_ascii_case(name))
+        })
+        .and_then(|prop| prop.value_span)
+        .and_then(|sp| slice_span(source, sp))
+        .map(|t| t.trim().to_ascii_uppercase())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Catalog Integration
+// ─────────────────────────────────────────────────────────────────────
+
+/// The properties of a catalog integration with typed slots.
+const CATALOG_SLOTS: &[&str] = &["CATALOG_SOURCE", "TABLE_FORMAT", "ENABLED", "COMMENT"];
+
+/// The value span of a `COMMENT = '…'` among `properties`.
+fn comment_value_span(properties: &[AstObjectProperty], source: &str) -> Option<Span> {
+    properties
+        .iter()
+        .find(|prop| {
+            slice_span(source, prop.name_span)
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case("COMMENT"))
+        })
+        .and_then(|prop| prop.value_span)
+}
+
+pub fn lower_create_catalog_integration_to_integration_plan(
+    p: &AstCreateCatalogIntegration,
+    source: &str,
+) -> IntegrationPlan {
+    let enabled_on_create = p
+        .properties
+        .iter()
+        .find(|prop| {
+            slice_span(source, prop.name_span)
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case("ENABLED"))
+        })
+        .and_then(|prop| prop.value_span)
+        .map(|sp| read_enabled_bool(sp, source));
+    let shape = CatalogIntegrationShape {
+        catalog_source: upper_property_value(&p.properties, "CATALOG_SOURCE", source),
+        table_format: upper_property_value(&p.properties, "TABLE_FORMAT", source),
+        enabled_on_create,
+        set_properties: property_pairs(&p.properties, CATALOG_SLOTS, source),
+    };
+    let comment = match comment_value_span(&p.properties, source) {
+        Some(value_span) => PolicyCommentAction::Set { value_span },
+        None => PolicyCommentAction::Unchanged,
+    };
+    IntegrationPlan {
+        action: IntegrationAction::Create,
+        integration_kind: IntegrationKindIr::Catalog,
+        name_span: p.name_span,
+        renamed_to_name_span: None,
+        disposition: CreateDisposition::of(p.or_clause, p.if_not_exists_span.is_some()),
+        if_exists: false,
+        set_tag_action_spans: Vec::new(),
+        unset_tag_action_spans: Vec::new(),
+        comment,
+        variant: IntegrationPlanVariant::Catalog(shape),
+        node_id: p.node_id,
+        span: p.span,
+    }
+}
+
+pub fn lower_alter_catalog_integration_to_integration_plan(
+    p: &AstAlterCatalogIntegration,
+    source: &str,
+) -> IntegrationPlan {
+    let shape = CatalogIntegrationShape {
+        set_properties: property_pairs(&p.properties, &["COMMENT"], source),
+        ..CatalogIntegrationShape::default()
+    };
+    let comment = match comment_value_span(&p.properties, source) {
+        Some(value_span) => PolicyCommentAction::Set { value_span },
+        None => PolicyCommentAction::Unchanged,
+    };
+    IntegrationPlan {
+        action: IntegrationAction::Alter,
+        integration_kind: IntegrationKindIr::Catalog,
+        name_span: p.name_span,
+        renamed_to_name_span: None,
+        disposition: CreateDisposition::Create,
+        if_exists: p.if_exists_span.is_some(),
+        set_tag_action_spans: Vec::new(),
+        unset_tag_action_spans: Vec::new(),
+        comment,
+        variant: IntegrationPlanVariant::Catalog(shape),
+        node_id: p.node_id,
+        span: p.span,
+    }
+}
+
+/// Lower a generic [`AstDrop`] of a `CATALOG INTEGRATION`.
+pub fn lower_drop_catalog_integration_to_integration_plan(s: &AstDrop) -> IntegrationPlan {
+    drop_integration_plan(s, IntegrationKindIr::Catalog)
 }
 
 /// Returns `true` if the parenthesized value span (e.g. `(a, b)` or
@@ -862,12 +999,13 @@ pub(crate) fn has_non_paren_content_span(span: Span, source: &str) -> bool {
 /// pick the first TRUE/FALSE keyword. Defaults to `true` if neither is
 /// found (matching Snowflake's ENABLED default).
 pub(crate) fn read_enabled_bool(span: Span, source: &str) -> bool {
-    use crate::lexer::{tokenize, Keyword, LiteralKind, TokenKind};
+    use crate::lexer::{Keyword, LiteralKind, TokenKind};
     let text = match slice_span(source, span) {
         Some(t) => t,
         None => return true,
     };
-    let lex_result = tokenize(text);
+    let lex_result =
+        crate::ir::normalize::tokenize_in_force(text, &crate::dialect::SnowflakeDialect);
     for token in &lex_result.tokens {
         match token.kind {
             // The Lexega lexer surfaces `TRUE` / `FALSE` as

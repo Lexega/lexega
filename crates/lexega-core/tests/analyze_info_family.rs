@@ -264,7 +264,7 @@ fn parity_info_schema_undrop() {
 fn info_pg_maint_vacuum_fires() {
     let ids = fact_rule_ids_pg("VACUUM users;");
     assert!(
-        ids.contains(&"INFO-PG-MAINT-VACUUM".to_string()),
+        ids.contains(&"INFO-MAINT-VACUUM".to_string()),
         "ids={:?}",
         ids
     );
@@ -274,7 +274,7 @@ fn info_pg_maint_vacuum_fires() {
 fn info_pg_maint_vacuum_silent_for_select() {
     let ids = fact_rule_ids_pg("SELECT 1;");
     assert!(
-        !ids.contains(&"INFO-PG-MAINT-VACUUM".to_string()),
+        !ids.contains(&"INFO-MAINT-VACUUM".to_string()),
         "ids={:?}",
         ids
     );
@@ -282,14 +282,14 @@ fn info_pg_maint_vacuum_silent_for_select() {
 
 #[test]
 fn parity_info_pg_maint_vacuum() {
-    assert_parity_pg("VACUUM users;", "INFO-PG-MAINT-VACUUM", true);
+    assert_parity_pg("VACUUM users;", "INFO-MAINT-VACUUM", true);
 }
 
 #[test]
 fn info_pg_maint_analyze_fires() {
     let ids = fact_rule_ids_pg("ANALYZE users;");
     assert!(
-        ids.contains(&"INFO-PG-MAINT-ANALYZE".to_string()),
+        ids.contains(&"INFO-MAINT-ANALYZE".to_string()),
         "ids={:?}",
         ids
     );
@@ -299,7 +299,7 @@ fn info_pg_maint_analyze_fires() {
 fn info_pg_maint_analyze_silent_for_select() {
     let ids = fact_rule_ids_pg("SELECT 1;");
     assert!(
-        !ids.contains(&"INFO-PG-MAINT-ANALYZE".to_string()),
+        !ids.contains(&"INFO-MAINT-ANALYZE".to_string()),
         "ids={:?}",
         ids
     );
@@ -307,7 +307,7 @@ fn info_pg_maint_analyze_silent_for_select() {
 
 #[test]
 fn parity_info_pg_maint_analyze() {
-    assert_parity_pg("ANALYZE users;", "INFO-PG-MAINT-ANALYZE", true);
+    assert_parity_pg("ANALYZE users;", "INFO-MAINT-ANALYZE", true);
 }
 
 #[test]

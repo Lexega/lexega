@@ -31,7 +31,8 @@
 use crate::ast::types::{
     AlterConnectionAction, AstAlterConnection, AstCreateConnection, AstDropConnection, AstStmt,
 };
-use crate::error::{ParseError, ParseErrorKind, ParseResult, ParseResultExt};
+use crate::ast::AstOrWord;
+use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Span, TokenKind};
 use crate::parser::core::Parser;
 
@@ -49,7 +50,7 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
 
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
 
         // CONNECTION or SERVER (both are Identifiers)
         let conn_kw_tok = self
@@ -101,7 +102,7 @@ impl<'a> Parser<'a> {
         let mut type_span = None;
         if let Some(tok) = self.peek_non_trivia() {
             if matches!(tok.kind, TokenKind::Keyword(Keyword::Type)) {
-                let type_kw_tok = self.advance().unwrap();
+                let type_kw_tok = self.advance().expect_invariant("TYPE peeked above");
                 let type_start = type_kw_tok.span.start;
                 // Type value (POSTGRESQL, MYSQL, SNOWFLAKE, DATABRICKS, etc. — all Identifiers)
                 let type_val_tok = self
@@ -117,6 +118,7 @@ impl<'a> Parser<'a> {
 
         // OPTIONS (...) (OPTIONS is an Identifier)
         let mut options_span = None;
+        let mut options = Vec::new();
         if let Some(tok) = self.peek_non_trivia() {
             if matches!(tok.kind, TokenKind::Identifier { .. })
                 && tok.lexeme(self.source).eq_ignore_ascii_case("OPTIONS")
@@ -143,22 +145,14 @@ impl<'a> Parser<'a> {
                     ));
                 }
 
-                // Consume everything until matching RParen (handling nested parens for secret() calls)
+                // The list, nested `secret(…)` calls included, closes before
+                // its statement or batch ends.
                 let options_from = self.idx;
-                let mut depth: u32 = 1;
-                let mut last_end = lparen.span.end;
-                while depth > 0 {
-                    let tok = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec![")".to_string()])?;
-                    last_end = tok.span.end;
-                    match tok.kind {
-                        TokenKind::Punctuation(crate::lexer::Punctuation::LParen) => depth += 1,
-                        TokenKind::Punctuation(crate::lexer::Punctuation::RParen) => depth -= 1,
-                        _ => {}
-                    }
-                }
+                let close = self.closing_paren_or_err(options_from - 1)?;
+                let last_end = self.tokens[close].span.end;
+                self.idx = close + 1;
                 self.record_option_secrets(options_from, self.idx);
+                options = self.property_list_entries(options_from - 1);
                 options_span = Some(Span {
                     start: opts_start,
                     end: last_end,
@@ -172,7 +166,7 @@ impl<'a> Parser<'a> {
         let mut comment_value_span = None;
         if let Some(tok) = self.peek_non_trivia() {
             if matches!(tok.kind, TokenKind::Keyword(Keyword::Comment)) {
-                let comment_kw = self.advance().unwrap();
+                let comment_kw = self.advance().expect_invariant("COMMENT peeked above");
                 comment_keyword_span = Some(comment_kw.span);
 
                 // Snowflake writes `COMMENT = '...'`; Databricks `COMMENT '...'`.
@@ -198,10 +192,11 @@ impl<'a> Parser<'a> {
             node_id: self.id_gen.next(),
             span,
             if_not_exists,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             connection_name_span,
             type_span,
             options_span,
+            options,
             comment_keyword_span,
             comment_value_span,
             replica_of_span,
@@ -251,7 +246,7 @@ impl<'a> Parser<'a> {
                 owner_name_span, ..
             } => owner_name_span.end,
             AlterConnectionAction::RenameTo { new_name_span, .. } => new_name_span.end,
-            AlterConnectionAction::Options { options_span } => options_span.end,
+            AlterConnectionAction::Options { options_span, .. } => options_span.end,
             AlterConnectionAction::EnableFailover {
                 failover_span,
                 accounts_span,
@@ -343,28 +338,7 @@ impl<'a> Parser<'a> {
                 self.advance(); // ACCOUNTS
             }
         }
-        let mut start = None;
-        let mut end = None;
-        while let Some(t) = self.peek_non_trivia() {
-            if matches!(
-                t.kind,
-                TokenKind::Punctuation(crate::lexer::Punctuation::Semi) | TokenKind::Eof
-            ) {
-                break;
-            }
-            if let Some(tok) = self.advance() {
-                if start.is_none() {
-                    start = Some(tok.span.start);
-                }
-                end = Some(tok.span.end);
-            } else {
-                break;
-            }
-        }
-        match (start, end) {
-            (Some(s), Some(e)) => Some(Span { start: s, end: e }),
-            _ => None,
-        }
+        self.consume_statement_rest()
     }
 
     /// Expects: [SET] OWNER TO principal | RENAME TO new_name | OPTIONS (...)
@@ -381,7 +355,7 @@ impl<'a> Parser<'a> {
 
         if matches!(tok.kind, TokenKind::Keyword(Keyword::Rename)) {
             // RENAME TO new_name
-            let rename_tok = self.advance().unwrap();
+            let rename_tok = self.advance().expect_invariant("RENAME peeked above");
             let rename_span = rename_tok.span;
 
             let to_tok = self
@@ -409,7 +383,7 @@ impl<'a> Parser<'a> {
             })
         } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Set)) {
             // SET OWNER TO principal
-            let set_tok = self.advance().unwrap();
+            let set_tok = self.advance().expect_invariant("SET peeked above");
             let set_span = Some(set_tok.span);
 
             let owner_tok = self
@@ -444,7 +418,7 @@ impl<'a> Parser<'a> {
             }
             let to_span = to_tok.span;
 
-            let owner_name_span = self.parse_qualified_name_span()?;
+            let owner_name_span = self.parse_principal_span()?;
 
             Ok(AlterConnectionAction::OwnerTo {
                 set_span,
@@ -454,7 +428,7 @@ impl<'a> Parser<'a> {
             })
         } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Owner)) {
             // OWNER TO principal (without SET)
-            let owner_tok = self.advance().unwrap();
+            let owner_tok = self.advance().expect_invariant("OWNER peeked above");
             let owner_span = owner_tok.span;
 
             let to_tok = self
@@ -473,7 +447,7 @@ impl<'a> Parser<'a> {
             }
             let to_span = to_tok.span;
 
-            let owner_name_span = self.parse_qualified_name_span()?;
+            let owner_name_span = self.parse_principal_span()?;
 
             Ok(AlterConnectionAction::OwnerTo {
                 set_span: None,
@@ -507,29 +481,24 @@ impl<'a> Parser<'a> {
                 ));
             }
 
-            // Consume everything until matching RParen (handles nested parens for secret() calls)
+            // The list, nested `secret(…)` calls included, closes before its
+            // statement or batch ends.
             let options_from = self.idx;
-            let mut depth: u32 = 1;
-            let mut last_end = lparen.span.end;
-            while depth > 0 {
-                let tok = self
-                    .advance()
-                    .ok_or_eof(self.current_span(), vec![")".to_string()])?;
-                last_end = tok.span.end;
-                match tok.kind {
-                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen) => depth += 1,
-                    TokenKind::Punctuation(crate::lexer::Punctuation::RParen) => depth -= 1,
-                    _ => {}
-                }
-            }
+            let close = self.closing_paren_or_err(options_from - 1)?;
+            let last_end = self.tokens[close].span.end;
+            self.idx = close + 1;
             self.record_option_secrets(options_from, self.idx);
+            let options = self.property_list_entries(options_from - 1);
 
             let options_span = Span {
                 start: opts_start,
                 end: last_end,
             };
 
-            Ok(AlterConnectionAction::Options { options_span })
+            Ok(AlterConnectionAction::Options {
+                options_span,
+                options,
+            })
         } else if tok.lexeme(self.source).eq_ignore_ascii_case("ENABLE")
             || tok.lexeme(self.source).eq_ignore_ascii_case("DISABLE")
         {

@@ -6,8 +6,8 @@
 //! round-trip safety.
 
 use lexega_syntax::ast::{
-    AstShow, AstShowKind, AstStmt, ShowGrantsObject, ShowGrantsRelation, ShowGrantsSpec,
-    ShowPolicyKind, ShowPrincipalKind, ShowScope,
+    AstObjectRef, AstShow, AstShowKind, AstStmt, ShowGrantsObject, ShowGrantsRelation,
+    ShowGrantsSpec, ShowPolicyKind, ShowPrincipalKind, ShowScope,
 };
 use lexega_syntax::formatter::config::FormatterConfig;
 use lexega_syntax::{format_sql_with_config, parse_stmt_from_str, verify_formatting_safe};
@@ -20,6 +20,11 @@ fn show(sql: &str) -> Box<AstShow> {
     }
 }
 
+/// The text of `sql` a name covers.
+fn written<'a>(sql: &'a str, name: &AstObjectRef) -> &'a str {
+    &sql[name.span.start as usize..name.span.end as usize]
+}
+
 fn grants(sql: &str) -> ShowGrantsSpec {
     match show(sql).kind {
         AstShowKind::Grants(spec) => spec,
@@ -29,85 +34,107 @@ fn grants(sql: &str) -> ShowGrantsSpec {
 
 #[test]
 fn object_classes_classify() {
-    assert_eq!(show("SHOW TABLES").kind, AstShowKind::Tables);
-    assert_eq!(show("SHOW OBJECTS").kind, AstShowKind::Objects);
-    assert_eq!(show("SHOW VIEWS").kind, AstShowKind::Views);
-    assert_eq!(
+    assert!(matches!(show("SHOW TABLES").kind, AstShowKind::Tables));
+    assert!(matches!(show("SHOW OBJECTS").kind, AstShowKind::Objects));
+    assert!(matches!(show("SHOW VIEWS").kind, AstShowKind::Views));
+    assert!(matches!(
         show("SHOW MATERIALIZED VIEWS").kind,
         AstShowKind::MaterializedViews
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         show("SHOW EXTERNAL TABLES").kind,
         AstShowKind::ExternalTables
-    );
-    assert_eq!(show("SHOW DYNAMIC TABLES").kind, AstShowKind::DynamicTables);
-    assert_eq!(show("SHOW COLUMNS").kind, AstShowKind::Columns);
-    assert_eq!(show("SHOW DATABASES").kind, AstShowKind::Databases);
-    assert_eq!(show("SHOW SCHEMAS").kind, AstShowKind::Schemas);
-    assert_eq!(show("SHOW WAREHOUSES").kind, AstShowKind::Warehouses);
-    assert_eq!(show("SHOW USERS").kind, AstShowKind::Users);
-    assert_eq!(show("SHOW ROLES").kind, AstShowKind::Roles);
-    assert_eq!(show("SHOW TASKS").kind, AstShowKind::Tasks);
-    assert_eq!(show("SHOW STREAMS").kind, AstShowKind::Streams);
-    assert_eq!(show("SHOW FUNCTIONS").kind, AstShowKind::Functions);
-    assert_eq!(show("SHOW USER FUNCTIONS").kind, AstShowKind::Functions);
-    assert_eq!(show("SHOW PRIMARY KEYS").kind, AstShowKind::PrimaryKeys);
-    assert_eq!(show("SHOW FILE FORMATS").kind, AstShowKind::FileFormats);
+    ));
+    assert!(matches!(
+        show("SHOW DYNAMIC TABLES").kind,
+        AstShowKind::DynamicTables
+    ));
+    assert!(matches!(show("SHOW COLUMNS").kind, AstShowKind::Columns));
+    assert!(matches!(
+        show("SHOW DATABASES").kind,
+        AstShowKind::Databases
+    ));
+    assert!(matches!(show("SHOW SCHEMAS").kind, AstShowKind::Schemas));
+    assert!(matches!(
+        show("SHOW WAREHOUSES").kind,
+        AstShowKind::Warehouses
+    ));
+    assert!(matches!(show("SHOW USERS").kind, AstShowKind::Users));
+    assert!(matches!(show("SHOW ROLES").kind, AstShowKind::Roles));
+    assert!(matches!(show("SHOW TASKS").kind, AstShowKind::Tasks));
+    assert!(matches!(show("SHOW STREAMS").kind, AstShowKind::Streams));
+    assert!(matches!(
+        show("SHOW FUNCTIONS").kind,
+        AstShowKind::Functions
+    ));
+    assert!(matches!(
+        show("SHOW USER FUNCTIONS").kind,
+        AstShowKind::Functions
+    ));
+    assert!(matches!(
+        show("SHOW PRIMARY KEYS").kind,
+        AstShowKind::PrimaryKeys
+    ));
+    assert!(matches!(
+        show("SHOW FILE FORMATS").kind,
+        AstShowKind::FileFormats
+    ));
 }
 
 #[test]
 fn policy_families_classify() {
-    assert_eq!(
+    assert!(matches!(
         show("SHOW MASKING POLICIES").kind,
         AstShowKind::Policies(ShowPolicyKind::Masking)
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         show("SHOW ROW ACCESS POLICIES").kind,
         AstShowKind::Policies(ShowPolicyKind::RowAccess)
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         show("SHOW NETWORK POLICIES").kind,
         AstShowKind::Policies(ShowPolicyKind::Network)
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         show("SHOW PASSWORD POLICIES").kind,
         AstShowKind::Policies(ShowPolicyKind::Password)
-    );
+    ));
 }
 
 #[test]
 fn long_tail_falls_back_to_other() {
-    assert_eq!(
-        show("SHOW REGIONS").kind,
-        AstShowKind::Other("REGIONS".to_string())
-    );
-    assert_eq!(
-        show("SHOW LOCKS").kind,
-        AstShowKind::Other("LOCKS".to_string())
-    );
+    assert!(matches!(show("SHOW REGIONS").kind, AstShowKind::Other(c) if c == "REGIONS"));
+    assert!(matches!(show("SHOW LOCKS").kind, AstShowKind::Other(c) if c == "LOCKS"));
 }
 
 #[test]
 fn in_scope_is_typed() {
     let s = show("SHOW TABLES IN ACCOUNT");
-    assert_eq!(s.kind, AstShowKind::Tables);
-    assert_eq!(s.scope, Some(ShowScope::Account));
+    assert!(matches!(s.kind, AstShowKind::Tables));
+    assert!(matches!(s.scope, Some(ShowScope::Account)));
 
-    let s = show("SHOW TABLES IN DATABASE my_db");
-    assert!(matches!(&s.scope, Some(ShowScope::Database(Some(n))) if n.text == "my_db"));
+    let sql = "SHOW TABLES IN DATABASE my_db";
+    let s = show(sql);
+    assert!(matches!(&s.scope, Some(ShowScope::Database(Some(n))) if written(sql, n) == "my_db"));
 
-    let s = show("SHOW TABLES IN SCHEMA my_db.my_schema");
-    assert!(matches!(&s.scope, Some(ShowScope::Schema(Some(n))) if n.text == "my_db.my_schema"));
+    let sql = "SHOW TABLES IN SCHEMA my_db.my_schema";
+    let s = show(sql);
+    assert!(
+        matches!(&s.scope, Some(ShowScope::Schema(Some(n))) if written(sql, n) == "my_db.my_schema")
+    );
 
-    let s = show("SHOW COLUMNS IN TABLE my_db.my_schema.my_table");
-    assert_eq!(s.kind, AstShowKind::Columns);
-    assert!(matches!(&s.scope, Some(ShowScope::Table(n)) if n.text == "my_db.my_schema.my_table"));
+    let sql = "SHOW COLUMNS IN TABLE my_db.my_schema.my_table";
+    let s = show(sql);
+    assert!(matches!(s.kind, AstShowKind::Columns));
+    assert!(
+        matches!(&s.scope, Some(ShowScope::Table(n)) if written(sql, n) == "my_db.my_schema.my_table")
+    );
 }
 
 #[test]
 fn terse_modifier_captured() {
     let s = show("SHOW TERSE TABLES");
-    assert_eq!(s.kind, AstShowKind::Tables);
+    assert!(matches!(s.kind, AstShowKind::Tables));
     assert!(s.terse_span.is_some());
 }
 
@@ -115,10 +142,11 @@ fn terse_modifier_captured() {
 fn versions_in_model_edge() {
     // VERSIONS is an uncommon class; `IN MODEL` is object-grammar, not a
     // recognized scope kind, so it lands in `ShowScope::Other`.
-    let s = show("SHOW VERSIONS IN MODEL my_model");
-    assert_eq!(s.kind, AstShowKind::Other("VERSIONS".to_string()));
+    let sql = "SHOW VERSIONS IN MODEL my_model";
+    let s = show(sql);
+    assert!(matches!(s.kind, AstShowKind::Other(c) if c == "VERSIONS"));
     assert!(
-        matches!(&s.scope, Some(ShowScope::Other { kind, name: Some(n) }) if kind == "MODEL" && n.text == "my_model")
+        matches!(&s.scope, Some(ShowScope::Other { kind, name: Some(n), .. }) if kind == "MODEL" && written(sql, n) == "my_model")
     );
 }
 
@@ -137,11 +165,14 @@ fn grants_on_object() {
         ShowGrantsRelation::On(ShowGrantsObject::Account)
     ));
 
-    let g = grants("SHOW GRANTS ON TABLE t");
+    let sql = "SHOW GRANTS ON TABLE t";
+    let g = grants(sql);
     match g.relation {
-        ShowGrantsRelation::On(ShowGrantsObject::Named { object_class, name }) => {
+        ShowGrantsRelation::On(ShowGrantsObject::Named {
+            object_class, name, ..
+        }) => {
             assert_eq!(object_class, "TABLE");
-            assert_eq!(name.text, "t");
+            assert_eq!(written(sql, &name), "t");
         }
         other => panic!("expected ON TABLE, got {other:?}"),
     }
@@ -173,11 +204,12 @@ fn grants_to_and_of_principal() {
 
 #[test]
 fn future_grants() {
-    let g = grants("SHOW FUTURE GRANTS IN SCHEMA s");
+    let sql = "SHOW FUTURE GRANTS IN SCHEMA s";
+    let g = grants(sql);
     assert!(g.future);
     assert!(matches!(
         &g.relation,
-        ShowGrantsRelation::In(ShowScope::Schema(Some(n))) if n.text == "s"
+        ShowGrantsRelation::In(ShowScope::Schema(Some(n))) if written(sql, n) == "s"
     ));
 
     let g = grants("SHOW FUTURE GRANTS TO ROLE analyst");
@@ -200,8 +232,8 @@ fn multi_statement_no_collision() {
         })
         .collect();
     assert_eq!(kinds.len(), 3);
-    assert_eq!(kinds[0], AstShowKind::Tables);
-    assert_eq!(kinds[1], AstShowKind::Views);
+    assert!(matches!(kinds[0], AstShowKind::Tables));
+    assert!(matches!(kinds[1], AstShowKind::Views));
     assert!(matches!(kinds[2], AstShowKind::Grants(_)));
 }
 

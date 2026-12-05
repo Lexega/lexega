@@ -12,6 +12,7 @@
 //! ALTER carries exactly one action per statement; the `Vec` shape
 //! parallels the other DBX family carriers for uniform projection.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     AlterExternalLocationAction, AstAlterExternalLocation, AstCreateExternalLocation,
     AstDropExternalLocation, NodeId,
@@ -27,6 +28,9 @@ pub struct ExternalLocationPlan {
     /// `false` on ALTER and DROP. (ALTER's URL-set surface is exposed
     /// via `IrExternalLocationAlterAction::SetUrl`.)
     pub url_present: bool,
+    /// The URL a CREATE gives, or an `ALTER … SET URL` sets: the string
+    /// literal's span.
+    pub url_span: Option<Span>,
     /// True when the CREATE statement carries `WITH (STORAGE CREDENTIAL
     /// <name>)`.
     pub storage_credential_present: bool,
@@ -35,6 +39,9 @@ pub struct ExternalLocationPlan {
     /// Typed list of `ALTER EXTERNAL LOCATION` action variants in source
     /// order. Empty on `Create` and `Drop`.
     pub(crate) actions: Vec<IrExternalLocationAlterAction>,
+    /// The principal `ALTER EXTERNAL LOCATION … [SET] OWNER TO <principal>`
+    /// makes the location's owner; `None` for any other statement.
+    pub(crate) new_owner: Option<super::privilege_plan::PrivilegeGrantee>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -63,7 +70,8 @@ pub struct ExternalLocationTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct ExternalLocationOptions {
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -75,15 +83,17 @@ pub fn lower_create_external_location_to_external_location_plan(
         action: ExternalLocationAction::Create,
         target: Some(target_from_span(source, s.location_name_span)),
         options: ExternalLocationOptions {
-            if_not_exists: s.if_not_exists,
+            disposition: CreateDisposition::of(None, s.if_not_exists),
             if_exists: false,
         },
         // Per AST: URL keyword + value spans are always populated on
         // CREATE EXTERNAL LOCATION (parser requires the clause).
         url_present: true,
+        url_span: Some(s.url_value_span),
         storage_credential_present: true,
         comment_present: s.comment_keyword_span.is_some(),
         actions: Vec::new(),
+        new_owner: None,
         node_id: s.node_id,
         span: s.span,
     }
@@ -99,9 +109,23 @@ pub fn lower_alter_external_location_to_external_location_plan(
         target: Some(target_from_span(source, s.location_name_span)),
         options: ExternalLocationOptions::default(),
         url_present: false,
+        url_span: match &s.action {
+            AlterExternalLocationAction::SetUrl { url_value_span, .. } => Some(*url_value_span),
+            AlterExternalLocationAction::RenameTo { .. }
+            | AlterExternalLocationAction::SetStorageCredential { .. }
+            | AlterExternalLocationAction::OwnerTo { .. } => None,
+        },
         storage_credential_present: false,
         comment_present: false,
         actions: vec![action],
+        new_owner: match &s.action {
+            AlterExternalLocationAction::OwnerTo {
+                owner_name_span, ..
+            } => Some(super::privilege_plan::unqualified_grantee(*owner_name_span)),
+            AlterExternalLocationAction::RenameTo { .. }
+            | AlterExternalLocationAction::SetUrl { .. }
+            | AlterExternalLocationAction::SetStorageCredential { .. } => None,
+        },
         node_id: s.node_id,
         span: s.span,
     }
@@ -115,13 +139,15 @@ pub fn lower_drop_external_location_to_external_location_plan(
         action: ExternalLocationAction::Drop,
         target: Some(target_from_span(source, s.location_name_span)),
         options: ExternalLocationOptions {
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         url_present: false,
+        url_span: None,
         storage_credential_present: false,
         comment_present: false,
         actions: Vec::new(),
+        new_owner: None,
         node_id: s.node_id,
         span: s.span,
     }

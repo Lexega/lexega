@@ -14,12 +14,48 @@ use crate::ast::{
     AstAlterTable, AstAlterTableAction, AstAlterTableActionKind, AstAlteredNullability,
     AstAlteredType, AstRowLevelSecurityMode, AstStmt,
 };
-use crate::ast::{AstAlterTableColumnDef, AstDataType};
+use crate::ast::{
+    AstAlterTableColumnDef, AstColumnPlacement, AstDataType, AstListedColumnAlteration,
+};
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, LiteralKind, Punctuation, Span, TokenKind};
-use crate::parser::core::{NamePosition, Parser};
+use crate::parser::core::{ends_statement, NamePosition, Parser};
 use crate::parser::create_table::{is_column_tail_clause_lexeme, is_generated_storage_lexeme};
 use crate::parser::tag::TagListShape;
+
+/// Text [`Parser::consume_until_comma_or_end`] went over. From any of its
+/// tokens outside parentheses, the text ends where it did.
+#[derive(Debug, Default)]
+pub(crate) struct ActionText {
+    /// Its tokens outside parentheses, in order.
+    outside: Vec<usize>,
+    /// The index past it.
+    stop: usize,
+    /// The end of its last token.
+    end: u32,
+    /// How many tokens the parser had.
+    tokens: usize,
+}
+
+impl ActionText {
+    /// Where the text from the token at `i` ends, as an index and as the end
+    /// of its last token, where that token is one outside parentheses.
+    fn end_from(&self, i: usize, tokens: &[crate::lexer::Token]) -> Option<(usize, u32)> {
+        (self.tokens == tokens.len() && self.outside.binary_search(&i).is_ok())
+            .then_some((self.stop, self.end))
+    }
+}
+
+/// What the next item of a list of `ALTER TABLE` actions is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListItem {
+    /// An action of its own.
+    Action,
+    /// `[COLUMN] <name> <operation>`, after an `ALTER` or `MODIFY`.
+    ColumnAlteration,
+    /// A table constraint, after an `ADD`.
+    AddedConstraint,
+}
 
 /// `ALTER TABLE ... ADD <X>` starters that introduce something other than a
 /// column definition: anonymous constraints, indexes, partitions, system
@@ -54,7 +90,22 @@ impl<'a> Parser<'a> {
         let alter_span = alter_tok.span;
         let alter_keyword = self.last_token_id();
 
-        // TABLE
+        // TABLE, with Databricks' STREAMING or Snowflake's EXTERNAL before
+        // it: either is a table.
+        let qualified = [
+            ("STREAMING", crate::ast::AstAlteredTable::Streaming),
+            ("EXTERNAL", crate::ast::AstAlteredTable::External),
+        ]
+        .into_iter()
+        .find(|(word, _)| self.words_end(self.idx, &[word, "TABLE"]).is_some())
+        .map(|(_, kind)| (self.tokens[self.idx].span, kind));
+        let table_kind = qualified.map_or(crate::ast::AstAlteredTable::Table, |(_, kind)| kind);
+        let streaming = qualified
+            .filter(|(_, kind)| *kind == crate::ast::AstAlteredTable::Streaming)
+            .map(|(word, _)| word);
+        if qualified.is_some() {
+            self.idx += 1;
+        }
         let table_tok = self
             .advance()
             .ok_or_eof(self.current_span(), vec!["TABLE".to_string()])?;
@@ -68,7 +119,10 @@ impl<'a> Parser<'a> {
                 },
             ));
         }
-        let table_span = table_tok.span;
+        let table_span = Span {
+            start: qualified.map_or(table_tok.span.start, |(word, _)| word.start),
+            end: table_tok.span.end,
+        };
         let table_keyword = self.last_token_id();
 
         // Optional IF EXISTS
@@ -83,7 +137,36 @@ impl<'a> Parser<'a> {
         // every statement setting one records it.
         let actions_start = self.current_span().start;
         let actions_first = self.idx;
-        let (actions, action_ids, commas) = self.parse_alter_table_actions()?;
+        // A streaming table's `DROP SCHEDULE` drops no column.
+        let drop_schedule = streaming.and_then(|_| self.words_end(self.idx, &["DROP", "SCHEDULE"]));
+        let (actions, action_ids, commas) = match drop_schedule {
+            Some(past) => {
+                let span = Span {
+                    start: self.tokens[self.idx].span.start,
+                    end: self.tokens[past - 1].span.end,
+                };
+                self.idx = past;
+                let syntax_id = self.syntax_arena.alloc_alter_table_action(
+                    crate::syntax::SyntaxAlterTableAction {
+                        leading_keyword: None,
+                        span,
+                    },
+                );
+                let action = AstAlterTableAction {
+                    node_id: self.id_gen.next(),
+                    span,
+                    syntax_id: Some(syntax_id),
+                    kind: AstAlterTableActionKind::NamedAction {
+                        kind: crate::ast::AstNamedTableAction::RefreshSchedule,
+                        span,
+                        name_span: None,
+                        unread: None,
+                    },
+                };
+                (vec![action], vec![syntax_id], Vec::new())
+            }
+            None => self.parse_alter_table_actions()?,
+        };
         self.record_setting_clause_secrets(actions_first, self.idx);
         let actions_end = if let Some(last) = actions.last() {
             last.span.end
@@ -127,6 +210,7 @@ impl<'a> Parser<'a> {
             syntax_id: Some(syntax_stmt_id),
             alter_span,
             table_span,
+            table_kind,
             if_exists_span,
             name,
             written_name_span: name_span,
@@ -279,11 +363,31 @@ impl<'a> Parser<'a> {
         // Whether the actions so far end a list of column alterations after
         // `ALTER` or `MODIFY`, which a later item continues.
         let mut alters_columns = false;
+        // Whether they end a list of what an `ADD` adds, as T-SQL's is.
+        let mut adds = false;
         loop {
             let lead = self.idx;
-            let continues = alters_columns && self.column_alteration_item_at(lead);
-            let action = self.parse_single_alter_action(continues)?;
-            alters_columns = continues || self.column_alteration_led_at(lead);
+            let item = if alters_columns && self.column_alteration_item_at(lead) {
+                ListItem::ColumnAlteration
+            } else if adds && self.table_constraint_end(lead).is_some() {
+                ListItem::AddedConstraint
+            } else {
+                ListItem::Action
+            };
+            let action = self.parse_single_alter_action(item)?;
+            alters_columns =
+                item == ListItem::ColumnAlteration || self.column_alteration_led_at(lead);
+            adds = item == ListItem::AddedConstraint
+                || self
+                    .any_words_end(
+                        lead,
+                        &[
+                            &["ADD"],
+                            &["WITH", "CHECK", "ADD"],
+                            &["WITH", "NOCHECK", "ADD"],
+                        ],
+                    )
+                    .is_some();
             let syntax_action = crate::syntax::SyntaxAlterTableAction {
                 leading_keyword: None,
                 span: action.span,
@@ -318,9 +422,8 @@ impl<'a> Parser<'a> {
                 || self.bare_column_alteration_at(i + 1, self.named_table_action_at(i).is_none()))
     }
 
-    /// One action; `continues` says it is a later `[COLUMN] <name>
-    /// <operation>` item of a list of column alterations.
-    fn parse_single_alter_action(&mut self, continues: bool) -> ParseResult<AstAlterTableAction> {
+    /// One action, or a later item of the list an earlier one starts.
+    fn parse_single_alter_action(&mut self, item: ListItem) -> ParseResult<AstAlterTableAction> {
         let expected = |p: &Self| {
             ParseError::new(
                 p.current_span(),
@@ -349,8 +452,10 @@ impl<'a> Parser<'a> {
         let first_idx = self.idx;
         let kind: AstAlterTableActionKind;
 
-        if continues {
+        if item == ListItem::ColumnAlteration {
             kind = self.parse_column_alteration(None, true, action_start)?;
+        } else if item == ListItem::AddedConstraint {
+            kind = self.parse_added_constraint(None)?;
         } else if start_tok.lexeme(self.source).eq_ignore_ascii_case("ADD")
             && self.is_row_access_policy_pattern(1)
         {
@@ -375,6 +480,15 @@ impl<'a> Parser<'a> {
         {
             // MODIFY COLUMN is an alias for ALTER COLUMN in Snowflake
             kind = self.parse_alter_column_action()?;
+        } else if self.words_end(self.idx, &["CLUSTER", "ON"]).is_some() {
+            // PostgreSQL `CLUSTER ON index`: the index a later `CLUSTER` orders by.
+            let start = start_tok.span.start;
+            let end = self.consume_until_comma_or_end()?;
+            kind = AstAlterTableActionKind::Unknown {
+                text: crate::ast::UnreadText {
+                    span: Span { start, end },
+                },
+            };
         } else if start_tok
             .lexeme(self.source)
             .eq_ignore_ascii_case("CLUSTER")
@@ -384,6 +498,18 @@ impl<'a> Parser<'a> {
             // Check for table-level policies: SET AGGREGATION POLICY or SET JOIN POLICY
             if self.is_table_level_policy_pattern() {
                 kind = self.parse_governance_action()?;
+            } else if let Some(owner) = self.take_owner_to()? {
+                // Databricks `SET OWNER TO principal`.
+                kind = owner;
+            } else if self.words_end(self.idx, &["SET", "LOCATION"]).is_some() {
+                // Databricks / Hive `SET LOCATION '…'`.
+                let start = start_tok.span.start;
+                let end = self.consume_until_comma_or_end()?;
+                kind = AstAlterTableActionKind::Unknown {
+                    text: crate::ast::UnreadText {
+                        span: Span { start, end },
+                    },
+                };
             } else {
                 kind = self.parse_set_action()?;
             }
@@ -416,14 +542,17 @@ impl<'a> Parser<'a> {
                 let _ = self.advance();
                 self.consume_until_comma_or_end()?
             } else {
-                self.consume_action_before(bound)
+                self.record_unparsed_secrets_of(|p| p.consume_statement_text_before(bound))
+                    .end
             };
             kind = match target {
                 Some(target) => AstAlterTableActionKind::SwitchTo { target },
                 None => AstAlterTableActionKind::GovernanceSpan {
-                    span: Span {
-                        start: action_start,
-                        end,
+                    text: crate::ast::UnreadText {
+                        span: Span {
+                            start: action_start,
+                            end,
+                        },
                     },
                 },
             };
@@ -432,16 +561,42 @@ impl<'a> Parser<'a> {
         }
 
         // An action kept as written whose leading words say what it is.
-        let kind = if let AstAlterTableActionKind::Unknown { span }
-        | AstAlterTableActionKind::GovernanceSpan { span } = kind
+        let kind = if let AstAlterTableActionKind::Unknown {
+            text: crate::ast::UnreadText { span },
+        }
+        | AstAlterTableActionKind::GovernanceSpan {
+            text: crate::ast::UnreadText { span },
+        } = kind
         {
-            match self.named_table_action_at(first_idx) {
-                Some(named) => AstAlterTableActionKind::NamedAction {
+            // T-SQL's `[ADD] [CONSTRAINT name] DEFAULT <value> FOR <column>`.
+            let from = self.words_end(first_idx, &["ADD"]).unwrap_or(first_idx);
+            self.record_constraint_default_secrets(from, self.idx);
+            let lead = self.named_table_action_lead(first_idx);
+            let read_to =
+                lead.and_then(|(named, past)| self.named_action_end(first_idx, past, named));
+            let (span, unread) = match read_to {
+                Some(end) => {
+                    self.leave_at_action_end(end)?;
+                    let end = self.last_consumed_span().map_or(span.end, |last| last.end);
+                    (
+                        Span {
+                            start: span.start,
+                            end,
+                        },
+                        None,
+                    )
+                }
+                None => (span, Some(crate::ast::UnreadText { span })),
+            };
+            match lead {
+                Some((named, _)) => AstAlterTableActionKind::NamedAction {
                     kind: named,
                     span,
+                    unread,
                     name_span: match named {
                         crate::ast::AstNamedTableAction::Inherit
-                        | crate::ast::AstNamedTableAction::NoInherit => {
+                        | crate::ast::AstNamedTableAction::NoInherit
+                        | crate::ast::AstNamedTableAction::AppendFrom => {
                             self.inherited_table_at(first_idx)
                         }
                         crate::ast::AstNamedTableAction::DropConstraint
@@ -480,6 +635,12 @@ impl<'a> Parser<'a> {
                         | crate::ast::AstNamedTableAction::RowLevelSecurity
                         | crate::ast::AstNamedTableAction::KeysState
                         | crate::ast::AstNamedTableAction::DropFeature
+                        | crate::ast::AstNamedTableAction::ReplaceColumns
+                        | crate::ast::AstNamedTableAction::SetLocation
+                        | crate::ast::AstNamedTableAction::RefreshSchedule
+                        | crate::ast::AstNamedTableAction::RefreshFiles
+                        | crate::ast::AstNamedTableAction::AddFiles
+                        | crate::ast::AstNamedTableAction::RemoveFiles
                         | crate::ast::AstNamedTableAction::PredictiveOptimization => {
                             self.dropped_object_name_at(first_idx)
                         }
@@ -519,52 +680,14 @@ impl<'a> Parser<'a> {
                     .advance()
                     .expect_invariant("COLUMN keyword consumed after match in parse_add_action");
                 return self.parse_added_columns(add_span, Some(col_tok.span));
-            } else if tok.lexeme(self.source).eq_ignore_ascii_case("CONSTRAINT") {
-                let constraint_idx = self.idx;
-                let constraint_tok = self.advance().expect_invariant(
-                    "CONSTRAINT keyword consumed after match in parse_add_action",
-                );
-                let details_start = self.current_span().start;
-                let end = self.consume_until_comma_or_end()?;
-                let details = self.parse_constraint_details(constraint_idx, self.idx);
-                let expressions = self.constraint_expressions(constraint_idx, self.idx);
-                let default_span = self.constraint_default(constraint_idx, self.idx);
-
-                return Ok(AstAlterTableActionKind::AddConstraint {
-                    add_span,
-                    constraint_span: Some(constraint_tok.span),
-                    details_span: Span {
-                        start: details_start,
-                        end,
-                    },
-                    details,
-                    expressions,
-                    default_span,
-                });
-            } else if (tok.lexeme(self.source).eq_ignore_ascii_case("FOREIGN")
-                && self.lexeme_at_is(self.idx + 1, "KEY"))
+            } else if tok.lexeme(self.source).eq_ignore_ascii_case("CONSTRAINT")
+                || (tok.lexeme(self.source).eq_ignore_ascii_case("FOREIGN")
+                    && self.lexeme_at_is(self.idx + 1, "KEY"))
                 || (tok.lexeme(self.source).eq_ignore_ascii_case("PRIMARY")
                     && self.lexeme_at_is(self.idx + 1, "KEY"))
                 || tok.lexeme(self.source).eq_ignore_ascii_case("UNIQUE")
             {
-                let kind_idx = self.idx;
-                let details_start = tok.span.start;
-                let end = self.consume_until_comma_or_end()?;
-                let details = self.parse_constraint_details(kind_idx, self.idx);
-                let expressions = self.constraint_expressions(kind_idx, self.idx);
-                let default_span = self.constraint_default(kind_idx, self.idx);
-
-                return Ok(AstAlterTableActionKind::AddConstraint {
-                    add_span,
-                    constraint_span: None,
-                    details_span: Span {
-                        start: details_start,
-                        end,
-                    },
-                    details,
-                    expressions,
-                    default_span,
-                });
+                return self.parse_added_constraint(add_span);
             } else if tok.lexeme(self.source).eq_ignore_ascii_case("DATA")
                 && self
                     .peek_at(self.idx + 1)
@@ -579,9 +702,11 @@ impl<'a> Parser<'a> {
 
         let end = self.consume_until_comma_or_end()?;
         Ok(AstAlterTableActionKind::Unknown {
-            span: Span {
-                start: add_tok.span.start,
-                end,
+            text: crate::ast::UnreadText {
+                span: Span {
+                    start: add_tok.span.start,
+                    end,
+                },
             },
         })
     }
@@ -592,12 +717,79 @@ impl<'a> Parser<'a> {
     /// column).
     fn bare_added_column_at(&self, i: usize) -> bool {
         let at = self.words_end(i, &["IF", "NOT", "EXISTS"]).unwrap_or(i);
-        self.peek_at(at).is_some_and(|name| {
-            self.can_be_identifier_token(name)
-                && !is_non_column_add_starter(name.lexeme(self.source))
-        }) && self.peek_at(at + 1).is_some_and(|next| {
-            self.can_be_identifier_token(next)
-                || matches!(next.kind, TokenKind::Keyword(Keyword::As))
+        // `ADD TRIGGER ON UPDATE`, `ADD SCHEDULE EVERY …`, `ADD FILES (…)`:
+        // a named action, no column.
+        let named = i.checked_sub(1).is_some_and(|add| {
+            matches!(
+                self.named_table_action_at(add),
+                Some(
+                    crate::ast::AstNamedTableAction::RefreshSchedule
+                        | crate::ast::AstNamedTableAction::AddFiles
+                )
+            )
+        });
+        !named
+            && self.peek_at(at).is_some_and(|name| {
+                self.can_be_identifier_token(name)
+                    && !is_non_column_add_starter(name.lexeme(self.source))
+            })
+            && self.peek_at(at + 1).is_some_and(|next| {
+                self.can_be_identifier_token(next)
+                    || matches!(next.kind, TokenKind::Keyword(Keyword::As))
+                    || self.set_type_at(at + 1)
+            })
+    }
+
+    /// The constraint at the current token, after its `ADD` or, with no
+    /// `add_span`, as a later item of the list an `ADD` adds.
+    fn parse_added_constraint(
+        &mut self,
+        add_span: Option<Span>,
+    ) -> ParseResult<AstAlterTableActionKind> {
+        let first = self.idx;
+        let constraint_span = if self.word_at(first, "CONSTRAINT") {
+            let tok = self
+                .advance()
+                .expect_invariant("CONSTRAINT keyword consumed after match");
+            Some(tok.span)
+        } else {
+            None
+        };
+        let start = self.current_span().start;
+        let text_end = self.consume_until_comma_or_end()?;
+        if constraint_span.is_some() || add_span.is_none() {
+            self.record_constraint_default_secrets(first, self.idx);
+        }
+        let read_to = self.table_constraint_end(first);
+        let (end, unread) = match read_to {
+            Some(past) => {
+                self.leave_at_action_end(past)?;
+                (
+                    self.last_consumed_span().map_or(text_end, |last| last.end),
+                    None,
+                )
+            }
+            None => (
+                text_end,
+                Some(crate::ast::UnreadText {
+                    span: Span {
+                        start,
+                        end: text_end,
+                    },
+                }),
+            ),
+        };
+        let details = self.parse_constraint_details(first, self.idx);
+        let expressions = self.constraint_expressions(first, self.idx);
+        let default_span = self.constraint_default(first, self.idx);
+        Ok(AstAlterTableActionKind::AddConstraint {
+            add_span,
+            constraint_span,
+            details_span: Span { start, end },
+            details,
+            expressions,
+            default_span,
+            unread,
         })
     }
 
@@ -619,7 +811,7 @@ impl<'a> Parser<'a> {
             .map(|t| t.span);
         if let Some(open) = open {
             let _ = self.advance();
-            let columns = self.parse_column_definitions()?;
+            let columns = self.parse_column_definitions(true)?;
             let close = self
                 .peek()
                 .filter(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::RParen)))
@@ -646,7 +838,7 @@ impl<'a> Parser<'a> {
             });
         }
         let start = self.current_span().start;
-        let columns = self.parse_column_definitions()?;
+        let columns = self.parse_column_definitions(false)?;
         let end = columns.last().map_or(start, |last| last.full_span.end);
         Ok(AstAlterTableActionKind::AddColumn {
             add_span,
@@ -654,6 +846,41 @@ impl<'a> Parser<'a> {
             if_not_exists_span,
             columns_span: Span { start, end },
             parenthesized: false,
+            columns,
+        })
+    }
+
+    /// The columns a `DROP COLUMN` names, `COLUMN` (`column_span`)
+    /// consumed: `[IF EXISTS]` and the columns, then `CASCADE` or `RESTRICT`
+    /// after one name or a list in parentheses.
+    fn parse_dropped_columns(
+        &mut self,
+        drop_span: Option<Span>,
+        column_span: Span,
+    ) -> ParseResult<AstAlterTableActionKind> {
+        let start = self.current_span().start;
+        self.consume_if_exists();
+        let (columns, list_end) = self.dropped_columns_at(self.idx);
+        let end = match list_end {
+            Some(list_end) => {
+                self.record_unparsed_secrets_of(|p| p.consume_statement_text_before(list_end))
+                    .end
+            }
+            None => {
+                let names = self
+                    .parens_end(self.idx)
+                    .or_else(|| self.object_name_end(self.idx))
+                    .unwrap_or(self.idx);
+                let end = self
+                    .any_words_end(names, &[&["CASCADE"], &["RESTRICT"]])
+                    .unwrap_or(names);
+                self.consume_action_text(end)?.end
+            }
+        };
+        Ok(AstAlterTableActionKind::DropColumn {
+            drop_span,
+            column_span: Some(column_span),
+            columns_span: Span { start, end },
             columns,
         })
     }
@@ -700,24 +927,7 @@ impl<'a> Parser<'a> {
                 let col_tok = self
                     .advance()
                     .expect_invariant("COLUMN keyword consumed after match in parse_drop_action");
-                let column_span = Some(col_tok.span);
-                let col_names_start = self.current_span().start;
-                self.consume_if_exists();
-                let (columns, list_end) = self.dropped_columns_at(self.idx);
-                let end = match list_end {
-                    Some(list_end) => self.consume_action_before(list_end),
-                    None => self.consume_until_comma_or_end()?,
-                };
-
-                return Ok(AstAlterTableActionKind::DropColumn {
-                    drop_span,
-                    column_span,
-                    columns_span: Span {
-                        start: col_names_start,
-                        end,
-                    },
-                    columns,
-                });
+                return self.parse_dropped_columns(drop_span, col_tok.span);
             } else if tok.lexeme(self.source).eq_ignore_ascii_case("CONSTRAINT") {
                 let constraint_tok = self.advance().expect_invariant(
                     "CONSTRAINT keyword consumed after match in parse_drop_action",
@@ -737,11 +947,15 @@ impl<'a> Parser<'a> {
                             .unwrap_or(k)
                     });
                 if let Some(item_end) = item_end.filter(|&e| e > self.idx + 1) {
-                    let end = self.consume_action_before(item_end);
+                    let end = self
+                        .record_unparsed_secrets_of(|p| p.consume_statement_text_before(item_end))
+                        .end;
                     return Ok(AstAlterTableActionKind::Unknown {
-                        span: Span {
-                            start: drop_tok.span.start,
-                            end,
+                        text: crate::ast::UnreadText {
+                            span: Span {
+                                start: drop_tok.span.start,
+                                end,
+                            },
                         },
                     });
                 }
@@ -824,11 +1038,19 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
+                let behavior_span = self
+                    .any_words_end(self.idx, &[&["RESTRICT"], &["CASCADE"]])
+                    .map(|end| {
+                        let span = self.tokens[self.idx].span;
+                        self.idx = end;
+                        span
+                    });
                 return Ok(AstAlterTableActionKind::DropPrimaryKey {
                     drop_span,
                     primary_span,
                     key_span,
                     if_exists_span,
+                    behavior_span,
                 });
             }
         }
@@ -837,9 +1059,11 @@ impl<'a> Parser<'a> {
         self.consume_if_exists();
         let end = self.consume_until_comma_or_end()?;
         Ok(AstAlterTableActionKind::Unknown {
-            span: Span {
-                start: drop_tok.span.start,
-                end,
+            text: crate::ast::UnreadText {
+                span: Span {
+                    start: drop_tok.span.start,
+                    end,
+                },
             },
         })
     }
@@ -936,9 +1160,11 @@ impl<'a> Parser<'a> {
 
         let end = self.consume_until_comma_or_end()?;
         Ok(AstAlterTableActionKind::Unknown {
-            span: Span {
-                start: rename_tok.span.start,
-                end,
+            text: crate::ast::UnreadText {
+                span: Span {
+                    start: rename_tok.span.start,
+                    end,
+                },
             },
         })
     }
@@ -976,7 +1202,11 @@ impl<'a> Parser<'a> {
             }
             let definition_start = self.current_span().start;
             let definition_first = self.idx;
-            let end = self.consume_until_comma_or_end()?;
+            let mut end = self.consume_until_comma_or_end()?;
+            if let Some(read) = self.redefined_column_end(definition_first) {
+                self.leave_at_action_end(read)?;
+                end = self.last_consumed_span().map_or(end, |last| last.end);
+            }
             return Ok(AstAlterTableActionKind::ChangeColumn {
                 change_span: change_tok.span,
                 column_span,
@@ -987,13 +1217,16 @@ impl<'a> Parser<'a> {
                     end: end.max(definition_start),
                 },
                 null_written: self.null_written(definition_first, self.idx),
+                placement: self.column_placement_in(definition_first, self.idx),
             });
         }
         let end = self.consume_until_comma_or_end()?;
         Ok(AstAlterTableActionKind::Unknown {
-            span: Span {
-                start: change_tok.span.start,
-                end,
+            text: crate::ast::UnreadText {
+                span: Span {
+                    start: change_tok.span.start,
+                    end,
+                },
             },
         })
     }
@@ -1007,7 +1240,9 @@ impl<'a> Parser<'a> {
             .expect_invariant("ALTER keyword consumed after caller match");
         if let Some((columns, close)) = self.column_alteration_list_at(self.idx) {
             let list_start = self.current_span().start;
-            let end = self.consume_action_before(close + 1);
+            let end = self
+                .record_unparsed_secrets_of(|p| p.consume_statement_text_before(close + 1))
+                .end;
             return Ok(AstAlterTableActionKind::AlterColumnList {
                 alter_span: alter_tok.span,
                 list_span: Span {
@@ -1057,7 +1292,9 @@ impl<'a> Parser<'a> {
 
         let end = self.consume_until_comma_or_end()?;
         Ok(AstAlterTableActionKind::Unknown {
-            span: Span { start, end },
+            text: crate::ast::UnreadText {
+                span: Span { start, end },
+            },
         })
     }
 
@@ -1072,6 +1309,9 @@ impl<'a> Parser<'a> {
         column_name_span: Span,
     ) -> ParseResult<AstAlterTableActionKind> {
         if let Some(next_tok) = self.peek_non_trivia() {
+            if self.set_type_at(self.idx) {
+                return self.finish_column_alteration(alter_span, column_span, column_name_span);
+            }
             if next_tok.lexeme(self.source).eq_ignore_ascii_case("SET") {
                 if self.is_tag_pattern() {
                     return self.parse_column_tag_action(alter_span, column_span, column_name_span);
@@ -1118,6 +1358,19 @@ impl<'a> Parser<'a> {
                     return self.parse_drop_column_mask(alter_span, column_span, column_name_span);
                 }
                 return self.parse_bq_alter_column_drop(alter_span, column_span, column_name_span);
+            } else if self.word_at(self.idx, "ADD") {
+                // SQL Server: `ADD MASKED WITH (FUNCTION = '…')`.
+                if let Some((mask, next)) = self.dynamic_mask_at(self.idx + 1) {
+                    let add_span = self.tokens[self.idx].span;
+                    self.idx = next;
+                    return Ok(AstAlterTableActionKind::AddColumnMasked {
+                        alter_span,
+                        column_span,
+                        column_name_span,
+                        add_span,
+                        mask,
+                    });
+                }
             }
         }
         self.finish_column_alteration(alter_span, column_span, column_name_span)
@@ -1133,6 +1386,7 @@ impl<'a> Parser<'a> {
                     .any(|word| name.lexeme(self.source).eq_ignore_ascii_case(word))
         });
         let operation_follows = self.column_operation_word_at(i + 1)
+            || (definition && self.set_type_at(i + 1))
             || (definition
                 && self
                     .peek_at(i + 1)
@@ -1147,31 +1401,47 @@ impl<'a> Parser<'a> {
             "TYPE", "SET", "DROP", "RESET", "ADD", "OPTIONS", "COMMENT", "UNSET", "FIRST", "AFTER",
             "SYNC",
         ];
-        OPERATIONS.iter().any(|word| self.word_at(i, word))
+        OPERATIONS.iter().any(|word| self.word_at(i, word)) && !self.set_type_at(i)
+    }
+
+    /// Whether MySQL's type `SET('a', …)` is at `i`: its parentheses hold
+    /// strings, those of PostgreSQL's operation `SET (n_distinct = 5)` names.
+    fn set_type_at(&self, i: usize) -> bool {
+        self.word_at(i, "SET")
+            && self.parens_end(i + 1).is_some()
+            && self.one_literal_at(i + 2).is_some()
     }
 
     /// Whether an item of a list of column alterations, `[COLUMN] <name>
     /// <operation>`, starts at `i`. A word that leads another action is no
     /// column name.
     pub(crate) fn column_alteration_item_at(&self, i: usize) -> bool {
-        const ACTION_LEADS: &[&str] = &[
-            "ADD", "DROP", "ALTER", "MODIFY", "CHANGE", "RENAME", "CLUSTER", "SET", "UNSET",
-            "SWAP", "SUSPEND", "RESUME",
-        ];
         if self.word_at(i, "COLUMN") {
             return self
                 .peek_at(i + 1)
                 .is_some_and(|name| self.can_be_identifier_token(name));
         }
-        !ACTION_LEADS.iter().any(|word| self.word_at(i, word))
+        !self.action_word_at(i)
             && self.named_table_action_at(i).is_none()
             && self.bare_column_alteration_at(i, true)
     }
 
-    /// Each item's column name, and the index of the closing parenthesis,
-    /// of `( [COLUMN] <name> <operation>, … )` opening at `open`; `None`
-    /// where an item is not a column alteration.
-    fn column_alteration_list_at(&self, open: usize) -> Option<(Vec<Span>, usize)> {
+    /// Whether the token at `i` is a word that leads an action.
+    fn action_word_at(&self, i: usize) -> bool {
+        const ACTION_LEADS: &[&str] = &[
+            "ADD", "DROP", "ALTER", "MODIFY", "CHANGE", "RENAME", "CLUSTER", "SET", "UNSET",
+            "SWAP", "SUSPEND", "RESUME",
+        ];
+        ACTION_LEADS.iter().any(|word| self.word_at(i, word))
+    }
+
+    /// Each item, and the index of the closing parenthesis, of `( [COLUMN]
+    /// <name> <operation>, … )` opening at `open`; `None` where an item is
+    /// not a column alteration.
+    fn column_alteration_list_at(
+        &self,
+        open: usize,
+    ) -> Option<(Vec<AstListedColumnAlteration>, usize)> {
         let opens = self
             .peek_at(open)
             .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)));
@@ -1195,7 +1465,10 @@ impl<'a> Parser<'a> {
                 } else {
                     item
                 };
-                columns.push(self.peek_at(name_at)?.span);
+                columns.push(AstListedColumnAlteration {
+                    name_span: self.peek_at(name_at)?.span,
+                    placement: self.column_placement_in(name_at + 1, k),
+                });
                 item = k + 1;
             } else if matches!(kind, TokenKind::Punctuation(Punctuation::LParen)) {
                 depth += 1;
@@ -1208,7 +1481,7 @@ impl<'a> Parser<'a> {
 
     /// Whether an alter-column clause starts at `i`: `COMMENT '…'`, `FIRST`,
     /// `AFTER <column>`, `TYPE <type>`, `{SET | DROP} {NOT NULL | DEFAULT |
-    /// MASK}`, `SYNC IDENTITY`.
+    /// MASK}`, `{SET | UNSET} TAGS`, `SYNC IDENTITY`.
     fn alter_column_clause_at(&self, i: usize) -> bool {
         let ends_action = |k: usize| {
             self.peek_at(k).is_none_or(|t| {
@@ -1227,7 +1500,7 @@ impl<'a> Parser<'a> {
         let commented = self.word_at(i, "COMMENT")
             && self
                 .peek_at(i + 1)
-                .is_some_and(|t| matches!(t.kind, TokenKind::Literal(LiteralKind::String)));
+                .is_some_and(|t| t.kind.is_string_literal());
         commented
             || (self.word_at(i, "FIRST") && ends_action(i + 1))
             || (self.word_at(i, "AFTER") && is_name(i + 1) && ends_action(i + 2))
@@ -1242,6 +1515,8 @@ impl<'a> Parser<'a> {
                         &["DROP", "DEFAULT"],
                         &["SET", "MASK"],
                         &["DROP", "MASK"],
+                        &["SET", "TAGS"],
+                        &["UNSET", "TAGS"],
                         &["SYNC", "IDENTITY"],
                     ],
                 )
@@ -1279,6 +1554,13 @@ impl<'a> Parser<'a> {
             if self.idx > after_first {
                 end = rest_end;
             }
+            let past = self
+                .column_operation_end(op_first)
+                .or_else(|| self.redefined_column_end(op_first));
+            if let Some(past) = past {
+                self.leave_at_action_end(past)?;
+                end = self.last_consumed_span().map_or(end, |last| last.end);
+            }
         }
         let default_span = self
             .words_end(op_first, &["SET", "DEFAULT"])
@@ -1286,7 +1568,11 @@ impl<'a> Parser<'a> {
             .map(|first| first.span.start)
             .filter(|start| *start < end)
             .map(|start| Span { start, end });
-        let nullability = if self.column_operation_word_at(op_first) {
+        let nullability = if self.words_end(op_first, &["DROP", "NOT", "NULL"]).is_some() {
+            AstAlteredNullability::NotNullDropped
+        } else if self.words_end(op_first, &["SET", "NOT", "NULL"]).is_some() {
+            AstAlteredNullability::NotNullSet
+        } else if self.column_operation_word_at(op_first) {
             AstAlteredNullability::Kept
         } else {
             AstAlteredNullability::Redefined {
@@ -1304,6 +1590,7 @@ impl<'a> Parser<'a> {
             nullability,
             altered_type,
             default_span,
+            placement: self.column_placement_in(op_first, self.idx),
         })
     }
 
@@ -1329,7 +1616,7 @@ impl<'a> Parser<'a> {
 
     /// The span of the data type whose name starts at token `at`: its name,
     /// and the parenthesized list after it where one is written.
-    fn data_type_span_at(&self, at: usize) -> Option<Span> {
+    pub(crate) fn data_type_span_at(&self, at: usize) -> Option<Span> {
         let (next, name) = self.name_span_at(at, crate::parser::core::NamePosition::DataType)?;
         let opens = self
             .peek_at(next)
@@ -1337,25 +1624,12 @@ impl<'a> Parser<'a> {
         if !opens {
             return Some(name);
         }
-        let mut depth = 0usize;
-        for k in next.. {
-            let tok = self.peek_at(k)?;
-            if matches!(tok.kind, TokenKind::Eof) {
-                return None;
-            }
-            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-                depth += 1;
-            } else if matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen)) {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(Span {
-                        start: name.start,
-                        end: tok.span.end,
-                    });
-                }
-            }
-        }
-        None
+        // The type's parameters close before its statement or batch ends.
+        let past = self.parens_end(next)?;
+        Some(Span {
+            start: name.start,
+            end: self.tokens[past - 1].span.end,
+        })
     }
 
     /// The name of the constraint, index or key a `DROP` action whose first
@@ -1378,12 +1652,43 @@ impl<'a> Parser<'a> {
             .map(|tok| tok.span)
     }
 
-    /// The parent table a `[NO] INHERIT` action whose first token is at `i`
-    /// names.
+    /// The table a `[NO] INHERIT` or `APPEND FROM` action whose first
+    /// token is at `i` names.
     fn inherited_table_at(&self, i: usize) -> Option<Span> {
-        let past = self.any_words_end(i, &[&["INHERIT"], &["NO", "INHERIT"]])?;
+        let past =
+            self.any_words_end(i, &[&["INHERIT"], &["NO", "INHERIT"], &["APPEND", "FROM"]])?;
         self.name_span_at(past, NamePosition::Object)
             .map(|(_, span)| span)
+    }
+
+    /// Where the tokens from `from` to `to` place a column: the last
+    /// `FIRST`, or `AFTER` and a name, outside parentheses.
+    fn column_placement_in(&self, from: usize, to: usize) -> Option<AstColumnPlacement> {
+        let to = to.min(self.tokens.len());
+        let mut depth = 0usize;
+        let mut placement = None;
+        for at in from..to {
+            let tok = &self.tokens[at];
+            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
+                depth += 1;
+            } else if matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen)) {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && self.word_at(at, "FIRST") {
+                placement = Some(AstColumnPlacement::First { span: tok.span });
+            } else if depth == 0 && self.word_at(at, "AFTER") {
+                let column = self
+                    .tokens
+                    .get(at + 1)
+                    .filter(|column| at + 1 < to && self.can_be_identifier_token(column));
+                if let Some(column) = column {
+                    placement = Some(AstColumnPlacement::After {
+                        span: tok.span,
+                        column_span: column.span,
+                    });
+                }
+            }
+        }
+        placement
     }
 
     /// What a column definition or operation, its tokens from `from` to
@@ -1475,9 +1780,973 @@ impl<'a> Parser<'a> {
     /// What the action whose first token is at `i` is, by its leading
     /// words, for an action the parser keeps as written.
     fn named_table_action_at(&self, i: usize) -> Option<crate::ast::AstNamedTableAction> {
+        self.named_table_action_lead(i).map(|(named, _)| named)
+    }
+
+    /// The index past the named action at `i`, its leading words ending at
+    /// `past`, where its syntax ends. `None` where it is not written so.
+    pub(crate) fn named_action_end(
+        &mut self,
+        i: usize,
+        past: usize,
+        named: crate::ast::AstNamedTableAction,
+    ) -> Option<usize> {
+        use crate::ast::AstNamedTableAction as N;
+        let names_or_all = |p: &Self, k: usize| {
+            p.words_end(k, &["ALL"])
+                .or_else(|| p.comma_list_end(k, |j| p.object_name_end(j)))
+        };
+        let literal = |p: &Self, k: usize| p.literal_end(k);
+        match named {
+            N::DropConstraint | N::DropIndex | N::DropForeignKey | N::DropCheck | N::DropUnique => {
+                let k = self.words_end(past, &["IF", "EXISTS"]).unwrap_or(past);
+                let k = self.parens_end(k).or_else(|| self.object_name_end(k))?;
+                let k = self.with_parens_end(k).unwrap_or(k);
+                Some(
+                    self.any_words_end(k, &[&["CASCADE"], &["RESTRICT"]])
+                        .unwrap_or(k),
+                )
+            }
+            N::AddPrimaryKey | N::AddUnique => self.key_constraint_end(past),
+            N::AddCheck | N::AddDefault => self.table_constraint_end(self.words_end(i, &["ADD"])?),
+            N::AddIndex => self.added_index_end(past),
+            N::AddPeriod => self
+                .words_end(past, &["FOR", "SYSTEM_TIME"])
+                .and_then(|k| self.parens_end(k)),
+            N::DropPeriod => self.words_end(past, &["FOR", "SYSTEM_TIME"]),
+            N::AddPartition => {
+                if let Some(k) = self.words_end(past, &["PARTITIONS"]) {
+                    return self.number_end(k);
+                }
+                let mut k = past;
+                loop {
+                    k = self.parens_end(k)?;
+                    if let Some(at) = self.words_end(k, &["LOCATION"]) {
+                        k = literal(self, at)?;
+                    }
+                    match self.words_end(k, &["PARTITION"]) {
+                        Some(next) => k = next,
+                        None => return Some(k),
+                    }
+                }
+            }
+            N::DropPartition => {
+                if let Some(k) = self.words_end(past, &["LOCATION"]) {
+                    return literal(self, k);
+                }
+                let Some(mut k) = self.parens_end(past) else {
+                    return names_or_all(self, past);
+                };
+                while let Some(next) = self
+                    .comma_at(k)
+                    .then(|| self.words_end(k + 1, &["PARTITION"]))
+                    .flatten()
+                {
+                    k = self.parens_end(next)?;
+                }
+                Some(self.words_end(k, &["PURGE"]).unwrap_or(k))
+            }
+            N::CheckConstraint
+            | N::NocheckConstraint
+            | N::ChangeTracking
+            | N::FiletableNamespace => self.tsql_table_action_end(i),
+            // T-SQL's lists triggers; after another dialect's one name, a
+            // comma starts the next action.
+            N::EnableTrigger | N::DisableTrigger => {
+                if self.dialect.uses_optional_statement_terminators() {
+                    names_or_all(self, past)
+                } else {
+                    self.object_name_end(past)
+                }
+            }
+            N::Rebuild => match self.words_end(past, &["PARTITION"]) {
+                Some(k) if !self.eq_at(k) => names_or_all(self, k),
+                Some(_) | None => self.tsql_table_action_end(i),
+            },
+            N::RenameIndex | N::RenameConstraint => {
+                let k = self.object_name_end(past)?;
+                self.object_name_end(self.words_end(k, &["TO"])?)
+            }
+            N::AlterIndex => {
+                let k = self.object_name_end(past)?;
+                if let Some(k) = self.any_words_end(k, &[&["VISIBLE"], &["INVISIBLE"]]) {
+                    return Some(k);
+                }
+                let k = self.words_end(k, &["REBUILD"])?;
+                let k = self.words_end(k, &["NONCLUSTERED"]).unwrap_or(k);
+                Some(self.with_parens_end(k).unwrap_or(k))
+            }
+            N::AlterConstraint => {
+                let k = self.object_name_end(past)?;
+                let k = self.parens_end(k).unwrap_or(k);
+                Some(self.constraint_options_end(k))
+            }
+            N::ValidateConstraint | N::RuleState | N::Inherit | N::NoInherit => {
+                self.object_name_end(past)
+            }
+            N::TableOption => self.table_options_end(i),
+            N::ReplicaIdentity => self
+                .any_words_end(past, &[&["DEFAULT"], &["FULL"], &["NOTHING"]])
+                .or_else(|| {
+                    self.words_end(past, &["USING", "INDEX"])
+                        .and_then(|k| self.object_name_end(k))
+                }),
+            N::Distribution => {
+                if self.words_end(i, &["ALTER", "DISTKEY"]).is_some() {
+                    return self.object_name_end(past);
+                }
+                if self.words_end(i, &["ALTER", "ENCODE"]).is_some() {
+                    return self.words_end(past, &["AUTO"]);
+                }
+                if self.words_end(i, &["ALTER", "DISTSTYLE"]).is_some() {
+                    return self
+                        .any_words_end(past, &[&["ALL"], &["EVEN"], &["AUTO"]])
+                        .or_else(|| {
+                            self.words_end(past, &["KEY", "DISTKEY"])
+                                .and_then(|k| self.object_name_end(k))
+                        });
+                }
+                self.parens_end(past)
+                    .or_else(|| self.any_words_end(past, &[&["AUTO"], &["NONE"]]))
+            }
+            N::PartitionMaintenance => self.partition_maintenance_end(i, past),
+            N::SearchOptimization => match self.words_end(past, &["ON"]) {
+                Some(k) => self.comma_list_end(k, |j| {
+                    let k = self.option_value_end(j)?;
+                    Some(self.parens_end(k).unwrap_or(k))
+                }),
+                None => Some(past),
+            },
+            N::ResetOptions | N::ReplaceColumns | N::AddFiles | N::RemoveFiles => {
+                self.parens_end(past)
+            }
+            N::RowLevelSecurity => {
+                let k = self.any_words_end(past, &[&["ON"], &["OFF"]])?;
+                let k = self
+                    .any_words_end(
+                        k,
+                        &[
+                            &["CONJUNCTION", "TYPE", "AND"],
+                            &["CONJUNCTION", "TYPE", "OR"],
+                        ],
+                    )
+                    .unwrap_or(k);
+                Some(self.words_end(k, &["FOR", "DATASHARES"]).unwrap_or(k))
+            }
+            N::KeysState => Some(past),
+            // Its state is written before the words or after them.
+            N::PredictiveOptimization => match self.words_end(i, &["PREDICTIVE"]) {
+                Some(_) => self.any_words_end(past, &[&["ENABLE"], &["DISABLE"], &["INHERIT"]]),
+                None => Some(past),
+            },
+            N::DropFeature => {
+                let k = literal(self, past).or_else(|| self.object_name_end(past))?;
+                Some(self.words_end(k, &["TRUNCATE", "HISTORY"]).unwrap_or(k))
+            }
+            N::SetLocation => literal(self, past),
+            N::RefreshSchedule => self.refresh_schedule_end(i),
+            N::RefreshFiles => Some(
+                literal(self, past)
+                    .or_else(|| self.words_end(past, &["COPY", "SESSION"]))
+                    .unwrap_or(past),
+            ),
+            N::AppendFrom => {
+                let k = self.object_name_end(past)?;
+                Some(
+                    self.any_words_end(k, &[&["IGNOREEXTRA"], &["FILLTARGET"]])
+                        .unwrap_or(k),
+                )
+            }
+        }
+    }
+
+    /// Leaves the parser at `end`, where the syntax of the action just
+    /// consumed ends: on past the commas in that syntax, or back to it.
+    fn leave_at_action_end(&mut self, end: usize) -> ParseResult<()> {
+        while self.idx < end {
+            self.advance()
+                .expect_invariant("a token before the action's end");
+            self.consume_until_comma_or_end()?;
+        }
+        self.idx = end;
+        Ok(())
+    }
+
+    /// Consumes an action's text up to `end`, where its syntax ends, and
+    /// returns its span: empty at the current token where that is `end`.
+    fn consume_action_text(&mut self, end: usize) -> ParseResult<Span> {
+        let (first, start) = (self.idx, self.current_span().start);
+        self.consume_until_comma_or_end()?;
+        self.leave_at_action_end(end)?;
+        let end = self
+            .last_consumed_span()
+            .filter(|_| self.idx > first)
+            .map_or(start, |last| last.end);
+        Ok(Span { start, end })
+    }
+
+    /// The index past the expression at `i`. The current token is left
+    /// where it is.
+    pub(crate) fn expr_end(&mut self, i: usize) -> Option<usize> {
+        let at = self.idx;
+        self.idx = i;
+        let end = self.try_read(|p| p.parse_expr_without_recovery().map(|_| p.idx));
+        self.idx = at;
+        end
+    }
+
+    /// The index past the parenthesized condition at `i`; `None` where the
+    /// parentheses do not hold one expression.
+    pub(crate) fn condition_end(&mut self, i: usize) -> Option<usize> {
+        let past = self.parens_end(i)?;
+        self.expr_of_tokens(i + 1, past - 1)?;
+        Some(past)
+    }
+
+    /// The index past an `EXCLUDE` element at `i`: `expression [COLLATE
+    /// collation] [opclass [(parameters)]] [ASC | DESC] [NULLS {FIRST |
+    /// LAST}] WITH operator`.
+    fn exclusion_element_end(&mut self, i: usize) -> Option<usize> {
+        let k = self.expr_end(i)?;
+        let k = self
+            .words_end(k, &["COLLATE"])
+            .and_then(|at| self.object_name_end(at))
+            .unwrap_or(k);
+        let ordering = |p: &Self, at: usize| {
+            ["WITH", "ASC", "DESC", "NULLS"]
+                .iter()
+                .any(|word| p.word_at(at, word))
+        };
+        let k = if self.is_word_at(k) && !ordering(self, k) {
+            let class = self.object_name_end(k)?;
+            self.parens_end(class).unwrap_or(class)
+        } else {
+            k
+        };
+        let k = self.any_words_end(k, &[&["ASC"], &["DESC"]]).unwrap_or(k);
+        let k = self
+            .any_words_end(k, &[&["NULLS", "FIRST"], &["NULLS", "LAST"]])
+            .unwrap_or(k);
+        let k = self.words_end(k, &["WITH"])?;
+        if let Some(at) = self.words_end(k, &["OPERATOR"]) {
+            return self.parens_end(at);
+        }
+        let operators = self.tokens[k.min(self.tokens.len())..]
+            .iter()
+            .take_while(|t| matches!(t.kind, TokenKind::Operator(_)))
+            .count();
+        (operators > 0).then_some(k + operators)
+    }
+
+    /// The index past the operation on part of a column at `i`; past its
+    /// first word where it is not written as one. `None` for one that
+    /// writes a type or a default's value.
+    pub(crate) fn column_operation_end(&self, i: usize) -> Option<usize> {
+        const WORDS: &[&[&str]] = &[
+            &["SET", "NOT", "NULL"],
+            &["DROP", "NOT", "NULL"],
+            &["DROP", "DEFAULT"],
+            &["SET", "VISIBLE"],
+            &["SET", "INVISIBLE"],
+            &["DROP", "IDENTITY", "IF", "EXISTS"],
+            &["DROP", "IDENTITY"],
+            &["DROP", "EXPRESSION", "IF", "EXISTS"],
+            &["DROP", "EXPRESSION"],
+            &["DROP", "MASK"],
+            &["UNSET", "COMMENT"],
+            &["SYNC", "IDENTITY"],
+            &["FIRST"],
+            &["SET", "STATISTICS", "DEFAULT"],
+            &["SET", "STORAGE", "DEFAULT"],
+            &["SET", "COMPRESSION", "DEFAULT"],
+        ];
+        // T-SQL's.
+        const PROPERTIES: &[&str] = &["ROWGUIDCOL", "PERSISTED", "SPARSE", "HIDDEN", "MASKED"];
+        let writes_more = self
+            .any_words_end(
+                i,
+                &[&["TYPE"], &["SET", "DATA", "TYPE"], &["SET", "DEFAULT"]],
+            )
+            .is_some();
+        if writes_more || !self.column_operation_word_at(i) {
+            return None;
+        }
+        let property = || {
+            let k = self.any_words_end(i, &[&["ADD"], &["DROP"]])?;
+            let k = self
+                .words_end(k, &["NOT", "FOR", "REPLICATION"])
+                .or_else(|| {
+                    PROPERTIES
+                        .iter()
+                        .find_map(|word| self.words_end(k, &[word]))
+                })?;
+            Some(self.with_parens_end(k).unwrap_or(k))
+        };
+        let identity = || {
+            let k = self.any_words_end(
+                i,
+                &[
+                    &["ADD", "GENERATED", "ALWAYS", "AS", "IDENTITY"],
+                    &["ADD", "GENERATED", "BY", "DEFAULT", "AS", "IDENTITY"],
+                ],
+            )?;
+            Some(self.parens_end(k).unwrap_or(k))
+        };
+        // PostgreSQL's changes of an identity column, one after another.
+        let identity_options = || {
+            let option = |k: usize| {
+                self.any_words_end(
+                    k,
+                    &[
+                        &["SET", "GENERATED", "ALWAYS"],
+                        &["SET", "GENERATED", "BY", "DEFAULT"],
+                    ],
+                )
+                .or_else(|| {
+                    self.words_end(k, &["SET"])
+                        .and_then(|at| self.sequence_option_end(at))
+                })
+                .or_else(|| {
+                    self.words_end(k, &["RESTART"])
+                        .and_then(|_| self.sequence_option_end(k))
+                })
+            };
+            let mut k = option(i)?;
+            while let Some(next) = option(k) {
+                k = next;
+            }
+            Some(k)
+        };
+        let named = self.any_words_end(
+            i,
+            &[&["AFTER"], &["SET", "STORAGE"], &["SET", "COMPRESSION"]],
+        );
+        let listed = self.any_words_end(
+            i,
+            &[
+                &["SET", "EXPRESSION", "AS"],
+                &["SET", "TAGS"],
+                &["UNSET", "TAGS"],
+                &["SET"],
+                &["RESET"],
+                &["OPTIONS"],
+            ],
+        );
+        let mask = || {
+            let k = self.object_name_end(self.words_end(i, &["SET", "MASK"])?)?;
+            Some(
+                self.words_end(k, &["USING", "COLUMNS"])
+                    .and_then(|at| self.parens_end(at))
+                    .unwrap_or(k),
+            )
+        };
+        let end = self
+            .any_words_end(i, WORDS)
+            .or_else(property)
+            .or_else(identity)
+            .or_else(mask)
+            .or_else(|| {
+                let text = self.words_end(i, &["COMMENT"])?;
+                self.literal_end(text)
+            })
+            .or_else(|| {
+                let number = self.words_end(i, &["SET", "STATISTICS"])?;
+                self.number_end(number)
+            })
+            .or_else(|| named.and_then(|k| self.object_name_end(k)))
+            .or_else(|| listed.and_then(|k| self.parens_end(k)))
+            .or_else(identity_options);
+        Some(end.unwrap_or(i + 1))
+    }
+
+    /// The index past the new definition, or the new type (`[SET DATA] TYPE
+    /// type [COLLATE name]`), of a column at `i`; past `i` where it is not
+    /// written as one. `None` for `SET DEFAULT`, and for `TYPE … USING …`,
+    /// whose expression is not parsed.
+    fn redefined_column_end(&mut self, i: usize) -> Option<usize> {
+        use crate::parser::create_table::ColumnValue;
+        if self.words_end(i, &["SET", "DEFAULT"]).is_some() {
+            return None;
+        }
+        let type_at = self
+            .any_words_end(i, &[&["SET", "DATA", "TYPE"], &["TYPE"]])
+            .unwrap_or(i);
+        let mut end = self.altered_definition_end(type_at, ColumnValue::Literal);
+        // T-SQL's `ALTER COLUMN c type WITH (ONLINE = ON)`.
+        end = self.with_parens_end(end).unwrap_or(end);
+        let end = end.max(i + 1);
+        (!self.word_at(end, "USING")).then_some(end)
+    }
+
+    pub(crate) fn eq_at(&self, i: usize) -> bool {
+        self.tokens
+            .get(i)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Operator(crate::lexer::Operator::Eq)))
+    }
+
+    /// The index past `WITH (…)` at `i`.
+    pub(crate) fn with_parens_end(&self, i: usize) -> Option<usize> {
+        self.words_end(i, &["WITH"])
+            .and_then(|k| self.parens_end(k))
+    }
+
+    /// The index past the options of a constraint from `i` on. T-SQL's
+    /// `ENABLE TRIGGER` and `DISABLE TRIGGER` there are statements.
+    pub(crate) fn constraint_options_end(&self, i: usize) -> usize {
+        const OPTIONS: &[&[&str]] = &[
+            &["NOT", "DEFERRABLE"],
+            &["DEFERRABLE"],
+            &["INITIALLY", "DEFERRED"],
+            &["INITIALLY", "IMMEDIATE"],
+            &["NOT", "ENFORCED"],
+            &["ENFORCED"],
+            &["NOT", "VALID"],
+            &["NO", "INHERIT"],
+            &["ENABLE"],
+            &["DISABLE"],
+            &["VALIDATE"],
+            &["NOVALIDATE"],
+            &["RELY"],
+            &["NORELY"],
+        ];
+        let mut k = i;
+        loop {
+            let comment = self
+                .words_end(k, &["COMMENT"])
+                .and_then(|at| self.literal_end(at));
+            let option = self
+                .any_words_end(k, OPTIONS)
+                .filter(|&next| !self.word_at(next, "TRIGGER"));
+            match comment.or(option) {
+                Some(next) => k = next,
+                None => return k,
+            }
+        }
+    }
+
+    /// The index past MySQL's options of an index from `i` on.
+    fn index_options_end(&self, i: usize) -> usize {
+        let mut k = i;
+        loop {
+            let flag = self.any_words_end(
+                k,
+                &[
+                    &["VISIBLE"],
+                    &["INVISIBLE"],
+                    &["USING", "BTREE"],
+                    &["USING", "HASH"],
+                ],
+            );
+            let size = self
+                .words_end(k, &["KEY_BLOCK_SIZE"])
+                .and_then(|at| self.eq_value_end(at).or_else(|| self.number_end(at)));
+            let parser = self
+                .words_end(k, &["WITH", "PARSER"])
+                .and_then(|at| self.object_name_end(at));
+            let comment = self
+                .words_end(k, &["COMMENT"])
+                .and_then(|at| self.literal_end(at));
+            match flag.or(size).or(parser).or(comment) {
+                Some(next) => k = next,
+                None => return k,
+            }
+        }
+    }
+
+    /// The index past what follows `ADD {PRIMARY KEY | UNIQUE}` at `i`.
+    fn key_constraint_end(&self, i: usize) -> Option<usize> {
+        // PostgreSQL `USING INDEX name`.
+        if let Some(k) = self.words_end(i, &["USING", "INDEX"]) {
+            return self
+                .object_name_end(k)
+                .map(|k| self.constraint_options_end(k));
+        }
+        let k = self
+            .any_words_end(
+                i,
+                &[
+                    &["NULLS", "NOT", "DISTINCT"],
+                    &["NULLS", "DISTINCT"],
+                    &["CLUSTERED"],
+                    &["NONCLUSTERED", "HASH"],
+                    &["NONCLUSTERED"],
+                    &["INDEX"],
+                    &["KEY"],
+                ],
+            )
+            .unwrap_or(i);
+        let using = |k: usize| self.any_words_end(k, &[&["USING", "BTREE"], &["USING", "HASH"]]);
+        let k = match using(k) {
+            Some(k) => k,
+            None => {
+                let k = self.object_name_end(k).unwrap_or(k);
+                using(k).unwrap_or(k)
+            }
+        };
+        let k = self.index_parameters_end(self.parens_end(k)?);
+        let k = self.filegroup_end(k).unwrap_or(k);
+        Some(self.constraint_options_end(self.index_options_end(k)))
+    }
+
+    /// The index past `[INCLUDE (…)] [WITH {FILLFACTOR = n | (…)}] [USING
+    /// INDEX TABLESPACE name]` at `i`.
+    pub(crate) fn index_parameters_end(&self, i: usize) -> usize {
+        let k = self
+            .words_end(i, &["INCLUDE"])
+            .and_then(|at| self.parens_end(at))
+            .unwrap_or(i);
+        let k = self
+            .words_end(k, &["WITH", "FILLFACTOR"])
+            .and_then(|at| self.eq_value_end(at))
+            .unwrap_or(k);
+        let k = self.with_parens_end(k).unwrap_or(k);
+        self.words_end(k, &["USING", "INDEX", "TABLESPACE"])
+            .and_then(|at| self.object_name_end(at))
+            .unwrap_or(k)
+    }
+
+    /// The index past the table constraint at `i`, `[CONSTRAINT [IF NOT
+    /// EXISTS] [name]]` and what it constrains, where its syntax ends.
+    /// `None` where it is not written so.
+    pub(crate) fn table_constraint_end(&mut self, i: usize) -> Option<usize> {
+        let Some(k) = self.words_end(i, &["CONSTRAINT"]) else {
+            return self.constraint_body_end(i);
+        };
+        let k = self.words_end(k, &["IF", "NOT", "EXISTS"]).unwrap_or(k);
+        self.object_name_end(k)
+            .and_then(|body| self.constraint_body_end(body))
+            .or_else(|| self.constraint_body_end(k))
+    }
+
+    /// [`Self::table_constraint_end`] past the constraint's name.
+    fn constraint_body_end(&mut self, i: usize) -> Option<usize> {
+        if let Some(k) = self.any_words_end(i, &[&["PRIMARY", "KEY"], &["UNIQUE"]]) {
+            return self.key_constraint_end(k);
+        }
+        if let Some(k) = self.words_end(i, &["FOREIGN", "KEY"]) {
+            // MySQL's may name its index.
+            let columns = self
+                .parens_end(k)
+                .or_else(|| self.parens_end(self.object_name_end(k)?))?;
+            return self.foreign_key_end(columns);
+        }
+        if let Some(k) = self.words_end(i, &["CHECK"]) {
+            let k = self
+                .words_end(k, &["NOT", "FOR", "REPLICATION"])
+                .unwrap_or(k);
+            return self
+                .condition_end(k)
+                .map(|k| self.constraint_options_end(k));
+        }
+        if let Some(k) = self.words_end(i, &["DEFAULT"]) {
+            let column = (k..self.tokens.len())
+                .take_while(|&at| !ends_statement(&self.tokens[at]))
+                .find(|&at| self.word_at(at, "FOR"))?;
+            self.expr_of_tokens(k, column)?;
+            let k = self.object_name_end(column + 1)?;
+            return Some(self.words_end(k, &["WITH", "VALUES"]).unwrap_or(k));
+        }
+        if let Some(k) = self.words_end(i, &["NOT", "NULL"]) {
+            return self
+                .object_name_end(k)
+                .map(|k| self.constraint_options_end(k));
+        }
+        if let Some(k) = self.words_end(i, &["EXCLUDE"]) {
+            let k = self
+                .words_end(k, &["USING"])
+                .and_then(|at| self.object_name_end(at))
+                .unwrap_or(k);
+            let close = self.parens_end(k)? - 1;
+            let mut from = k + 1;
+            loop {
+                let past = self.exclusion_element_end(from)?;
+                if past == close {
+                    break;
+                }
+                if !matches!(
+                    self.tokens.get(past)?.kind,
+                    TokenKind::Punctuation(Punctuation::Comma)
+                ) {
+                    return None;
+                }
+                from = past + 1;
+            }
+            let k = self.index_parameters_end(close + 1);
+            let k = self
+                .words_end(k, &["WHERE"])
+                .and_then(|at| self.condition_end(at))
+                .unwrap_or(k);
+            return Some(self.constraint_options_end(k));
+        }
+        if let Some(k) = self.words_end(i, &["CONNECTION"]) {
+            let k = self.parens_end(k)?;
+            return Some(
+                self.words_end(k, &["ON", "DELETE"])
+                    .and_then(|at| self.referential_action_end(at))
+                    .unwrap_or(k),
+            );
+        }
+        let k = self.condition_end(self.words_end(i, &["EXPECT"])?)?;
+        Some(
+            self.any_words_end(
+                k,
+                &[
+                    &["ON", "VIOLATION", "FAIL", "UPDATE"],
+                    &["ON", "VIOLATION", "DROP", "ROW"],
+                ],
+            )
+            .unwrap_or(k),
+        )
+    }
+
+    /// The index past a foreign key's `REFERENCES …` at `i`, its options in
+    /// any order.
+    pub(crate) fn foreign_key_end(&self, i: usize) -> Option<usize> {
+        let mut k = self.references_clause_end(i)?;
+        loop {
+            k = self.constraint_options_end(k);
+            let matching = self.any_words_end(
+                k,
+                &[
+                    &["MATCH", "FULL"],
+                    &["MATCH", "PARTIAL"],
+                    &["MATCH", "SIMPLE"],
+                ],
+            );
+            let event = self
+                .any_words_end(k, &[&["ON", "DELETE"], &["ON", "UPDATE"]])
+                .and_then(|at| self.referential_action_end(at));
+            match matching.or(event) {
+                Some(next) => k = next,
+                None => return Some(k),
+            }
+        }
+    }
+
+    /// The index past the action of a foreign key's `ON {DELETE | UPDATE}`
+    /// at `i`.
+    fn referential_action_end(&self, i: usize) -> Option<usize> {
+        let end = self.any_words_end(
+            i,
+            &[
+                &["NO", "ACTION"],
+                &["CASCADE"],
+                &["SET", "NULL"],
+                &["SET", "DEFAULT"],
+                &["RESTRICT"],
+            ],
+        )?;
+        Some(self.parens_end(end).unwrap_or(end))
+    }
+
+    /// The index past T-SQL's `ON {filegroup | scheme (column)}` at `i`.
+    pub(crate) fn filegroup_end(&self, i: usize) -> Option<usize> {
+        let k = self.object_name_end(self.words_end(i, &["ON"])?)?;
+        Some(self.parens_end(k).unwrap_or(k))
+    }
+
+    /// The index past what follows `ADD {INDEX | KEY | FULLTEXT | SPATIAL}`
+    /// at `i`: MySQL's `[INDEX | KEY] [name] [USING type] (…) options`, or
+    /// T-SQL's `name [UNIQUE] [CLUSTERED | NONCLUSTERED] [HASH |
+    /// COLUMNSTORE] [(…)] [WITH (…)] [ON …]`.
+    pub(crate) fn added_index_end(&self, i: usize) -> Option<usize> {
+        let using = |k: usize| self.any_words_end(k, &[&["USING", "BTREE"], &["USING", "HASH"]]);
+        let k = self.any_words_end(i, &[&["INDEX"], &["KEY"]]).unwrap_or(i);
+        let k = match using(k) {
+            Some(k) => k,
+            None => {
+                let k = self.object_name_end(k).unwrap_or(k);
+                using(k).unwrap_or(k)
+            }
+        };
+        let unique = self.words_end(k, &["UNIQUE"]).unwrap_or(k);
+        let clustered = self
+            .any_words_end(unique, &[&["CLUSTERED"], &["NONCLUSTERED"]])
+            .unwrap_or(unique);
+        let columnstore = self.words_end(clustered, &["COLUMNSTORE"]);
+        let k = columnstore
+            .or_else(|| self.words_end(clustered, &["HASH"]))
+            .unwrap_or(clustered);
+        let k = match (self.parens_end(k), columnstore) {
+            (Some(k), _) | (None, Some(k)) => k,
+            (None, None) => return None,
+        };
+        let k = self.with_parens_end(k).unwrap_or(k);
+        let k = self.filegroup_end(k).unwrap_or(k);
+        Some(self.index_options_end(k))
+    }
+
+    /// The index past the table options at `i`, one or more with nothing
+    /// between them, and the change of partitions MySQL takes after them.
+    fn table_options_end(&self, i: usize) -> Option<usize> {
+        let mut k = self.table_option_end(i)?;
+        while let Some(next) = self.table_option_end(k) {
+            k = next;
+        }
+        Some(match self.named_table_action_lead(k) {
+            Some((crate::ast::AstNamedTableAction::PartitionMaintenance, past)) => {
+                self.partition_maintenance_end(k, past).unwrap_or(k)
+            }
+            Some(_) | None => k,
+        })
+    }
+
+    /// The index past the table option at `i` of an `ALTER TABLE`.
+    fn table_option_end(&self, i: usize) -> Option<usize> {
+        if let Some(k) = self.any_words_end(i, &[&["FORCE"], &["NOT", "OF"]]) {
+            return Some(k);
+        }
+        if let Some(k) = self.any_words_end(i, &[&["OF"], &["CLUSTER", "ON"]]) {
+            return self.object_name_end(k);
+        }
+        if let Some(k) = self.words_end(i, &["ORDER", "BY"]) {
+            return self.comma_list_end(k, |j| {
+                let k = self.object_name_end(j)?;
+                Some(self.any_words_end(k, &[&["ASC"], &["DESC"]]).unwrap_or(k))
+            });
+        }
+        if let Some(k) = self.words_end(i, &["LOCK"]) {
+            return self.eq_value_end(k).or_else(|| {
+                self.any_words_end(k, &[&["DEFAULT"], &["NONE"], &["SHARED"], &["EXCLUSIVE"]])
+            });
+        }
+        if let Some(k) = self.any_words_end(
+            i,
+            &[
+                &["ALGORITHM"],
+                &["CONVERT", "TO", "CHARACTER", "SET"],
+                &["CONVERT", "TO", "CHARSET"],
+            ],
+        ) {
+            return self.eq_value_end(k).or_else(|| self.option_value_end(k));
+        }
+        self.stored_table_option_end(i)
+    }
+
+    /// The index past the option at `i` that `CREATE TABLE` takes as
+    /// `ALTER TABLE` does: one of MySQL's, its `=` optional, or
+    /// `TABLESPACE name`. The value of an option whose word also starts a
+    /// statement (`COMMENT ON`, `CHECKSUM TABLE`) is never a word.
+    pub(crate) fn stored_table_option_end(&self, i: usize) -> Option<usize> {
+        const VALUED: &[&[&str]] = &[
+            &["AUTOEXTEND_SIZE"],
+            &["AUTO_INCREMENT"],
+            &["AVG_ROW_LENGTH"],
+            &["COMPRESSION"],
+            &["CONNECTION"],
+            &["DATA", "DIRECTORY"],
+            &["INDEX", "DIRECTORY"],
+            &["DELAY_KEY_WRITE"],
+            &["ENCRYPTION"],
+            &["ENGINE"],
+            &["ENGINE_ATTRIBUTE"],
+            &["INSERT_METHOD"],
+            &["KEY_BLOCK_SIZE"],
+            &["MAX_ROWS"],
+            &["MIN_ROWS"],
+            &["PACK_KEYS"],
+            &["PASSWORD"],
+            &["ROW_FORMAT"],
+            &["SECONDARY_ENGINE"],
+            &["SECONDARY_ENGINE_ATTRIBUTE"],
+            &["STATS_AUTO_RECALC"],
+            &["STATS_PERSISTENT"],
+            &["STATS_SAMPLE_PAGES"],
+            &["DEFAULT", "CHARACTER", "SET"],
+            &["DEFAULT", "CHARSET"],
+            &["DEFAULT", "COLLATE"],
+            &["CHARACTER", "SET"],
+            &["CHARSET"],
+            &["COLLATE"],
+        ];
+        if let Some(k) = self.words_end(i, &["TABLESPACE"]) {
+            let k = self.eq_value_end(k).or_else(|| self.object_name_end(k))?;
+            return Some(
+                self.any_words_end(k, &[&["STORAGE", "DISK"], &["STORAGE", "MEMORY"]])
+                    .unwrap_or(k),
+            );
+        }
+        let value = |k: usize| self.eq_value_end(k).or_else(|| self.template_word_end(k));
+        if let Some(k) = self.any_words_end(i, &[&["COMMENT"], &["CHECKSUM"], &["UNION"]]) {
+            return value(k).or_else(|| self.literal_end(k)).or_else(|| {
+                if self.is_word_at(k) {
+                    None
+                } else {
+                    self.option_value_end(k)
+                }
+            });
+        }
+        let k = self.any_words_end(i, VALUED)?;
+        value(k).or_else(|| self.option_value_end(k))
+    }
+
+    /// The index past the change of partitions at `i`, its leading words
+    /// ending at `past`.
+    fn partition_maintenance_end(&self, i: usize, past: usize) -> Option<usize> {
+        let names_or_all = |k: usize| {
+            self.words_end(k, &["ALL"])
+                .or_else(|| self.comma_list_end(k, |j| self.object_name_end(j)))
+        };
+        let location = |k: usize| self.literal_end(k);
+        if self
+            .any_words_end(
+                i,
+                &[
+                    &["DISCARD", "TABLESPACE"],
+                    &["IMPORT", "TABLESPACE"],
+                    &["REMOVE", "PARTITIONING"],
+                    &["RECOVER", "PARTITIONS"],
+                ],
+            )
+            .is_some()
+        {
+            return Some(past);
+        }
+        if self
+            .any_words_end(i, &[&["DISCARD", "PARTITION"], &["IMPORT", "PARTITION"]])
+            .is_some()
+        {
+            return self.words_end(names_or_all(past)?, &["TABLESPACE"]);
+        }
+        if self.words_end(i, &["COALESCE", "PARTITION"]).is_some() {
+            return self.number_end(past);
+        }
+        if self.words_end(i, &["REORGANIZE", "PARTITION"]).is_some() {
+            return match names_or_all(past) {
+                Some(k) => self.parens_end(self.words_end(k, &["INTO"])?),
+                None => Some(past),
+            };
+        }
+        if self.words_end(i, &["EXCHANGE", "PARTITION"]).is_some() {
+            let k = self.object_name_end(past)?;
+            let k = self.object_name_end(self.words_end(k, &["WITH", "TABLE"])?)?;
+            return Some(
+                self.any_words_end(k, &[&["WITH", "VALIDATION"], &["WITHOUT", "VALIDATION"]])
+                    .unwrap_or(k),
+            );
+        }
+        if self.words_end(i, &["PARTITION", "BY"]).is_some() {
+            return self.partition_by_end(past);
+        }
+        if self.words_end(i, &["PARTITION"]) == Some(i + 1) && self.parens_end(i + 1).is_some() {
+            let k = self.parens_end(i + 1)?;
+            if let Some(k) = self.words_end(k, &["SET", "LOCATION"]) {
+                return location(k);
+            }
+            if let Some(k) = self.words_end(k, &["RENAME", "TO", "PARTITION"]) {
+                return self.parens_end(k);
+            }
+            if let Some(k) = self.words_end(k, &["SET", "SERDEPROPERTIES"]) {
+                return self.parens_end(k);
+            }
+            let k = location(self.words_end(k, &["SET", "SERDE"])?)?;
+            return Some(
+                self.words_end(k, &["WITH", "SERDEPROPERTIES"])
+                    .and_then(|at| self.parens_end(at))
+                    .unwrap_or(k),
+            );
+        }
+        if self.words_end(i, &["TOUCH"]).is_some() {
+            return Some(
+                self.words_end(past, &["PARTITION"])
+                    .and_then(|k| self.parens_end(k))
+                    .unwrap_or(past),
+            );
+        }
+        // Hive's `{ARCHIVE | UNARCHIVE} PARTITION (…)`, or MySQL's names.
+        self.parens_end(past).or_else(|| names_or_all(past))
+    }
+
+    /// The index past what follows MySQL's `PARTITION BY` at `i`.
+    pub(crate) fn partition_by_end(&self, i: usize) -> Option<usize> {
+        let method = |k: usize| {
+            let k = self.words_end(k, &["LINEAR"]).unwrap_or(k);
+            let key = self.words_end(k, &["KEY"]).map(|k| {
+                self.words_end(k, &["ALGORITHM"])
+                    .and_then(|at| self.eq_value_end(at))
+                    .unwrap_or(k)
+            });
+            let k = key.or_else(|| {
+                self.any_words_end(
+                    k,
+                    &[
+                        &["HASH"],
+                        &["RANGE", "COLUMNS"],
+                        &["RANGE"],
+                        &["LIST", "COLUMNS"],
+                        &["LIST"],
+                    ],
+                )
+            })?;
+            self.parens_end(k)
+        };
+        let counted = |k: usize, word: &str| {
+            self.words_end(k, &[word])
+                .and_then(|at| self.number_end(at))
+                .unwrap_or(k)
+        };
+        let k = counted(method(i)?, "PARTITIONS");
+        let k = match self.words_end(k, &["SUBPARTITION", "BY"]) {
+            Some(sub) => counted(method(sub)?, "SUBPARTITIONS"),
+            None => k,
+        };
+        Some(self.parens_end(k).unwrap_or(k))
+    }
+
+    /// The index past Databricks' `{ADD | ALTER}` and the schedule after it
+    /// ([`Self::table_schedule_end`]) at `i`.
+    pub(crate) fn refresh_schedule_end(&self, i: usize) -> Option<usize> {
+        self.table_schedule_end(self.any_words_end(i, &[&["ADD"], &["ALTER"]])?)
+    }
+
+    /// The index past Databricks' `SCHEDULE [REFRESH] {EVERY number unit |
+    /// CRON string [AT TIME ZONE zone]}` or `TRIGGER ON UPDATE [AT MOST
+    /// EVERY interval]` at `i`.
+    pub(crate) fn table_schedule_end(&self, k: usize) -> Option<usize> {
+        if let Some(k) = self.words_end(k, &["TRIGGER", "ON", "UPDATE"]) {
+            return match self.words_end(k, &["AT", "MOST", "EVERY"]) {
+                Some(at) => {
+                    let value = self.option_value_end(self.words_end(at, &["INTERVAL"])?)?;
+                    self.is_word_at(value).then_some(value + 1)
+                }
+                None => Some(k),
+            };
+        }
+        let k = self.words_end(k, &["SCHEDULE"])?;
+        let k = self.words_end(k, &["REFRESH"]).unwrap_or(k);
+        if let Some(k) = self.words_end(k, &["EVERY"]) {
+            let unit = self.number_end(k)?;
+            return self.any_words_end(
+                unit,
+                &[
+                    &["HOUR"],
+                    &["HOURS"],
+                    &["DAY"],
+                    &["DAYS"],
+                    &["WEEK"],
+                    &["WEEKS"],
+                ],
+            );
+        }
+        let k = self.literal_end(self.words_end(k, &["CRON"])?)?;
+        match self.words_end(k, &["AT", "TIME", "ZONE"]) {
+            Some(zone) => self.option_value_end(zone),
+            None => Some(k),
+        }
+    }
+
+    /// [`Self::named_table_action_at`], with the index past the action's
+    /// leading words.
+    pub(crate) fn named_table_action_lead(
+        &self,
+        i: usize,
+    ) -> Option<(crate::ast::AstNamedTableAction, usize)> {
         use crate::ast::AstNamedTableAction as N;
         const LEADS: &[(&[&str], N)] = &[
+            (&["CLUSTER", "ON"], N::TableOption),
             (&["DROP", "CONSTRAINT"], N::DropConstraint),
+            (&["REPLACE", "COLUMNS"], N::ReplaceColumns),
+            (&["SET", "LOCATION"], N::SetLocation),
             (&["CONSTRAINT"], N::DropConstraint),
             (&["DROP", "INDEX"], N::DropIndex),
             (&["DROP", "KEY"], N::DropIndex),
@@ -1571,6 +2840,9 @@ impl<'a> Parser<'a> {
             (&["IMPORT", "TABLESPACE"], N::PartitionMaintenance),
             (&["REMOVE", "PARTITIONING"], N::PartitionMaintenance),
             (&["PARTITION", "BY"], N::PartitionMaintenance),
+            // Databricks / Hive `PARTITION (…) { SET LOCATION … | RENAME TO
+            // PARTITION (…) | SET SERDE … }`.
+            (&["PARTITION", "("], N::PartitionMaintenance),
             (&["RECOVER", "PARTITIONS"], N::PartitionMaintenance),
             (&["TOUCH"], N::PartitionMaintenance),
             (&["ADD", "SEARCH", "OPTIMIZATION"], N::SearchOptimization),
@@ -1594,14 +2866,27 @@ impl<'a> Parser<'a> {
                 N::PredictiveOptimization,
             ),
             (&["PREDICTIVE", "OPTIMIZATION"], N::PredictiveOptimization),
+            (&["ADD", "SCHEDULE", "EVERY"], N::RefreshSchedule),
+            (&["ADD", "SCHEDULE", "CRON"], N::RefreshSchedule),
+            (&["ADD", "SCHEDULE", "REFRESH"], N::RefreshSchedule),
+            (&["ALTER", "SCHEDULE", "EVERY"], N::RefreshSchedule),
+            (&["ALTER", "SCHEDULE", "CRON"], N::RefreshSchedule),
+            (&["ALTER", "SCHEDULE", "REFRESH"], N::RefreshSchedule),
+            (&["ADD", "TRIGGER", "ON", "UPDATE"], N::RefreshSchedule),
+            (&["ALTER", "TRIGGER", "ON", "UPDATE"], N::RefreshSchedule),
+            (&["REFRESH"], N::RefreshFiles),
+            (&["ADD", "FILES"], N::AddFiles),
+            (&["REMOVE", "FILES"], N::RemoveFiles),
             (&["INHERIT"], N::Inherit),
+            (&["OF"], N::TableOption),
+            (&["NOT", "OF"], N::TableOption),
+            (&["APPEND", "FROM"], N::AppendFrom),
             (&["NO", "INHERIT"], N::NoInherit),
             (&["REPLICA", "IDENTITY"], N::ReplicaIdentity),
         ];
         LEADS
             .iter()
-            .find(|(words, _)| self.words_end(i, words).is_some())
-            .map(|(_, named)| *named)
+            .find_map(|(words, named)| Some((*named, self.words_end(i, words)?)))
     }
 
     fn parse_cluster_by_action(&mut self) -> ParseResult<AstAlterTableActionKind> {
@@ -1763,29 +3048,18 @@ impl<'a> Parser<'a> {
                 }
 
                 let columns_start = lparen_tok.span.start;
-                self.advance(); // consume (
-
-                let mut depth = 1;
-                let mut last_end = lparen_tok.span.end;
-                while depth > 0 {
-                    let next = self.advance().ok_or_else(|| {
-                        ParseError::new(
-                            Span {
-                                start: columns_start,
-                                end: columns_start,
-                            },
-                            ParseErrorKind::InvalidSyntax {
-                                message: "Unterminated column list in SET ROW FILTER".to_string(),
-                            },
-                        )
-                    })?;
-                    last_end = next.span.end;
-                    if matches!(next.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-                        depth += 1;
-                    } else if matches!(next.kind, TokenKind::Punctuation(Punctuation::RParen)) {
-                        depth -= 1;
-                    }
-                }
+                // The list closes before its statement or batch ends.
+                self.skip_trivia();
+                let Some(close) = self.closing_paren_index(self.idx) else {
+                    return Err(ParseError::new(
+                        lparen_tok.span,
+                        ParseErrorKind::InvalidSyntax {
+                            message: "Unterminated column list in SET ROW FILTER".to_string(),
+                        },
+                    ));
+                };
+                let last_end = self.tokens[close].span.end;
+                self.idx = close + 1;
 
                 return Ok(AstAlterTableActionKind::SetRowFilter {
                     set_span,
@@ -1805,12 +3079,21 @@ impl<'a> Parser<'a> {
                 let saved_idx = self.idx;
                 self.advance();
                 if let Some(schema) = self.take_name_span(NamePosition::Object) {
-                    self.consume_until_comma_or_end()?;
+                    self.consume_action_text(self.idx)?;
                     return Ok(AstAlterTableActionKind::SetSchema { schema });
                 }
                 self.idx = saved_idx;
             }
 
+            // Databricks: SET TAGS ('key' = 'value', ...)
+            if let Some((tag_span, list_span, tags)) = self.databricks_tags_at(self.idx) {
+                return Ok(AstAlterTableActionKind::SetTag {
+                    set_span,
+                    tag_span: Some(tag_span),
+                    assignments_span: list_span,
+                    tags,
+                });
+            }
             // SET TAG tag = 'value' (Snowflake)
             if tok.lexeme(self.source).eq_ignore_ascii_case("TAG") {
                 let tag_tok = self
@@ -1833,15 +3116,13 @@ impl<'a> Parser<'a> {
                 let tblproperties_tok = self.advance().expect_invariant("TBLPROPERTIES consumed");
                 let tblproperties_span = Some(tblproperties_tok.span);
                 self.record_option_list_secrets(self.idx);
-                let list_start = self.current_span().start;
-                let end = self.consume_until_comma_or_end()?;
+                let properties = self.property_list_entries(self.idx);
+                let list_end = self.parens_end(self.idx).unwrap_or(self.idx);
                 return Ok(AstAlterTableActionKind::SetTblProperties {
                     set_span,
                     tblproperties_span,
-                    properties_span: Span {
-                        start: list_start,
-                        end,
-                    },
+                    properties_span: self.consume_action_text(list_end)?,
+                    properties,
                 });
             }
             // BigQuery: SET OPTIONS (key=value, ...)
@@ -1849,16 +3130,11 @@ impl<'a> Parser<'a> {
                 let options_tok = self.advance().expect_invariant("OPTIONS consumed");
                 let options_span = Some(options_tok.span);
                 self.record_option_list_secrets(self.idx);
-                // Consume the parenthesized options list
-                let list_start = self.current_span().start;
-                let end = self.consume_until_comma_or_end()?;
+                let list_end = self.parens_end(self.idx).unwrap_or(self.idx);
                 return Ok(AstAlterTableActionKind::SetOptions {
                     set_span,
                     options_span,
-                    options_list_span: Span {
-                        start: list_start,
-                        end,
-                    },
+                    options_list_span: self.consume_action_text(list_end)?,
                 });
             }
             // BigQuery: SET DEFAULT COLLATE 'collation'
@@ -1873,17 +3149,15 @@ impl<'a> Parser<'a> {
                     {
                         let ct = self.advance().expect_invariant("COLLATE consumed");
                         let collate_span = Some(ct.span);
-                        // Consume the collation spec (string literal or identifier)
-                        let collation_start = self.current_span().start;
-                        let end = self.consume_until_comma_or_end()?;
+                        let collation_end = self
+                            .literal_end(self.idx)
+                            .or_else(|| self.object_name_end(self.idx))
+                            .unwrap_or(self.idx);
                         return Ok(AstAlterTableActionKind::SetDefaultCollate {
                             set_span,
                             default_span: Some(default_tok.span),
                             collate_span,
-                            collation_span: Span {
-                                start: collation_start,
-                                end,
-                            },
+                            collation_span: self.consume_action_text(collation_end)?,
                         });
                     }
                 }
@@ -1892,11 +3166,102 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let end = self.consume_until_comma_or_end()?;
+        let end = self
+            .consume_action_text(self.set_parameters_end(self.idx))?
+            .end;
         Ok(AstAlterTableActionKind::Set {
             set_span,
             parameters_span: Span { start, end },
         })
+    }
+
+    /// The index past what a table's `SET`, the word past, sets at `i`; `i`
+    /// where it is not written as one.
+    pub(crate) fn set_parameters_end(&self, i: usize) -> usize {
+        const WORDS: &[&[&str]] = &[
+            &["LOGGED"],
+            &["UNLOGGED"],
+            &["WITHOUT", "CLUSTER"],
+            &["WITHOUT", "OIDS"],
+            &["ACCESS", "METHOD", "DEFAULT"],
+            &["EXTERNAL", "DRY", "RUN"],
+            &["EXTERNAL"],
+            &["MANAGED", "TRUNCATE", "UNIFORM", "HISTORY"],
+            &["MANAGED", "MOVE"],
+            &["MANAGED", "COPY"],
+            &["MANAGED"],
+        ];
+        let property = |k: usize| {
+            let name_end = self.object_name_end(k)?;
+            self.eq_value_end(name_end).or_else(|| {
+                self.eq_at(name_end)
+                    .then(|| self.number_end(name_end + 1))
+                    .flatten()
+            })
+        };
+        // Each property is after a space or a comma.
+        let mut end = i;
+        while let Some(next) = property(if end > i && self.comma_at(end) {
+            end + 1
+        } else {
+            end
+        }) {
+            end = next;
+        }
+        if end > i {
+            return end;
+        }
+        let named = self.any_words_end(
+            i,
+            &[&["TABLESPACE"], &["ACCESS", "METHOD"], &["FILE", "FORMAT"]],
+        );
+        let listed = self.any_words_end(
+            i,
+            &[
+                &["TABLE", "PROPERTIES"],
+                &["SERDEPROPERTIES"],
+                &["IMMUTABLE", "WHERE"],
+            ],
+        );
+        let serde = || {
+            let k = self.literal_end(self.words_end(i, &["SERDE"])?)?;
+            Some(
+                self.words_end(k, &["WITH", "SERDEPROPERTIES"])
+                    .and_then(|at| self.parens_end(at))
+                    .unwrap_or(k),
+            )
+        };
+        let contacts = || {
+            self.comma_list_end(self.words_end(i, &["CONTACT"])?, |k| {
+                self.eq_value_end(self.object_name_end(k)?)
+            })
+        };
+        self.parens_end(i)
+            .or_else(|| self.any_words_end(i, WORDS))
+            .or_else(|| named.and_then(|k| self.object_name_end(k)))
+            .or_else(|| listed.and_then(|k| self.parens_end(k)))
+            .or_else(serde)
+            .or_else(contacts)
+            .unwrap_or(i)
+    }
+
+    /// The index past what a table's `UNSET`, the word past, lists at `i`;
+    /// `i` where nothing is listed.
+    pub(crate) fn unset_parameters_end(&self, i: usize) -> usize {
+        if let Some(k) = self.words_end(i, &["MANAGED"]) {
+            return self
+                .words_end(k, &["TRUNCATE", "UNIFORM", "HISTORY"])
+                .unwrap_or(k);
+        }
+        self.comma_list_end(i, |k| {
+            if self.action_word_at(k) {
+                return None;
+            }
+            self.words_end(k, &["CONTACT"])
+                .and_then(|purpose| self.object_name_end(purpose))
+                .or_else(|| self.object_name_end(k))
+        })
+        .unwrap_or(i)
     }
 
     fn parse_unset_action(&mut self) -> ParseResult<AstAlterTableActionKind> {
@@ -1908,6 +3273,15 @@ impl<'a> Parser<'a> {
 
         // Check for UNSET TAG or UNSET TBLPROPERTIES
         if let Some(tok) = self.peek_non_trivia() {
+            // Databricks: UNSET TAGS ('key', ...)
+            if let Some((tag_span, tags_span, tags)) = self.databricks_tags_at(self.idx) {
+                return Ok(AstAlterTableActionKind::UnsetTag {
+                    unset_span,
+                    tag_span: Some(tag_span),
+                    tags_span,
+                    tags,
+                });
+            }
             if tok.lexeme(self.source).eq_ignore_ascii_case("TAG") {
                 let tag_tok = self
                     .advance()
@@ -1953,21 +3327,25 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                let list_start = self.current_span().start;
-                let end = self.consume_until_comma_or_end()?;
+                let keys = self
+                    .property_list_entries(self.idx)
+                    .into_iter()
+                    .map(|entry| entry.key_span)
+                    .collect();
+                let list_end = self.parens_end(self.idx).unwrap_or(self.idx);
                 return Ok(AstAlterTableActionKind::UnsetTblProperties {
                     unset_span,
                     tblproperties_span,
                     if_exists_span,
-                    keys_span: Span {
-                        start: list_start,
-                        end,
-                    },
+                    keys_span: self.consume_action_text(list_end)?,
+                    keys,
                 });
             }
         }
 
-        let end = self.consume_until_comma_or_end()?;
+        let end = self
+            .consume_action_text(self.unset_parameters_end(self.idx))?
+            .end;
         Ok(AstAlterTableActionKind::Unset {
             unset_span,
             parameters_span: Span { start, end },
@@ -2035,9 +3413,11 @@ impl<'a> Parser<'a> {
 
         let end = self.consume_until_comma_or_end()?;
         Ok(AstAlterTableActionKind::GovernanceSpan {
-            span: Span {
-                start: first_tok.span.start,
-                end,
+            text: crate::ast::UnreadText {
+                span: Span {
+                    start: first_tok.span.start,
+                    end,
+                },
             },
         })
     }
@@ -2101,22 +3481,7 @@ impl<'a> Parser<'a> {
         let start = start_tok.span.start;
         // A later item of T-SQL's `DROP` list: `{COLUMN | CONSTRAINT} [IF EXISTS] …`.
         if start_tok.lexeme(self.source).eq_ignore_ascii_case("COLUMN") {
-            let names_start = self.current_span().start;
-            self.consume_if_exists();
-            let (columns, list_end) = self.dropped_columns_at(self.idx);
-            let end = match list_end {
-                Some(list_end) => self.consume_action_before(list_end),
-                None => self.consume_until_comma_or_end()?,
-            };
-            return Ok(AstAlterTableActionKind::DropColumn {
-                drop_span: None,
-                column_span: Some(start_tok.span),
-                columns_span: Span {
-                    start: names_start,
-                    end,
-                },
-                columns,
-            });
+            return self.parse_dropped_columns(None, start_tok.span);
         }
         if start_tok
             .lexeme(self.source)
@@ -2127,7 +3492,9 @@ impl<'a> Parser<'a> {
         let end = self.consume_until_comma_or_end()?;
 
         Ok(AstAlterTableActionKind::GovernanceSpan {
-            span: Span { start, end },
+            text: crate::ast::UnreadText {
+                span: Span { start, end },
+            },
         })
     }
 
@@ -2269,7 +3636,7 @@ impl<'a> Parser<'a> {
         // Parse column list: (col1, col2, ...)
         let lparen_tok = self.peek_non_trivia().ok_or_else(|| {
             ParseError::new(
-                on_span.unwrap(),
+                on_span.expect_invariant("ON matched above"),
                 ParseErrorKind::InvalidSyntax {
                     message: "Expected '(' after ON".to_string(),
                 },
@@ -2278,7 +3645,7 @@ impl<'a> Parser<'a> {
 
         if !matches!(lparen_tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
             return Err(ParseError::new(
-                on_span.unwrap(),
+                on_span.expect_invariant("ON matched above"),
                 ParseErrorKind::InvalidSyntax {
                     message: "Expected '(' after ON".to_string(),
                 },
@@ -2502,9 +3869,40 @@ impl<'a> Parser<'a> {
             let lexeme = tok.lexeme(self.source);
             lexeme.eq_ignore_ascii_case("SET") || lexeme.eq_ignore_ascii_case("UNSET")
         });
-        verb && self
-            .peek_at(self.idx + 1)
-            .is_some_and(|tok| tok.lexeme(self.source).eq_ignore_ascii_case("TAG"))
+        verb && self.peek_at(self.idx + 1).is_some_and(|tok| {
+            tok.lexeme(self.source).eq_ignore_ascii_case("TAG")
+                || (tok.lexeme(self.source).eq_ignore_ascii_case("TAGS")
+                    && self.parens_end(self.idx + 2).is_some())
+        })
+    }
+
+    /// Databricks `TAGS ( 'key' [= 'value'] {, …} )` at token `i`,
+    /// consumed: the span of `TAGS`, the span of the list with its
+    /// parentheses, and each tag, its name the key as written.
+    fn databricks_tags_at(&mut self, i: usize) -> Option<(Span, Span, Vec<crate::ast::AstTagRef>)> {
+        let past = self
+            .words_end(i, &["TAGS"])
+            .and_then(|open| self.parens_end(open))?;
+        let tags = self
+            .property_list_entries(i + 1)
+            .into_iter()
+            .map(|entry| crate::ast::AstTagRef {
+                name: crate::ast::AstObjectRef {
+                    node_id: self.id_gen.next(),
+                    span: entry.key_span,
+                    parts: None,
+                    identifier: None,
+                    name_kind: crate::ast::AstTableNameKind::Catalog,
+                },
+                value: entry.value.as_ref().map(|value| value.span()),
+            })
+            .collect();
+        let list = Span {
+            start: self.tokens[i + 1].span.start,
+            end: self.tokens[past - 1].span.end,
+        };
+        self.idx = past;
+        Some((self.tokens[i].span, list, tags))
     }
 
     /// `SET TAG name = value {, …}` or `UNSET TAG name {, …}` after
@@ -2521,11 +3919,36 @@ impl<'a> Parser<'a> {
             .advance()
             .expect_invariant("SET or UNSET consumed after the tag pattern");
         let verb_span = Some(verb_tok.span);
+        let is_set = verb_tok.lexeme(self.source).eq_ignore_ascii_case("SET");
+        // Databricks: SET | UNSET TAGS ( … )
+        if let Some((tags_word, list_span, tags)) = self.databricks_tags_at(self.idx) {
+            return Ok(if is_set {
+                AstAlterTableActionKind::SetColumnTag {
+                    alter_span,
+                    column_span,
+                    column_name_span,
+                    set_span: verb_span,
+                    tag_span: Some(tags_word),
+                    assignments_span: list_span,
+                    tags,
+                }
+            } else {
+                AstAlterTableActionKind::UnsetColumnTag {
+                    alter_span,
+                    column_span,
+                    column_name_span,
+                    unset_span: verb_span,
+                    tag_span: Some(tags_word),
+                    tags_span: list_span,
+                    tags,
+                }
+            });
+        }
         let tag_tok = self
             .advance()
             .expect_invariant("TAG consumed after the tag pattern");
         let tag_span = Some(tag_tok.span);
-        if verb_tok.lexeme(self.source).eq_ignore_ascii_case("SET") {
+        if is_set {
             let (assignments_span, tags) = self
                 .parse_tag_list_until(TagListShape::Assignments, Self::column_alteration_item_at)?;
             Ok(AstAlterTableActionKind::SetColumnTag {
@@ -3006,15 +4429,24 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_column_definitions(&mut self) -> ParseResult<Vec<AstAlterTableColumnDef>> {
+    /// The columns listed at the current token, inside parentheses
+    /// (`in_parens`) or not, where each ends where its definition does and
+    /// the list before a constraint.
+    fn parse_column_definitions(
+        &mut self,
+        in_parens: bool,
+    ) -> ParseResult<Vec<AstAlterTableColumnDef>> {
         let mut columns = Vec::new();
 
         loop {
-            let col = self.parse_column_definition()?;
+            let col = self.parse_listed_column(in_parens)?;
             columns.push(col);
 
             if let Some(tok) = self.peek_non_trivia() {
                 if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Comma)) {
+                    if !in_parens && self.table_constraint_end(self.idx + 1).is_some() {
+                        break;
+                    }
                     let next_is_action = if let Some(next) = self.peek_at(self.idx + 1) {
                         next.lexeme(self.source).eq_ignore_ascii_case("ADD")
                             || next.lexeme(self.source).eq_ignore_ascii_case("DROP")
@@ -3129,7 +4561,35 @@ impl<'a> Parser<'a> {
         Ok(AstAlterTableActionKind::RowLevelSecurity { mode, keyword_span })
     }
 
-    fn parse_column_definition(&mut self) -> ParseResult<AstAlterTableColumnDef> {
+    /// The column at the current token, in a parenthesised list.
+    pub(crate) fn parse_column_definition(&mut self) -> ParseResult<AstAlterTableColumnDef> {
+        self.parse_listed_column(true)
+    }
+
+    /// The column at the current token. Inside parentheses, text after its
+    /// definition is the column's unread text; elsewhere it is left to read,
+    /// and is read as the column's first for the secrets it holds, once.
+    fn parse_listed_column(&mut self, in_parens: bool) -> ParseResult<AstAlterTableColumnDef> {
+        let first = self.idx;
+        if in_parens {
+            return self.parse_column_up_to(usize::MAX);
+        }
+        let end = self.added_item_end(first, self.tokens.len());
+        if end <= first || end >= self.action_text_read_to {
+            let errors = self.recovery_errors.len();
+            let column = self.parse_column_up_to(usize::MAX)?;
+            self.action_text_read_to = self.action_text_read_to.max(self.idx);
+            if end <= first || self.idx <= end {
+                return Ok(column);
+            }
+            self.recovery_errors.truncate(errors);
+            self.idx = first;
+        }
+        self.parse_column_up_to(end)
+    }
+
+    /// The column at the current token, which ends by `limit`.
+    fn parse_column_up_to(&mut self, limit: usize) -> ParseResult<AstAlterTableColumnDef> {
         let start_idx = self.idx;
         let name_tok = self.advance().ok_or_else(|| {
             ParseError::new(
@@ -3142,12 +4602,22 @@ impl<'a> Parser<'a> {
 
         let name_span = Some(name_tok.span);
 
-        // MSSQL typeless computed column: `name AS expr` — no data type.
+        // MSSQL typeless computed column: `name AS expr` — no data type. A
+        // column that ends after its name is whole only where a template
+        // writes some of that name, and so perhaps its type.
         let mut type_end = name_tok.span.end;
-        let type_span = if matches!(
+        let ends_after_name = self.idx >= limit
+            || matches!(
+                self.peek().map(|t| &t.kind),
+                Some(TokenKind::Punctuation(
+                    Punctuation::Semi | Punctuation::Comma | Punctuation::RParen
+                ))
+            );
+        let computed = matches!(
             self.peek().map(|t| &t.kind),
             Some(TokenKind::Keyword(Keyword::As))
-        ) {
+        );
+        let type_span = if computed || ends_after_name {
             None
         } else {
             let type_start = self.current_span().start;
@@ -3245,32 +4715,15 @@ impl<'a> Parser<'a> {
                     self.peek().map(|t| &t.kind),
                     Some(TokenKind::Punctuation(Punctuation::LParen))
                 ) {
-                    let mut depth: i32 = 0;
-                    while let Some(t2) = self.peek() {
-                        if matches!(t2.kind, TokenKind::Eof) {
-                            break;
-                        }
-                        let is_lparen =
-                            matches!(t2.kind, TokenKind::Punctuation(Punctuation::LParen));
-                        let is_rparen =
-                            matches!(t2.kind, TokenKind::Punctuation(Punctuation::RParen));
-                        if is_lparen {
-                            depth += 1;
-                        }
-                        if is_rparen {
-                            depth -= 1;
-                        }
-                        end = t2.span.end;
-                        let _ = self.advance();
-                        if is_rparen && depth == 0 {
-                            break;
-                        }
+                    if let Some(past) = self.parens_end(self.idx) {
+                        end = self.tokens[past - 1].span.end;
+                        self.idx = past;
                     }
                 } else {
                     // Parentheses and `CASE … END` nest; outside them a
                     // statement's first word ends the expression.
                     let mut depth: i32 = 0;
-                    while let Some(t2) = self.peek() {
+                    while let Some(t2) = self.peek().filter(|_| self.idx < limit) {
                         if matches!(
                             t2.kind,
                             TokenKind::Eof | TokenKind::Punctuation(Punctuation::Semi)
@@ -3333,18 +4786,21 @@ impl<'a> Parser<'a> {
         // Boundaries (not consumed): a depth-0 comma (next column / next ALTER
         // action), a depth-0 ')' (closing an `ADD (...)` list), a semicolon, or
         // EOF. Paren depth keeps DEFAULT (expr) / CHECK (...) / ENUM tails whole.
+        // A comma inside the definition (`MAP<STRING, INT>`, `DEFAULT [1, 2]`)
+        // is the column's own.
+        let defined = self.named_column_end(start_idx);
         let mut depth: i32 = 0;
         let mut foreign_key = None;
         let mut masking_policy = None;
         let mut masking_policy_using = Vec::new();
         let mut tags = Vec::new();
-        while let Some(tok) = self.peek() {
+        while let Some(tok) = self.peek().filter(|_| self.idx < limit) {
             if depth == 0 {
                 if foreign_key.is_none() {
                     if let Some(target) = self.words_end(self.idx, &["REFERENCES"]) {
                         foreign_key = self.foreign_key_at(
                             target,
-                            self.tokens.len(),
+                            self.tokens.len().min(limit),
                             name_span.into_iter().collect(),
                             None,
                         );
@@ -3368,12 +4824,15 @@ impl<'a> Parser<'a> {
                         self.parenthesised_tag_list_at(open, TagListShape::Assignments)
                     })
                 {
+                    self.record_tag_list_secrets(&read);
                     tags = read;
                 }
             }
             match tok.kind {
                 TokenKind::Eof | TokenKind::Punctuation(Punctuation::Semi) => break,
-                TokenKind::Punctuation(Punctuation::Comma) if depth == 0 => break,
+                TokenKind::Punctuation(Punctuation::Comma) if depth == 0 && self.idx >= defined => {
+                    break
+                }
                 TokenKind::Punctuation(Punctuation::RParen) if depth == 0 => break,
                 // `CASE … END` nests as parentheses do.
                 TokenKind::Punctuation(Punctuation::LParen) | TokenKind::Keyword(Keyword::Case) => {
@@ -3395,8 +4854,19 @@ impl<'a> Parser<'a> {
             }
         }
 
+        self.idx = self.idx.min(limit);
+        let mut definition = self.column_as_created(start_idx, self.idx);
+        let read = self.added_item_end(start_idx, self.idx);
+        if let Some(definition) = &mut definition {
+            definition.unread = if ends_after_name && self.template_word_end(start_idx).is_none() {
+                self.tokens_span(start_idx, self.idx)
+                    .map(|span| crate::ast::UnreadText { span })
+            } else {
+                self.unread_item_rest(start_idx, read, self.idx)
+            };
+        }
+        let definition = definition.map(Box::new);
         let end = self.peek().map(|t| t.span.start).unwrap_or(type_end);
-        let definition = self.column_as_created(start_idx, self.idx).map(Box::new);
 
         Ok(AstAlterTableColumnDef {
             node_id: self.id_gen.next(),
@@ -3414,6 +4884,7 @@ impl<'a> Parser<'a> {
             masking_policy_using,
             tags,
             definition,
+            placement: self.column_placement_in(start_idx + 1, self.idx),
         })
     }
 
@@ -3429,22 +4900,8 @@ impl<'a> Parser<'a> {
 
         let name_span = type_tok.span;
 
-        if let Some(tok) = self.peek() {
-            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-                let _ = self.advance();
-                let mut depth = 1;
-                while depth > 0 {
-                    if let Some(t) = self.advance() {
-                        if matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-                            depth += 1;
-                        } else if matches!(t.kind, TokenKind::Punctuation(Punctuation::RParen)) {
-                            depth -= 1;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
+        if let Some(past) = self.parens_end(self.idx) {
+            self.idx = past;
         }
 
         // Return simple type (precision/scale parsing would go here if needed)
@@ -3509,11 +4966,6 @@ impl<'a> Parser<'a> {
                     )
                 })?;
 
-                entity_key_span = Some(Span {
-                    start: entity_tok.span.start,
-                    end: key_tok.span.end,
-                });
-
                 // (
                 let lparen_tok = self.advance().ok_or_else(|| {
                     ParseError::new(
@@ -3554,6 +5006,10 @@ impl<'a> Parser<'a> {
                             next_tok.kind,
                             TokenKind::Punctuation(Punctuation::RParen)
                         ) {
+                            entity_key_span = Some(Span {
+                                start: entity_tok.span.start,
+                                end: next_tok.span.end,
+                            });
                             let _ = self.advance();
                             break;
                         }
@@ -3834,18 +5290,14 @@ impl<'a> Parser<'a> {
                 let options_tok = self.advance().expect_invariant("OPTIONS consumed");
                 let options_span = Some(options_tok.span);
                 self.record_option_list_secrets(self.idx);
-                let list_start = self.current_span().start;
-                let end = self.consume_until_comma_or_end()?;
+                let list_end = self.parens_end(self.idx).unwrap_or(self.idx);
                 return Ok(AstAlterTableActionKind::AlterColumnSetOptions {
                     alter_span,
                     column_span,
                     column_name_span,
                     set_span,
                     options_span,
-                    options_list_span: Span {
-                        start: list_start,
-                        end,
-                    },
+                    options_list_span: self.consume_action_text(list_end)?,
                 });
             }
             // ALTER COLUMN <col> SET DATA TYPE <type>
@@ -3865,7 +5317,11 @@ impl<'a> Parser<'a> {
                 };
                 // Consume the data type expression (may be complex: STRUCT<...>, ARRAY<...>)
                 let dt_start = self.current_span().start;
-                let end = self.consume_until_comma_or_end()?;
+                let mut end = self.consume_until_comma_or_end()?;
+                if let Some(read) = self.redefined_column_end(set_at) {
+                    self.leave_at_action_end(read)?;
+                    end = self.last_consumed_span().map_or(end, |last| last.end);
+                }
                 return Ok(AstAlterTableActionKind::AlterColumnSetDataType {
                     alter_span,
                     column_span,
@@ -3883,13 +5339,13 @@ impl<'a> Parser<'a> {
             if matches!(tok.kind, TokenKind::Keyword(Keyword::Default)) {
                 let default_tok = self.advance().expect_invariant("DEFAULT consumed");
                 let default_span = Some(default_tok.span);
-                let expr_start = self.current_span().start;
-                let end = self.consume_until_comma_or_end()?;
-                let expr_span = Span {
-                    start: expr_start,
-                    end,
-                };
+                let expr_end = self.expr_end(self.idx).unwrap_or(self.idx);
+                let expr_span = self.consume_action_text(expr_end)?;
                 let expr = self.expr_written_at(expr_span).map(Box::new);
+                // A column's default is a value written into it.
+                if let Some(value) = expr.as_deref() {
+                    self.record_written_literal(column_name_span, value);
+                }
                 return Ok(AstAlterTableActionKind::AlterColumnSetDefault {
                     alter_span,
                     column_span,
@@ -3905,7 +5361,10 @@ impl<'a> Parser<'a> {
         // Fallback: generic AlterColumn for unrecognized SET sub-actions
         let op_start = set_tok.span.start;
         let altered_type = self.altered_type_at(set_at);
-        let end = self.consume_until_comma_or_end()?;
+        let end = match self.column_operation_end(set_at) {
+            Some(past) => self.consume_action_text(past)?.end,
+            None => self.consume_until_comma_or_end()?,
+        };
         Ok(AstAlterTableActionKind::AlterColumn {
             alter_span,
             column_span,
@@ -3917,6 +5376,7 @@ impl<'a> Parser<'a> {
             nullability: AstAlteredNullability::Kept,
             altered_type,
             default_span: None,
+            placement: self.column_placement_in(set_at, self.idx),
         })
     }
 
@@ -3927,6 +5387,7 @@ impl<'a> Parser<'a> {
         column_span: Option<Span>,
         column_name_span: Span,
     ) -> ParseResult<AstAlterTableActionKind> {
+        let drop_at = self.idx;
         let drop_tok = self.advance().expect_invariant("DROP keyword consumed");
         let drop_span = Some(drop_tok.span);
 
@@ -3976,7 +5437,10 @@ impl<'a> Parser<'a> {
 
         // Fallback: generic AlterColumn for unrecognized DROP sub-actions
         let op_start = drop_tok.span.start;
-        let end = self.consume_until_comma_or_end()?;
+        let end = match self.column_operation_end(drop_at) {
+            Some(past) => self.consume_action_text(past)?.end,
+            None => self.consume_until_comma_or_end()?,
+        };
         Ok(AstAlterTableActionKind::AlterColumn {
             alter_span,
             column_span,
@@ -3988,6 +5452,7 @@ impl<'a> Parser<'a> {
             nullability: AstAlteredNullability::Kept,
             altered_type: AstAlteredType::Kept,
             default_span: None,
+            placement: self.column_placement_in(drop_at, self.idx),
         })
     }
 
@@ -3999,10 +5464,8 @@ impl<'a> Parser<'a> {
 
     /// The columns a `DROP COLUMN` names, its `[IF EXISTS]` past, at `at`: a
     /// parenthesised list, or a name and the names after it in a comma list
-    /// (the index past the last, where there is more than one). A name
-    /// followed by more than the end of the action, or another action's
-    /// first words, is the action's only column. Empty where no name is
-    /// written first.
+    /// (the index past the last, where there is more than one). The list
+    /// ends before another action. Empty where no name is written first.
     fn dropped_columns_at(&self, at: usize) -> (Vec<Span>, Option<usize>) {
         let is_comma = |i: usize| {
             self.tokens
@@ -4035,7 +5498,14 @@ impl<'a> Parser<'a> {
             let Some((next, name)) = self.name_span_at(end + 1, NamePosition::Object) else {
                 break;
             };
-            if !ends_action(next) {
+            // A word after the name is no part of the action, unless the
+            // name leads another or the word is a one-column drop's.
+            let one_column = self
+                .any_words_end(next, &[&["CASCADE"], &["RESTRICT"]])
+                .is_some();
+            let alone = ends_action(next)
+                || (self.is_word_at(next) && !one_column && !self.leads_another_action(end + 1));
+            if !alone {
                 break;
             }
             columns.push(name);
@@ -4043,6 +5513,34 @@ impl<'a> Parser<'a> {
         }
         let list_end = (columns.len() > 1).then_some(end);
         (columns, list_end)
+    }
+
+    /// Whether the word at `i`, where another follows it, may lead an
+    /// action after a comma, or an item of T-SQL's `DROP` list.
+    fn leads_another_action(&self, i: usize) -> bool {
+        const LEADS: &[&str] = &[
+            "ATTACH",
+            "CHECK",
+            "COLUMN",
+            "CONSTRAINT",
+            "DEFAULT",
+            "DETACH",
+            "DISABLE",
+            "ENABLE",
+            "FORCE",
+            "MASKING",
+            "NO",
+            "NOCHECK",
+            "OWNER",
+            "PERIOD",
+            "REBUILD",
+            "REPLACE",
+            "SWITCH",
+            "WITH",
+        ];
+        self.action_word_at(i)
+            || self.named_table_action_at(i).is_some()
+            || LEADS.iter().any(|word| self.word_at(i, word))
     }
 
     /// The index past T-SQL's `PARTITION value` at `k`.
@@ -4060,20 +5558,40 @@ impl<'a> Parser<'a> {
         self.words_end(k, &["TO"])
     }
 
-    /// `OWNER TO principal`, PG's `ATTACH PARTITION name …` and `DETACH
-    /// PARTITION name …` at the cursor, consumed. `None`, consuming nothing,
-    /// where the action is none of them or no name is written where they
-    /// take one.
+    /// `[SET] OWNER TO principal` at the cursor, consumed to the action's
+    /// end. `None`, consuming nothing, where it is not written.
+    fn take_owner_to(&mut self) -> ParseResult<Option<AstAlterTableActionKind>> {
+        let Some((name_end, owner)) = self.owner_to_at(self.idx) else {
+            return Ok(None);
+        };
+        self.idx = name_end;
+        self.consume_action_text(name_end)?;
+        Ok(Some(AstAlterTableActionKind::OwnerTo { owner }))
+    }
+
+    /// The index past the bound PostgreSQL's `ATTACH PARTITION name` takes
+    /// at `i`.
+    fn partition_bound_end(&self, i: usize) -> Option<usize> {
+        if let Some(k) = self.words_end(i, &["DEFAULT"]) {
+            return Some(k);
+        }
+        let k = self.words_end(i, &["FOR", "VALUES"])?;
+        if let Some(values) = self.any_words_end(k, &[&["IN"], &["WITH"]]) {
+            return self.parens_end(values);
+        }
+        let to = self.parens_end(self.words_end(k, &["FROM"])?)?;
+        self.parens_end(self.words_end(to, &["TO"])?)
+    }
+
+    /// `[SET] OWNER TO principal`, PG's `ATTACH PARTITION name …` and
+    /// `DETACH PARTITION name …` at the cursor, consumed. `None`, consuming
+    /// nothing, where the action is none of them or no name is written where
+    /// they take one.
     fn try_parse_owner_or_partition_action(
         &mut self,
     ) -> ParseResult<Option<AstAlterTableActionKind>> {
-        if let Some(after) = self.words_end(self.idx, &["OWNER", "TO"]) {
-            let Some((name_end, owner)) = self.name_span_at(after, NamePosition::Object) else {
-                return Ok(None);
-            };
-            self.idx = name_end;
-            self.consume_until_comma_or_end()?;
-            return Ok(Some(AstAlterTableActionKind::OwnerTo { owner }));
+        if let Some(owner) = self.take_owner_to()? {
+            return Ok(Some(owner));
         }
         let attach = self.words_end(self.idx, &["ATTACH", "PARTITION"]);
         let Some(after) = attach.or_else(|| self.words_end(self.idx, &["DETACH", "PARTITION"]))
@@ -4084,12 +5602,12 @@ impl<'a> Parser<'a> {
             return Ok(None);
         };
         self.idx = name_end;
-        let rest_start = self.current_span().start;
-        let rest_end = self.consume_until_comma_or_end()?;
-        let rest = Span {
-            start: rest_start,
-            end: rest_end,
+        let written = if attach.is_some() {
+            self.partition_bound_end(name_end)
+        } else {
+            self.any_words_end(name_end, &[&["CONCURRENTLY"], &["FINALIZE"]])
         };
+        let rest = self.consume_action_text(written.unwrap_or(name_end))?;
         Ok(Some(if attach.is_some() {
             AstAlterTableActionKind::AttachPartition {
                 partition,
@@ -4098,7 +5616,7 @@ impl<'a> Parser<'a> {
         } else {
             AstAlterTableActionKind::DetachPartition {
                 partition,
-                mode: (rest_end > rest_start).then_some(rest),
+                mode: (rest.end > rest.start).then_some(rest),
             }
         }))
     }
@@ -4164,19 +5682,10 @@ impl<'a> Parser<'a> {
             .enumerate()
             .find_map(|(at, event)| self.words_end(k, &["ON", event]).map(|e| (at, e)))
         {
-            let Some(end) = self.any_words_end(
-                after,
-                &[
-                    &["NO", "ACTION"],
-                    &["CASCADE"],
-                    &["SET", "NULL"],
-                    &["SET", "DEFAULT"],
-                    &["RESTRICT"],
-                ],
-            ) else {
+            let Some(end) = self.referential_action_end(after) else {
                 break;
             };
-            k = self.parens_end(end).unwrap_or(end);
+            k = end;
             events.remove(at);
         }
         Some(
@@ -4190,34 +5699,23 @@ impl<'a> Parser<'a> {
     /// token; `None`, consuming nothing, where none is written there.
     fn consume_references_clause(&mut self) -> Option<u32> {
         let end = self.references_clause_end(self.idx)?;
-        Some(self.consume_action_before(end))
+        Some(
+            self.record_unparsed_secrets_of(|p| p.consume_statement_text_before(end))
+                .end,
+        )
     }
 
-    /// Consumes the action's tokens before `bound`, a terminator ending
-    /// them first, and returns the end of the last one.
-    fn consume_action_before(&mut self, bound: usize) -> u32 {
-        let from = self.idx;
-        let mut end = self.current_span().start;
-        while self.idx < bound {
-            let Some(tok) = self.peek() else { break };
-            if matches!(
-                tok.kind,
-                TokenKind::Eof | TokenKind::Punctuation(Punctuation::Semi)
-            ) {
-                break;
-            }
-            end = tok.span.end;
-            let _ = self.advance();
-        }
-        // The text is not read: its secrets are recorded as unparsed text's are.
-        self.record_unparsed_secrets(from, self.idx);
-        end
-    }
-
+    /// Consumes the text up to a comma outside parentheses or the
+    /// statement's end, and returns the end of its last token. Text gone
+    /// over before ([`ActionText`]) is not gone over again.
     fn consume_until_comma_or_end(&mut self) -> ParseResult<u32> {
         let from = self.idx;
         let mut end = self.current_span().start;
         let mut depth = 0;
+        // Where statements need no terminator, the text ends at the next.
+        let remembered = !self.dialect.uses_optional_statement_terminators();
+        let mut outside = Vec::new();
+        let mut joined = false;
 
         while let Some(tok) = self.peek() {
             if matches!(
@@ -4228,6 +5726,13 @@ impl<'a> Parser<'a> {
             }
             if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Comma)) && depth == 0 {
                 break;
+            }
+            if depth == 0 && remembered {
+                if let Some((stop, text_end)) = self.action_text.end_from(self.idx, self.tokens) {
+                    (self.idx, end, joined) = (stop, text_end, true);
+                    break;
+                }
+                outside.push(self.idx);
             }
             if depth == 0 {
                 if let Some(clause_end) = self.consume_references_clause() {
@@ -4255,6 +5760,14 @@ impl<'a> Parser<'a> {
             let _ = self.advance();
         }
 
+        if remembered && !joined {
+            self.action_text = ActionText {
+                outside,
+                stop: self.idx,
+                end,
+                tokens: self.tokens.len(),
+            };
+        }
         // The text is not read: its secrets are recorded as unparsed text's are.
         self.record_unparsed_secrets(from, self.idx);
         Ok(end)

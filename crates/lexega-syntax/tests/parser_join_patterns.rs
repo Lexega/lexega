@@ -191,10 +191,10 @@ fn a_derived_table_before_using_keeps_its_join_constraint() {
     ] {
         let select = parse_select(sql);
         let join = &select.from[0].joins[0];
-        let AstJoinConstraint::Using(columns) = &join.constraint else {
+        let AstJoinConstraint::Using(using) = &join.constraint else {
             panic!("{sql}: expected USING, got {:?}", join.constraint);
         };
-        assert_eq!(columns.len(), 1, "{sql}");
+        assert_eq!(using.columns.len(), 1, "{sql}");
         assert_eq!(join.right.alias.is_some(), alias, "{sql}");
         assert!(join.right.result_alias.is_none(), "{sql}");
         assert!(join.right.result_alias_columns.is_none(), "{sql}");
@@ -253,7 +253,7 @@ fn a_join_written_inside_another_takes_the_condition_that_follows_it() {
             panic!("{}: expected one join", dialect.name());
         };
         assert_eq!(condition(sql, outer), "a.y = b.y");
-        assert!(outer.right.paren_group.is_none());
+        assert!(outer.right.source.joined().is_none());
         let [middle] = outer.right.joins.as_slice() else {
             panic!("{}: expected one nested join", dialect.name());
         };
@@ -390,10 +390,10 @@ fn a_join_group_led_by_a_parenthesised_query_is_a_join_group() {
         "{:?}",
         join.kind
     );
-    let group = join.right.paren_group.as_ref().expect("a join group");
-    assert_eq!(group.inner_join_count, 1);
+    let group = join.right.source.joined().expect("a join group");
+    assert_eq!(group.table.joins.len(), 1);
     assert!(
-        join.right.subquery.is_some(),
+        group.table.source.subquery().is_some(),
         "the group's first table is the query"
     );
 }
@@ -413,9 +413,10 @@ fn an_alias_after_a_join_group_names_the_group() {
     let FromItemKind::TableRef(table) = &select.from[0].kind else {
         panic!("no table");
     };
-    let group = table.paren_group.as_ref().expect("a join group");
+    let group = table.source.joined().expect("a join group");
     let text = |span: lexega_syntax::Span| &sql[span.start as usize..span.end as usize];
-    // The group is the derived table `(SELECT * FROM <group>) AS j (c1, c2)`.
+    // The alias and its columns are the reference's, written after the
+    // group's `)`.
     assert_eq!(table.alias.as_ref().map(|a| text(a.span)), Some("j"));
     let columns: Vec<&str> = table
         .alias_columns
@@ -425,14 +426,11 @@ fn an_alias_after_a_join_group_names_the_group() {
         .map(|c| text(c.span))
         .collect();
     assert_eq!(columns, ["c1", "c2"]);
-    assert_eq!(group.alias_span.map(text), Some("AS j (c1, c2)"));
-    let Some(AstStmt::Select(body)) = table.subquery.as_deref() else {
-        panic!("the group's SELECT *: {:?}", table.subquery);
-    };
-    assert!(matches!(body.projection.kind, AstProjectionKind::Star(_)));
-    let FromItemKind::TableRef(first) = &body.from[0].kind else {
-        panic!("the group's tables");
-    };
+    assert!(matches!(
+        group.delimiters,
+        lexega_syntax::ast::AstJoinedDelimiters::Parens(_)
+    ));
+    let first = &group.table;
     assert_eq!(first.alias.as_ref().map(|a| text(a.span)), Some("u"));
     assert_eq!(first.joins.len(), 1, "the group's join");
 

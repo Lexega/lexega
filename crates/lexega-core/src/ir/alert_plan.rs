@@ -20,6 +20,7 @@
 //! recognized, not fragmented) but not recursively rule-analyzed; only the
 //! action's parse status flows to facts.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{AstAlterAlert, AstAlterAlertActionKind, AstCreateAlert, AstDrop, NodeId};
 use crate::ir::utils::slice_span;
 use crate::lexer::token::Span;
@@ -54,8 +55,8 @@ pub struct AlertTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct AlertOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -111,8 +112,7 @@ pub fn lower_create_alert_to_alert_plan(s: &AstCreateAlert, source: &str) -> Ale
         action: AlertAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: AlertOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         create_options: Some(create_options),
@@ -131,8 +131,7 @@ pub fn lower_alter_alert_to_alert_plan(s: &AstAlterAlert, source: &str) -> Alert
         action: AlertAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: AlertOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         create_options: None,
@@ -152,8 +151,7 @@ pub fn lower_drop_alert_to_alert_plan(s: &AstDrop, source: &str) -> AlertPlan {
             .as_ref()
             .map(|name| target_from_name(source, name)),
         options: AlertOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         create_options: None,

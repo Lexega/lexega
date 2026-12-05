@@ -11,12 +11,14 @@
 
 use std::path::{Path, PathBuf};
 
+use lexega_core::analyzer::coverage::{CoverageEntry, PartGap, StatementGap};
 use lexega_core::analyzer::{AnalysisDepth, AnalysisReport};
 use lexega_core::dialect::DialectRef;
 use lexega_core::rules::Rule;
 use lexega_core::template::{ProjectsOnDisk, RenderArtifacts, SubstitutionConfig};
 
-use crate::artifacts::{DecisionArtifactFormat, ReportArtifactFormat};
+use crate::artifacts::DecisionArtifactFormat;
+use crate::io::{GoverningText, SqlNames};
 
 /// Something a run can ask for that not every build provides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,8 +71,6 @@ pub struct SessionOptions<'a> {
     pub load_macros: bool,
     pub fail_on_missing_packages: bool,
     pub custom_rules: Option<Vec<Rule>>,
-    /// The masking policy the custom rule file states; empty by default.
-    pub masking: std::sync::Arc<lexega_core::rules::MaskingPolicy>,
     pub trace_mode: bool,
     pub verbose_mode: bool,
     pub catalog_path: Option<&'a str>,
@@ -102,6 +102,11 @@ pub struct ChangeRange<'a> {
     /// The path arguments the run reviews, read as the range's listing of
     /// changed files reads them.
     pub paths: &'a [String],
+    /// Whether the comparison reports, for each column a change removes,
+    /// the columns downstream that still derive from it (`--impact`).
+    pub impact: bool,
+    /// Which files the run reads as SQL.
+    pub sql_names: &'a SqlNames,
 }
 
 /// What a session needs to plan a batch.
@@ -134,12 +139,73 @@ impl BatchFile {
     }
 }
 
+/// What analyzing one file of the planned batch came to.
+#[allow(clippy::large_enum_variant)] // returned once per file, never held in bulk
+pub enum PlannedAnalysis {
+    /// The file's render and report.
+    Analyzed(RenderArtifacts, AnalysisReport),
+    /// The file reads a file of the batch not analyzed yet: its analysis is
+    /// set aside, and it is analyzed again where
+    /// [`Session::order_remaining`] places it. A session defers a file a
+    /// bounded number of times.
+    Deferred,
+}
+
 /// Why one file of a batch produced no report.
 pub enum FileFailure {
     /// The source could not be rendered.
     Render(String),
     /// The rendered source could not be analyzed.
     Analysis(String),
+}
+
+/// A file of a change at the range's base, as the driver hands it to
+/// [`Session::analyze_base`].
+#[derive(Debug, Clone, Copy)]
+pub enum BaseVersion<'a> {
+    /// The change removes the file: its text at the base, without a
+    /// byte-order mark; `None` where the base holds it and it cannot be
+    /// read.
+    Removed { text: Option<&'a str> },
+    /// The head holds the file: the range's base commit, and the file's path
+    /// from the repository root there (where the range moves it, the path it
+    /// moves it from), which the commit may not hold.
+    Held { commit: &'a str, path: &'a str },
+}
+
+/// What a session read of a file of a change at the range's base.
+pub enum BaseAnalysis {
+    /// Nothing: the session reports no removal.
+    Unreported,
+    /// The report on the file the change removes, from its base.
+    Removal(AnalysisReport),
+    /// The range's base does not hold the file the head holds: every finding
+    /// of the head is the change's.
+    Absent,
+    /// The base of a file the head holds, read in the base's environment as
+    /// the file was read in the head's: every finding and context entry,
+    /// whatever `--min-severity` shows, and each head statement paired with
+    /// the base statement it is an edit of, where the session compared the
+    /// two (none where it did not). The head's findings it raises too are
+    /// not the change's.
+    Findings(AnalysisReport, lexega_core::analyzer::StatementPairs),
+    /// The base of a file the head holds, which could not be read, rendered
+    /// or analyzed, as the reason says: the head's findings are all shown.
+    Unread(String),
+    /// The base of a file the head holds, read, whose findings cannot be
+    /// compared with the head's, as the reason says: the head's are all
+    /// shown.
+    Uncompared(String),
+}
+
+/// What comparing one file of a change with its base left unchecked: each
+/// side's statements not read whole, the head's then the base's, and a side
+/// not compared.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComparisonGaps {
+    pub gaps: Vec<PartGap>,
+    /// Each side's statements read with a limitation of the analysis.
+    pub analysis_limited: Vec<StatementGap>,
 }
 
 /// A hazard in the order a connected set of scripts must run in. Files
@@ -208,36 +274,78 @@ pub trait Session {
         file: &BatchFile,
         input: &str,
         _had_bom: bool,
-    ) -> Result<(RenderArtifacts, AnalysisReport), FileFailure> {
+    ) -> Result<PlannedAnalysis, FileFailure> {
         let render = self
             .render_file(Some(&file.path), input)
             .map_err(FileFailure::Render)?;
         let report = self
             .analyze(&render, Some(&file.name))
             .map_err(FileFailure::Analysis)?;
-        Ok((render, report))
+        Ok(PlannedAnalysis::Analyzed(render, report))
     }
 
-    /// Why the `index`-th file of the planned batch, already analyzed, was
-    /// not compared with its version at the range's base: a side of it did
-    /// not render, so its report stands without that comparison. A strict
-    /// mode fails the run on such a file. `None` where it was compared, or
-    /// where the batch reviews no change.
-    fn not_compared(&self, _index: usize) -> Option<String> {
+    /// Order `remaining`, the indices into the planned batch of the files
+    /// left to analyze, after [`Self::analyze_planned`] deferred the first
+    /// of them: each after the files it was deferred behind, the order
+    /// otherwise as it was.
+    fn order_remaining(&self, _remaining: &mut [usize]) {}
+
+    /// Which files of the planned batch the driver analyzes: the `i`-th
+    /// where `analyzed[i]` is true. The driver says so after
+    /// [`Self::plan_batch`] and before the first [`Self::analyze_planned`]
+    /// where it leaves out a file the session planned; such a file is never
+    /// analyzed, and a file that reads it reads it as one the batch does not
+    /// analyze. By default the session does nothing with it.
+    fn plan_analyzed(&mut self, _analyzed: &[bool]) {}
+
+    /// What comparing the file of the planned change reported as `file`,
+    /// already analyzed or removed, with its base left unchecked: each
+    /// side's statements not read whole and a side not compared. `None`
+    /// where the session did not compare it, or the batch reviews no change.
+    fn comparison_gaps(&self, _file: &str) -> Option<ComparisonGaps> {
         None
     }
 
-    /// The report on a file the planned change removes, from its text at
-    /// the range's base: `None` when the base holds the file and it cannot
-    /// be read. The driver calls it for each changed file the range's head
-    /// does not hold and its base does; `Ok(None)` lists the file as not
-    /// analyzed, and an error is handled as a file that failed to render.
-    fn analyze_removed(
+    /// What the base of `file`, a file of the planned change, gives: read in
+    /// the base's environment as the file was read in the head's. The driver
+    /// calls it once for each such file, after [`Self::analyze_planned`]
+    /// analyzed the file or found it removed.
+    ///
+    /// For a file the change removes, the report on its removal
+    /// ([`BaseAnalysis::Removal`]), or [`BaseAnalysis::Unreported`], which
+    /// lists the file, its removal the whole of its change; an error is
+    /// handled as a file that failed to render. For a file the head holds,
+    /// [`BaseAnalysis::Absent`] where the base does not hold it, else its
+    /// base's findings and context entries ([`BaseAnalysis::Findings`]),
+    /// why the base could not be read ([`BaseAnalysis::Unread`]), or why its
+    /// findings cannot be compared with the head's
+    /// ([`BaseAnalysis::Uncompared`]).
+    ///
+    /// By default a removal is unreported, and a base the head holds is read
+    /// at the base commit, then rendered and analyzed as the session renders
+    /// and analyzes any source.
+    fn analyze_base(
         &mut self,
-        _path: &Path,
-        _base_text: Option<&str>,
-    ) -> Result<Option<AnalysisReport>, String> {
-        Ok(None)
+        file: &BatchFile,
+        base: BaseVersion<'_>,
+    ) -> Result<BaseAnalysis, String> {
+        let BaseVersion::Held { commit, path } = base else {
+            return Ok(BaseAnalysis::Unreported);
+        };
+        let text = match crate::git::read_file_at_commit(commit, path) {
+            Ok(text) => text,
+            Err(crate::git::FileAtCommitError::Absent(_)) => return Ok(BaseAnalysis::Absent),
+            Err(crate::git::FileAtCommitError::Unreadable(reason)) => {
+                return Ok(BaseAnalysis::Unread(reason.to_string()))
+            }
+        };
+        let analyzed = self
+            .render_file(Some(Path::new(path)), crate::io::strip_bom(&text))
+            .and_then(|render| self.analyze(&render, Some(&file.name)));
+        Ok(match analyzed {
+            Ok(report) => BaseAnalysis::Findings(report, Default::default()),
+            Err(reason) => BaseAnalysis::Unread(reason),
+        })
     }
 
     /// The connected-set outcome, when the planned batch was analyzed as
@@ -245,12 +353,53 @@ pub trait Session {
     fn connected_set(&self) -> Option<&ConnectedSet> {
         None
     }
+
+    /// What comparing the planned batch's change found that no finding
+    /// carries and that is no gap of a path, a sentence each: with
+    /// `--impact`, the columns downstream of a removed one. Empty where the
+    /// batch reviews no change.
+    fn change_notes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// What the run read a file in that it was not told to, a sentence each:
+    /// each dbt project whose profile's adapter no dialect reads, its files
+    /// read in the run's dialect. Empty where `--dialect` was given.
+    fn dialect_notes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The project files outside the changed paths that comparing the
+    /// planned change needed and a commit's environment could not read.
+    /// Empty where the batch reviews no change.
+    fn change_coverage(&self) -> Vec<CoverageEntry> {
+        Vec::new()
+    }
+
+    /// The changed files of the planned change that a change to the
+    /// project's macros or configuration renders differently too: the
+    /// change is reviewed through them as through the models the session
+    /// adds. Empty where the batch reviews no change.
+    fn changed_models_reached(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The files of the macros that render each model a change to the
+    /// project's macros or configuration renders differently, or name its
+    /// relation, at either commit, by the model's path: a changed macro
+    /// file is followed into the models that call its macros. Empty where
+    /// the batch reviews no change.
+    fn rerendered_macro_files(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        std::collections::BTreeMap::new()
+    }
 }
 
 /// The options a [`PolicyGate`] is loaded with.
 pub struct PolicySetup<'a> {
-    pub policy_path: &'a str,
-    pub exceptions_path: Option<&'a str>,
+    /// The policy, as the run read it ([`crate::io::read_governing_file`]).
+    pub policy: &'a GoverningText,
+    /// The policy's exceptions, as the run read them.
+    pub exceptions: Option<&'a GoverningText>,
     /// The rules the run evaluates: a policy or an exception names one by
     /// its id or a former id.
     pub rules: &'a [Rule],
@@ -262,8 +411,9 @@ pub struct PolicySetup<'a> {
     pub commit: Option<&'a str>,
     pub decision_out: Option<&'a str>,
     pub decision_artifact_format: DecisionArtifactFormat,
+    /// The run's `--report-out`, which the driver writes with what the run
+    /// shows; the gate writes the risk report each decision names.
     pub report_out: Option<&'a str>,
-    pub report_artifact_format: ReportArtifactFormat,
     pub output_format: &'a str,
     pub quiet: bool,
     pub runtime_mode: bool,
@@ -282,6 +432,17 @@ pub struct SourceCase<'a> {
     pub report: &'a AnalysisReport,
     /// The file the source came from, absent for standard input.
     pub scope_path: Option<&'a str>,
+    /// The run's strict mode. A runtime decision refuses SQL a strict mode
+    /// finds not fully analyzed; any other run fails on its exit code and
+    /// leaves the policy's decision as it is.
+    pub strict: lexega_core::StrictMode,
+    /// Why the source's template did not render, where it did not: a
+    /// runtime decision refuses the source.
+    pub unrendered: Option<&'a str>,
+    /// How many places of the source the run's strict mode refuses: any
+    /// other decision than a runtime one refuses the source where there is
+    /// one, as the run fails.
+    pub strict_refused: usize,
 }
 
 /// One file of a batch, for [`PolicyGate::decide_in_batch`].
@@ -296,15 +457,53 @@ pub struct BatchCase<'a> {
     pub artifact_key: &'a str,
     /// Whether the caller will use [`PolicyOutcome::record`].
     pub want_record: bool,
+    /// The run's strict mode, and how many places of the file it refuses:
+    /// the decision refuses the file where there is one, as the run fails.
+    pub strict: lexega_core::StrictMode,
+    pub strict_refused: usize,
+}
+
+/// How the decision on one source came out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyVerdict {
+    Allowed,
+    /// The policy blocked the source.
+    Blocked,
+    /// The decision refuses the source: its template did not render, or
+    /// the policy allowed it and a strict run did not fully analyze it.
+    Unanalyzed,
+}
+
+impl PolicyVerdict {
+    /// Whether the decision lets the source run.
+    pub fn allowed(self) -> bool {
+        match self {
+            Self::Allowed => true,
+            Self::Blocked | Self::Unanalyzed => false,
+        }
+    }
 }
 
 /// What a policy decided about one analyzed source.
 pub struct PolicyOutcome {
-    pub allowed: bool,
+    pub verdict: PolicyVerdict,
     /// The decision record as written to its artifact: from
     /// [`PolicyGate::decide`], and from [`PolicyGate::decide_in_batch`]
     /// when the case asks for it.
     pub record: Option<serde_json::Value>,
+    /// What blocked the source, where the decision blocks it.
+    pub blocked_by: Option<BlockedBy>,
+}
+
+/// What blocked a source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedBy {
+    /// The rule of the policy entry that blocked it, where one did.
+    pub rule_id: Option<String>,
+    /// The policy entry's description, where it gives one.
+    pub description: Option<String>,
+    /// The decision's sentence on what blocked it.
+    pub reason: String,
 }
 
 /// Evaluates a loaded policy against analysis reports, writes the decision
@@ -340,6 +539,32 @@ pub trait FormatRenderer {
     fn render(&mut self, path: Option<&Path>, source: &str) -> Result<String, String>;
 }
 
+/// A dbt resource a properties file documents, and which of its
+/// documentation: its own description or its columns'.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentedResource {
+    pub kind: DocumentedKind,
+    pub name: String,
+    pub part: DocumentedPart,
+}
+
+/// A kind of dbt resource whose documentation dbt can write into the
+/// warehouse as comments (its `persist_docs` config).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentedKind {
+    Model,
+    Seed,
+    Snapshot,
+}
+
+/// Which documentation of a resource: its description (`persist_docs`'
+/// `relation`) or its columns' (`columns`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentedPart {
+    Relation,
+    Columns,
+}
+
 /// What a build adds to the command drivers.
 pub trait Extension {
     /// The line `--version` prints.
@@ -372,13 +597,35 @@ pub trait Extension {
     /// built-in command of the same name. `false` when it does not.
     fn run_command(&self, command: &str, args: &[String]) -> bool;
 
+    /// For each of `resources`, of the dbt project at `project_root` (a
+    /// path from the repository root) as `commit` holds it, whether dbt
+    /// writes that documentation into the warehouse as comments; `None`
+    /// where this build cannot tell.
+    fn persists_docs(
+        &self,
+        commit: &str,
+        project_root: &Path,
+        resources: &[DocumentedResource],
+    ) -> Vec<Option<bool>>;
+
     /// Whether `command`, one this build defines, reads `--dialect`.
     fn reads_dialect(&self, _command: &str) -> bool {
         false
     }
 
-    /// Print the top-level usage: every command this build offers.
-    fn usage(&self, program: &str);
+    /// The option tables of the commands this build defines, each with its
+    /// help.
+    fn command_tables(&self) -> Vec<crate::options::CommandTable> {
+        Vec::new()
+    }
+
+    /// The top-level usage: every command this build offers.
+    fn top_help(&self, program: &str) -> String;
+
+    /// Print the top-level usage.
+    fn usage(&self, program: &str) {
+        eprint!("{}", self.top_help(program));
+    }
 
     /// The sentence shown with a report that ran at reduced depth.
     fn depth_note(&self, depth: &AnalysisDepth) -> String {

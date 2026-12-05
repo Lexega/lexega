@@ -14,6 +14,7 @@
 //! - Property names (TYPE, STORAGE_PROVIDER, etc.) are Identifiers
 //! - Must use lexeme matching with eq_ignore_ascii_case()
 
+use crate::ast::AstOrWord;
 use crate::ast::AstStmt;
 use crate::ast::{
     AstAlterStorageIntegration, AstAlterStorageIntegrationAction,
@@ -41,42 +42,8 @@ impl<'a> Parser<'a> {
         let create_token_id = self.last_token_id();
 
         // Optional OR REPLACE
-        let (or_replace_span, or_token_id, replace_token_id) =
-            if let Some(tok) = self.peek_non_trivia() {
-                if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-                    let or_tok = self
-                        .advance()
-                        .expect_invariant("OR keyword consumed after match");
-                    let or_token_id = self.last_token_id();
-
-                    let replace_tok = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["REPLACE".to_string()])?;
-                    if !matches!(replace_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                        return Err(ParseError::new(
-                            replace_tok.span,
-                            ParseErrorKind::InvalidStatement {
-                                message: "Expected REPLACE after OR".to_string(),
-                            },
-                        ));
-                    }
-                    let replace_token_id = self.last_token_id();
-
-                    let or_replace_span = Span {
-                        start: or_tok.span.start,
-                        end: replace_tok.span.end,
-                    };
-                    (
-                        Some(or_replace_span),
-                        Some(or_token_id),
-                        Some(replace_token_id),
-                    )
-                } else {
-                    (None, None, None)
-                }
-            } else {
-                (None, None, None)
-            };
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
+        let (or_token_id, replace_token_id) = or_clause.replace_tokens();
 
         // STORAGE (Keyword)
         let storage_tok = self
@@ -543,7 +510,7 @@ impl<'a> Parser<'a> {
             span: stmt_span,
             syntax_id: Some(syntax_id),
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             if_not_exists_span,
             storage_span,
             integration_span,
@@ -692,185 +659,19 @@ impl<'a> Parser<'a> {
                         },
                     };
                     actions.push(action);
-                } else if matches!(next_tok.kind, TokenKind::Identifier { .. }) {
-                    // SET property
-                    let prop_tok = self
-                        .advance()
-                        .expect_invariant("property identifier consumed after match");
-                    let property_span = prop_tok.span;
-                    let lexeme_upper = prop_tok.lexeme(self.source).to_uppercase();
-
-                    let eq_tok = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["=".to_string()])?;
-                    let eq_span = if matches!(eq_tok.kind, TokenKind::Operator(Operator::Eq)) {
-                        Some(eq_tok.span)
-                    } else {
-                        return Err(ParseError::new(
-                            eq_tok.span,
-                            ParseErrorKind::InvalidStatement {
-                                message: format!(
-                                    "Expected = after {}",
-                                    prop_tok.lexeme(self.source)
-                                ),
-                            },
-                        ));
-                    };
-
-                    // Parse value (can be simple value or parenthesized list)
-                    let value_start = self.current_span().start;
-                    let mut value_end = value_start;
-
-                    // Check if value is a parenthesized list
-                    if let Some(val_tok) = self.peek_non_trivia() {
-                        if matches!(val_tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-                            // Parenthesized list - consume until closing paren
-                            let mut paren_depth = 0;
-                            loop {
-                                if let Some(tok) = self.advance() {
-                                    value_end = tok.span.end;
-                                    if matches!(
-                                        tok.kind,
-                                        TokenKind::Punctuation(Punctuation::LParen)
-                                    ) {
-                                        paren_depth += 1;
-                                    } else if matches!(
-                                        tok.kind,
-                                        TokenKind::Punctuation(Punctuation::RParen)
-                                    ) {
-                                        paren_depth -= 1;
-                                        if paren_depth == 0 {
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    return Err(ParseError::new(
-                                        Span {
-                                            start: value_start,
-                                            end: value_end,
-                                        },
-                                        ParseErrorKind::InvalidStatement {
-                                            message: "Unclosed parenthesized list".to_string(),
-                                        },
-                                    ));
-                                }
-                            }
-                        } else {
-                            // Simple value
-                            let value_tok = self
-                                .advance()
-                                .ok_or_eof(self.current_span(), vec!["value".to_string()])?;
-                            value_end = value_tok.span.end;
+                } else {
+                    // `SET <property> = <value> [ [,] <property> = <value> … ]`
+                    loop {
+                        let set_kw = actions.is_empty().then_some(set_span);
+                        actions.push(self.parse_storage_integration_set_property(set_kw)?);
+                        if self.peek_non_trivia().is_some_and(|t| {
+                            matches!(t.kind, TokenKind::Punctuation(Punctuation::Comma))
+                        }) {
+                            self.advance();
+                        } else if self.statement_end(self.idx) == self.idx {
+                            break;
                         }
                     }
-
-                    let value_span = Span {
-                        start: value_start,
-                        end: value_end,
-                    };
-
-                    let action_span = Span {
-                        start: set_span.start,
-                        end: value_end,
-                    };
-
-                    // Determine action kind based on property name
-                    let kind = match lexeme_upper.as_str() {
-                        "ENABLED" => AstAlterStorageIntegrationActionKind::SetEnabled {
-                            set_span: Some(set_span),
-                            property_span,
-                            eq_span,
-                            value_span,
-                        },
-                        "STORAGE_ALLOWED_LOCATIONS" => {
-                            AstAlterStorageIntegrationActionKind::SetStorageAllowedLocations {
-                                set_span: Some(set_span),
-                                property_span,
-                                eq_span,
-                                value_span,
-                            }
-                        }
-                        "STORAGE_BLOCKED_LOCATIONS" => {
-                            AstAlterStorageIntegrationActionKind::SetStorageBlockedLocations {
-                                set_span: Some(set_span),
-                                property_span,
-                                eq_span,
-                                value_span,
-                            }
-                        }
-                        "STORAGE_AWS_ROLE_ARN" => {
-                            AstAlterStorageIntegrationActionKind::SetAwsRoleArn {
-                                set_span: Some(set_span),
-                                property_span,
-                                eq_span,
-                                value_span,
-                            }
-                        }
-                        "STORAGE_AWS_EXTERNAL_ID" => {
-                            AstAlterStorageIntegrationActionKind::SetAwsExternalId {
-                                set_span: Some(set_span),
-                                property_span,
-                                eq_span,
-                                value_span,
-                            }
-                        }
-                        "STORAGE_AWS_OBJECT_ACL" => {
-                            AstAlterStorageIntegrationActionKind::SetAwsObjectAcl {
-                                set_span: Some(set_span),
-                                property_span,
-                                eq_span,
-                                value_span,
-                            }
-                        }
-                        "AZURE_TENANT_ID" => {
-                            AstAlterStorageIntegrationActionKind::SetAzureTenantId {
-                                set_span: Some(set_span),
-                                property_span,
-                                eq_span,
-                                value_span,
-                            }
-                        }
-                        "USE_PRIVATELINK_ENDPOINT" => {
-                            AstAlterStorageIntegrationActionKind::SetUsePrivatelinkEndpoint {
-                                set_span: Some(set_span),
-                                property_span,
-                                eq_span,
-                                value_span,
-                            }
-                        }
-                        "COMMENT" => AstAlterStorageIntegrationActionKind::SetComment {
-                            set_span: Some(set_span),
-                            comment_span: property_span,
-                            eq_span,
-                            value_span,
-                        },
-                        _ => {
-                            return Err(ParseError::new(
-                                property_span,
-                                ParseErrorKind::InvalidStatement {
-                                    message: format!(
-                                        "Unknown property: {}",
-                                        prop_tok.lexeme(self.source)
-                                    ),
-                                },
-                            ));
-                        }
-                    };
-
-                    let action = AstAlterStorageIntegrationAction {
-                        node_id: self.id_gen.next(),
-                        span: action_span,
-                        syntax_id: None,
-                        kind,
-                    };
-                    actions.push(action);
-                } else {
-                    return Err(ParseError::new(
-                        next_tok.span,
-                        ParseErrorKind::InvalidStatement {
-                            message: "Expected property name or TAG after SET".to_string(),
-                        },
-                    ));
                 }
             }
             TokenKind::Keyword(Keyword::Unset) => {
@@ -908,62 +709,18 @@ impl<'a> Parser<'a> {
                         },
                     };
                     actions.push(action);
-                } else if matches!(next_tok.kind, TokenKind::Identifier { .. }) {
-                    // UNSET property
-                    let prop_tok = self
-                        .advance()
-                        .expect_invariant("property identifier consumed after match");
-                    let property_span = prop_tok.span;
-                    let lexeme_upper = prop_tok.lexeme(self.source).to_uppercase();
-
-                    let action_span = Span {
-                        start: unset_span.start,
-                        end: property_span.end,
-                    };
-
-                    // Determine action kind based on property name
-                    let kind = match lexeme_upper.as_str() {
-                        "ENABLED" => AstAlterStorageIntegrationActionKind::UnsetEnabled {
-                            unset_span: Some(unset_span),
-                            property_span,
-                        },
-                        "STORAGE_BLOCKED_LOCATIONS" => {
-                            AstAlterStorageIntegrationActionKind::UnsetStorageBlockedLocations {
-                                unset_span: Some(unset_span),
-                                property_span,
-                            }
-                        }
-                        "COMMENT" => AstAlterStorageIntegrationActionKind::UnsetComment {
-                            unset_span: Some(unset_span),
-                            comment_span: property_span,
-                        },
-                        _ => {
-                            return Err(ParseError::new(
-                                property_span,
-                                ParseErrorKind::InvalidStatement {
-                                    message: format!(
-                                        "Unknown or non-unset-able property: {}",
-                                        prop_tok.lexeme(self.source)
-                                    ),
-                                },
-                            ));
-                        }
-                    };
-
-                    let action = AstAlterStorageIntegrationAction {
-                        node_id: self.id_gen.next(),
-                        span: action_span,
-                        syntax_id: None,
-                        kind,
-                    };
-                    actions.push(action);
                 } else {
-                    return Err(ParseError::new(
-                        next_tok.span,
-                        ParseErrorKind::InvalidStatement {
-                            message: "Expected property name or TAG after UNSET".to_string(),
-                        },
-                    ));
+                    // `UNSET <property> [, <property> …]`
+                    loop {
+                        let unset_kw = actions.is_empty().then_some(unset_span);
+                        actions.push(self.parse_storage_integration_unset_property(unset_kw)?);
+                        if !self.peek_non_trivia().is_some_and(|t| {
+                            matches!(t.kind, TokenKind::Punctuation(Punctuation::Comma))
+                        }) {
+                            break;
+                        }
+                        self.advance();
+                    }
                 }
             }
             _ => {
@@ -1021,6 +778,257 @@ impl<'a> Parser<'a> {
             actions,
         };
         Ok(AstStmt::AlterStorageIntegration(Box::new(ast)))
+    }
+
+    /// One `<property> = <value>` of an `ALTER STORAGE INTEGRATION … SET`;
+    /// `set_span` the `SET` before the first.
+    fn parse_storage_integration_set_property(
+        &mut self,
+        set_span: Option<Span>,
+    ) -> ParseResult<AstAlterStorageIntegrationAction> {
+        let prop_tok = self
+            .advance()
+            .ok_or_eof(self.current_span(), vec!["property name".to_string()])?;
+        if !matches!(
+            prop_tok.kind,
+            TokenKind::Identifier { .. } | TokenKind::Keyword(_)
+        ) {
+            return Err(ParseError::new(
+                prop_tok.span,
+                ParseErrorKind::InvalidStatement {
+                    message: "Expected property name or TAG after SET".to_string(),
+                },
+            ));
+        }
+        let property_span = prop_tok.span;
+        let lexeme_upper = prop_tok.lexeme(self.source).to_uppercase();
+
+        let eq_tok = self
+            .advance()
+            .ok_or_eof(self.current_span(), vec!["=".to_string()])?;
+        let eq_span = if matches!(eq_tok.kind, TokenKind::Operator(Operator::Eq)) {
+            Some(eq_tok.span)
+        } else {
+            return Err(ParseError::new(
+                eq_tok.span,
+                ParseErrorKind::InvalidStatement {
+                    message: format!("Expected = after {}", prop_tok.lexeme(self.source)),
+                },
+            ));
+        };
+
+        // Parse value (can be simple value or parenthesized list)
+        let value_start = self.current_span().start;
+        let mut value_end = value_start;
+
+        // A value is written before the statement ends.
+        let val_tok = self
+            .peek_non_trivia()
+            .filter(|_| self.statement_end(self.idx) != self.idx)
+            .ok_or_else(|| {
+                ParseError::new(
+                    eq_tok.span,
+                    ParseErrorKind::InvalidStatement {
+                        message: format!(
+                            "Expected a value after {} =",
+                            prop_tok.lexeme(self.source)
+                        ),
+                    },
+                )
+            })?;
+        if matches!(val_tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
+            // Parenthesized list - consume until closing paren
+            let mut paren_depth = 0;
+            loop {
+                if let Some(tok) = self.advance() {
+                    value_end = tok.span.end;
+                    if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
+                        paren_depth += 1;
+                    } else if matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen)) {
+                        paren_depth -= 1;
+                        if paren_depth == 0 {
+                            break;
+                        }
+                    }
+                } else {
+                    return Err(ParseError::new(
+                        Span {
+                            start: value_start,
+                            end: value_end,
+                        },
+                        ParseErrorKind::InvalidStatement {
+                            message: "Unclosed parenthesized list".to_string(),
+                        },
+                    ));
+                }
+            }
+        } else {
+            // Simple value
+            let value_tok = self
+                .advance()
+                .ok_or_eof(self.current_span(), vec!["value".to_string()])?;
+            value_end = value_tok.span.end;
+        }
+
+        let value_span = Span {
+            start: value_start,
+            end: value_end,
+        };
+
+        let action_span = Span {
+            start: set_span.map_or(property_span.start, |set| set.start),
+            end: value_end,
+        };
+
+        // Determine action kind based on property name
+        let kind = match lexeme_upper.as_str() {
+            "ENABLED" => AstAlterStorageIntegrationActionKind::SetEnabled {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            },
+            "STORAGE_ALLOWED_LOCATIONS" => {
+                AstAlterStorageIntegrationActionKind::SetStorageAllowedLocations {
+                    set_span,
+                    property_span,
+                    eq_span,
+                    value_span,
+                }
+            }
+            "STORAGE_BLOCKED_LOCATIONS" => {
+                AstAlterStorageIntegrationActionKind::SetStorageBlockedLocations {
+                    set_span,
+                    property_span,
+                    eq_span,
+                    value_span,
+                }
+            }
+            "STORAGE_AWS_ROLE_ARN" => AstAlterStorageIntegrationActionKind::SetAwsRoleArn {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            },
+            "STORAGE_AWS_EXTERNAL_ID" => AstAlterStorageIntegrationActionKind::SetAwsExternalId {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            },
+            "STORAGE_AWS_OBJECT_ACL" => AstAlterStorageIntegrationActionKind::SetAwsObjectAcl {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            },
+            "AZURE_TENANT_ID" => AstAlterStorageIntegrationActionKind::SetAzureTenantId {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            },
+            "ACTIVE" => AstAlterStorageIntegrationActionKind::SetActive {
+                set_span,
+                property_span,
+                eq_span,
+                value_span,
+            },
+            "USE_PRIVATELINK_ENDPOINT" => {
+                AstAlterStorageIntegrationActionKind::SetUsePrivatelinkEndpoint {
+                    set_span,
+                    property_span,
+                    eq_span,
+                    value_span,
+                }
+            }
+            "COMMENT" => AstAlterStorageIntegrationActionKind::SetComment {
+                set_span,
+                comment_span: property_span,
+                eq_span,
+                value_span,
+            },
+            _ => {
+                return Err(ParseError::new(
+                    property_span,
+                    ParseErrorKind::InvalidStatement {
+                        message: format!("Unknown property: {}", prop_tok.lexeme(self.source)),
+                    },
+                ));
+            }
+        };
+
+        Ok(AstAlterStorageIntegrationAction {
+            node_id: self.id_gen.next(),
+            span: action_span,
+            syntax_id: None,
+            kind,
+        })
+    }
+
+    /// One property of an `ALTER STORAGE INTEGRATION … UNSET`; `unset_span`
+    /// the `UNSET` before the first.
+    fn parse_storage_integration_unset_property(
+        &mut self,
+        unset_span: Option<Span>,
+    ) -> ParseResult<AstAlterStorageIntegrationAction> {
+        let prop_tok = self
+            .advance()
+            .ok_or_eof(self.current_span(), vec!["property name".to_string()])?;
+        if !matches!(
+            prop_tok.kind,
+            TokenKind::Identifier { .. } | TokenKind::Keyword(_)
+        ) {
+            return Err(ParseError::new(
+                prop_tok.span,
+                ParseErrorKind::InvalidStatement {
+                    message: "Expected property name or TAG after UNSET".to_string(),
+                },
+            ));
+        }
+        let property_span = prop_tok.span;
+        let lexeme_upper = prop_tok.lexeme(self.source).to_uppercase();
+
+        let action_span = Span {
+            start: unset_span.map_or(property_span.start, |unset| unset.start),
+            end: property_span.end,
+        };
+
+        // Determine action kind based on property name
+        let kind = match lexeme_upper.as_str() {
+            "ENABLED" => AstAlterStorageIntegrationActionKind::UnsetEnabled {
+                unset_span,
+                property_span,
+            },
+            "STORAGE_BLOCKED_LOCATIONS" => {
+                AstAlterStorageIntegrationActionKind::UnsetStorageBlockedLocations {
+                    unset_span,
+                    property_span,
+                }
+            }
+            "COMMENT" => AstAlterStorageIntegrationActionKind::UnsetComment {
+                unset_span,
+                comment_span: property_span,
+            },
+            _ => {
+                return Err(ParseError::new(
+                    property_span,
+                    ParseErrorKind::InvalidStatement {
+                        message: format!(
+                            "Unknown or non-unset-able property: {}",
+                            prop_tok.lexeme(self.source)
+                        ),
+                    },
+                ));
+            }
+        };
+
+        Ok(AstAlterStorageIntegrationAction {
+            node_id: self.id_gen.next(),
+            span: action_span,
+            syntax_id: None,
+            kind,
+        })
     }
 
     /// Parse DROP STORAGE INTEGRATION statement.

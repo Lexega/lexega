@@ -23,7 +23,8 @@ use crate::ast::NodeId;
 // via `use super::*;`; it is unused in the lib-only build path.
 #[cfg_attr(not(test), allow(unused_imports))]
 use super::plan::{
-    AggregateCall, CteBody, FilterKind, MergeAction, MergeBranch, PivotValues, RelPlan,
+    AggregateCall, CteBody, FilterKind, JoinMerges, MergeAction, MergeBranch, PivotValues, RelPlan,
+    SetPairingKind,
 };
 use super::scalar::{FieldStep, QuantifiedRhs, ScalarExpr};
 
@@ -50,9 +51,12 @@ impl RelPlan {
     ///   the columns stand in a row is [`Self::positional_columns`]'s
     ///   answer, not this list's.
     /// - **`Unnest`**: input schema followed by `value_column`, and then
-    ///   `ordinality_column` when present.
-    /// - **`Unpivot`**: input schema minus the `unpivoted_columns`, followed
-    ///   by `name_column` and `value_column`.
+    ///   the ordinality's column when present.
+    /// - **`TableFunction`**: `output_columns`, then the ordinality's
+    ///   column. **`Lockstep`**: each function's schema, in order, then the
+    ///   ordinality's column.
+    /// - **`Unpivot`**: the input's [`Self::wrapped_columns`] minus the
+    ///   `unpivoted_columns`, followed by `name_column` and `value_column`.
     /// - **`WithScope`**: schema of the body.
     /// - **DML roots** (`Insert`, `Update`, `Delete`, `Merge`): empty — these
     ///   are statement roots with no row output.
@@ -60,6 +64,42 @@ impl RelPlan {
     ///   as producing no observable columns.
     pub fn output_schema(&self) -> Vec<ColumnId> {
         self.output_schema_with(&mut |_, own| own.to_vec())
+    }
+
+    /// The columns a `PIVOT`, `UNPIVOT` or `MATCH_RECOGNIZE` over this plan
+    /// takes from it: [`Self::output_schema`], except that a join gives the
+    /// columns a star over it lists, the columns it is known to merge
+    /// first, then each side's, less the columns those stand for.
+    pub fn wrapped_columns(&self) -> Vec<ColumnId> {
+        self.wrapped_columns_with(&mut |_, own| own.to_vec())
+    }
+
+    /// As [`Self::wrapped_columns`], each source's list taken as
+    /// [`Self::output_schema_with`] takes it.
+    pub(crate) fn wrapped_columns_with(
+        &self,
+        source_columns: &mut dyn FnMut(NodeId, &[ColumnId]) -> Vec<ColumnId>,
+    ) -> Vec<ColumnId> {
+        let RelPlan::Join {
+            left,
+            right,
+            using,
+            merges,
+            ..
+        } = self
+        else {
+            return self.output_schema_with(source_columns);
+        };
+        let away = merges.stood_for(using);
+        let mut out = merges.known().to_vec();
+        for side in [left, right] {
+            out.extend(
+                side.wrapped_columns_with(source_columns)
+                    .into_iter()
+                    .filter(|column| !away.contains(column)),
+            );
+        }
+        out
     }
 
     /// As [`Self::output_schema`], with each source's list taken from
@@ -121,8 +161,8 @@ impl RelPlan {
             | RelPlan::Limit { input, .. }
             | RelPlan::TableSample { input, .. } => input.output_schema_with(source_columns),
 
-            RelPlan::SetOp { output_columns, .. }
-            | RelPlan::MatchRecognize { output_columns, .. }
+            RelPlan::SetOp { columns, .. } => columns.iter().map(|column| column.output).collect(),
+            RelPlan::MatchRecognize { output_columns, .. }
             | RelPlan::ConnectBy { output_columns, .. } => output_columns.clone(),
 
             // The select list above reads what the node computed
@@ -138,7 +178,7 @@ impl RelPlan {
             }
 
             // PIVOT semantics: the output schema is
-            //   (input.output_schema()
+            //   (input.wrapped_columns()
             //     − {pivot_column}
             //     − {ColumnIds referenced as aggregate args})
             //   ++ output_columns (synthesized one-per-pivot-value).
@@ -165,7 +205,7 @@ impl RelPlan {
                     collect_columns_from_aggregate_args(agg, &mut drop);
                 }
                 let mut out: Vec<ColumnId> = input
-                    .output_schema_with(source_columns)
+                    .wrapped_columns_with(source_columns)
                     .into_iter()
                     .filter(|c| !drop.contains(c))
                     .collect();
@@ -211,14 +251,12 @@ impl RelPlan {
             RelPlan::Unnest {
                 input,
                 value_column,
-                ordinality_column,
+                ordinality,
                 ..
             } => {
                 let mut out = input.output_schema_with(source_columns);
                 out.push(*value_column);
-                if let Some(ord) = ordinality_column {
-                    out.push(*ord);
-                }
+                out.extend(ordinality.map(|ordinality| ordinality.output));
                 out
             }
 
@@ -238,7 +276,7 @@ impl RelPlan {
                     }
                 }
                 let mut out: Vec<ColumnId> = input
-                    .output_schema_with(source_columns)
+                    .wrapped_columns_with(source_columns)
                     .into_iter()
                     .filter(|c| !drop.contains(c))
                     .collect();
@@ -266,9 +304,27 @@ impl RelPlan {
             // catalog-dependent.
             RelPlan::TableFunction {
                 output_columns,
+                ordinality,
                 node_id,
                 ..
-            } => source_columns(*node_id, output_columns),
+            } => {
+                let mut out = source_columns(*node_id, output_columns);
+                out.extend(ordinality.as_deref().map(|ordinality| ordinality.output));
+                out
+            }
+
+            RelPlan::Lockstep {
+                functions,
+                ordinality,
+                ..
+            } => {
+                let mut out = Vec::new();
+                for function in functions {
+                    out.extend(function.output_schema_with(source_columns));
+                }
+                out.extend(ordinality.map(|ordinality| ordinality.output));
+                out
+            }
 
             // ── DML roots ───────────────────────────────────────────────
             RelPlan::Insert { .. }
@@ -351,9 +407,42 @@ impl RelPlan {
 pub struct ColumnPositions {
     /// The columns at the first positions, in order.
     pub known: Vec<ColumnId>,
-    /// Whether the plan may hold columns after `known` that it does not
-    /// place.
-    pub open: bool,
+    /// What the plan holds past `known`.
+    pub rest: Unplaced,
+}
+
+/// What a plan, or a list of items, holds past the columns it places.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Unplaced<C = ColumnId> {
+    /// Nothing: the columns it places are every column it has.
+    #[default]
+    Nothing,
+    /// These columns, at positions it does not know: it lists every
+    /// column it has.
+    Listed(Vec<C>),
+    /// Columns it may hold without listing them.
+    Open,
+}
+
+impl<C> Unplaced<C> {
+    /// Each listed column as `f` maps it, those it maps to none left out.
+    fn filter_map<D>(self, f: impl FnMut(C) -> Option<D>) -> Unplaced<D> {
+        match self {
+            Unplaced::Nothing => Unplaced::Nothing,
+            Unplaced::Listed(listed) => {
+                Unplaced::Listed(listed.into_iter().filter_map(f).collect())
+            }
+            Unplaced::Open => Unplaced::Open,
+        }
+    }
+
+    /// Whether the plan may hold columns it does not list.
+    pub fn is_open(&self) -> bool {
+        match self {
+            Unplaced::Nothing | Unplaced::Listed(_) => false,
+            Unplaced::Open => true,
+        }
+    }
 }
 
 /// What a plan says of one position.
@@ -365,6 +454,9 @@ pub enum Position {
     Unknown,
     /// The plan lists every column and has none there.
     Absent,
+    /// The plan holds `NULL` there in every row: a set operation's branch
+    /// padded for a name it lacks.
+    Null,
 }
 
 impl Position {
@@ -372,7 +464,7 @@ impl Position {
     pub fn column(self) -> Option<ColumnId> {
         match self {
             Position::Column(column) => Some(column),
-            Position::Unknown | Position::Absent => None,
+            Position::Unknown | Position::Absent | Position::Null => None,
         }
     }
 }
@@ -380,63 +472,122 @@ impl Position {
 impl ColumnPositions {
     /// Every column is `columns`, in order.
     fn closed(known: Vec<ColumnId>) -> Self {
-        Self { known, open: false }
+        Self {
+            known,
+            rest: Unplaced::Nothing,
+        }
     }
 
     /// No column is placed.
     fn unknown() -> Self {
         Self {
             known: Vec::new(),
-            open: true,
+            rest: Unplaced::Open,
         }
     }
 
     /// What the plan says of the position `index`, from 0.
     pub fn at(&self, index: usize) -> Position {
-        match self.known.get(index) {
-            Some(column) => Position::Column(*column),
-            None if self.open => Position::Unknown,
-            None => Position::Absent,
+        if let Some(column) = self.known.get(index) {
+            return Position::Column(*column);
+        }
+        match &self.rest {
+            Unplaced::Nothing => Position::Absent,
+            Unplaced::Listed(listed) if index >= self.known.len() + listed.len() => {
+                Position::Absent
+            }
+            Unplaced::Listed(_) | Unplaced::Open => Position::Unknown,
         }
     }
 
-    /// `more` after these columns; nothing after an open plan is placed.
+    /// Whether the plan lists every column it has, placed or not.
+    pub fn lists_every_column(&self) -> bool {
+        !self.rest.is_open()
+    }
+
+    /// Whether the plan places every column it has.
+    pub fn places_every_column(&self) -> bool {
+        match self.rest {
+            Unplaced::Nothing => true,
+            Unplaced::Listed(_) | Unplaced::Open => false,
+        }
+    }
+
+    /// Every column the plan lists: those it places, in order, then those
+    /// it lists at positions it does not know.
+    pub fn columns(&self) -> impl Iterator<Item = ColumnId> + '_ {
+        let listed: &[ColumnId] = match &self.rest {
+            Unplaced::Listed(listed) => listed,
+            Unplaced::Nothing | Unplaced::Open => &[],
+        };
+        self.known.iter().chain(listed).copied()
+    }
+
+    /// How many columns the plan has, where it lists every one.
+    pub fn count(&self) -> Option<usize> {
+        match &self.rest {
+            Unplaced::Nothing => Some(self.known.len()),
+            Unplaced::Listed(listed) => Some(self.known.len() + listed.len()),
+            Unplaced::Open => None,
+        }
+    }
+
+    /// `more` after these columns: placed after a plan that places every
+    /// column, listed after one that lists every column, and nothing after
+    /// an open plan.
     fn then(mut self, more: impl IntoIterator<Item = ColumnId>) -> Self {
-        if !self.open {
-            self.known.extend(more);
+        match &mut self.rest {
+            Unplaced::Nothing => self.known.extend(more),
+            Unplaced::Listed(listed) => listed.extend(more),
+            Unplaced::Open => {}
         }
         self
     }
 
     /// `after`'s columns after these.
     fn then_positions(self, after: ColumnPositions) -> Self {
-        if self.open {
-            return self;
+        match self.rest {
+            Unplaced::Nothing => {
+                let mut joined = self.then(after.known);
+                joined.rest = after.rest;
+                joined
+            }
+            Unplaced::Listed(_) => {
+                let open = after.rest.is_open();
+                let mut joined = self.then(after.columns().collect::<Vec<_>>());
+                if open {
+                    joined.rest = Unplaced::Open;
+                }
+                joined
+            }
+            Unplaced::Open => self,
         }
-        let open = after.open;
-        let mut joined = self.then(after.known);
-        joined.open = open;
-        joined
     }
 
     /// These columns less `dropped`, in the same order.
     fn without(mut self, dropped: &std::collections::HashSet<ColumnId>) -> Self {
         self.known.retain(|column| !dropped.contains(column));
+        if let Unplaced::Listed(listed) = &mut self.rest {
+            listed.retain(|column| !dropped.contains(column));
+        }
         self
     }
 }
 
-/// The indices of `items` at known positions, in order, and whether
-/// columns the items do not place may follow. A complete star is no
-/// position of its own: its columns are the items before it, less the
-/// ones it says are none of its columns. The first star that is not
-/// complete ends the count, and the items it says it did not place are
-/// dropped from it.
-pub(crate) fn positioned_items(items: &[super::plan::ProjectItem]) -> (Vec<usize>, bool) {
+/// The indices of `items` at known positions, in order, and what follows
+/// them. A complete star is no position of its own: its columns are the
+/// items before it, less the ones it says are none of its columns; where it
+/// does not know the order of its last ones, those and every later item
+/// are listed, not placed. The first star that is not complete ends the
+/// count, and the items it says it did not place are dropped from it.
+pub(crate) fn positioned_items(
+    items: &[super::plan::ProjectItem],
+) -> (Vec<usize>, Unplaced<usize>) {
     positioned(items.iter().map(|item| match item {
         super::plan::ProjectItem::Expr(_) => Listed::Item,
         super::plan::ProjectItem::Star(star) => Listed::Star {
             complete: star.complete,
+            unordered: star.unordered,
             unplaced: star.unplaced,
         },
     }))
@@ -446,25 +597,46 @@ pub(crate) fn positioned_items(items: &[super::plan::ProjectItem]) -> (Vec<usize
 /// positions of its list.
 enum Listed {
     Item,
-    Star { complete: bool, unplaced: usize },
+    Star {
+        complete: bool,
+        unordered: usize,
+        unplaced: usize,
+    },
 }
 
 /// [`positioned_items`] over the entries of any list that holds items
 /// and stars.
-fn positioned(entries: impl Iterator<Item = Listed>) -> (Vec<usize>, bool) {
-    let mut placed = Vec::new();
+fn positioned(entries: impl Iterator<Item = Listed>) -> (Vec<usize>, Unplaced<usize>) {
+    let mut items = Vec::new();
+    // How many of `items` lead at known positions, once a star leaves
+    // the order of its columns unknown.
+    let mut placed: Option<usize> = None;
     for (index, entry) in entries.enumerate() {
         match entry {
-            Listed::Item => placed.push(index),
-            Listed::Star { complete, unplaced } => {
-                placed.truncate(placed.len().saturating_sub(unplaced));
+            Listed::Item => items.push(index),
+            Listed::Star {
+                complete,
+                unordered,
+                unplaced,
+            } => {
+                items.truncate(items.len().saturating_sub(unplaced));
                 if !complete {
-                    return (placed, true);
+                    items.truncate(placed.unwrap_or(items.len()));
+                    return (items, Unplaced::Open);
+                }
+                if placed.is_none() && unordered > 0 {
+                    placed = Some(items.len().saturating_sub(unordered));
                 }
             }
         }
     }
-    (placed, false)
+    match placed {
+        Some(placed) => {
+            let listed = items.split_off(placed.min(items.len()));
+            (items, Unplaced::Listed(listed))
+        }
+        None => (items, Unplaced::Nothing),
+    }
 }
 
 impl RelPlan {
@@ -494,20 +666,21 @@ impl RelPlan {
             RelPlan::Scan { node_id, .. } => {
                 table(*node_id).map_or_else(ColumnPositions::unknown, ColumnPositions::closed)
             }
-            RelPlan::ModelRef { .. } | RelPlan::TableFunction { .. } | RelPlan::CteRef { .. } => {
-                ColumnPositions::unknown()
-            }
+            RelPlan::ModelRef { .. }
+            | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
+            | RelPlan::CteRef { .. } => ColumnPositions::unknown(),
 
             RelPlan::Project { items, .. } => {
-                let (placed, open) = positioned_items(items);
-                let known = placed
-                    .into_iter()
-                    .filter_map(|index| match &items[index] {
-                        super::plan::ProjectItem::Expr(item) => Some(item.output),
-                        super::plan::ProjectItem::Star(_) => None,
-                    })
-                    .collect();
-                ColumnPositions { known, open }
+                let (placed, rest) = positioned_items(items);
+                let output = |index: usize| match &items[index] {
+                    super::plan::ProjectItem::Expr(item) => Some(item.output),
+                    super::plan::ProjectItem::Star(_) => None,
+                };
+                ColumnPositions {
+                    known: placed.into_iter().filter_map(output).collect(),
+                    rest: rest.filter_map(output),
+                }
             }
 
             RelPlan::Filter {
@@ -520,19 +693,57 @@ impl RelPlan {
             | RelPlan::TableSample { input, .. } => input.positional_columns_with(table),
             RelPlan::WithScope { body, .. } => body.positional_columns_with(table),
 
+            // One output per position, but where the first branch pairing
+            // by position lists columns it does not place: those outputs
+            // follow at positions it does not know. Pairing by name, the
+            // outputs are placed only where every branch places each of
+            // its columns. Open where every branch is.
             RelPlan::SetOp {
                 inputs,
-                output_columns,
+                columns,
+                pairing,
                 ..
-            } => ColumnPositions {
-                known: output_columns.clone(),
-                open: !inputs.is_empty()
-                    && inputs
-                        .iter()
-                        .all(|branch| branch.positional_columns_with(table).open),
-            },
+            } => {
+                let branches: Vec<ColumnPositions> = inputs
+                    .iter()
+                    .map(|branch| branch.positional_columns_with(table))
+                    .collect();
+                let mut outputs: Vec<ColumnId> =
+                    columns.iter().map(|column| column.output).collect();
+                if !branches.is_empty() && branches.iter().all(|branch| branch.rest.is_open()) {
+                    return ColumnPositions {
+                        known: outputs,
+                        rest: Unplaced::Open,
+                    };
+                }
+                let placed = match pairing {
+                    SetPairingKind::Position => match branches.first().map(|first| &first.rest) {
+                        Some(Unplaced::Listed(_)) => branches[0].known.len(),
+                        Some(Unplaced::Nothing | Unplaced::Open) | None => outputs.len(),
+                    },
+                    SetPairingKind::Name => {
+                        let unplaced = branches
+                            .iter()
+                            .any(|branch| matches!(branch.rest, Unplaced::Listed(_)));
+                        if unplaced {
+                            0
+                        } else {
+                            outputs.len()
+                        }
+                    }
+                };
+                let listed = outputs.split_off(placed.min(outputs.len()));
+                ColumnPositions {
+                    known: outputs,
+                    rest: match listed.is_empty() {
+                        true => Unplaced::Nothing,
+                        false => Unplaced::Listed(listed),
+                    },
+                }
+            }
 
-            // The alias names and the body's known columns come first.
+            // The alias names and the body's known columns come first;
+            // the columns the body lists without placing follow.
             RelPlan::DerivedTable {
                 input,
                 columns,
@@ -540,10 +751,17 @@ impl RelPlan {
                 ..
             } => {
                 let body = input.positional_columns_with(table);
-                let placed = alias_columns.len().max(body.known.len());
+                let placed = alias_columns.len().max(body.known.len()).min(columns.len());
+                let rest = match body.rest {
+                    Unplaced::Open => Unplaced::Open,
+                    Unplaced::Listed(_) if placed < columns.len() => {
+                        Unplaced::Listed(columns[placed..].to_vec())
+                    }
+                    Unplaced::Nothing | Unplaced::Listed(_) => Unplaced::Nothing,
+                };
                 ColumnPositions {
-                    known: columns.iter().take(placed).copied().collect(),
-                    open: body.open,
+                    known: columns[..placed].to_vec(),
+                    rest,
                 }
             }
 
@@ -585,8 +803,11 @@ impl RelPlan {
                                 }
                             })
                             .collect();
-                        let open = keys.len() < body.partition_by.len();
-                        ColumnPositions { known: keys, open }.then(measures)
+                        let rest = match keys.len() < body.partition_by.len() {
+                            true => Unplaced::Open,
+                            false => Unplaced::Nothing,
+                        };
+                        ColumnPositions { known: keys, rest }.then(measures)
                     }
                 }
             }
@@ -618,7 +839,7 @@ impl RelPlan {
                     | PivotValues::Subquery(_)
                     | PivotValues::Opaque { .. } => ColumnPositions {
                         known: passed.known,
-                        open: true,
+                        rest: Unplaced::Open,
                     },
                 }
             }
@@ -629,47 +850,48 @@ impl RelPlan {
                 ..
             } => {
                 let below = input.positional_columns_with(table);
+                let held: std::collections::HashSet<ColumnId> = below.columns().collect();
                 let fresh: Vec<ColumnId> = window_outputs
                     .iter()
                     .copied()
-                    .filter(|column| !below.known.contains(column))
+                    .filter(|column| !held.contains(column))
                     .collect();
                 below
                     .then(fresh)
                     .then(computed.iter().map(|item| item.output))
             }
-            // A `USING` join lists its merged columns first, then what
-            // is left of each side. The order of several merged columns,
-            // and which columns a `NATURAL` join merges, the plan does
-            // not know.
+            // The columns the join merges first, placed where their order
+            // is known and listed where only which they are is, then what
+            // is left of each side; open where the merges are not known.
             RelPlan::Join {
                 left,
                 right,
                 using,
-                natural,
+                merges,
                 ..
-            } => match using.as_slice() {
-                [] if *natural => ColumnPositions::unknown(),
-                [] => left
-                    .positional_columns_with(table)
-                    .then_positions(right.positional_columns_with(table)),
-                [column] => {
-                    let sides = std::collections::HashSet::from([column.left, column.right]);
-                    ColumnPositions::closed(vec![column.merged])
-                        .then_positions(left.positional_columns_with(table).without(&sides))
-                        .then_positions(right.positional_columns_with(table).without(&sides))
-                }
-                [_, _, ..] => ColumnPositions::unknown(),
-            },
+            } => {
+                let first = match merges {
+                    JoinMerges::Ordered(merged) => ColumnPositions::closed(merged.clone()),
+                    JoinMerges::Unordered(merged) => ColumnPositions {
+                        known: Vec::new(),
+                        rest: Unplaced::Listed(merged.clone()),
+                    },
+                    JoinMerges::Unknown => return ColumnPositions::unknown(),
+                };
+                let sides = merges.stood_for(using);
+                first
+                    .then_positions(left.positional_columns_with(table).without(&sides))
+                    .then_positions(right.positional_columns_with(table).without(&sides))
+            }
             RelPlan::Unnest {
                 input,
                 value_column,
-                ordinality_column,
+                ordinality,
                 ..
             } => input
                 .positional_columns_with(table)
                 .then([*value_column])
-                .then(*ordinality_column),
+                .then(ordinality.map(|ordinality| ordinality.output)),
             RelPlan::Unpivot {
                 input,
                 value_columns,
@@ -707,21 +929,22 @@ impl super::plan::Returning {
     /// first star that is not complete ends the count.
     fn positional_columns(&self) -> ColumnPositions {
         use super::plan::ReturningItem;
-        let (placed, open) = positioned(self.items.iter().map(|item| match item {
+        let (placed, rest) = positioned(self.items.iter().map(|item| match item {
             ReturningItem::Expr { .. } => Listed::Item,
             ReturningItem::Star(star) => Listed::Star {
                 complete: star.complete,
+                unordered: star.unordered,
                 unplaced: star.unplaced,
             },
         }));
-        let known = placed
-            .into_iter()
-            .filter_map(|index| match &self.items[index] {
-                ReturningItem::Expr { output, .. } => *output,
-                ReturningItem::Star(_) => None,
-            })
-            .collect();
-        ColumnPositions { known, open }
+        let output = |index: usize| match &self.items[index] {
+            ReturningItem::Expr { output, .. } => *output,
+            ReturningItem::Star(_) => None,
+        };
+        ColumnPositions {
+            known: placed.into_iter().filter_map(output).collect(),
+            rest: rest.filter_map(output),
+        }
     }
 }
 
@@ -838,6 +1061,7 @@ fn collect_columns_from_scalar(expr: &ScalarExpr, out: &mut std::collections::Ha
                         collect_columns_from_scalar(v, out);
                     }
                 }
+                QuantifiedRhs::Array(array) => collect_columns_from_scalar(array, out),
                 QuantifiedRhs::Subquery(_, _) => {}
             }
         }
@@ -884,7 +1108,7 @@ fn _cte_body_exhaustive(body: &CteBody) {
     }
 }
 
-#[allow(dead_code)]
+#[allow(dead_code)] // Exhaustiveness guard only — never called.
 fn _merge_branch_exhaustive(branch: &MergeBranch) {
     match &branch.action {
         MergeAction::Insert { .. }
@@ -913,9 +1137,9 @@ mod tests {
         AfterMatchSkip, AggregateCall, AllRowsMode, AssignedValue, Assignment, CteBinding, CteBody,
         FrameBound, FrameExclusion, FrameMode, GroupingSpec, JoinKind, MatchRecognizeBody,
         MatchRecognizeMeasure, MergeAction, MergeBranch, MergeBranchKind, NullTreatment,
-        PatternExpr, PivotValues, ProjectExpr, ProjectItem, ResolvedFunc, ResolvedModel,
-        RowsPerMatch, SampleKeyword, SampleSize, ScanModifier, SetOpKind, SortKey, SymbolTable,
-        TableSample, UnpivotColumn, UsingColumn, WindowCall, WindowFrame,
+        Ordinality, PatternExpr, PivotValues, ProjectExpr, ProjectItem, ResolvedFunc,
+        ResolvedModel, RowsPerMatch, SampleKeyword, SampleSize, ScanModifier, SetOpKind, SortKey,
+        SymbolTable, TableSample, UnpivotColumn, UsingColumn, WindowCall, WindowFrame,
     };
     use crate::ir::scalar::{Lit, ScalarExpr, ScopeId};
     use crate::ir::strict::{GroupByOrdinalCategory, OpaqueReason};
@@ -990,6 +1214,7 @@ mod tests {
         let cte_cols = vec![alloc.fresh_test()];
         let cte = RelPlan::CteRef {
             name: ident("c"),
+            name_span: Default::default(),
             scope: ScopeId(0),
             columns: cte_cols.clone(),
             demanded: Vec::new(),
@@ -1032,21 +1257,26 @@ mod tests {
             input: Box::new(s),
             items: vec![
                 ProjectItem::Expr(ProjectExpr {
+                    generated: Vec::new(),
                     output: p1,
                     expr: lit_int(1),
                     alias: None,
+                    alias_span: None,
                     span: sp(),
                 }),
                 ProjectItem::Expr(ProjectExpr {
+                    generated: Vec::new(),
                     output: p2,
                     expr: lit_int(2),
                     alias: None,
+                    alias_span: None,
                     span: sp(),
                 }),
             ],
             distinct: false,
             distinct_on: Vec::new(),
             node_id: nid(),
+            select_span: sp(),
             span: sp(),
             hints: Vec::new(),
         };
@@ -1179,18 +1409,16 @@ mod tests {
 
         let u1 = alloc.fresh_test();
         let set_out = vec![alloc.fresh_test(), alloc.fresh_test()];
-        let set = RelPlan::SetOp {
-            op: SetOpKind::UnionAll,
-            inputs: vec![
+        let set = RelPlan::set_op_by_position(
+            SetOpKind::UnionAll,
+            vec![
                 Box::new(scan(&mut alloc, "a", 2)),
                 Box::new(scan(&mut alloc, "b", 2)),
             ],
-            corresponding: None,
-            output_columns: set_out.clone(),
-            node_id: nid(),
-            span: sp(),
-            hints: Vec::new(),
-        };
+            &set_out,
+            nid(),
+            sp(),
+        );
         assert_eq!(set.output_schema(), set_out);
         let _ = u1;
 
@@ -1279,10 +1507,11 @@ mod tests {
             on: Some(lit_int(1)),
             match_condition: None,
             using: vec![],
+            merges: crate::ir::JoinMerges::none(),
             natural: false,
             directed: false,
             lateral: false,
-            implicit: false,
+            origin: crate::ir::JoinOrigin::Keyword,
             node_id: nid(),
             span: sp(),
             clause_span: sp(),
@@ -1301,7 +1530,7 @@ mod tests {
             input: Box::new(s.clone()),
             array: lit_int(1),
             value_column: v,
-            ordinality_column: None,
+            ordinality: None,
             with_offset: false,
             preserve_nulls: false,
             node_id: nid(),
@@ -1317,7 +1546,10 @@ mod tests {
             input: Box::new(s.clone()),
             array: lit_int(1),
             value_column: v,
-            ordinality_column: Some(ord),
+            ordinality: Some(Ordinality {
+                output: ord,
+                span: sp(),
+            }),
             with_offset: true,
             preserve_nulls: false,
             node_id: nid(),
@@ -1376,10 +1608,15 @@ mod tests {
         let ws = RelPlan::WithScope {
             ctes: vec![CteBinding {
                 name: ident("c"),
+                name_span: Default::default(),
                 scope: ScopeId(1),
                 declared_columns: None,
                 body: CteBody::NonRecursive(Box::new(cte_body_scan)),
-                slot_columns: cte_cols.iter().copied().map(Some).collect(),
+                slot_columns: cte_cols
+                    .iter()
+                    .copied()
+                    .map(crate::ir::plan::SlotColumn::Column)
+                    .collect(),
                 output_columns: cte_cols,
                 node_id: nid(),
                 span: sp(),
@@ -1443,12 +1680,14 @@ mod tests {
                 enumerated: Vec::new(),
                 itemized: Vec::new(),
                 complete: false,
+                unordered: 0,
                 unplaced: 0,
                 span: sp(),
             })],
             distinct: false,
             distinct_on: Vec::new(),
             node_id: nid(),
+            select_span: sp(),
             span: sp(),
             hints: Vec::new(),
         };
@@ -1475,12 +1714,14 @@ mod tests {
                 enumerated: Vec::new(),
                 itemized: Vec::new(),
                 complete: false,
+                unordered: 0,
                 unplaced: 0,
                 span: sp(),
             })],
             distinct: false,
             distinct_on: Vec::new(),
             node_id: nid(),
+            select_span: sp(),
             span: sp(),
             hints: Vec::new(),
         };
@@ -1507,6 +1748,7 @@ mod tests {
             on_conflict: None,
             overwrite: None,
             replace_into: false,
+            by_name: false,
             overriding: None,
             returning: None,
             returned_merges: Vec::new(),
@@ -1615,18 +1857,24 @@ mod tests {
     fn known(columns: &[ColumnId]) -> ColumnPositions {
         ColumnPositions {
             known: columns.to_vec(),
-            open: false,
+            rest: Unplaced::Nothing,
         }
     }
 
     fn open_after(columns: &[ColumnId]) -> ColumnPositions {
         ColumnPositions {
             known: columns.to_vec(),
-            open: true,
+            rest: Unplaced::Open,
         }
     }
 
-    fn join(left: RelPlan, right: RelPlan, using: Vec<UsingColumn>, natural: bool) -> RelPlan {
+    fn join(
+        left: RelPlan,
+        right: RelPlan,
+        using: Vec<UsingColumn>,
+        merges: JoinMerges,
+        natural: bool,
+    ) -> RelPlan {
         RelPlan::Join {
             left: Box::new(left),
             right: Box::new(right),
@@ -1634,10 +1882,11 @@ mod tests {
             on: None,
             match_condition: None,
             using,
+            merges,
             natural,
             directed: false,
             lateral: false,
-            implicit: false,
+            origin: crate::ir::JoinOrigin::Keyword,
             node_id: nid(),
             span: sp(),
             clause_span: sp(),
@@ -1671,6 +1920,7 @@ mod tests {
         let mut alloc = ColumnIdAllocator::new();
         let reference = RelPlan::CteRef {
             name: ident("c"),
+            name_span: Default::default(),
             scope: ScopeId(0),
             columns: vec![alloc.fresh_test()],
             demanded: Vec::new(),
@@ -1701,6 +1951,7 @@ mod tests {
             call: lit_int(1),
             alias: None,
             output_columns: vec![alloc.fresh_test()],
+            ordinality: None,
             lateral: false,
             modifier: ScanModifier::default(),
             node_id: nid(),
@@ -1724,12 +1975,16 @@ mod tests {
         let (l, r) = (placing(&mut alloc, 2), placing(&mut alloc, 2));
         let (lc, rc) = (l.output_schema(), r.output_schema());
         let both = [lc.clone(), rc.clone()].concat();
-        let plain = join(l.clone(), r.clone(), vec![], false);
+        let none = JoinMerges::none;
+        let plain = join(l.clone(), r.clone(), vec![], none(), false);
         assert_eq!(plain.positional_columns(), known(&both));
+        // A `NATURAL` join of sides that share no name merges none.
+        let natural = join(l.clone(), r.clone(), vec![], none(), true);
+        assert_eq!(natural.positional_columns(), known(&both));
         // Nothing after an open side is placed.
-        let open_left = join(scan(&mut alloc, "t", 1), r.clone(), vec![], false);
+        let open_left = join(scan(&mut alloc, "t", 1), r.clone(), vec![], none(), false);
         assert_eq!(open_left.positional_columns(), open_after(&[]));
-        let open_right = join(l.clone(), scan(&mut alloc, "t", 1), vec![], false);
+        let open_right = join(l.clone(), scan(&mut alloc, "t", 1), vec![], none(), false);
         assert_eq!(open_right.positional_columns(), open_after(&lc));
         // One `USING` column: the merged column, then the rest of each side.
         let merged = alloc.fresh_test();
@@ -1738,23 +1993,190 @@ mod tests {
             left: lc[1],
             right: rc[0],
         }];
-        let one = join(l.clone(), r.clone(), using.clone(), false);
+        let ordered = |merged: &[ColumnId]| JoinMerges::Ordered(merged.to_vec());
+        let one = join(
+            l.clone(),
+            r.clone(),
+            using.clone(),
+            ordered(&[merged]),
+            false,
+        );
         assert_eq!(one.positional_columns(), known(&[merged, lc[0], rc[1]]));
         // The join lists the column it makes, after its sides' columns.
         assert_eq!(
             one.output_schema(),
             vec![lc[0], lc[1], rc[0], rc[1], merged]
         );
-        // Several, or a `NATURAL` join: the plan does not know the order.
+        // Several, in the order a star lists them, which need not be the
+        // order `using` writes them in.
         let second = UsingColumn {
             merged: alloc.fresh_test(),
             left: lc[0],
             right: rc[1],
         };
-        let two = join(l.clone(), r.clone(), vec![using[0], second], false);
-        assert_eq!(two.positional_columns(), open_after(&[]));
-        let natural = join(l, r, vec![], true);
-        assert_eq!(natural.positional_columns(), open_after(&[]));
+        let two = vec![using[0], second];
+        let placed = join(
+            l.clone(),
+            r.clone(),
+            two.clone(),
+            ordered(&[second.merged, merged]),
+            false,
+        );
+        assert_eq!(placed.positional_columns(), known(&[second.merged, merged]));
+        // In an order the plan does not know: every column listed, none
+        // placed.
+        let unordered = join(
+            l.clone(),
+            r.clone(),
+            two.clone(),
+            JoinMerges::Unordered(vec![merged, second.merged]),
+            false,
+        );
+        let positions = unordered.positional_columns();
+        assert_eq!(
+            positions,
+            ColumnPositions {
+                known: Vec::new(),
+                rest: Unplaced::Listed(vec![merged, second.merged]),
+            }
+        );
+        assert_eq!(positions.at(0), Position::Unknown);
+        assert_eq!(positions.at(2), Position::Absent);
+        // Merges the plan does not know: open.
+        let unknown = join(l.clone(), r.clone(), two, JoinMerges::Unknown, true);
+        assert_eq!(unknown.positional_columns(), open_after(&[]));
+        // A `USING` name a side holds twice is not merged: its sides stay.
+        let not_merged = join(l, r, using, JoinMerges::Unknown, false);
+        assert_eq!(not_merged.positional_columns(), open_after(&[]));
+    }
+
+    /// A `PIVOT` over `input` of `pivot_column` on the value columns
+    /// `values`, summing nothing.
+    fn pivot_over(input: RelPlan, pivot_column: ColumnId, values: Vec<ColumnId>) -> RelPlan {
+        RelPlan::Pivot {
+            input: Box::new(input),
+            aggregates: Vec::new(),
+            pivot_column,
+            pivot_values: PivotValues::ValueList(values.iter().map(|_| lit_int(1)).collect()),
+            output_columns: values,
+            default_on_null: None,
+            node_id: nid(),
+            span: sp(),
+            hints: Vec::new(),
+        }
+    }
+
+    /// An `UNPIVOT` over `input` of `unpivoted` into `name` and `value`.
+    fn unpivot_over(
+        input: RelPlan,
+        unpivoted: ColumnId,
+        name: ColumnId,
+        value: ColumnId,
+    ) -> RelPlan {
+        RelPlan::Unpivot {
+            input: Box::new(input),
+            value_columns: vec![value],
+            name_column: name,
+            unpivoted_columns: vec![UnpivotColumn {
+                columns: vec![unpivoted],
+                alias: None,
+                span: sp(),
+            }],
+            include_nulls: false,
+            node_id: nid(),
+            span: sp(),
+            hints: Vec::new(),
+        }
+    }
+
+    // A wrapper directly over a join that merges `USING (a, b)` or a
+    // `NATURAL` join's names takes the join's positions: the columns it
+    // passes placed after the merged ones where their order is known,
+    // listed where only which they are is, and nothing placed where the
+    // merges are not known.
+    #[test]
+    fn a_wrapper_over_a_merging_join_takes_the_joins_positions() {
+        let mut alloc = ColumnIdAllocator::new();
+        // Each side: a, b, then a column of its own.
+        let (l, r) = (placing(&mut alloc, 3), placing(&mut alloc, 3));
+        let (lc, rc) = (l.output_schema(), r.output_schema());
+        let (ma, mb) = (alloc.fresh_test(), alloc.fresh_test());
+        let using = vec![
+            UsingColumn {
+                merged: ma,
+                left: lc[0],
+                right: rc[0],
+            },
+            UsingColumn {
+                merged: mb,
+                left: lc[1],
+                right: rc[1],
+            },
+        ];
+        let (v1, v2) = (alloc.fresh_test(), alloc.fresh_test());
+        let (name, value) = (alloc.fresh_test(), alloc.fresh_test());
+        for natural in [false, true] {
+            let over =
+                |merges: JoinMerges| join(l.clone(), r.clone(), using.clone(), merges, natural);
+            // Ordered: `a, b, l2, r2`; the pivot drops `b` and adds its
+            // value columns, the unpivot drops `l2` and adds its own.
+            let ordered = JoinMerges::Ordered(vec![ma, mb]);
+            assert_eq!(
+                pivot_over(over(ordered.clone()), mb, vec![v1, v2]).positional_columns(),
+                known(&[ma, lc[2], rc[2], v1, v2]),
+                "{natural}"
+            );
+            assert_eq!(
+                unpivot_over(over(ordered.clone()), lc[2], name, value).positional_columns(),
+                known(&[ma, mb, rc[2], name, value]),
+                "{natural}"
+            );
+            // The columns each outputs are the ones it places: none of the
+            // sides' columns a merged one stands for.
+            assert_eq!(
+                pivot_over(over(ordered.clone()), mb, vec![v1, v2]).output_schema(),
+                vec![ma, lc[2], rc[2], v1, v2],
+                "{natural}"
+            );
+            assert_eq!(
+                unpivot_over(over(ordered), lc[2], name, value).output_schema(),
+                vec![ma, mb, rc[2], name, value],
+                "{natural}"
+            );
+            // Merges not known: each side's columns, none merged.
+            assert_eq!(
+                pivot_over(over(JoinMerges::Unknown), mb, vec![v1, v2]).output_schema(),
+                [lc.clone(), rc.clone(), vec![v1, v2]].concat(),
+                "{natural}"
+            );
+            // Unordered: the same columns, at positions not known.
+            let unordered = JoinMerges::Unordered(vec![ma, mb]);
+            let listed = |columns: &[ColumnId]| ColumnPositions {
+                known: Vec::new(),
+                rest: Unplaced::Listed(columns.to_vec()),
+            };
+            assert_eq!(
+                pivot_over(over(unordered.clone()), mb, vec![v1, v2]).positional_columns(),
+                listed(&[ma, lc[2], rc[2], v1, v2]),
+                "{natural}"
+            );
+            assert_eq!(
+                unpivot_over(over(unordered), lc[2], name, value).positional_columns(),
+                listed(&[ma, mb, rc[2], name, value]),
+                "{natural}"
+            );
+            // Unknown: the wrapper's own columns follow none it places.
+            assert_eq!(
+                pivot_over(over(JoinMerges::Unknown), mb, vec![v1, v2]).positional_columns(),
+                open_after(&[]),
+                "{natural}"
+            );
+            assert_eq!(
+                unpivot_over(over(JoinMerges::Unknown), lc[2], name, value).positional_columns(),
+                open_after(&[]),
+                "{natural}"
+            );
+        }
     }
 
     #[test]
@@ -1823,7 +2245,10 @@ mod tests {
             input: Box::new(input),
             array: lit_int(1),
             value_column: value,
-            ordinality_column: Some(ordinal),
+            ordinality: Some(Ordinality {
+                output: ordinal,
+                span: sp(),
+            }),
             with_offset: true,
             preserve_nulls: false,
             node_id: nid(),
@@ -1987,7 +2412,7 @@ mod tests {
         ] {
             let listed = input.output_schema();
             let expected = input.positional_columns();
-            assert_eq!(expected.open, expected_open);
+            assert_eq!(expected.rest.is_open(), expected_open);
             let connect_by = RelPlan::ConnectBy {
                 input: Box::new(input),
                 start_with: None,

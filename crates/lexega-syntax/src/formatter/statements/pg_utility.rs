@@ -32,6 +32,12 @@ pub fn format_create_index(
             // CREATE
             printer.push_keyword_token_id(syntax.create_keyword);
 
+            // [OR REPLACE]
+            if let Some(or_replace) = syntax.or_replace_span {
+                printer.space();
+                printer.push_keyword_span(or_replace);
+            }
+
             // [UNIQUE]
             if let Some(unique_kw) = syntax.unique_keyword {
                 printer.space();
@@ -203,6 +209,12 @@ pub fn format_comment_on(printer: &mut Printer, stmt: &AstCommentOn) -> Result<(
             printer.push_keyword_token_id(syntax.comment_keyword);
             printer.space();
 
+            // IF EXISTS
+            if let Some(if_exists) = syntax.if_exists_span {
+                printer.push_keyword_span(if_exists);
+                printer.space();
+            }
+
             // ON
             printer.push_keyword_token_id(syntax.on_keyword);
             printer.space();
@@ -231,6 +243,12 @@ pub fn format_comment_on(printer: &mut Printer, stmt: &AstCommentOn) -> Result<(
                 }
             }
             printer.space();
+
+            // ON [DOMAIN] name, USING method or LANGUAGE name
+            if let Some(qualifier) = syntax.qualifier_span {
+                printer.push_span(qualifier);
+                printer.space();
+            }
 
             // IS
             printer.push_keyword_token_id(syntax.is_keyword);
@@ -584,11 +602,14 @@ pub fn format_create_type(
                 // Data type identifier (Snowflake: NUMBER, VARCHAR, OBJECT, etc.)
                 if let Some(dt_span) = syntax.data_type_span {
                     printer.space();
-                    // If there are also body parens, emit just the type name part
+                    // If there are also body parens, emit just the type name
+                    // part, as written up to the parenthesis: the parenthesis
+                    // stays the next token, so the column written against it
+                    // (`TABLE (id INT)`) is printed with the body.
                     if let Some(lp) = syntax.body_l_paren {
                         let lp_tok = printer.get_token_by_id(lp);
                         let lp_start = lp_tok.map(|t| t.span.start).unwrap_or(dt_span.end);
-                        printer.push_span(Span {
+                        printer.push_span_as_written(Span {
                             start: dt_span.start,
                             end: lp_start,
                         });

@@ -16,7 +16,7 @@
 //!   INFO-PG-TRIG-ON  – ALTER TABLE ENABLE TRIGGER  (Info)
 //!   PG-ROLE-SET  – SET ROLE / SESSION AUTH     (High)
 //!   PG-SESSION-CHG  – SET search_path / RESET     (Medium)
-//!   PG-SESSION-SET  – Generic SET parameter       (Low)
+//!   SESSION-PARAM-SET  – Generic SET parameter    (Info)
 //!
 //! Covers: formatting roundtrip, rule firing, classification,
 //!         analyzed-not-skipped, multi-statement evidence counting.
@@ -554,7 +554,7 @@ fn test_reset_analyzed_not_skipped() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-//  PG-SESSION-SET : Generic SET parameter
+//  SESSION-PARAM-SET : Generic SET parameter
 // ═════════════════════════════════════════════════════════════════════════
 
 #[test]
@@ -575,8 +575,39 @@ fn test_set_work_mem_format() {
 fn test_set_generic_finding_fires() {
     let report = pg_analyze("SET statement_timeout TO '5s';");
     assert!(
-        has_rule(&report, "PG-SESSION-SET"),
-        "Should fire PG-SESSION-SET (generic SET). Got: {:?}",
+        has_rule(&report, "SESSION-PARAM-SET"),
+        "Should fire SESSION-PARAM-SET (generic SET). Got: {:?}",
+        rule_ids(&report)
+    );
+}
+
+/// `SET role` and `SET session_authorization` change the session's
+/// identity as `SET ROLE` and `SET SESSION AUTHORIZATION` do.
+#[test]
+fn test_role_set_by_parameter_name_fires() {
+    for sql in ["SET role = 'admin';", "SET session_authorization TO 'bob';"] {
+        let report = pg_analyze(sql);
+        assert!(
+            has_rule(&report, "PG-ROLE-SET"),
+            "{sql}: {:?}",
+            rule_ids(&report)
+        );
+    }
+}
+
+/// A reset of a parameter other than the role, the session authorization
+/// or the search path is info.
+#[test]
+fn test_reset_of_an_ordinary_parameter_is_info() {
+    let report = pg_analyze("RESET work_mem;");
+    assert!(
+        has_rule(&report, "SESSION-PARAM-RESET"),
+        "{:?}",
+        rule_ids(&report)
+    );
+    assert!(
+        !has_rule(&report, "PG-SESSION-CHG"),
+        "{:?}",
         rule_ids(&report)
     );
 }

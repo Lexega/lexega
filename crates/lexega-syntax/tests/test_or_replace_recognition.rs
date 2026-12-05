@@ -15,12 +15,24 @@ fn or_replace_captured(sql: &str) -> bool {
     let script = parse_sql(sql).expect("should parse");
     assert_eq!(script.stmts.len(), 1, "expected one statement: {sql}");
     match script.stmts.first().expect("one statement") {
-        AstStmt::CreateComputePool(s) => s.or_replace_span.is_some(),
-        AstStmt::CreateConnection(s) => s.or_replace_span.is_some(),
-        AstStmt::CreateReplicationFailoverGroup(s) => s.or_replace_span.is_some(),
-        AstStmt::CreateVolume(s) => s.or_replace_span.is_some(),
-        AstStmt::CreateExternalTable(s) => s.or_replace_span.is_some(),
-        AstStmt::CreateStage(s) => s.or_replace_span.is_some(),
+        AstStmt::CreateComputePool(s) => s
+            .or_clause
+            .is_some_and(|c| c.word == lexega_syntax::ast::AstOrWord::Replace),
+        AstStmt::CreateConnection(s) => s
+            .or_clause
+            .is_some_and(|c| c.word == lexega_syntax::ast::AstOrWord::Replace),
+        AstStmt::CreateReplicationFailoverGroup(s) => s
+            .or_clause
+            .is_some_and(|c| c.word == lexega_syntax::ast::AstOrWord::Replace),
+        AstStmt::CreateVolume(s) => s
+            .or_clause
+            .is_some_and(|c| c.word == lexega_syntax::ast::AstOrWord::Replace),
+        AstStmt::CreateExternalTable(s) => s
+            .or_clause
+            .is_some_and(|c| c.word == lexega_syntax::ast::AstOrWord::Replace),
+        AstStmt::CreateStage(s) => s
+            .or_clause
+            .is_some_and(|c| c.word == lexega_syntax::ast::AstOrWord::Replace),
         other => panic!("statement went opaque or unexpected variant: {other:?}\nsql: {sql}"),
     }
 }

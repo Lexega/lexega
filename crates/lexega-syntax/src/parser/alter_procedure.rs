@@ -24,7 +24,10 @@ use crate::parser::core::Parser;
 use crate::parser::tag::TagListShape;
 
 // Reuse helpers from alter_function
-use super::alter_function::{consume_balanced_parens, parse_signature_type_list};
+use super::alter_function::{
+    consume_balanced_parens, parse_signature_type_list, take_alteration, take_depends_on_extension,
+    take_set_schema,
+};
 
 /// Parse ALTER PROCEDURE statement.
 ///
@@ -62,8 +65,14 @@ pub(crate) fn try_parse_alter_procedure(p: &mut Parser<'_>) -> ParseResult<AstSt
     // Procedure name (qualified name)
     let name_span = p.parse_qualified_name_span()?;
 
-    // Signature: (type, type, ...)
-    let signature_span = parse_signature_type_list(p)?;
+    // Signature: (type, type, ...); MySQL and PostgreSQL may write the name
+    // alone.
+    let signature_span = match p.peek_non_trivia() {
+        Some(tok) if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) => {
+            Some(parse_signature_type_list(p)?)
+        }
+        Some(_) | None => None,
+    };
 
     // Parse action
     let mut extras: Vec<AstUnknownClause> = Vec::new();
@@ -126,7 +135,24 @@ fn parse_alter_procedure_action(
 ) -> ParseResult<AstAlterProcedureAction> {
     let action_start = p.current_span().start;
 
-    let kind = if let Some(tok) = p.peek_non_trivia() {
+    p.skip_trivia();
+    let kind = if let Some((next, principal)) = p.owner_to_at(p.idx) {
+        p.idx = next;
+        AstAlterProcedureActionKind::OwnerTo { principal }
+    } else if let Some((set_span, schema_span, name_span)) = take_set_schema(p)? {
+        AstAlterProcedureActionKind::SetSchema {
+            set_span,
+            schema_span,
+            name_span,
+        }
+    } else if let Some((no_span, extension_span)) = take_depends_on_extension(p)? {
+        AstAlterProcedureActionKind::DependsOnExtension {
+            no_span,
+            extension_span,
+        }
+    } else if let Some(alteration) = take_alteration(p) {
+        AstAlterProcedureActionKind::Characteristics(alteration)
+    } else if let Some(tok) = p.peek_non_trivia() {
         match tok.kind {
             TokenKind::Keyword(Keyword::Rename) => parse_rename_action_proc(p)?,
             TokenKind::Keyword(Keyword::Set) => parse_set_action_procedure(p)?,
@@ -134,14 +160,17 @@ fn parse_alter_procedure_action(
             TokenKind::Keyword(Keyword::Execute) => parse_execute_as_action(p)?,
             _ => {
                 // Unknown action - consume to end of statement
-                let span = consume_to_statement_end_proc(p, action_start)?;
+                let span =
+                    p.record_unparsed_secrets_of(|p| p.consume_to_statement_end(action_start));
                 extras.push(AstUnknownClause {
                     node_id: p.id_gen.next(),
                     introducer: None,
-                    span,
+                    text: crate::ast::UnreadText { span },
                     kind: UnknownKind::Clause,
                 });
-                AstAlterProcedureActionKind::Unknown { span }
+                AstAlterProcedureActionKind::Unknown {
+                    text: crate::ast::UnreadText { span },
+                }
             }
         }
     } else {
@@ -180,7 +209,15 @@ fn get_action_end_proc(kind: &AstAlterProcedureActionKind) -> u32 {
         } => assignments_span.end,
         AstAlterProcedureActionKind::UnsetTag { tags_span, .. } => tags_span.end,
         AstAlterProcedureActionKind::ExecuteAs { mode_span, .. } => mode_span.end,
-        AstAlterProcedureActionKind::Unknown { span } => span.end,
+        AstAlterProcedureActionKind::OwnerTo { principal } => principal.end,
+        AstAlterProcedureActionKind::Characteristics(alteration) => alteration.span.end,
+        AstAlterProcedureActionKind::SetSchema { name_span, .. } => name_span.end,
+        AstAlterProcedureActionKind::DependsOnExtension { extension_span, .. } => {
+            extension_span.end
+        }
+        AstAlterProcedureActionKind::Unknown {
+            text: crate::ast::UnreadText { span },
+        } => span.end,
     }
 }
 
@@ -452,20 +489,4 @@ fn parse_set_properties_proc(
             end,
         },
     })
-}
-
-/// Consume tokens until statement end (semicolon or EOF).
-fn consume_to_statement_end_proc(p: &mut Parser<'_>, start: u32) -> ParseResult<Span> {
-    let from = p.idx;
-    let mut end = start;
-    while let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-            break;
-        }
-        let t = p.advance().expect_invariant("token consumed after peek");
-        end = t.span.end;
-    }
-    // The text is not read: its secrets are recorded as unparsed text's are.
-    p.record_unparsed_secrets(from, p.idx);
-    Ok(Span { start, end })
 }

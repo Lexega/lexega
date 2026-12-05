@@ -24,6 +24,7 @@
 //! | TAG | Keyword | Clause modifier |
 //! | AS | Keyword | Precedes COPY body |
 
+use crate::ast::AstOrWord;
 use crate::ast::{
     AstAlterPipe, AstAlterPipeAction, AstAlterPipeActionKind, AstCreatePipe, AstDropPipe, AstStmt,
     AstUnknownClause, UnknownKind,
@@ -32,66 +33,6 @@ use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, Par
 use crate::lexer::{Keyword, Punctuation, Span, TokenKind};
 use crate::parser::core::{parse_property_clause, Parser};
 use crate::parser::tag::TagListShape;
-
-// ============================================================================
-// Shared helpers (mirror the warehouse ones)
-// ============================================================================
-
-fn skip_to_matching_paren(p: &mut Parser<'_>) -> ParseResult<u32> {
-    let from = p.idx;
-    let mut depth = 1;
-    while let Some(tok) = p.advance() {
-        match tok.kind {
-            TokenKind::Punctuation(Punctuation::LParen) => depth += 1,
-            TokenKind::Punctuation(Punctuation::RParen) => {
-                depth -= 1;
-                if depth == 0 {
-                    let end = tok.span.end;
-                    // The text is not read: its secrets are recorded as
-                    // unparsed text's are.
-                    p.record_unparsed_secrets(from, p.idx);
-                    return Ok(end);
-                }
-            }
-            _ => {}
-        }
-    }
-    Err(ParseError::new(
-        p.current_span(),
-        ParseErrorKind::InvalidStatement {
-            message: "Unmatched parenthesis in PIPE statement".to_string(),
-        },
-    ))
-}
-
-/// Skip to statement end (semicolon or EOF), handling balanced parens.
-fn skip_to_statement_end(p: &mut Parser<'_>) -> u32 {
-    let from = p.idx;
-    let mut end = p.current_span().end;
-    while let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-            break;
-        }
-        let t = p
-            .advance()
-            .expect_invariant("token consumed during skip_to_statement_end");
-        end = t.span.end;
-        if matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-            if let Ok(paren_end) = skip_to_matching_paren(p) {
-                end = paren_end;
-            }
-        }
-    }
-    // The text is not read: its secrets are recorded as unparsed text's are.
-    p.record_unparsed_secrets(from, p.idx);
-    end
-}
-
-fn skip_to_statement_end_span(p: &mut Parser<'_>) -> Span {
-    let start = p.current_span().start;
-    let end = skip_to_statement_end(p);
-    Span { start, end }
-}
 
 // ============================================================================
 // CREATE PIPE
@@ -111,21 +52,9 @@ pub(crate) fn try_parse_create_pipe(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
     let mut span = create_span;
 
     // Optional OR REPLACE
-    let mut or_replace_span: Option<Span> = None;
-    if let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-            let or_tok = p.advance().expect_invariant("OR consumed");
-            if let Some(next) = p.peek_non_trivia() {
-                if matches!(next.kind, TokenKind::Keyword(Keyword::Replace)) {
-                    let replace = p.advance().expect_invariant("REPLACE consumed");
-                    or_replace_span = Some(Span {
-                        start: or_tok.span.start,
-                        end: replace.span.end,
-                    });
-                    span.end = replace.span.end;
-                }
-            }
-        }
+    let or_clause = p.parse_or_clause(&[AstOrWord::Replace])?;
+    if let Some(clause) = or_clause.span {
+        span.end = clause.end;
     }
 
     // PIPE identifier
@@ -178,7 +107,7 @@ pub(crate) fn try_parse_create_pipe(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
     let mut error_integration_span: Option<Span> = None;
     let mut comment_span: Option<Span> = None;
     let mut as_span: Option<Span> = None;
-    let mut copy_body_span: Option<Span> = None;
+    let mut copy: Option<Result<Box<AstStmt>, crate::ast::UnreadText>> = None;
     let mut extras: Vec<AstUnknownClause> = Vec::new();
 
     while let Some(tok) = p.peek_non_trivia() {
@@ -193,18 +122,30 @@ pub(crate) fn try_parse_create_pipe(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
             let as_tok = p.advance().expect_invariant("AS consumed");
             as_span = Some(as_tok.span);
 
-            // Everything from here to semicolon/EOF is the COPY body
-            let body_start = p.current_span().start;
-            let body_end = skip_to_statement_end(p);
-            if body_end > body_start {
-                copy_body_span = Some(Span {
-                    start: body_start,
-                    end: body_end,
-                });
-                span.end = body_end;
-            } else {
-                // AS followed by nothing
-                span.end = as_tok.span.end;
+            // The body is the statement to the semicolon/EOF; text that is
+            // not wholly one statement is kept as written.
+            // One statement only where it ends where the pipe does: at a `;`
+            // outside parentheses, or the end of the input.
+            let ends_at = p.statement_end(p.idx);
+            let parsed = p.try_read(|p| {
+                let stmt = p.parse_statement().ok()?;
+                (p.idx == ends_at).then_some(stmt)
+            });
+            match parsed {
+                Some(stmt) => {
+                    span.end = stmt.span().end;
+                    copy = Some(Ok(Box::new(stmt)));
+                }
+                None => match p.record_unparsed_secrets_of(|p| {
+                    p.record_paren_group_secrets_of(|p| p.consume_statement_rest())
+                }) {
+                    Some(text) => {
+                        copy = Some(Err(crate::ast::UnreadText { span: text }));
+                        span.end = text.end;
+                    }
+                    // AS followed by nothing
+                    None => span.end = as_tok.span.end,
+                },
             }
             break; // Nothing after COPY body
         }
@@ -212,23 +153,38 @@ pub(crate) fn try_parse_create_pipe(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
         // COMMENT keyword
         if matches!(tok.kind, TokenKind::Keyword(Keyword::Comment)) {
             comment_span = Some(parse_property_clause(p)?);
-            span.end = comment_span.as_ref().unwrap().end;
+            span.end = comment_span
+                .as_ref()
+                .expect_invariant("comment_span set above")
+                .end;
             continue;
         }
 
         // Identifier-based properties
         if lexeme.eq_ignore_ascii_case("AUTO_INGEST") {
             auto_ingest_span = Some(parse_property_clause(p)?);
-            span.end = auto_ingest_span.as_ref().unwrap().end;
+            span.end = auto_ingest_span
+                .as_ref()
+                .expect_invariant("auto_ingest_span set above")
+                .end;
         } else if lexeme.eq_ignore_ascii_case("AWS_SNS_TOPIC") {
             aws_sns_topic_span = Some(parse_property_clause(p)?);
-            span.end = aws_sns_topic_span.as_ref().unwrap().end;
+            span.end = aws_sns_topic_span
+                .as_ref()
+                .expect_invariant("aws_sns_topic_span set above")
+                .end;
         } else if lexeme.eq_ignore_ascii_case("INTEGRATION") {
             integration_span = Some(parse_property_clause(p)?);
-            span.end = integration_span.as_ref().unwrap().end;
+            span.end = integration_span
+                .as_ref()
+                .expect_invariant("integration_span set above")
+                .end;
         } else if lexeme.eq_ignore_ascii_case("ERROR_INTEGRATION") {
             error_integration_span = Some(parse_property_clause(p)?);
-            span.end = error_integration_span.as_ref().unwrap().end;
+            span.end = error_integration_span
+                .as_ref()
+                .expect_invariant("error_integration_span set above")
+                .end;
         } else {
             // Unknown property — preserve via extras
             let introducer_span = tok.span;
@@ -236,7 +192,7 @@ pub(crate) fn try_parse_create_pipe(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
             extras.push(AstUnknownClause {
                 node_id: p.id_gen.next(),
                 introducer: Some(introducer_span),
-                span: prop_span,
+                text: crate::ast::UnreadText { span: prop_span },
                 kind: UnknownKind::Property,
             });
             span.end = prop_span.end;
@@ -247,7 +203,7 @@ pub(crate) fn try_parse_create_pipe(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
         span,
         create_span,
         pipe_span,
-        or_replace_span,
+        or_clause: or_clause.clause(),
         if_not_exists_span,
         name_span,
         auto_ingest_span,
@@ -256,7 +212,7 @@ pub(crate) fn try_parse_create_pipe(p: &mut Parser<'_>) -> ParseResult<AstStmt> 
         error_integration_span,
         comment_span,
         as_span,
-        copy_body_span,
+        copy,
         extras,
     })))
 }
@@ -317,9 +273,7 @@ pub(crate) fn try_parse_alter_pipe(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     // Pipe name (qualified identifier)
     let name_span = p.parse_qualified_name_span()?;
 
-    // Parse action
-    let mut extras: Vec<AstUnknownClause> = Vec::new();
-    let (action, action_span) = parse_alter_pipe_action(p, &mut extras)?;
+    let (action, action_span) = parse_alter_pipe_action(p)?;
 
     let stmt_span = Span {
         start: alter_span.start,
@@ -334,15 +288,11 @@ pub(crate) fn try_parse_alter_pipe(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         name_span,
         action_span,
         action,
-        extras,
     })))
 }
 
 /// Parse the action portion of ALTER PIPE.
-fn parse_alter_pipe_action(
-    p: &mut Parser<'_>,
-    extras: &mut Vec<AstUnknownClause>,
-) -> ParseResult<(AstAlterPipeAction, Span)> {
+fn parse_alter_pipe_action(p: &mut Parser<'_>) -> ParseResult<(AstAlterPipeAction, Span)> {
     let tok = p.peek_non_trivia().ok_or_eof(
         p.current_span(),
         vec!["action (SET, REFRESH, ...)".to_string()],
@@ -369,26 +319,11 @@ fn parse_alter_pipe_action(
                 }
             } else {
                 // SET property = value [...]
-                let props_start = next.span.start;
-                let mut end = props_start;
-                while let Some(tok) = p.peek_non_trivia() {
-                    if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-                        break;
-                    }
-                    let t = p.advance().unwrap();
-                    end = t.span.end;
-                    if matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-                        if let Ok(pend) = skip_to_matching_paren(p) {
-                            end = pend;
-                        }
-                    }
-                }
                 AstAlterPipeActionKind::Set {
                     set_span: set_tok.span,
-                    properties_span: Span {
-                        start: props_start,
-                        end,
-                    },
+                    properties_span: p.record_paren_group_secrets_of(|p| {
+                        p.consume_to_statement_end(next.span.start)
+                    }),
                 }
             }
         } else {
@@ -414,22 +349,19 @@ fn parse_alter_pipe_action(
                     tags,
                 }
             } else {
-                // UNSET without TAG — unknown, consume rest
-                let rest = skip_to_statement_end_span(p);
-                extras.push(AstUnknownClause {
-                    node_id: p.id_gen.next(),
-                    introducer: Some(unset_tok.span),
-                    span: Span {
-                        start: unset_tok.span.start,
-                        end: rest.end,
-                    },
-                    kind: UnknownKind::Clause,
+                // UNSET without TAG: an action the parser does not read.
+                let rest = p.record_unparsed_secrets_of(|p| {
+                    p.record_paren_group_secrets_of(|p| {
+                        p.consume_to_statement_end(unset_tok.span.end)
+                    })
                 });
-                AstAlterPipeActionKind::UnsetTag {
-                    unset_span: unset_tok.span,
-                    tag_span: unset_tok.span,
-                    names_span: rest,
-                    tags: Vec::new(),
+                AstAlterPipeActionKind::Unknown {
+                    text: crate::ast::UnreadText {
+                        span: Span {
+                            start: unset_tok.span.start,
+                            end: rest.end,
+                        },
+                    },
                 }
             }
         } else {
@@ -458,7 +390,7 @@ fn parse_alter_pipe_action(
                 end = prop.end;
             } else {
                 // Unknown trailing token — consume
-                let t = p.advance().unwrap();
+                let t = p.advance().expect_invariant("token peeked above");
                 end = t.span.end;
             }
         }
@@ -477,21 +409,17 @@ fn parse_alter_pipe_action(
             },
         }
     } else {
-        // Unknown action — preserve as extra
-        let unknown_span = skip_to_statement_end_span(p);
-        extras.push(AstUnknownClause {
-            node_id: p.id_gen.next(),
-            introducer: Some(tok.span),
-            span: unknown_span,
-            kind: UnknownKind::Clause,
-        });
-        AstAlterPipeActionKind::Refresh {
-            refresh_span: unknown_span,
-            options_span: None,
+        AstAlterPipeActionKind::Unknown {
+            text: crate::ast::UnreadText {
+                span: p.record_unparsed_secrets_of(|p| {
+                    p.record_paren_group_secrets_of(|p| p.consume_statement_text())
+                }),
+            },
         }
     };
 
     let action_end = match &kind {
+        AstAlterPipeActionKind::Unknown { text } => text.span.end,
         AstAlterPipeActionKind::Set {
             properties_span, ..
         } => properties_span.end,

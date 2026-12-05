@@ -79,9 +79,10 @@ impl<'a> Parser<'a> {
         self.parse_security_policy_tail(SecurityPolicyAction::Alter, start)
     }
 
-    /// Shared tail: consume `SECURITY POLICY`, then scan the remainder to the
-    /// depth-0 terminator capturing the governance-bearing primitives — the
-    /// `STATE`, and whether filter / block predicates appear.
+    /// Shared tail: consume `SECURITY POLICY`, the name and what follows it
+    /// ([`Self::security_policy_end`]), capturing the governance-bearing
+    /// primitives — the `STATE`, and whether filter / block predicates
+    /// appear.
     fn parse_security_policy_tail(
         &mut self,
         action: SecurityPolicyAction,
@@ -96,22 +97,22 @@ impl<'a> Parser<'a> {
         let mut end = policy_tok.span.end;
 
         self.skip_trivia();
-        let name = self
-            .object_ref_at(self.idx, self.id_gen.next())
-            .map(|r| r.1);
+        let (after_name, name) = match self.object_ref_at(self.idx, self.id_gen.next()) {
+            Some((after, name)) => (after, Some(name)),
+            None => (self.idx, None),
+        };
+        let past = self.security_policy_end(after_name);
         let mut predicates = Vec::new();
         let mut state = PolicyState::Unset;
         let mut has_filter_predicate = false;
         let mut has_block_predicate = false;
         let mut depth: u32 = 0;
-        while self.idx < self.tokens.len() {
+        while self.idx < past {
             let tok = &self.tokens[self.idx];
-            match tok.kind {
-                TokenKind::Eof => break,
-                TokenKind::Punctuation(Punctuation::Semi) if depth == 0 => break,
-                TokenKind::Punctuation(Punctuation::LParen) => depth += 1,
-                TokenKind::Punctuation(Punctuation::RParen) => depth = depth.saturating_sub(1),
-                _ => {}
+            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
+                depth += 1;
+            } else if matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen)) {
+                depth = depth.saturating_sub(1);
             }
             let lx = tok.lexeme(self.source);
             if lx.eq_ignore_ascii_case("STATE") {
@@ -169,6 +170,48 @@ impl<'a> Parser<'a> {
             predicates,
         };
         Ok(AstStmt::MssqlSecurityPolicy(Box::new(ast)))
+    }
+
+    /// The index past what follows a security policy's name at `i`: `change
+    /// [, change]*`, `WITH (…)` and `NOT FOR REPLICATION`, each optional. A
+    /// change is `{ADD | ALTER | DROP} [FILTER | BLOCK] PREDICATE [function
+    /// (…)] ON table [{AFTER | BEFORE} operation]`, or `{ADD | DROP} NOT FOR
+    /// REPLICATION`.
+    fn security_policy_end(&self, i: usize) -> usize {
+        const OPERATIONS: &[&[&str]] = &[
+            &["AFTER", "INSERT"],
+            &["AFTER", "UPDATE"],
+            &["BEFORE", "UPDATE"],
+            &["BEFORE", "DELETE"],
+        ];
+        let replication = |at: usize| self.words_end(at, &["NOT", "FOR", "REPLICATION"]);
+        let change = |at: usize| {
+            let verb = self.any_words_end(at, &[&["ADD"], &["ALTER"], &["DROP"]])?;
+            if let Some(end) = replication(verb) {
+                return Some(end);
+            }
+            let kind = self
+                .any_words_end(verb, &[&["FILTER"], &["BLOCK"]])
+                .unwrap_or(verb);
+            let predicate = self.words_end(kind, &["PREDICATE"])?;
+            // Of a predicate with no whole `[function (…)] ON table`, only
+            // the words before it are the change's.
+            let table = || {
+                let on = match self.word_at(predicate, "ON") {
+                    true => predicate,
+                    false => self.parens_end(self.object_name_end(predicate)?)?,
+                };
+                self.object_name_end(self.words_end(on, &["ON"])?)
+            };
+            let end = table().unwrap_or(predicate);
+            Some(self.any_words_end(end, OPERATIONS).unwrap_or(end))
+        };
+        let end = self.comma_list_end(i, change).unwrap_or(i);
+        let end = self
+            .words_end(end, &["WITH"])
+            .and_then(|open| self.parens_end(open))
+            .unwrap_or(end);
+        replication(end).unwrap_or(end)
     }
 
     /// The predicate whose `PREDICATE` word is the first significant token

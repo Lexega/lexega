@@ -28,7 +28,9 @@ pub use compile::{compile, CompileError, CompiledPredicate};
 pub use engine::{
     evaluate_rules, evaluate_rules_with_explain, rule_holds, MessageTemplate, Rule, TriggersDigest,
 };
-pub use finding::{EmissionMode, FactWitness, Finding, FindingEvidence, RuleExplanation};
+pub use finding::{
+    EmissionMode, FactWitness, Finding, FindingEvidence, FoldedMessage, RuleExplanation,
+};
 pub use lists::{ListChanges, ValueList, ValueLists};
 pub use loader::{
     load_v1_rules, load_v1_rules_from_json, load_v1_rules_from_toml, FormerIdOverride, ListField,
@@ -56,6 +58,10 @@ pub enum MergeError {
     /// callers receive a typed surface and can produce a structured
     /// diagnostic.
     BuiltinCorpusFailed(LoadError),
+    /// After the merge, a former id is also a rule's id, or two rules
+    /// claim one former id, so a policy or exception naming it could
+    /// mean either rule. Carries the loader's error for that id.
+    AmbiguousRuleId(LoadError),
 }
 
 impl std::fmt::Display for MergeError {
@@ -76,6 +82,13 @@ impl std::fmt::Display for MergeError {
             Self::BuiltinCorpusFailed(err) => write!(
                 f,
                 "built-in rule corpus failed to load (build artifact bug): {}",
+                err
+            ),
+            Self::AmbiguousRuleId(err) => write!(
+                f,
+                "{}, among the built-in rules and yours, so a policy or exception naming it \
+                 could mean either rule. To replace a built-in rule, give your rule the \
+                 built-in's id",
                 err
             ),
         }
@@ -199,7 +212,34 @@ pub fn build_v1_rule_corpus(
             }
         }
     }
+    check_corpus_ids(&corpus).map_err(MergeError::AmbiguousRuleId)?;
     Ok(corpus)
+}
+
+/// Every id `corpus` answers to names one rule: no former id is also a
+/// rule's id, and no two rules claim one former id. Compared as lookups
+/// compare them, without regard to case.
+fn check_corpus_ids(corpus: &[Rule]) -> Result<(), LoadError> {
+    use std::collections::HashSet;
+    let live: HashSet<String> = corpus.iter().map(|r| r.id.to_ascii_uppercase()).collect();
+    let mut claimed = HashSet::new();
+    for rule in corpus {
+        for former in &rule.former_ids {
+            let key = former.to_ascii_uppercase();
+            if live.contains(&key) {
+                return Err(LoadError::FormerIdCollidesWithLiveId {
+                    former_id: former.clone(),
+                    rule_id: rule.id.clone(),
+                });
+            }
+            if !claimed.insert(key) {
+                return Err(LoadError::DuplicateFormerId {
+                    former_id: former.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Merge a pre-materialized `Vec<Rule>` with the optional built-in
@@ -241,6 +281,7 @@ pub fn merge_full_rule_corpus(
             }
         }
     }
+    check_corpus_ids(&corpus)?;
     Ok(corpus)
 }
 

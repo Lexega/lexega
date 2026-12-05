@@ -14,9 +14,11 @@
 //! Each test puts a statement that DOES fire a rule inside a body and asserts
 //! the rule fires — i.e. the inner statement was both parsed and rule-evaluated.
 
-use lexega_core::analyzer::{AnalysisConfig, RuleMatch};
+use lexega_core::analyzer::{AnalysisConfig, AnalysisReport, RuleMatch};
 use lexega_core::api::analyze_risk_with_policy_config;
-use lexega_core::dialect;
+use lexega_core::dialect::{self, snowflake};
+use lexega_core::facts::{EnclosingKind, StatementKind};
+use lexega_core::rules::{build_v1_rule_corpus, load_v1_rules};
 
 fn rule_ids(sql: &str, d: lexega_core::DialectRef) -> Vec<String> {
     let cfg = AnalysisConfig {
@@ -65,7 +67,7 @@ fn a_finding_in_a_data_modifying_cte_is_reported_once() {
     use lexega_core::catalog::{CatalogIndex, CatalogSnapshot};
     let snapshot: CatalogSnapshot = serde_json::from_str(
         r#"{"schema_version": 2, "databases": [{"name": "ANALYTICS", "schemas": [{"name": "PUBLIC",
-            "tables": [{"name": "USERS", "kind": "Table", "columns": [{"name": "ID"}]}]}]}]}"#,
+            "tables": [{"name": "USERS", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}]}]}]}]}"#,
     )
     .expect("snapshot");
     let catalog = CatalogIndex::from_snapshot(snapshot).expect("index");
@@ -490,14 +492,12 @@ fn a_routine_body_written_without_dollar_quotes_that_does_not_parse_is_skipped()
             .iter()
             .map(|s| s.statement_prefix.as_str())
             .collect();
-        // Body text the parser did not read as SQL is quoted by the
-        // keywords it starts with, the rest masked.
+        // Body text the parser did not read as SQL is quoted as written.
         assert_eq!(skipped.len(), 1, "{sql}");
         assert!(
-            skipped[0].starts_with("BEGIN DELETE FROM "),
+            skipped[0].starts_with("BEGIN DELETE FROM zz_orders"),
             "{sql}: {skipped:?}"
         );
-        assert!(!skipped[0].contains("zz_orders"), "{sql}: {skipped:?}");
         assert_eq!(report.summary.tables_written, written, "{sql}");
         assert_eq!(report.summary.procedure_bodies_analyzed, 0, "{sql}");
     }
@@ -738,13 +738,13 @@ fn a_compound_statement_whose_header_does_not_parse_keeps_its_body() {
             dialect::snowflake(),
             sf_proc,
             "FOR i IN 1 TO ) DO {} END FOR;",
-            "**** TO )",
+            "1 TO )",
         ),
         (
             dialect::snowflake(),
             sf_block,
             "FOR i IN 1 TO ) DO {} END FOR;",
-            "**** TO )",
+            "1 TO )",
         ),
         (
             dialect::snowflake(),
@@ -786,7 +786,7 @@ fn a_compound_statement_whose_header_does_not_parse_keeps_its_body() {
             dialect::postgres(),
             pg_fn,
             "FOR i IN 1 .. LOOP {} END LOOP;",
-            "**** ..",
+            "1 ..",
         ),
         (dialect::postgres(), pg_do, "IF x = THEN {} END IF;", "x ="),
         (
@@ -912,19 +912,19 @@ fn a_compound_statement_whose_header_does_not_parse_keeps_its_body() {
             dialect::postgres(),
             pg_fn,
             "CASE x WHEN 1, (2 +) THEN {} END CASE;",
-            "****, (**** +)",
+            "1, (2 +)",
         ),
         (
             dialect::postgres(),
             pg_do,
             "CASE x WHEN 1, THEN {} END CASE;",
-            "****,",
+            "1,",
         ),
         (
             dialect::postgres(),
             pg_fn,
             "CASE WHEN x = 1, x = 2 THEN {} END CASE;",
-            "x = ****, x = ****",
+            "x = 1, x = 2",
         ),
     ];
     for (d, routine, statement, header) in cases {
@@ -976,131 +976,116 @@ fn a_compound_statement_missing_its_header_keyword_keeps_its_body() {
             dialect::snowflake(),
             sf_proc,
             "IF (x = 1) {} END IF;",
-            "(x = ****)",
+            "(x = 1)",
         ),
         (
             dialect::snowflake(),
             sf_block,
             "IF (x = 1) {} END IF;",
-            "(x = ****)",
+            "(x = 1)",
         ),
         (
             dialect::snowflake(),
             sf_block,
             "IF (x = 1) THEN SELECT 1; ELSEIF (x = 2) {} END IF;",
-            "(x = ****)",
+            "(x = 2)",
         ),
         (
             dialect::snowflake(),
             sf_proc,
             "WHILE (x = 1) {} END WHILE;",
-            "(x = ****)",
+            "(x = 1)",
         ),
         (
             dialect::snowflake(),
             sf_block,
             "WHILE (x = 1) {} END WHILE;",
-            "(x = ****)",
+            "(x = 1)",
         ),
         (
             dialect::snowflake(),
             sf_block,
             "FOR i IN 1 TO 3 {} END FOR;",
-            "**** TO ****",
+            "1 TO 3",
         ),
         (
             dialect::snowflake(),
             sf_proc,
             "FOR i IN 1 TO 3 {} END FOR;",
-            "**** TO ****",
+            "1 TO 3",
         ),
         (
             dialect::snowflake(),
             sf_block,
             "CASE WHEN x = 1 {} END CASE;",
-            "x = ****",
+            "x = 1",
         ),
         (
             dialect::snowflake(),
             sf_block,
             "CASE x WHEN 1 {} END CASE;",
-            "****",
+            "1",
         ),
-        (
-            dialect::postgres(),
-            pg_do,
-            "IF x = 1 {} END IF;",
-            "x = ****",
-        ),
+        (dialect::postgres(), pg_do, "IF x = 1 {} END IF;", "x = 1"),
         (
             dialect::postgres(),
             pg_fn,
             "IF x = 1 THEN NULL; ELSIF x = 2 {} END IF;",
-            "x = ****",
+            "x = 2",
         ),
         (
             dialect::postgres(),
             pg_fn,
             "WHILE x < 1 {} END LOOP;",
-            "x < ****",
+            "x < 1",
         ),
         (
             dialect::postgres(),
             pg_do,
             "FOR i IN 1 .. 3 {} END LOOP;",
-            "**** .. ****",
+            "1 .. 3",
         ),
         (
             dialect::postgres(),
             pg_fn,
             "CASE WHEN x = 1 {} END CASE;",
-            "x = ****",
+            "x = 1",
         ),
-        (dialect::bigquery(), bq, "IF x = 1 {} END IF;", "x = ****"),
+        (dialect::bigquery(), bq, "IF x = 1 {} END IF;", "x = 1"),
         (
             dialect::bigquery(),
             bq,
             "WHILE x < 1 {} END WHILE;",
-            "x < ****",
+            "x < 1",
         ),
         (
             dialect::bigquery(),
             bq,
             "IF x = 1 THEN SELECT 1; ELSEIF x = 2 {} END IF;",
-            "x = ****",
+            "x = 2",
         ),
-        (
-            dialect::databricks(),
-            dbx,
-            "IF x = 1 {} END IF;",
-            "x = ****",
-        ),
+        (dialect::databricks(), dbx, "IF x = 1 {} END IF;", "x = 1"),
         (
             dialect::databricks(),
             dbx,
             "WHILE x < 1 {} END WHILE;",
-            "x < ****",
+            "x < 1",
         ),
         (
             dialect::databricks(),
             dbx,
             "CASE WHEN x = 1 {} END CASE;",
-            "x = ****",
+            "x = 1",
         ),
-        (dialect::mysql(), my, "IF x = 1 {} END IF;", "x = ****"),
-        (
-            dialect::mysql(),
-            my,
-            "WHILE x < 1 {} END WHILE;",
-            "x < ****",
-        ),
+        (dialect::mysql(), my, "IF x = 1 {} END IF;", "x = 1"),
+        (dialect::mysql(), my, "WHILE x < 1 {} END WHILE;", "x < 1"),
         (
             dialect::mysql(),
             my,
             "CASE WHEN x = 1 {} END CASE;",
-            "x = ****",
+            "x = 1",
         ),
-        (dialect::mysql(), my, "CASE x WHEN 1 {} END CASE;", "****"),
+        (dialect::mysql(), my, "CASE x WHEN 1 {} END CASE;", "1"),
         // No UNTIL: the condition is one empty piece at the loop's END.
         (dialect::snowflake(), sf_block, "REPEAT {} END REPEAT;", ""),
         (dialect::snowflake(), sf_proc, "REPEAT {} END REPEAT;", ""),
@@ -1798,5 +1783,96 @@ fn a_statement_run_with_positional_binds_is_counted() {
     ] {
         let (skipped, _, _) = body_counts(sql, dialect::snowflake());
         assert_eq!(skipped, expected, "{sql}");
+    }
+}
+
+// A pipe's `COPY INTO` is a body statement the analysis reads like a task's
+// body; a task's `WHEN` condition is an expression, and one that does not
+// parse leaves the statement read in part.
+
+fn report(sql: &str, custom: Option<&str>) -> AnalysisReport {
+    let custom_rules = custom.map(|yaml| {
+        build_v1_rule_corpus(load_v1_rules(yaml).expect("rules load"), false)
+            .expect("full rules")
+            .into()
+    });
+    let config = AnalysisConfig {
+        dialect: Some(snowflake()),
+        trace_mode: true,
+        custom_rules,
+        ..Default::default()
+    };
+    analyze_risk_with_policy_config(sql, &config).expect("analyzes")
+}
+
+#[test]
+fn a_pipes_copy_is_a_body_statement_rules_see() {
+    let sql = "CREATE PIPE p AUTO_INGEST = TRUE AS COPY INTO raw.events FROM @stage;";
+    let yaml = r#"
+rules:
+  - id: T-COPY-IN-PIPE
+    risk_level: medium
+    message: "a pipe loads"
+    triggers:
+      all_of:
+        - kind: copy_into_table
+        - script_context.enclosing.0.kind: pipe
+        - script_context.enclosing.0.name.raw: p
+"#;
+    let report = report(sql, Some(yaml));
+    let fired: Vec<String> = report
+        .entries()
+        .map(|RuleMatch::Analysis(a)| a.matched_rule.clone())
+        .collect();
+    assert!(fired.iter().any(|id| id == "T-COPY-IN-PIPE"), "{fired:?}");
+
+    let copy = report
+        .statement_traces
+        .iter()
+        .filter_map(|trace| trace.facts.as_ref())
+        .find(|facts| facts.kind == StatementKind::CopyIntoTable)
+        .expect("the COPY is a statement of its own");
+    assert!(matches!(
+        copy.script_context.enclosing.as_slice(),
+        [EnclosingKind::Pipe { .. }]
+    ));
+    assert_eq!(report.read_in_part().count(), 0, "{:?}", report.incomplete);
+}
+
+#[test]
+fn a_pipe_copy_that_does_not_parse_is_read_in_part() {
+    let report = report("CREATE PIPE p AS COPY INTO ;", None);
+    assert_eq!(report.read_in_part().count(), 1, "{:?}", report.incomplete);
+}
+
+#[test]
+fn a_task_condition_is_read_as_an_expression() {
+    let read = report(
+        "CREATE TASK t WAREHOUSE = w WHEN SYSTEM$STREAM_HAS_DATA('s') AS SELECT 1;",
+        None,
+    );
+    assert_eq!(read.read_in_part().count(), 0, "{:?}", read.incomplete);
+    let modified = report("ALTER TASK t MODIFY WHEN x > 1 AND y IS NULL;", None);
+    assert_eq!(
+        modified.read_in_part().count(),
+        0,
+        "{:?}",
+        modified.incomplete
+    );
+}
+
+#[test]
+fn a_task_condition_that_does_not_parse_is_read_in_part() {
+    for sql in [
+        "CREATE TASK t WAREHOUSE = w WHEN x > > 1 AS SELECT 1;",
+        "ALTER TASK t MODIFY WHEN x > > 1;",
+    ] {
+        let report = report(sql, None);
+        assert_eq!(
+            report.read_in_part().count(),
+            1,
+            "{sql}: {:?}",
+            report.incomplete
+        );
     }
 }

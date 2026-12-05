@@ -11,6 +11,7 @@
 //! this account a replication target of another. Which accounts are
 //! acceptable is YAML policy.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::types::AstCreateReplicationFailoverGroup;
 use crate::ast::{AstDrop, NodeId};
 use crate::ir::utils::slice_span;
@@ -58,10 +59,9 @@ pub struct ReplicationFailoverGroupTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct ReplicationFailoverGroupOptions {
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
-    /// `OR REPLACE` present (CREATE only).
-    pub or_replace: bool,
 }
 
 /// Lower a typed [`AstCreateReplicationFailoverGroup`] into a plan.
@@ -80,9 +80,8 @@ pub fn lower_create_replication_failover_group_to_plan(
         is_replica: s.replica_source_span.is_some(),
         has_replication_schedule: s.replication_schedule_span.is_some(),
         options: ReplicationFailoverGroupOptions {
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
-            or_replace: s.or_replace_span.is_some(),
         },
         node_id: s.node_id,
         span: s.span,
@@ -110,9 +109,8 @@ pub fn lower_drop_replication_failover_group_to_plan(
         is_replica: false,
         has_replication_schedule: false,
         options: ReplicationFailoverGroupOptions {
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
-            or_replace: false,
         },
         node_id: s.node_id,
         span: s.span,

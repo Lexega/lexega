@@ -60,11 +60,12 @@ impl StatementPlan {
         }
     }
 
-    /// True iff the relational arm has a `WHERE` filter. False for
-    /// DDL — non-query statements have no `WHERE` clause.
-    pub fn has_where(&self) -> bool {
+    /// True iff the relational arm has a `WHERE` filter, in any branch
+    /// of a set operation ([`RelPlan::some_branch_has_where`]). False
+    /// for DDL — non-query statements have no `WHERE` clause.
+    pub fn some_branch_has_where(&self) -> bool {
         match self {
-            StatementPlan::Rel(p) => p.has_where(),
+            StatementPlan::Rel(p) => p.some_branch_has_where(),
             StatementPlan::Ddl(_) => false,
         }
     }

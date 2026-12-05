@@ -37,7 +37,11 @@ fn double_dot_table_parses_with_omitted_middle_part() {
         FromItemKind::TableRef(t) => t,
         other => panic!("expected TableRef, got {other:?}"),
     };
-    let parts = tref.name.parts.as_ref().expect("structurally dotted parts");
+    let parts = tref
+        .source
+        .named()
+        .and_then(|name| name.parts.as_ref())
+        .expect("structurally dotted parts");
     assert_eq!(parts.len(), 3, "db..table is three positional slots");
     assert!(parts[0].is_some(), "database component present");
     assert!(parts[1].is_none(), "schema component omitted");

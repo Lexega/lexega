@@ -4,11 +4,14 @@
 //! Parser for MSSQL `EXEC` / `EXECUTE` procedure call and dynamic SQL statements.
 //!
 //! Three main forms:
-//!   1. Procedure call: `EXEC[UTE] [schema.]proc_name [@p1 = val1, ...]`
+//!   1. Procedure call: `EXEC[UTE] [schema.]proc_name [@p1 = val1, ...]`, or,
+//!      as a batch's first statement, `[schema.]proc_name [args]`
 //!   2. Return capture: `EXEC[UTE] @ret = [schema.]proc_name [args]`
-//!   3. Dynamic SQL:    `EXEC[UTE] (string_expression)`
+//!   3. Dynamic SQL:    `EXEC[UTE] (string_expression [, value ...]) [AS …] [AT …]`
 
-use crate::ast::types::{AstImpersonationPrincipalKind, AstMssqlExec, AstMssqlExecuteAs};
+use crate::ast::types::{
+    AstImpersonationPrincipalKind, AstMssqlExec, AstMssqlExecRunAs, AstMssqlExecuteAs,
+};
 use crate::ast::AstStmt;
 use crate::error::{ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Punctuation, Span, TokenKind};
@@ -83,6 +86,25 @@ impl<'a> Parser<'a> {
             }
         }
 
+        self.parse_mssql_procedure_call(stmt_start, Some(exec_keyword_span), return_var_span)
+    }
+
+    /// The procedure call the first statement of a T-SQL batch makes by its
+    /// name alone, `[schema.]proc_name [args]`: the call `EXEC` makes,
+    /// without the keyword. The current token starts the name.
+    pub(crate) fn parse_mssql_bare_procedure_call(&mut self) -> ParseResult<AstStmt> {
+        let stmt_start = self.current_span().start;
+        self.parse_mssql_procedure_call(stmt_start, None, None)
+    }
+
+    /// Form 1 or Form 2 from the procedure's name on: its qualified name,
+    /// then its arguments.
+    fn parse_mssql_procedure_call(
+        &mut self,
+        stmt_start: u32,
+        exec_keyword_span: Option<Span>,
+        return_var_span: Option<Span>,
+    ) -> ParseResult<AstStmt> {
         // Form 1 or Form 2: parse qualified procedure name
         //   Dot-separated: ident [.ident [.ident]]
         let proc_first = self.peek_non_trivia().ok_or_else(|| {
@@ -118,6 +140,31 @@ impl<'a> Parser<'a> {
 
         // Parse arguments (everything until ; or EOF or statement boundary)
         let (args_span, mut args) = self.parse_mssql_exec_args()?;
+        // A call by the procedure's name alone is one only where the
+        // statement reads whole as one: arguments up to a `;`, the end, or a
+        // statement's start, `WITH` options after them.
+        if exec_keyword_span.is_none() {
+            let after = self
+                .with_list_end(self.idx, |k| self.exec_option_end(k))
+                .unwrap_or(self.idx);
+            let ends = crate::parser::principal::next_non_trivia_idx(self.tokens, after)
+                .and_then(|at| self.tokens.get(at))
+                .is_none_or(|tok| {
+                    matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi))
+                        || self.should_stop_scan_at_statement_start(tok)
+                });
+            if !ends {
+                return Err(ParseError::new(
+                    proc_first.span,
+                    ParseErrorKind::InvalidStatement {
+                        message: format!(
+                            "Unexpected token '{}' at start of statement. Expected a SQL keyword (SELECT, INSERT, UPDATE, CREATE, etc.)",
+                            proc_first.lexeme(self.source)
+                        ),
+                    },
+                ));
+            }
+        }
         let text = |span: Span| {
             self.source
                 .get(span.start as usize..span.end as usize)
@@ -151,11 +198,15 @@ impl<'a> Parser<'a> {
             procedure_base_name_span: Some(base_name_span),
             args_span,
             at_linked_server_span: None,
-            args,
+            at_data_source_span: None,
+            run_as: None,
+            args: Ok(args),
         })))
     }
 
-    /// Parse dynamic SQL form: `EXEC ('string expression' [+ @var ...])`
+    /// Parse dynamic SQL form: `EXEC ('string expression' [+ @var ...]
+    /// [, value | @var [OUTPUT] ...]) [AS { LOGIN | USER } = 'name']
+    /// [AT linked_server] [AT DATA_SOURCE name]`
     ///
     /// The opening `(` has NOT been consumed.
     fn parse_mssql_exec_dynamic(
@@ -169,94 +220,57 @@ impl<'a> Parser<'a> {
         let args_start = lparen.span.start;
         let mut args_end = lparen.span.end;
 
-        // Lift the parenthesised argument into a typed expression so its
-        // concat/format shape and splice positions are visible to consumers
-        // the same way they are for `sp_executesql` and
-        // `EXECUTE IMMEDIATE`. The dynamic `EXEC(...)` argument is a single
-        // (possibly concatenated) string expression. Fall back to a raw
-        // paren-depth scan with no typed args when the content is not a
-        // single expression we can fully consume — the parser stays
-        // permissive and `args_span` still covers the tail.
+        // The expression whose text runs is typed, so its concat/format
+        // shape and splice positions are visible as they are for
+        // `sp_executesql` and `EXECUTE IMMEDIATE`; the values after it are
+        // a pass-through command's, bound to its `?` markers. Content that
+        // is not that list is kept unread, up to the `)` that closes it.
         let after_lparen = self.idx;
-        let arg_start = self
-            .peek_non_trivia()
-            .map(|t| t.span.start)
-            .unwrap_or(lparen.span.end);
-        let mut typed_args: Vec<crate::ast::AstCallArg> = Vec::new();
-        let lifted = match self.parse_expr() {
-            Ok(expr) => {
-                // Accept the lift only when the expression is fully followed
-                // by the closing paren; otherwise the content is not a single
-                // expression we consumed cleanly. Resolve the borrow to a bool
-                // before `advance()` needs `&mut self`.
-                let closes = matches!(
-                    self.peek_non_trivia().map(|t| &t.kind),
-                    Some(TokenKind::Punctuation(Punctuation::RParen))
-                );
-                if closes {
-                    let expr_end = crate::parser::scripting::expr_span_end(&expr);
-                    // A rendered-template placeholder inside the executed string
-                    // is an injection splice; mark it so the dynamic-SQL
-                    // classifier treats the arg as dynamic, not a clean literal.
-                    let expr = self.promote_placeholder_dynamic_sql_arg(expr);
-                    typed_args.push(crate::ast::AstCallArg {
-                        node_id: self.id_gen.next(),
-                        span: Span {
-                            start: arg_start,
-                            end: expr_end,
-                        },
-                        name: None,
-                        name_op_span: None,
-                        value: expr,
-                    });
-                    let rparen = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec![")".to_string()])?;
-                    args_end = rparen.span.end;
-                    true
-                } else {
-                    false
-                }
-            }
-            Err(_) => false,
-        };
-
-        if !lifted {
-            typed_args.clear();
-            self.idx = after_lparen;
-            let mut paren_depth = 1u32;
-            while paren_depth > 0 {
-                let tok = match self.peek_non_trivia() {
-                    Some(t) => t,
-                    None => break,
-                };
-                match tok.kind {
-                    TokenKind::Punctuation(Punctuation::LParen) => paren_depth += 1,
-                    TokenKind::Punctuation(Punctuation::RParen) => paren_depth -= 1,
-                    _ => {}
-                }
-                let t = self
+        let args = match self.exec_dynamic_list() {
+            Some(typed_args) => {
+                let rparen = self
                     .advance()
                     .ok_or_eof(self.current_span(), vec![")".to_string()])?;
-                args_end = t.span.end;
-                if paren_depth == 0 {
-                    break;
-                }
+                args_end = rparen.span.end;
+                Ok(typed_args)
             }
-        }
+            None => {
+                self.idx = after_lparen;
+                let text = self.consume_unread_list_rest();
+                if let Some(text) = text {
+                    args_end = text.end;
+                }
+                if let Some(rparen) = self
+                    .peek_non_trivia()
+                    .filter(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::RParen)))
+                {
+                    self.advance();
+                    args_end = rparen.span.end;
+                }
+                text.map_or(Ok(Vec::new()), |span| Err(crate::ast::UnreadText { span }))
+            }
+        };
 
         let args_span = Span {
             start: args_start,
             end: args_end,
         };
 
+        let mut stmt_end = args_end;
+        let run_as = self.exec_run_as();
+        if let Some(run_as) = run_as {
+            stmt_end = run_as.span.end;
+        }
+
         // Optional `AT <linked_server>` clause: the dynamic SQL executes
         // on the remote linked server. `AT` is an Identifier token, not a
         // keyword. The server name is a single identifier (qualified
         // linked-server names are not valid here).
-        let mut stmt_end = args_end;
         let mut at_linked_server_span: Option<Span> = None;
-        if let Some(at_tok) = self.peek_non_trivia() {
+        if let Some(at_tok) = self
+            .peek_non_trivia()
+            .filter(|_| self.exec_at_data_source_end().is_none())
+        {
             if matches!(at_tok.kind, TokenKind::Identifier { .. })
                 && at_tok.lexeme(self.source).eq_ignore_ascii_case("AT")
             {
@@ -279,6 +293,15 @@ impl<'a> Parser<'a> {
                 stmt_end = server_span.end;
             }
         }
+        let mut at_data_source_span: Option<Span> = None;
+        if let Some((name_at, past)) = self.exec_at_data_source_end() {
+            self.idx = past;
+            let name = self.tokens_span(name_at, past);
+            if let Some(name) = name {
+                stmt_end = name.end;
+            }
+            at_data_source_span = name;
+        }
         if let Some(options_end) = self.read_exec_options() {
             stmt_end = options_end;
         }
@@ -289,17 +312,134 @@ impl<'a> Parser<'a> {
                 start: stmt_start,
                 end: stmt_end,
             },
-            exec_keyword_span,
+            exec_keyword_span: Some(exec_keyword_span),
             return_var_span: None,
             procedure_name_span: None,
             procedure_base_name_span: None,
             args_span: Some(args_span),
             at_linked_server_span,
-            // Dynamic-SQL form: the parenthesised string expression, lifted
-            // into a single positional arg when the parser could consume it
-            // (empty on fallback).
-            args: typed_args,
+            at_data_source_span,
+            run_as,
+            args,
         })))
+    }
+
+    /// The dynamic `EXEC (…)` list at the current token, consumed up to the
+    /// `)` that closes it (left unconsumed): the expression whose text runs,
+    /// then each value a pass-through command binds after a comma
+    /// ([`Self::exec_bound_value`]). `None` where the text is not that list.
+    fn exec_dynamic_list(&mut self) -> Option<Vec<crate::ast::AstCallArg>> {
+        let start = self.peek_non_trivia()?.span.start;
+        let command = self.parse_expr().ok()?;
+        let end = command.span().end;
+        // A rendered-template placeholder inside the executed string is an
+        // injection splice; mark it so the dynamic-SQL classifier treats the
+        // arg as dynamic, not a clean literal.
+        let command = self.promote_placeholder_dynamic_sql_arg(command);
+        let mut args = vec![crate::ast::AstCallArg {
+            node_id: self.id_gen.next(),
+            span: Span { start, end },
+            name: None,
+            name_op_span: None,
+            value: command,
+        }];
+        loop {
+            let next = self.peek_non_trivia()?;
+            if matches!(next.kind, TokenKind::Punctuation(Punctuation::RParen)) {
+                return Some(args);
+            }
+            if !matches!(next.kind, TokenKind::Punctuation(Punctuation::Comma)) {
+                return None;
+            }
+            self.advance();
+            args.push(self.exec_bound_value()?);
+        }
+    }
+
+    /// One value a pass-through command binds, `value` or `@variable
+    /// [OUTPUT]`, consumed. `None` for other text: a named argument
+    /// (`@p = value`) is not one.
+    fn exec_bound_value(&mut self) -> Option<crate::ast::AstCallArg> {
+        let first = self.peek_non_trivia()?;
+        let at = self.idx;
+        let variable = matches!(
+            first.kind,
+            TokenKind::Identifier {
+                kind: crate::lexer::IdentifierKind::AtVariable,
+                ..
+            }
+        );
+        if variable {
+            self.advance();
+            let named = self
+                .peek_non_trivia()
+                .is_some_and(|t| matches!(t.kind, TokenKind::Operator(crate::lexer::Operator::Eq)));
+            self.idx = at;
+            if named {
+                return None;
+            }
+        }
+        let value = self.parse_expr().ok()?;
+        let mut end = value.span().end;
+        // `OUTPUT` (or `OUT`) follows a variable written alone.
+        if variable && end == first.span.end {
+            self.skip_trivia();
+            if self.word_at(self.idx, "OUTPUT") || self.word_at(self.idx, "OUT") {
+                let modifier = self.advance()?;
+                end = modifier.span.end;
+            }
+        }
+        Some(crate::ast::AstCallArg {
+            node_id: self.id_gen.next(),
+            span: Span {
+                start: first.span.start,
+                end,
+            },
+            name: None,
+            name_op_span: None,
+            value,
+        })
+    }
+
+    /// The dynamic form's `AS { LOGIN | USER } = 'name'` at the current
+    /// token, consumed; `None`, consuming nothing, where it is not written
+    /// there.
+    fn exec_run_as(&mut self) -> Option<AstMssqlExecRunAs> {
+        self.skip_trivia();
+        let at = self.idx;
+        let as_tok = self.tokens.get(at).filter(|_| self.word_at(at, "AS"))?;
+        let principal_kind = if self.word_at(at + 1, "LOGIN") {
+            AstImpersonationPrincipalKind::Login
+        } else if self.word_at(at + 1, "USER") {
+            AstImpersonationPrincipalKind::User
+        } else {
+            return None;
+        };
+        let eq = self
+            .tokens
+            .get(at + 2)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Operator(crate::lexer::Operator::Eq)));
+        let name = self
+            .tokens
+            .get(at + 3)
+            .filter(|t| eq && t.kind.is_string_literal())?;
+        self.idx = at + 4;
+        Some(AstMssqlExecRunAs {
+            span: Span {
+                start: as_tok.span.start,
+                end: name.span.end,
+            },
+            principal_kind,
+            principal_span: name.span,
+        })
+    }
+
+    /// Where `AT DATA_SOURCE <name>` is written at the current token: the
+    /// index of the name and the index past it.
+    fn exec_at_data_source_end(&self) -> Option<(usize, usize)> {
+        let name_at = self.words_end(self.idx, &["AT", "DATA_SOURCE"])?;
+        let (past, _) = self.name_span_at(name_at, NamePosition::Object)?;
+        Some((name_at, past))
     }
 
     /// Parse the argument list for `EXEC proc_name [args]`.
@@ -395,7 +535,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             };
-            let mut expr_end = crate::parser::scripting::expr_span_end(&expr);
+            let mut expr_end = expr.span().end;
             // T-SQL trailing modifier keywords (OUTPUT, OUT, READONLY)
             // ride after the expression; absorb into the arg span.
             while let Some(post) = self.peek_non_trivia() {
@@ -613,17 +753,9 @@ impl<'a> Parser<'a> {
                 );
                 let with_start = with_tok.span.start;
                 self.advance(); // WITH
-                let mut with_end = with_tok.span.end;
-                while let Some(t) = self.peek_non_trivia().filter(|_| self.idx < bound) {
-                    if matches!(
-                        t.kind,
-                        TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
-                    ) {
-                        break;
-                    }
-                    with_end = t.span.end;
-                    self.advance();
-                }
+                let with_end = self
+                    .consume_statement_rest_before(bound)
+                    .map_or(with_tok.span.end, |rest| rest.end);
                 with_cookie_span = Some(Span {
                     start: with_start,
                     end: with_end,

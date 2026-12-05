@@ -116,6 +116,30 @@ pub struct TableRef {
     /// Not included in equality/hash comparisons - just metadata.
     #[serde(skip)]
     pub span: Option<crate::lexer::Span>,
+
+    /// Why the reference names no table the check knows, where it names
+    /// none: no catalog or other statement is matched against it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<UnknownName>,
+}
+
+/// Why a table reference names no table the check knows.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownName {
+    /// The statement computes the name when it runs (`IDENTIFIER(:p)`
+    /// where the value is not known at check time): `name` is the
+    /// reference as written, and no part comes from the session.
+    AtRunTime,
+    /// The name leaves out these parts, for which the session holds a
+    /// value the run does not know; the parts it writes are kept.
+    SessionParts(Vec<crate::ir::SessionPart>),
+    /// The files at a path, read as a table in a data source format
+    /// (Databricks ``delta.`s3://lake/orders` ``): no table of the catalog.
+    /// `schema` is the format and `name` the path; no part comes from the
+    /// session.
+    FilePath,
 }
 
 impl PartialEq for TableRef {
@@ -173,6 +197,52 @@ impl TableRef {
             schema: None,
             name,
             span: None,
+            unknown: None,
+        }
+    }
+
+    /// The reference written `written` at `span`, whose name the statement
+    /// computes when it runs ([`UnknownName::AtRunTime`]).
+    pub fn named_when_run(written: String, span: crate::lexer::Span) -> Self {
+        Self {
+            unknown: Some(UnknownName::AtRunTime),
+            ..Self::written(written, span)
+        }
+    }
+
+    /// The files at `path` in the data source format `format`, written at
+    /// `span` ([`UnknownName::FilePath`]).
+    pub fn file_path(format: String, path: String, span: crate::lexer::Span) -> Self {
+        Self {
+            schema: Some(format),
+            unknown: Some(UnknownName::FilePath),
+            ..Self::written(path, span)
+        }
+    }
+
+    /// Whether the reference names no table the check knows
+    /// ([`Self::unknown`]).
+    pub fn is_unknown(&self) -> bool {
+        self.unknown.is_some()
+    }
+
+    /// The reference placed in `session` ([`crate::ir::SessionContext::place`]):
+    /// the parts it leaves out filled from the session's, and where one of
+    /// them is a part the session does not know, the reference names no
+    /// table the check knows.
+    pub fn place_in(&mut self, session: &crate::ir::SessionContext) {
+        let unknown = session.unknown_left_out(&self.db, &self.schema);
+        session.place(&mut self.db, &mut self.schema);
+        if !unknown.is_empty() {
+            self.unknown = Some(UnknownName::SessionParts(unknown));
+        }
+    }
+
+    /// The table `name` names, written at `span`.
+    pub fn written(name: String, span: crate::lexer::Span) -> Self {
+        Self {
+            span: Some(span),
+            ..Self::new(name)
         }
     }
 
@@ -717,6 +787,11 @@ pub enum JoinKind {
     Right,
     Full,
     Cross,
+    /// `LEFT SEMI` / `RIGHT SEMI`: the rows of one side that match the other.
+    Semi,
+    /// `LEFT ANTI` / `RIGHT ANTI`: the rows of one side that match none of
+    /// the other.
+    Anti,
 }
 
 /// Function call in an expression (structured fact)
@@ -2426,47 +2501,6 @@ impl CteColumnSchema {
     pub fn new(name: String, base_tables: Vec<TableRef>) -> Self {
         Self {
             name,
-            explicit_columns: vec![],
-            base_tables,
-            column_lineage: None,
-            has_filter: false,
-            constraint_set: crate::ir::constraint_types::IrConstraintSet::new(),
-            taint_labels: std::collections::HashMap::new(),
-        }
-    }
-}
-
-/// Schema information for a derived table (subquery with alias)
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct DerivedTableSchema {
-    /// Alias name (lowercase)
-    pub alias: String,
-    /// Explicit column aliases if specified (AS t(col1, col2))
-    /// Empty if not specified
-    pub explicit_columns: Vec<String>,
-    /// Underlying base tables this subquery reads
-    pub base_tables: Vec<TableRef>,
-    /// Column lineage from subquery SELECT
-    /// None if can't determine (SELECT *, complex expressions)
-    pub column_lineage: Option<std::collections::HashMap<IdentKey, Vec<ColumnRef>>>,
-    /// Whether this subquery has filtering (WHERE, HAVING, or reads from filtered sources)
-    #[serde(default)]
-    pub has_filter: bool,
-    /// Full constraint set (equality, range, IN-set, null) from the subquery's WHERE/HAVING.
-    /// Used for cross-scope contradiction detection (Q-PROP-CONTRA).
-    #[serde(default)]
-    pub constraint_set: crate::ir::constraint_types::IrConstraintSet,
-    /// Pre-computed taint labels for output columns.
-    /// Populated for cross-model virtual derived tables from upstream analysis.
-    /// Empty for same-file derived tables (taint resolved via catalog at extraction time).
-    #[serde(default)]
-    pub taint_labels: std::collections::HashMap<IdentKey, Vec<TaintLabel>>,
-}
-
-impl DerivedTableSchema {
-    pub fn new(alias: String, base_tables: Vec<TableRef>) -> Self {
-        Self {
-            alias,
             explicit_columns: vec![],
             base_tables,
             column_lineage: None,

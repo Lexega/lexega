@@ -15,6 +15,7 @@
 //! actions are the governance surface; which thresholds or actions are
 //! acceptable is YAML policy.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{AstAlterResourceMonitor, AstCreateResourceMonitor, AstDrop, NodeId};
 use crate::ir::utils::slice_span;
 use crate::lexer::token::Span;
@@ -61,8 +62,8 @@ pub struct ResourceMonitorTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct ResourceMonitorOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -75,8 +76,7 @@ pub fn lower_create_resource_monitor_to_resource_monitor_plan(
         action: ResourceMonitorAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: ResourceMonitorOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         credit_quota_set: s.credit_quota_span.is_some(),
@@ -101,8 +101,7 @@ pub fn lower_alter_resource_monitor_to_resource_monitor_plan(
         action: ResourceMonitorAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: ResourceMonitorOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         credit_quota_set: s.credit_quota_span.is_some(),
@@ -131,8 +130,7 @@ pub fn lower_drop_resource_monitor_to_resource_monitor_plan(
             .as_ref()
             .map(|name| target_from_span(source, name.span)),
         options: ResourceMonitorOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         credit_quota_set: false,

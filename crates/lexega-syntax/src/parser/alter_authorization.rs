@@ -78,33 +78,27 @@ impl<'a> Parser<'a> {
         }
 
         // SCHEMA OWNER | <principal>
-        let owner_tok = self
-            .advance()
-            .ok_or_eof(self.current_span(), vec!["principal name".to_string()])?;
-        let (new_owner, end) = if owner_tok.lexeme(self.source).eq_ignore_ascii_case("SCHEMA")
-            && self
-                .peek_non_trivia()
-                .map(|t| t.lexeme(self.source).eq_ignore_ascii_case("OWNER"))
-                .unwrap_or(false)
-        {
+        let (new_owner, end) = if peek_two_words(self, "SCHEMA", "OWNER") {
+            let schema_kw = self
+                .advance()
+                .ok_or_eof(self.current_span(), vec!["SCHEMA".to_string()])?;
             let owner_kw = self
                 .advance()
                 .ok_or_eof(self.current_span(), vec!["OWNER".to_string()])?;
             (
                 AstAuthorizationOwner::SchemaOwner {
                     keyword_span: Span {
-                        start: owner_tok.span.start,
+                        start: schema_kw.span.start,
                         end: owner_kw.span.end,
                     },
                 },
                 owner_kw.span.end,
             )
         } else {
+            let name_span = self.parse_principal_span()?;
             (
-                AstAuthorizationOwner::Principal {
-                    name_span: owner_tok.span,
-                },
-                owner_tok.span.end,
+                AstAuthorizationOwner::Principal { name_span },
+                name_span.end,
             )
         };
 
@@ -117,4 +111,16 @@ impl<'a> Parser<'a> {
         };
         Ok(AstStmt::AlterAuthorization(Box::new(ast)))
     }
+}
+
+/// Whether the next two significant tokens are `first` and `second`, in any
+/// case.
+fn peek_two_words(p: &Parser<'_>, first: &str, second: &str) -> bool {
+    let Some(at) = crate::parser::principal::next_non_trivia_idx(p.tokens, p.idx) else {
+        return false;
+    };
+    let Some(next) = crate::parser::principal::next_non_trivia_idx(p.tokens, at + 1) else {
+        return false;
+    };
+    p.word_at(at, first) && p.word_at(next, second)
 }

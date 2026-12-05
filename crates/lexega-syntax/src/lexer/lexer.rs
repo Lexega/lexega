@@ -273,6 +273,9 @@ pub struct Lexer<'src> {
     source: &'src str,
     /// SQL dialect controlling keyword/operator behavior.
     dialect: &'src dyn Dialect,
+    /// How `{{`, `{%` and `{#` are read: as Jinja's block delimiters, or as
+    /// text.
+    jinja: crate::lexer::JinjaDelimiters,
     /// Current byte offset into `source`.
     pos: usize,
     /// Current lexing mode (None = SQL, Some = inside Jinja delimiters).
@@ -315,6 +318,8 @@ pub struct Lexer<'src> {
     dollar_words_close: Option<usize>,
     /// Each dollar-quoted string read, in the order its opener is read.
     dollar_quotes: Vec<crate::lexer::DollarQuote>,
+    /// Each `{# … #}` read as a Jinja comment, in source order.
+    jinja_comments: Vec<Span>,
     /// The statement terminator the last client `DELIMITER` command set, its
     /// byte range in the source; `None` while it is `;`.
     client_delimiter: Option<(usize, usize)>,
@@ -370,6 +375,7 @@ impl<'src> Lexer<'src> {
         Self {
             source,
             dialect,
+            jinja: crate::lexer::JinjaDelimiters::Blocks,
             pos: 0,
             mode: LexMode::Sql,
             in_interrupted_string: false,
@@ -381,9 +387,24 @@ impl<'src> Lexer<'src> {
             executable_comment: false,
             dollar_words_close: None,
             dollar_quotes: Vec::new(),
+            jinja_comments: Vec::new(),
             client_delimiter: None,
             copy_rows: CopyRows::Start,
             psql_copy_line: false,
+        }
+    }
+
+    /// This lexer reading `{{`, `{%` and `{#` as `jinja` says.
+    pub fn reading_jinja(mut self, jinja: crate::lexer::JinjaDelimiters) -> Self {
+        self.jinja = jinja;
+        self
+    }
+
+    /// Whether `{{`, `{%` and `{#` open Jinja blocks.
+    fn reads_jinja_blocks(&self) -> bool {
+        match self.jinja {
+            crate::lexer::JinjaDelimiters::Blocks => true,
+            crate::lexer::JinjaDelimiters::Text => false,
         }
     }
 
@@ -562,6 +583,26 @@ impl<'src> Lexer<'src> {
 
     fn current_pos(&self) -> u32 {
         self.pos as u32
+    }
+
+    /// The body of a `--` comment begun at `start`, its `--` consumed: up to
+    /// its line end, and, where the dialect continues one past a backslash
+    /// ending its line, on through each such line end.
+    fn bump_dash_comment_body(&mut self, start: u32) {
+        while let Some(c) = self.peek_char() {
+            if c == '\\'
+                && self.peek_next_char() == Some('\n')
+                && self.dialect.dash_comment_continues_after_backslash()
+            {
+                self.bump();
+                self.bump();
+                continue;
+            }
+            if c == '\n' || c == '\r' || self.at_dollar_words_close(start) {
+                break;
+            }
+            self.bump();
+        }
     }
 
     /// The width of the client delimiter written at the current position
@@ -880,12 +921,7 @@ impl<'src> Lexer<'src> {
                     }
                     self.bump();
                     self.bump();
-                    while let Some(c) = self.peek_char() {
-                        if c == '\n' || c == '\r' || self.at_dollar_words_close(start) {
-                            break;
-                        }
-                        self.bump();
-                    }
+                    self.bump_dash_comment_body(start);
                     let end = self.current_pos();
                     trivia.push(Trivia {
                         kind: TriviaKind::LineComment,
@@ -978,7 +1014,7 @@ impl<'src> Lexer<'src> {
             }
 
             // Jinja comment "{# ... #}" - treat as trivia like SQL comments
-            if ch == '{' {
+            if ch == '{' && self.reads_jinja_blocks() {
                 if let Some('#') = self.peek_next_char() {
                     self.bump(); // {
                     self.bump(); // #
@@ -995,6 +1031,7 @@ impl<'src> Lexer<'src> {
                         }
                     }
                     let end = self.current_pos();
+                    self.jinja_comments.push(Span { start, end });
                     trivia.push(Trivia {
                         kind: TriviaKind::JinjaComment,
                         span: Span { start, end },
@@ -1209,7 +1246,7 @@ impl<'src> Lexer<'src> {
             }
         }
 
-        let mut token = if ch == '{' {
+        let mut token = if ch == '{' && self.reads_jinja_blocks() {
             // Check for Jinja syntax: {{ }}, {% %}, {# #}
             if let Some(next_ch) = self.peek_next_char() {
                 if next_ch == '{' {
@@ -2002,6 +2039,14 @@ impl<'src> Lexer<'src> {
             return self.lex_national_string(leading_trivia);
         }
 
+        // A raw string, `R'…'` or `R"…"`, where the dialect ends one at its
+        // first closing quote.
+        if self.dialect.reads_raw_strings_to_first_quote() && text.eq_ignore_ascii_case("r") {
+            if let Some(quote @ ('\'' | '"')) = self.peek_char() {
+                return self.lex_raw_string(start, quote, leading_trivia);
+            }
+        }
+
         // O(1) keyword lookup using phf perfect hash map with stack-allocated
         // uppercase buffer (no heap allocation).
         let kind = match keyword_lookup(text) {
@@ -2277,6 +2322,44 @@ impl<'src> Lexer<'src> {
         Token {
             kind: TokenKind::Literal(LiteralKind::String),
             span: Span { start, end },
+            leading_trivia,
+            trailing_trivia: Vec::new(),
+        }
+    }
+
+    /// A raw string from its prefix at `start`, the cursor at its opening
+    /// `quote`: every character up to and including the next `quote`,
+    /// template delimiters included, as written. Unclosed, it is `Unknown`
+    /// (the parser reports it), as an unterminated plain string is; a
+    /// fragment where a `$$` body or a `$$` string written as words bounds it.
+    fn lex_raw_string(&mut self, start: u32, quote: char, leading_trivia: Vec<Trivia>) -> Token {
+        self.bump(); // the opening quote
+        let mut closed = false;
+        let mut stopped_at_close = false;
+        while let Some(c) = self.peek_char() {
+            if self.at_dollar_words_close(start) {
+                stopped_at_close = true;
+                break;
+            }
+            self.bump();
+            if c == quote {
+                closed = true;
+                break;
+            }
+        }
+        let kind = if closed {
+            TokenKind::Literal(LiteralKind::String)
+        } else if stopped_at_close || !self.dollar_bodies.is_empty() {
+            TokenKind::Literal(LiteralKind::StringFragment)
+        } else {
+            TokenKind::Unknown
+        };
+        Token {
+            kind,
+            span: Span {
+                start,
+                end: self.current_pos(),
+            },
             leading_trivia,
             trailing_trivia: Vec::new(),
         }
@@ -2663,7 +2746,7 @@ impl<'src> Lexer<'src> {
             // Jinja-first: Check for {{ before consuming the character.
             // If we see {{, stop the string here so the Jinja expression
             // is lexed as its own token.
-            if c == '{' {
+            if c == '{' && self.reads_jinja_blocks() {
                 if let Some(next) = self.peek_next_char() {
                     if next == '{' || next == '%' || next == '#' {
                         // Mark that we're in an interrupted string so the continuation
@@ -2861,7 +2944,9 @@ impl<'src> Lexer<'src> {
 
     /// Lex Jinja comment: {# ... #}
     fn lex_jinja_comment(&mut self, leading_trivia: Vec<Trivia>) -> Token {
-        self.lex_jinja_token(leading_trivia, '#', '#', TokenKind::JinjaComment, false)
+        let token = self.lex_jinja_token(leading_trivia, '#', '#', TokenKind::JinjaComment, false);
+        self.jinja_comments.push(token.span);
+        token
     }
 
     /// Unified Jinja token lexing method.
@@ -3883,12 +3968,7 @@ impl<'src> Lexer<'src> {
 
                     self.bump(); // consume '-'
                     self.bump(); // consume '-'
-                    while let Some(c) = self.peek_char() {
-                        if c == '\n' || c == '\r' || self.at_dollar_words_close(start) {
-                            break; // stop before newline
-                        }
-                        self.bump();
-                    }
+                    self.bump_dash_comment_body(start); // stops before its line end
                     let end = self.current_pos();
                     trivia.push(Trivia {
                         kind: TriviaKind::LineComment,
@@ -3919,6 +3999,7 @@ impl<'src> Lexer<'src> {
         crate::lexer::LexResult {
             tokens,
             dollar_quotes: self.dollar_quotes,
+            jinja_comments: self.jinja_comments,
         }
     }
 }

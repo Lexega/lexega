@@ -215,7 +215,7 @@ fn test_pivot_on_subquery() {
     let select = parse_select(sql);
 
     let table_ref = &select.from[0];
-    assert!(table_ref.subquery.is_some(), "Expected subquery");
+    assert!(table_ref.source.subquery().is_some(), "Expected subquery");
     assert!(table_ref.pivot.is_some(), "Expected PIVOT after subquery");
 }
 
@@ -369,7 +369,7 @@ fn test_unpivot_on_subquery() {
     let select = parse_select(sql);
 
     let table_ref = &select.from[0];
-    assert!(table_ref.subquery.is_some(), "Expected subquery");
+    assert!(table_ref.source.subquery().is_some(), "Expected subquery");
     assert!(
         table_ref.unpivot.is_some(),
         "Expected UNPIVOT after subquery"

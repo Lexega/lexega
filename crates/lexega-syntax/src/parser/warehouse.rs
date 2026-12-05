@@ -37,6 +37,7 @@
 //! | TO | Keyword | ALTER action part |
 //! | WITH | Keyword | Optional before TAG |
 
+use crate::ast::AstOrWord;
 use crate::ast::{
     AstAlterWarehouse, AstAlterWarehouseAction, AstAlterWarehouseActionKind, AstCreateWarehouse,
     AstDropWarehouse, AstStmt, AstTagRef, AstUnknownClause, UnknownKind,
@@ -70,65 +71,6 @@ fn parse_tag_clause(p: &mut Parser<'_>) -> ParseResult<(Span, Vec<AstTagRef>)> {
     Ok((Span { start, end }, tags))
 }
 
-/// Skip to matching closing paren, return end position of RParen.
-fn skip_to_matching_paren(p: &mut Parser<'_>) -> ParseResult<u32> {
-    let from = p.idx;
-    let mut depth = 1;
-    while let Some(tok) = p.advance() {
-        match tok.kind {
-            TokenKind::Punctuation(Punctuation::LParen) => depth += 1,
-            TokenKind::Punctuation(Punctuation::RParen) => {
-                depth -= 1;
-                if depth == 0 {
-                    let end = tok.span.end;
-                    // The text is not read: its secrets are recorded as
-                    // unparsed text's are.
-                    p.record_unparsed_secrets(from, p.idx);
-                    return Ok(end);
-                }
-            }
-            _ => {}
-        }
-    }
-    Err(ParseError::new(
-        p.current_span(),
-        ParseErrorKind::InvalidStatement {
-            message: "Unmatched parenthesis in WAREHOUSE statement".to_string(),
-        },
-    ))
-}
-
-/// Skip to statement end (semicolon or EOF), return end position.
-fn skip_to_statement_end(p: &mut Parser<'_>) -> u32 {
-    let from = p.idx;
-    let mut end = p.current_span().end;
-    while let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-            break;
-        }
-        let t = p
-            .advance()
-            .expect_invariant("token consumed during skip_to_statement_end");
-        end = t.span.end;
-        // Handle nested parens
-        if matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-            if let Ok(paren_end) = skip_to_matching_paren(p) {
-                end = paren_end;
-            }
-        }
-    }
-    // The text is not read: its secrets are recorded as unparsed text's are.
-    p.record_unparsed_secrets(from, p.idx);
-    end
-}
-
-/// Skip to statement end, return span from current position.
-fn skip_to_statement_end_span(p: &mut Parser<'_>) -> Span {
-    let start = p.current_span().start;
-    let end = skip_to_statement_end(p);
-    Span { start, end }
-}
-
 // ============================================================================
 // CREATE WAREHOUSE
 // ============================================================================
@@ -146,22 +88,10 @@ pub(crate) fn try_parse_create_warehouse(p: &mut Parser<'_>) -> ParseResult<AstS
     let create_span = create_tok.span;
     let mut span = create_span;
 
-    // Optional OR REPLACE
-    let mut or_replace_span: Option<Span> = None;
-    if let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-            let or_tok = p.advance().expect_invariant("OR consumed after match");
-            if let Some(next) = p.peek_non_trivia() {
-                if matches!(next.kind, TokenKind::Keyword(Keyword::Replace)) {
-                    let replace = p.advance().expect_invariant("REPLACE consumed after match");
-                    or_replace_span = Some(Span {
-                        start: or_tok.span.start,
-                        end: replace.span.end,
-                    });
-                    span.end = replace.span.end;
-                }
-            }
-        }
+    // Optional OR REPLACE or OR ALTER
+    let or_clause = p.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
+    if let Some(clause) = or_clause.span {
+        span.end = clause.end;
     }
 
     // WAREHOUSE identifier
@@ -257,57 +187,69 @@ pub(crate) fn try_parse_create_warehouse(p: &mut Parser<'_>) -> ParseResult<AstS
 
         // COMMENT keyword
         if matches!(tok.kind, TokenKind::Keyword(Keyword::Comment)) {
-            comment_span = Some(parse_property_clause(p)?);
-            span.end = comment_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            comment_span = Some(parsed);
             continue;
         }
 
         // All warehouse properties are Identifier tokens — dispatch by lexeme
         if lexeme.eq_ignore_ascii_case("WAREHOUSE_SIZE") {
-            warehouse_size_span = Some(parse_property_clause(p)?);
-            span.end = warehouse_size_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            warehouse_size_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("AUTO_SUSPEND") {
-            auto_suspend_span = Some(parse_property_clause(p)?);
-            span.end = auto_suspend_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            auto_suspend_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("AUTO_RESUME") {
-            auto_resume_span = Some(parse_property_clause(p)?);
-            span.end = auto_resume_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            auto_resume_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("INITIALLY_SUSPENDED") {
-            initially_suspended_span = Some(parse_property_clause(p)?);
-            span.end = initially_suspended_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            initially_suspended_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("RESOURCE_MONITOR") {
-            resource_monitor_span = Some(parse_property_clause(p)?);
-            span.end = resource_monitor_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            resource_monitor_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("ENABLE_QUERY_ACCELERATION") {
-            enable_query_acceleration_span = Some(parse_property_clause(p)?);
-            span.end = enable_query_acceleration_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            enable_query_acceleration_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("QUERY_ACCELERATION_MAX_SCALE_FACTOR") {
-            query_acceleration_max_scale_factor_span = Some(parse_property_clause(p)?);
-            span.end = query_acceleration_max_scale_factor_span
-                .as_ref()
-                .unwrap()
-                .end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            query_acceleration_max_scale_factor_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("MAX_CONCURRENCY_LEVEL") {
-            max_concurrency_level_span = Some(parse_property_clause(p)?);
-            span.end = max_concurrency_level_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            max_concurrency_level_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("STATEMENT_QUEUED_TIMEOUT_IN_SECONDS") {
-            statement_queued_timeout_span = Some(parse_property_clause(p)?);
-            span.end = statement_queued_timeout_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            statement_queued_timeout_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("STATEMENT_TIMEOUT_IN_SECONDS") {
-            statement_timeout_span = Some(parse_property_clause(p)?);
-            span.end = statement_timeout_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            statement_timeout_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("WAREHOUSE_TYPE") {
-            warehouse_type_span = Some(parse_property_clause(p)?);
-            span.end = warehouse_type_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            warehouse_type_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("MIN_CLUSTER_COUNT") {
-            min_cluster_count_span = Some(parse_property_clause(p)?);
-            span.end = min_cluster_count_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            min_cluster_count_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("MAX_CLUSTER_COUNT") {
-            max_cluster_count_span = Some(parse_property_clause(p)?);
-            span.end = max_cluster_count_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            max_cluster_count_span = Some(parsed);
         } else if lexeme.eq_ignore_ascii_case("SCALING_POLICY") {
-            scaling_policy_span = Some(parse_property_clause(p)?);
-            span.end = scaling_policy_span.as_ref().unwrap().end;
+            let parsed = parse_property_clause(p)?;
+            span.end = parsed.end;
+            scaling_policy_span = Some(parsed);
         } else {
             // Unknown property — preserve via extras (defensive design)
             let introducer_span = tok.span;
@@ -315,7 +257,7 @@ pub(crate) fn try_parse_create_warehouse(p: &mut Parser<'_>) -> ParseResult<AstS
             extras.push(AstUnknownClause {
                 node_id: p.id_gen.next(),
                 introducer: Some(introducer_span),
-                span: prop_span,
+                text: crate::ast::UnreadText { span: prop_span },
                 kind: UnknownKind::Property,
             });
             span.end = prop_span.end;
@@ -326,7 +268,7 @@ pub(crate) fn try_parse_create_warehouse(p: &mut Parser<'_>) -> ParseResult<AstS
         span,
         create_span,
         warehouse_span,
-        or_replace_span,
+        or_clause: or_clause.clause(),
         if_not_exists_span,
         name_span,
         warehouse_size_span,
@@ -411,8 +353,7 @@ pub(crate) fn try_parse_alter_warehouse(p: &mut Parser<'_>) -> ParseResult<AstSt
     // Parse action; each parameter's value is recorded as every statement
     // setting one records it.
     p.record_setting_secrets(p.idx);
-    let mut extras: Vec<AstUnknownClause> = Vec::new();
-    let (action, action_span) = parse_alter_warehouse_action(p, &mut extras)?;
+    let (action, action_span) = parse_alter_warehouse_action(p)?;
 
     let stmt_span = Span {
         start: alter_span.start,
@@ -427,14 +368,12 @@ pub(crate) fn try_parse_alter_warehouse(p: &mut Parser<'_>) -> ParseResult<AstSt
         name_span,
         action_span,
         action,
-        extras,
     })))
 }
 
 /// Parse the action portion of ALTER WAREHOUSE.
 fn parse_alter_warehouse_action(
     p: &mut Parser<'_>,
-    extras: &mut Vec<AstUnknownClause>,
 ) -> ParseResult<(AstAlterWarehouseAction, Span)> {
     let tok = p.peek_non_trivia().ok_or_eof(
         p.current_span(),
@@ -549,27 +488,11 @@ fn parse_alter_warehouse_action(
                 }
             } else {
                 // SET property = value [property = value ...]
-                let props_start = next.span.start;
-                let mut end = props_start;
-                // Consume all properties until semicolon
-                while let Some(tok) = p.peek_non_trivia() {
-                    if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-                        break;
-                    }
-                    let t = p.advance().unwrap();
-                    end = t.span.end;
-                    if matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-                        if let Ok(pend) = skip_to_matching_paren(p) {
-                            end = pend;
-                        }
-                    }
-                }
                 AstAlterWarehouseActionKind::Set {
                     set_span: set_tok.span,
-                    properties_span: Span {
-                        start: props_start,
-                        end,
-                    },
+                    properties_span: p.record_paren_group_secrets_of(|p| {
+                        p.consume_to_statement_end(next.span.start)
+                    }),
                 }
             }
         } else {
@@ -598,21 +521,9 @@ fn parse_alter_warehouse_action(
                 }
             } else {
                 // UNSET property [, property ...]
-                let props_start = next.span.start;
-                let mut end = props_start;
-                while let Some(tok) = p.peek_non_trivia() {
-                    if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-                        break;
-                    }
-                    let t = p.advance().unwrap();
-                    end = t.span.end;
-                }
                 AstAlterWarehouseActionKind::Unset {
                     unset_span: unset_tok.span,
-                    properties_span: Span {
-                        start: props_start,
-                        end,
-                    },
+                    properties_span: p.consume_to_statement_end(next.span.start),
                 }
             }
         } else {
@@ -622,21 +533,17 @@ fn parse_alter_warehouse_action(
             }
         }
     } else {
-        // Unknown action — preserve as extra
-        let unknown_span = skip_to_statement_end_span(p);
-        extras.push(AstUnknownClause {
-            node_id: p.id_gen.next(),
-            introducer: Some(tok.span),
-            span: unknown_span,
-            kind: UnknownKind::Clause,
-        });
-        // Return a dummy suspend so the AST node is valid
-        AstAlterWarehouseActionKind::Suspend {
-            suspend_span: unknown_span,
+        AstAlterWarehouseActionKind::Unknown {
+            text: crate::ast::UnreadText {
+                span: p.record_unparsed_secrets_of(|p| {
+                    p.record_paren_group_secrets_of(|p| p.consume_statement_text())
+                }),
+            },
         }
     };
 
     let action_end = match &kind {
+        AstAlterWarehouseActionKind::Unknown { text } => text.span.end,
         AstAlterWarehouseActionKind::Suspend { suspend_span } => suspend_span.end,
         AstAlterWarehouseActionKind::Resume { resume_span } => resume_span.end,
         AstAlterWarehouseActionKind::AbortAllQueries { abort_span } => abort_span.end,

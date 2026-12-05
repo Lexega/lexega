@@ -420,7 +420,10 @@ impl<'a> Parser<'a> {
         // This preserves the comma-separated variables correctly
         if var_exprs.len() == 1 {
             // Single variable - build proper BinaryOp structure
-            let left_expr = var_exprs.into_iter().next().unwrap();
+            let left_expr = var_exprs
+                .into_iter()
+                .next()
+                .expect_invariant("one variable checked above");
             let left_syntax_id = left_expr
                 .syntax_id
                 .expect_invariant("left expression missing syntax_id");
@@ -914,22 +917,15 @@ impl<'a> Parser<'a> {
         Ok(Some(crate::parser::sql_stmt::build_table_ref(
             self.id_gen.next(),
             jinja_table_name.span,
-            name,
+            crate::ast::AstTableSource::Named(Box::new(name)),
             alias,
             None,      // alias_columns
             None,      // result_alias
             None,      // result_alias_columns
-            None,      // subquery
-            None,      // subquery_lparen_span
-            None,      // subquery_rparen_span
-            None,      // values
             None,      // lateral keyword span
             None,      // time_travel
             None,      // sample
             None,      // changes
-            None,      // stage
-            None,      // func_expr
-            None,      // with_offset
             None,      // pivot
             None,      // unpivot
             None,      // match_recognize

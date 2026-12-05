@@ -13,6 +13,7 @@
 //! response translators are the recognition surface; which endpoints are
 //! trusted is YAML.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::AstCreateExternalFunction;
 use crate::ir::utils::slice_span;
 use crate::lexer::token::Span;
@@ -20,12 +21,13 @@ use crate::lexer::token::Span;
 #[derive(Debug, Clone)]
 pub struct ExternalFunctionPlan {
     pub target: Option<ExternalFunctionTarget>,
-    pub or_replace: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub secure: bool,
     /// `API_INTEGRATION` value (upper-cased — it is an identifier).
     pub api_integration: Option<String>,
     /// `AS '<url>'` endpoint, dequoted (case preserved — it is a URL).
-    pub endpoint_url: Option<String>,
+    pub endpoint_url: Option<(String, Span)>,
     /// Lower-cased URL scheme of the endpoint (`https` / `http` / …).
     pub endpoint_scheme: Option<String>,
     pub has_headers: bool,
@@ -49,8 +51,10 @@ pub fn lower_create_external_function_to_plan(
     s: &AstCreateExternalFunction,
     source: &str,
 ) -> ExternalFunctionPlan {
-    let endpoint_url = dequote_text(source, s.endpoint_url_span);
-    let endpoint_scheme = endpoint_url.as_deref().and_then(scheme_of);
+    let endpoint_url = dequote_text(source, s.endpoint_url_span).zip(s.endpoint_url_span);
+    let endpoint_scheme = endpoint_url
+        .as_ref()
+        .and_then(|(url, _)| crate::facts::url::url_parts(url).scheme);
     ExternalFunctionPlan {
         target: Some(ExternalFunctionTarget {
             name: slice_span(source, s.name_span)
@@ -59,7 +63,7 @@ pub fn lower_create_external_function_to_plan(
                 .to_string(),
             span: s.name_span,
         }),
-        or_replace: s.or_replace_span.is_some(),
+        disposition: CreateDisposition::of(s.or_clause, false),
         secure: s.secure_span.is_some(),
         api_integration: upper_text(source, s.api_integration_span),
         endpoint_url,
@@ -71,14 +75,6 @@ pub fn lower_create_external_function_to_plan(
         node_id: s.node_id,
         span: s.span,
     }
-}
-
-/// The scheme portion of a URL (`https://…` → `https`), lower-cased. `None`
-/// when the string has no `://` separator.
-fn scheme_of(url: &str) -> Option<String> {
-    url.split_once("://")
-        .map(|(scheme, _)| scheme.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
 }
 
 fn upper_text(source: &str, span: Option<Span>) -> Option<String> {

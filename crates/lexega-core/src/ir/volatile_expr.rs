@@ -119,6 +119,7 @@ fn reaches(
             walk(left)
                 || match right {
                     QuantifiedRhs::List(items) => items.iter().any(walk),
+                    QuantifiedRhs::Array(array) => walk(array),
                     QuantifiedRhs::Subquery(_, _) => false,
                 }
         }

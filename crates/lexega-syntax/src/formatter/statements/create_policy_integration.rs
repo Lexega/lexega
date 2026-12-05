@@ -3,6 +3,7 @@
 
 //! Formatter for CREATE policy/integration statements.
 
+use crate::ast::AstOrWord;
 use crate::ast::{
     AstCreateAggregationPolicy, AstCreateApiIntegration, AstCreateAuthenticationPolicy,
     AstCreateExternalAccessIntegration, AstCreateStorageIntegration,
@@ -69,7 +70,7 @@ pub fn format_create_authentication_policy(
             ordered_spans.push(prop);
         }
         for extra in &stmt.extras {
-            ordered_spans.push(extra.span);
+            ordered_spans.push(extra.text.span);
         }
         if !ordered_spans.is_empty() {
             ordered_spans.sort_by_key(|span| span.start);
@@ -85,13 +86,9 @@ pub fn format_create_authentication_policy(
     }
 
     printer.push_keyword_span(stmt.create_span);
-    if let Some(or_replace_span) = stmt.or_replace_span {
+    if let Some(or_clause) = stmt.or_clause {
         printer.space();
-        printer.push_span(or_replace_span);
-    }
-    if let Some(or_alter_span) = stmt.or_alter_span {
-        printer.space();
-        printer.push_span(or_alter_span);
+        printer.push_span(or_clause.span);
     }
     printer.space();
     printer.push_span(stmt.authentication_span);
@@ -122,7 +119,7 @@ pub fn format_create_authentication_policy(
         ordered_spans.push(prop);
     }
     for extra in &stmt.extras {
-        ordered_spans.push(extra.span);
+        ordered_spans.push(extra.text.span);
     }
     if !ordered_spans.is_empty() {
         ordered_spans.sort_by_key(|span| span.start);
@@ -188,7 +185,7 @@ pub fn format_create_aggregation_policy(
         printer.indent_down();
         for extra in &stmt.extras {
             printer.newline();
-            printer.push_span(extra.span);
+            printer.push_span(extra.text.span);
         }
         return Ok(());
     }
@@ -256,7 +253,7 @@ pub fn format_create_api_integration(
             ordered_spans.push(prop);
         }
         for extra in &stmt.extras {
-            ordered_spans.push(extra.span);
+            ordered_spans.push(extra.text.span);
         }
         if !ordered_spans.is_empty() {
             ordered_spans.sort_by_key(|span| span.start);
@@ -364,6 +361,13 @@ pub fn format_create_external_access_integration(
                 printer.push_keyword_token_id(replace_kw);
             }
         }
+        if let Some(or_alter) = stmt
+            .or_clause
+            .filter(|clause| clause.word == AstOrWord::Alter)
+        {
+            printer.space();
+            printer.push_keywords_span(or_alter.span);
+        }
         printer.space();
         printer.push_token_id(s.external_token);
         printer.space();
@@ -399,7 +403,7 @@ pub fn format_create_external_access_integration(
             ordered_spans.push(prop);
         }
         for extra in &stmt.extras {
-            ordered_spans.push(extra.span);
+            ordered_spans.push(extra.text.span);
         }
         if !ordered_spans.is_empty() {
             ordered_spans.sort_by_key(|span| span.start);

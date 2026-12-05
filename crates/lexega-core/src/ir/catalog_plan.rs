@@ -17,6 +17,7 @@
 //! cascade vs restrict discriminator is plumbed through the existing
 //! `DdlOptions.cascade` flag — no catalog-specific field is required.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     AlterCatalogActionKind, AstAlterCatalog, AstCreateCatalog, AstDropCatalog, NodeId,
 };
@@ -35,6 +36,11 @@ pub struct CatalogPlan {
     /// exactly one action per statement; the `Vec` shape parallels
     /// [`super::SchemaPlan::actions`] for uniform projection.
     pub(crate) actions: Vec<IrCatalogAlterAction>,
+    /// `RETAIN DROPPED { TO | FOR } <n> DAYS`: the number of days.
+    pub retain_dropped_days: Option<u32>,
+    /// The principal `ALTER CATALOG … [SET] OWNER TO <principal>` makes the
+    /// catalog's owner; `None` for any other statement.
+    pub(crate) new_owner: Option<super::privilege_plan::PrivilegeGrantee>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -56,6 +62,7 @@ pub(crate) enum IrCatalogAlterAction {
     InheritPredictiveOptimization,
     DefaultCollation,
     Options,
+    RetainDropped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -75,7 +82,8 @@ pub struct CatalogTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct CatalogOptions {
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
     pub cascade: bool,
     pub restrict: bool,
@@ -87,13 +95,15 @@ pub fn lower_create_catalog_to_catalog_plan(s: &AstCreateCatalog, source: &str) 
         action: CatalogAction::Create,
         target: Some(target_from_span(source, s.catalog_name_span)),
         options: CatalogOptions {
-            if_not_exists: s.if_not_exists,
+            disposition: CreateDisposition::of(None, s.if_not_exists),
             if_exists: false,
             cascade: false,
             restrict: false,
         },
         foreign: s.is_foreign,
         actions: Vec::new(),
+        retain_dropped_days: s.retain_dropped_days.and_then(|span| days_at(source, span)),
+        new_owner: None,
         node_id: s.node_id,
         span: s.span,
     }
@@ -114,6 +124,30 @@ pub fn lower_alter_catalog_to_catalog_plan(s: &AstAlterCatalog, source: &str) ->
         options: CatalogOptions::default(),
         foreign: false,
         actions: vec![action],
+        retain_dropped_days: match &s.action_kind {
+            AlterCatalogActionKind::RetainDropped { days } => days_at(source, *days),
+            AlterCatalogActionKind::OwnerTo { .. }
+            | AlterCatalogActionKind::SetTags
+            | AlterCatalogActionKind::UnsetTags
+            | AlterCatalogActionKind::EnablePredictiveOptimization
+            | AlterCatalogActionKind::DisablePredictiveOptimization
+            | AlterCatalogActionKind::InheritPredictiveOptimization
+            | AlterCatalogActionKind::DefaultCollation
+            | AlterCatalogActionKind::Options => None,
+        },
+        new_owner: match &s.action_kind {
+            AlterCatalogActionKind::OwnerTo { principal } => {
+                Some(super::privilege_plan::unqualified_grantee(*principal))
+            }
+            AlterCatalogActionKind::RetainDropped { .. }
+            | AlterCatalogActionKind::SetTags
+            | AlterCatalogActionKind::UnsetTags
+            | AlterCatalogActionKind::EnablePredictiveOptimization
+            | AlterCatalogActionKind::DisablePredictiveOptimization
+            | AlterCatalogActionKind::InheritPredictiveOptimization
+            | AlterCatalogActionKind::DefaultCollation
+            | AlterCatalogActionKind::Options => None,
+        },
         node_id: s.node_id,
         span: s.span,
     }
@@ -125,13 +159,15 @@ pub fn lower_drop_catalog_to_catalog_plan(s: &AstDropCatalog, source: &str) -> C
         action: CatalogAction::Drop,
         target: Some(target_from_span(source, s.catalog_name_span)),
         options: CatalogOptions {
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists,
             cascade: s.cascade,
             restrict: s.restrict,
         },
         foreign: false,
         actions: Vec::new(),
+        retain_dropped_days: None,
+        new_owner: None,
         node_id: s.node_id,
         span: s.span,
     }
@@ -151,7 +187,17 @@ fn classify_alter_action(kind: &AlterCatalogActionKind) -> IrCatalogAlterAction 
         K::InheritPredictiveOptimization => A::InheritPredictiveOptimization,
         K::DefaultCollation => A::DefaultCollation,
         K::Options => A::Options,
+        K::RetainDropped { .. } => A::RetainDropped,
     }
+}
+
+/// The number written at `span`, as days.
+fn days_at(source: &str, span: Span) -> Option<u32> {
+    source
+        .get(span.start as usize..span.end as usize)?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn target_from_span(source: &str, span: Span) -> CatalogTarget {

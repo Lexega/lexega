@@ -18,6 +18,7 @@
 //! `IF EXISTS` flag is plumbed through the existing
 //! `DdlOptions.if_exists` slot — no volume-specific field required.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     types::AlterVolumeActionKind, types::AstStorageLocation, AstAlterVolume, AstCreateVolume,
     AstDropVolume, NodeId,
@@ -38,12 +39,14 @@ fn unquote_upper(source: &str, span: Span) -> Option<String> {
 
 fn lower_storage_location(s: &AstStorageLocation, source: &str) -> IrStorageLocation {
     IrStorageLocation {
-        provider: s.provider_span.and_then(|sp| unquote_upper(source, sp)),
+        provider: s
+            .provider_span
+            .and_then(|sp| unquote_upper(source, sp).map(|provider| (provider, sp))),
         has_role_arn: s.role_arn_span.is_some(),
         has_external_id: s.external_id_span.is_some(),
         encryption_type: s
             .encryption_type_span
-            .and_then(|sp| unquote_upper(source, sp)),
+            .and_then(|sp| unquote_upper(source, sp).map(|kind| (kind, sp))),
     }
 }
 
@@ -71,6 +74,9 @@ pub struct VolumePlan {
     /// exactly one action per statement; the `Vec` shape parallels
     /// [`super::CatalogPlan::actions`] for uniform projection.
     pub(crate) actions: Vec<IrVolumeAlterAction>,
+    /// The principal `ALTER VOLUME … [SET] OWNER TO <principal>` makes the
+    /// volume's owner; `None` for any other statement.
+    pub(crate) new_owner: Option<super::privilege_plan::PrivilegeGrantee>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -80,15 +86,16 @@ pub struct VolumePlan {
 /// mirror: `src/facts/ddl.rs::StorageLocationFacts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IrStorageLocation {
-    /// `STORAGE_PROVIDER` value, normalized (e.g. `S3`, `GCS`, `AZURE`).
-    pub provider: Option<String>,
+    /// `STORAGE_PROVIDER` value, normalized (e.g. `S3`, `GCS`, `AZURE`),
+    /// and where it is written.
+    pub provider: Option<(String, Span)>,
     /// `STORAGE_AWS_ROLE_ARN` present — the volume assumes a cloud IAM role.
     pub has_role_arn: bool,
     /// `STORAGE_AWS_EXTERNAL_ID` present.
     pub has_external_id: bool,
     /// `ENCRYPTION ( TYPE = … )` value, normalized (e.g. `NONE`,
-    /// `AWS_SSE_S3`, `AWS_SSE_KMS`).
-    pub encryption_type: Option<String>,
+    /// `AWS_SSE_S3`, `AWS_SSE_KMS`), and where it is written.
+    pub encryption_type: Option<(String, Span)>,
 }
 
 /// IR-internal mirror of [`crate::ast::types::AlterVolumeActionKind`].
@@ -123,10 +130,9 @@ pub struct VolumeTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct VolumeOptions {
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
-    /// `OR REPLACE` present (CREATE only).
-    pub or_replace: bool,
 }
 
 pub fn lower_create_volume_to_volume_plan(s: &AstCreateVolume, source: &str) -> VolumePlan {
@@ -134,9 +140,8 @@ pub fn lower_create_volume_to_volume_plan(s: &AstCreateVolume, source: &str) -> 
         action: VolumeAction::Create,
         target: Some(target_from_span(source, s.volume_name_span)),
         options: VolumeOptions {
-            if_not_exists: s.if_not_exists,
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists),
             if_exists: false,
-            or_replace: s.or_replace_span.is_some(),
         },
         is_external: s.is_external,
         location_present: s.location_span.is_some(),
@@ -148,6 +153,7 @@ pub fn lower_create_volume_to_volume_plan(s: &AstCreateVolume, source: &str) -> 
             .map(|loc| lower_storage_location(loc, source))
             .collect(),
         actions: Vec::new(),
+        new_owner: None,
         node_id: s.node_id,
         span: s.span,
     }
@@ -165,6 +171,14 @@ pub fn lower_alter_volume_to_volume_plan(s: &AstAlterVolume, source: &str) -> Vo
         allow_writes: None,
         storage_locations: Vec::new(),
         actions: vec![action],
+        new_owner: match &s.action_kind {
+            AlterVolumeActionKind::OwnerTo { principal } => {
+                Some(super::privilege_plan::unqualified_grantee(*principal))
+            }
+            AlterVolumeActionKind::RenameTo
+            | AlterVolumeActionKind::SetTags
+            | AlterVolumeActionKind::UnsetTags => None,
+        },
         node_id: s.node_id,
         span: s.span,
     }
@@ -175,9 +189,8 @@ pub fn lower_drop_volume_to_volume_plan(s: &AstDropVolume, source: &str) -> Volu
         action: VolumeAction::Drop,
         target: Some(target_from_span(source, s.volume_name_span)),
         options: VolumeOptions {
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists,
-            or_replace: false,
         },
         is_external: false,
         location_present: false,
@@ -185,6 +198,7 @@ pub fn lower_drop_volume_to_volume_plan(s: &AstDropVolume, source: &str) -> Volu
         allow_writes: None,
         storage_locations: Vec::new(),
         actions: Vec::new(),
+        new_owner: None,
         node_id: s.node_id,
         span: s.span,
     }
@@ -197,7 +211,7 @@ fn classify_alter_action(kind: &AlterVolumeActionKind) -> IrVolumeAlterAction {
     use IrVolumeAlterAction as A;
     match kind {
         K::RenameTo => A::RenameTo,
-        K::OwnerTo => A::OwnerTo,
+        K::OwnerTo { .. } => A::OwnerTo,
         K::SetTags => A::SetTags,
         K::UnsetTags => A::UnsetTags,
     }

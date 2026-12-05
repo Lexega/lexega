@@ -14,6 +14,7 @@
 //! (a name, not a credential). Echoing secret values into facts would
 //! leak them into reports and SARIF artifacts.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     AstAlterSecret, AstAlterSecretActionKind, AstCreateSecret, AstDrop, AstObjectProperty, NodeId,
 };
@@ -58,8 +59,8 @@ pub struct SecretTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct SecretOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -69,8 +70,7 @@ pub fn lower_create_secret_to_secret_plan(s: &AstCreateSecret, source: &str) -> 
         action: SecretAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: SecretOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         secret_type: s
@@ -96,8 +96,7 @@ pub fn lower_alter_secret_to_secret_plan(s: &AstAlterSecret, source: &str) -> Se
         action: SecretAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: SecretOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         secret_type: None,
@@ -136,8 +135,7 @@ pub fn lower_drop_secret_to_secret_plan(s: &AstDrop, source: &str) -> SecretPlan
             .as_ref()
             .map(|name| target_from_span(source, name.span)),
         options: SecretOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         secret_type: None,

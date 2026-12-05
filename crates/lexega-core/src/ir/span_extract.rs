@@ -222,7 +222,7 @@ pub(crate) fn login_run_entries(
     };
     let dialect = crate::ir::normalize::dialect_in_force();
     let tokens: Vec<crate::lexer::Token> =
-        crate::lexer::tokenize_with_dialect(text, dialect.as_ref())
+        crate::ir::normalize::tokenize_in_force(text, dialect.as_ref())
             .tokens
             .into_iter()
             .filter(|t| {
@@ -267,7 +267,7 @@ fn decoded_literal(
 /// full property clause (e.g. `PASSWORD_MIN_LENGTH = 12`) or just the
 /// value side; tokenize and pick the first integer literal.
 pub fn extract_integer_literal_value(span: Span, source: &str) -> Option<i32> {
-    use crate::lexer::{tokenize, LiteralKind, TokenKind};
+    use crate::lexer::{LiteralKind, TokenKind};
 
     let start = span.start as usize;
     let end = span.end as usize;
@@ -276,7 +276,8 @@ pub fn extract_integer_literal_value(span: Span, source: &str) -> Option<i32> {
     }
 
     let text = &source[start..end];
-    let lex_result = tokenize(text);
+    let lex_result =
+        crate::ir::normalize::tokenize_in_force(text, &crate::dialect::SnowflakeDialect);
 
     for token in &lex_result.tokens {
         if let TokenKind::Literal(LiteralKind::Number) = token.kind {
@@ -303,7 +304,7 @@ pub fn extract_table_ref_from_object_span(
     source: &str,
     session: &SessionContext,
 ) -> Option<TableRef> {
-    use crate::lexer::{tokenize, Keyword, TokenKind};
+    use crate::lexer::{Keyword, TokenKind};
 
     let start = span.start as usize;
     let end = span.end as usize;
@@ -312,7 +313,8 @@ pub fn extract_table_ref_from_object_span(
     }
 
     let text = &source[start..end];
-    let lex_result = tokenize(text);
+    let lex_result =
+        crate::ir::normalize::tokenize_in_force(text, &crate::dialect::SnowflakeDialect);
 
     // Best-effort parsing for spans like:
     // - "INTO target_table t"
@@ -417,6 +419,7 @@ pub fn extract_table_ref_from_object_span(
             schema: None,
             name: format!("table_{}", span.start),
             span: Some(span),
+            unknown: None,
         },
         1 => TableRef {
             server: None,
@@ -424,6 +427,7 @@ pub fn extract_table_ref_from_object_span(
             schema: None,
             name: parts[0].clone(),
             span: Some(span),
+            unknown: None,
         },
         2 => TableRef {
             server: None,
@@ -431,6 +435,7 @@ pub fn extract_table_ref_from_object_span(
             schema: Some(parts[0].clone()),
             name: parts[1].clone(),
             span: Some(span),
+            unknown: None,
         },
         3 => TableRef {
             server: None,
@@ -438,6 +443,7 @@ pub fn extract_table_ref_from_object_span(
             schema: Some(parts[1].clone()),
             name: parts[2].clone(),
             span: Some(span),
+            unknown: None,
         },
         _ => {
             // Four or more parts: T-SQL `server.database.schema.object`.
@@ -450,11 +456,12 @@ pub fn extract_table_ref_from_object_span(
                 schema: Some(parts[n - 2].clone()),
                 name: parts[n - 1].clone(),
                 span: Some(span),
+                unknown: None,
             }
         }
     };
 
-    session.place(&mut table_ref.db, &mut table_ref.schema);
+    table_ref.place_in(session);
     Some(table_ref)
 }
 
@@ -498,6 +505,7 @@ mod session_default_tests {
             db: Some("d".to_string()),
             schema: Some("s".to_string()),
             search_path: Vec::new(),
+            unknown: Vec::new(),
         };
         let bare = TableRef::new("t".to_string());
         let cases = [
@@ -553,7 +561,10 @@ mod dialect_in_force_tests {
         }
         {
             let _postgres = set_normalization_dialect("postgresql");
-            assert_eq!(string_literal_value("'a\\'b'").as_deref(), Some("a\\'b"));
+            assert_eq!(string_literal_value("'a\\b'").as_deref(), Some("a\\b"));
+            // A backslash escapes nothing: `'a\'` ends the literal, and the
+            // text is more than one literal.
+            assert_eq!(string_literal_value("'a\\'b'"), None);
             assert_eq!(string_literal_value("E'a\\'b'").as_deref(), Some("a'b"));
         }
         {
@@ -582,15 +593,17 @@ mod dialect_in_force_tests {
         else {
             panic!("allowed values: {:?}", plan.alter_actions);
         };
-        assert_eq!(values, &["a'b", "c'd"]);
+        let values: Vec<&str> = values.iter().map(|(value, _)| value.as_str()).collect();
+        assert_eq!(values, ["a'b", "c'd"]);
         let crate::ast::AstStmt::AlterSession(session) = &script.stmts[1] else {
             panic!("an ALTER SESSION: {:?}", script.stmts[1]);
         };
         let plan = crate::ir::lower_alter_session_to_session_plan(session, sql);
-        let crate::ir::SessionAction::Set { params } = &plan.action else {
-            panic!("a SET: {:?}", plan.action);
-        };
-        assert_eq!(params[0].value, "e'f");
+        let value = plan.parameters[0]
+            .value
+            .as_ref()
+            .map(|given| given.text.as_str());
+        assert_eq!(value, Some("e'f"));
     }
 }
 
@@ -643,9 +656,10 @@ mod with_map_tests {
     fn a_plain_string_keeps_its_backslash_and_a_double_quoted_one_undoubles() {
         let _postgres = crate::ir::normalize::set_normalization_dialect("postgresql");
         assert_eq!(
-            super::decode_string_literal_text("'a\\'b'").as_deref(),
-            Some("a\\'b")
+            super::decode_string_literal_text("'a\\b'").as_deref(),
+            Some("a\\b")
         );
+        assert_eq!(super::decode_string_literal_text("'a\\'b'"), None);
         assert_eq!(
             super::decode_string_literal_text(" \"a\"\"b\" ").as_deref(),
             Some("a\"b")

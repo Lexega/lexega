@@ -528,7 +528,7 @@ fn a_databricks_lateral_view_joins_its_generator_to_each_row_before_it() {
     let snapshot: CatalogSnapshot = serde_json::from_str(
         r#"{"schema_version": 2, "databases": [
             {"name": "ZZ", "schemas": [{"name": "DBO", "tables": [
-                {"name": "ZZ_REAL", "kind": "Table", "columns": [{"name": "ID", "data_type": "INT", "nullable": true}, {"name": "C", "data_type": "ARRAY<INT>", "nullable": true}]}
+                {"name": "ZZ_REAL", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID", "data_type": "INT", "nullable": true}, {"name": "C", "data_type": "ARRAY<INT>", "nullable": true}]}
             ]}]}
         ]}"#,
     )

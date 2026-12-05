@@ -26,7 +26,7 @@ use crate::lexer::Span;
 pub fn format_copy_into_table(
     printer: &mut Printer,
     table_name_span: Span,
-    from_span: Span,
+    from_span: Option<Span>,
     options_span: Option<Span>,
 ) -> Result<(), FormatterError> {
     // COPY INTO keywords
@@ -38,13 +38,15 @@ pub fn format_copy_into_table(
     // Target table name
     printer.push_span(table_name_span);
 
-    // FROM clause
-    if printer.config().copy_into_from_on_newline {
-        printer.newline();
-    } else {
-        printer.space();
+    // FROM clause, or the options of a load from the table's own stage
+    if let Some(from_span) = from_span {
+        if printer.config().copy_into_from_on_newline {
+            printer.newline();
+        } else {
+            printer.space();
+        }
+        printer.push_span(from_span);
     }
-    printer.push_span(from_span);
 
     // Options (FILE_FORMAT, PATTERN, VALIDATION_MODE, etc.)
     if let Some(opts_span) = options_span {

@@ -921,8 +921,8 @@ fn test_create_external_table_external_cloud_storage_fires_br055() {
     let sql = "CREATE EXTERNAL TABLE my_dataset.ext_table OPTIONS(format='PARQUET', uris=['gs://bucket/data/*']);";
     let report = analyze_risk(sql).expect("should analyze");
     assert!(
-        has_finding(&report, "BQ-EXTTBL-EXTSTORE"),
-        "CREATE EXTERNAL TABLE with gs:// URI should trigger BQ-EXTTBL-EXTSTORE. Findings: {:?}",
+        has_finding(&report, "EXTTBL-EXTSTORE"),
+        "CREATE EXTERNAL TABLE with gs:// URI should trigger EXTTBL-EXTSTORE. Findings: {:?}",
         report
             .entries()
             .map(|s| match s {

@@ -166,14 +166,14 @@ fn test_vacuum_format_idempotent() {
 fn test_vacuum_risk_basic() {
     let report = dbx_analyze("VACUUM my_table;");
 
-    // Should have at least one finding (INFO-PG-MAINT-VACUUM: maintenance executed)
+    // Should have at least one finding (INFO-MAINT-VACUUM: maintenance executed)
     let vacuum_findings: Vec<_> = report
         .entries()
-        .filter(|s| matches!(s, RuleMatch::Analysis(g) if g.matched_rule == "INFO-PG-MAINT-VACUUM"))
+        .filter(|s| matches!(s, RuleMatch::Analysis(g) if g.matched_rule == "INFO-MAINT-VACUUM"))
         .collect();
     assert!(
         !vacuum_findings.is_empty(),
-        "VACUUM should generate INFO-PG-MAINT-VACUUM (maintenance executed). Findings: {:?}",
+        "VACUUM should generate INFO-MAINT-VACUUM (maintenance executed). Findings: {:?}",
         report
             .entries()
             .map(|s| match s {
@@ -227,11 +227,11 @@ fn test_vacuum_risk_dry_run_still_findings() {
 
     let maintenance_findings: Vec<_> = report
         .entries()
-        .filter(|s| matches!(s, RuleMatch::Analysis(g) if g.matched_rule == "INFO-PG-MAINT-VACUUM"))
+        .filter(|s| matches!(s, RuleMatch::Analysis(g) if g.matched_rule == "INFO-MAINT-VACUUM"))
         .collect();
     assert!(
         !maintenance_findings.is_empty(),
-        "VACUUM DRY RUN should still generate INFO-PG-MAINT-VACUUM (maintenance executed)."
+        "VACUUM DRY RUN should still generate INFO-MAINT-VACUUM (maintenance executed)."
     );
 }
 
@@ -239,15 +239,40 @@ fn test_vacuum_risk_dry_run_still_findings() {
 fn test_vacuum_risk_low_retention_with_dry_run() {
     let report = dbx_analyze("VACUUM my_table RETAIN 12 HOURS DRY RUN;");
 
-    // Should still trigger low retention warning even with DRY RUN
+    // DRY RUN lists the files a vacuum would delete and deletes none.
     let low_retention_findings: Vec<_> = report
         .entries()
         .filter(|s| matches!(s, RuleMatch::Analysis(g) if g.matched_rule == "DBX-VACUUM-LOWRET"))
         .collect();
     assert!(
-        !low_retention_findings.is_empty(),
-        "VACUUM RETAIN 12 HOURS DRY RUN should generate DBX-VACUUM-LOWRET."
+        low_retention_findings.is_empty(),
+        "VACUUM RETAIN 12 HOURS DRY RUN deletes nothing: no DBX-VACUUM-LOWRET."
     );
+}
+
+// The routine-maintenance line is for a VACUUM that keeps at least 168 hours
+// or names no retention; a shorter retention has its own findings.
+#[test]
+fn test_vacuum_routine_line_stays_off_a_short_retention() {
+    let routine = |sql: &str| {
+        dbx_analyze(sql)
+            .entries()
+            .any(|s| matches!(s, RuleMatch::Analysis(g) if g.matched_rule == "INFO-MAINT-VACUUM"))
+    };
+    for sql in [
+        "VACUUM my_table;",
+        "VACUUM my_table RETAIN 168 HOURS;",
+        "VACUUM my_table RETAIN 720 HOURS;",
+    ] {
+        assert!(routine(sql), "{sql}");
+    }
+    for sql in [
+        "VACUUM my_table RETAIN 0 HOURS;",
+        "VACUUM my_table RETAIN 24 HOURS;",
+        "VACUUM my_table RETAIN 167 HOURS;",
+    ] {
+        assert!(!routine(sql), "{sql}");
+    }
 }
 
 #[test]
@@ -259,18 +284,18 @@ fn test_vacuum_multi_statement_evidence() {
     "#;
     let report = dbx_analyze(sql);
 
-    // Count maintenance evidence (all 3 should generate INFO-PG-MAINT-VACUUM)
+    // table1 and table3 are routine; table2's retention is reported by
+    // DBX-VACUUM-LOWRET, and the routine line stays off it.
     let maintenance_evidence: usize = report
         .entries()
-        .filter(|s| matches!(s, RuleMatch::Analysis(g) if g.matched_rule == "INFO-PG-MAINT-VACUUM"))
+        .filter(|s| matches!(s, RuleMatch::Analysis(g) if g.matched_rule == "INFO-MAINT-VACUUM"))
         .map(|s| match s {
             RuleMatch::Analysis(g) => g.evidence_count.unwrap_or(1),
         })
         .sum();
-    assert!(
-        maintenance_evidence >= 3,
-        "Should have evidence for all 3 VACUUM statements. Got {} evidence.",
-        maintenance_evidence
+    assert_eq!(
+        maintenance_evidence, 2,
+        "the two VACUUM statements that keep 168 hours or name no retention"
     );
 
     // Only table2 (24 hours) should trigger low retention
@@ -350,4 +375,17 @@ fn test_pg_vacuum_bare() {
     let formatted =
         format_sql_with_config(sql, &FormatterConfig::default()).expect("should format");
     verify_formatting_safe(sql, &formatted).expect("formatting should be safe");
+}
+
+#[test]
+fn test_published_maintenance_ids_still_resolve() {
+    use lexega_core::rules::canonical_rule_id;
+    assert_eq!(
+        canonical_rule_id("INFO-PG-MAINT-VACUUM"),
+        "INFO-MAINT-VACUUM"
+    );
+    assert_eq!(
+        canonical_rule_id("INFO-PG-MAINT-ANALYZE"),
+        "INFO-MAINT-ANALYZE"
+    );
 }

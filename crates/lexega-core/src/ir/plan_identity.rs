@@ -6,13 +6,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::column::{BindingTable, ColumnBinding, ColumnId, ColumnOrigin};
+use super::column::{
+    BindingTable, ColumnBinding, ColumnId, ColumnKey, ColumnOrigin, WrittenColumn,
+};
 use super::plan::{CteBinding, ProjectItem, RelPlan, ReturningItem, StarQualifier};
 use super::scalar::{ScalarExpr, ScopeId};
 use super::visitor::{walk_rel_plan, walk_scalar_expr, RelPlanVisitor};
 use crate::ast::NodeId;
-use crate::context::node_metadata::IdentKey;
-use crate::ir::normalize::NameKind;
 
 /// One way a plan can break column identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -26,8 +26,9 @@ pub enum IdentityCheck {
     /// Two nested plans have roots with one node id. One violation per
     /// nested plan after the first with that root id.
     NoCopies,
-    /// Two table-origin ids have one (table node, normalized name). One
-    /// violation per id after the first for that pair.
+    /// Two table-origin ids have one (table node, column key): one name,
+    /// normalized, or one position. One violation per id after the first
+    /// for that pair.
     OneIdPerColumn,
     /// A table-origin id names a source of the plan that does not list it.
     /// One violation per id; an id is listed if any source sharing its
@@ -72,8 +73,9 @@ pub enum IdentityCheck {
     /// one; `expr.*` is never complete. One violation per star. Or a
     /// star's `itemized` names a column its `Project`'s input does not
     /// yield. One violation per column. Or a star, of a projection or
-    /// of a `RETURNING` list, does not have `unplaced` expression items
-    /// directly before it. One violation per star.
+    /// of a `RETURNING` list, does not have `unordered + unplaced`
+    /// expression items directly before it, or counts `unordered` items
+    /// without being complete. One violation per star.
     StarSources,
     /// An expression reads a computed-origin id whose producing node is
     /// a node of the plan, and no node of that id lists the column in
@@ -163,9 +165,11 @@ fn check_identity(
 
 /// What a node is to column identity.
 enum Role<'p> {
-    /// Owns table columns and lists `listed`.
+    /// Owns table columns and lists `listed`, then the row number
+    /// `ordinality` where it has one.
     Source {
         listed: &'p [ColumnId],
+        ordinality: Option<ColumnId>,
     },
     /// A DML statement, or a `Project`, `Aggregate`, `SetOp` or `WithScope`
     /// block: an id no source may carry.
@@ -299,10 +303,12 @@ impl Record<'_> {
         let mut sources: BTreeMap<NodeId, SourceGroup> = BTreeMap::new();
         for (index, node) in self.nodes.iter().enumerate() {
             match node.role {
-                Role::Source { listed } => {
+                Role::Source { listed, ordinality } => {
                     let group = sources.entry(node.id).or_default();
                     group.nodes.push(index);
-                    group.listed.extend(listed.iter().copied());
+                    group
+                        .listed
+                        .extend(listed.iter().copied().chain(ordinality));
                 }
                 Role::StatementOrBlock | Role::Other => {}
             }
@@ -418,17 +424,17 @@ impl Record<'_> {
 }
 
 /// Checks over every table-origin id the binding table holds: a second id
-/// for one (table node, name), an id its sources do not list, an id that
-/// names no source. The last is as `unattributed` says.
+/// for one (table node, column key), an id its sources do not list, an id
+/// that names no source. The last is as `unattributed` says.
 fn table_columns(
     sources: &BTreeMap<NodeId, SourceGroup>,
     unattributed: Unattributed,
     bindings: &BindingTable,
     violations: &mut Vec<IdentityViolation>,
 ) {
-    let mut names: BTreeSet<(NodeId, IdentKey)> = BTreeSet::new();
+    let mut keys: BTreeSet<(NodeId, ColumnKey)> = BTreeSet::new();
     for (&id, binding) in bindings.iter() {
-        let Some((table_node, column_name)) = table_origin(binding) else {
+        let Some((table_node, column)) = table_origin(binding) else {
             continue;
         };
         let mut violation = |check| {
@@ -438,7 +444,7 @@ fn table_columns(
                 column: Some(id),
             })
         };
-        if !names.insert((table_node, IdentKey::new_as(column_name, NameKind::Column))) {
+        if !keys.insert((table_node, column.key())) {
             violation(IdentityCheck::OneIdPerColumn);
         }
         match sources.get(&table_node) {
@@ -483,6 +489,7 @@ fn is_terminal(root: &RelPlan) -> bool {
         | RelPlan::WithScope { .. }
         | RelPlan::DerivedTable { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::Unnest { .. }
         | RelPlan::Pivot { .. }
         | RelPlan::Unpivot { .. }
@@ -582,6 +589,7 @@ fn paired(
             | RelPlan::CreateTableForm { .. }
             | RelPlan::WithScope { .. }
             | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
             | RelPlan::Unnest { .. }
             | RelPlan::Pivot { .. }
             | RelPlan::Unpivot { .. }
@@ -602,8 +610,9 @@ fn paired(
 
 /// One violation per entry of a star's `enumerated` that is no source of
 /// the star's block, and one per star, of a projection or of a
-/// `RETURNING` list, that does not have `unplaced` expression items
-/// directly before it.
+/// `RETURNING` list, that does not have `unordered + unplaced` expression
+/// items directly before it, or that counts `unordered` items without
+/// being complete.
 fn star_sources(nodes: &[NodeRecord<'_>], violations: &mut Vec<IdentityViolation>) {
     let in_block: BTreeSet<(usize, NodeId)> = nodes
         .iter()
@@ -634,14 +643,16 @@ fn star_sources(nodes: &[NodeRecord<'_>], violations: &mut Vec<IdentityViolation
                 let ReturningItem::Star(star) = item else {
                     continue;
                 };
+                let counted = star.unordered + star.unplaced;
                 let own = at
-                    .checked_sub(star.unplaced)
+                    .checked_sub(counted)
                     .map_or(&[][..], |first| &returning.items[first..at]);
                 let all_items = own.iter().all(|item| match item {
                     ReturningItem::Expr { .. } => true,
                     ReturningItem::Star(_) => false,
                 });
-                if own.len() != star.unplaced || !all_items {
+                let unordered_incomplete = star.unordered > 0 && !star.complete;
+                if own.len() != counted || !all_items || unordered_incomplete {
                     violations.push(IdentityViolation {
                         check: IdentityCheck::StarSources,
                         node: node.id,
@@ -657,14 +668,16 @@ fn star_sources(nodes: &[NodeRecord<'_>], violations: &mut Vec<IdentityViolation
             let ProjectItem::Star(star) = item else {
                 continue;
             };
+            let counted = star.unordered + star.unplaced;
             let own = at
-                .checked_sub(star.unplaced)
+                .checked_sub(counted)
                 .map_or(&[][..], |first| &items[first..at]);
             let all_items = own.iter().all(|item| match item {
                 ProjectItem::Expr(_) => true,
                 ProjectItem::Star(_) => false,
             });
-            if own.len() != star.unplaced || !all_items {
+            let unordered_incomplete = star.unordered > 0 && !star.complete;
+            if own.len() != counted || !all_items || unordered_incomplete {
                 violations.push(IdentityViolation {
                     check: IdentityCheck::StarSources,
                     node: node.id,
@@ -699,6 +712,7 @@ fn star_sources(nodes: &[NodeRecord<'_>], violations: &mut Vec<IdentityViolation
                     .any(|(_, source)| !star.enumerated.contains(source)),
                 StarQualifier::Named(_) => star.enumerated.is_empty(),
                 StarQualifier::FromExpr(_) => true,
+                StarQualifier::Source(source) => !star.enumerated.contains(source),
             };
             if star.complete && left_out {
                 violations.push(IdentityViolation {
@@ -742,13 +756,11 @@ fn computed_at(binding: &ColumnBinding) -> Option<NodeId> {
     }
 }
 
-fn table_origin(binding: &ColumnBinding) -> Option<(NodeId, &str)> {
+fn table_origin(binding: &ColumnBinding) -> Option<(NodeId, &WrittenColumn)> {
     match &binding.origin {
         ColumnOrigin::Table {
-            table_node,
-            column_name,
-            ..
-        } => Some((*table_node, column_name.as_str())),
+            table_node, column, ..
+        } => Some((*table_node, column)),
         ColumnOrigin::Computed { .. }
         | ColumnOrigin::Merged { .. }
         | ColumnOrigin::SetOp { .. }
@@ -786,6 +798,7 @@ fn opens_region(parent: &RelPlan, child: &RelPlan) -> bool {
         | RelPlan::CreateAsQuery { .. }
         | RelPlan::CreateTableForm { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::Unnest { .. }
         | RelPlan::Pivot { .. }
         | RelPlan::Unpivot { .. }
@@ -804,9 +817,17 @@ fn role(plan: &RelPlan) -> Role<'_> {
         | RelPlan::Values { columns, .. }
         | RelPlan::CteRef { columns, .. }
         | RelPlan::ModelRef { columns, .. }
-        | RelPlan::DerivedTable { columns, .. } => Role::Source { listed: columns },
-        RelPlan::TableFunction { output_columns, .. } => Role::Source {
+        | RelPlan::DerivedTable { columns, .. } => Role::Source {
+            listed: columns,
+            ordinality: None,
+        },
+        RelPlan::TableFunction {
+            output_columns,
+            ordinality,
+            ..
+        } => Role::Source {
             listed: output_columns,
+            ordinality: ordinality.as_deref().map(|ordinality| ordinality.output),
         },
         RelPlan::Insert { .. }
         | RelPlan::Update { .. }
@@ -820,6 +841,7 @@ fn role(plan: &RelPlan) -> Role<'_> {
         RelPlan::Filter { .. }
         | RelPlan::Window { .. }
         | RelPlan::Join { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::Sort { .. }
         | RelPlan::Limit { .. }
         | RelPlan::Explain { .. }
@@ -902,6 +924,7 @@ fn push_targets<'p>(plan: &'p RelPlan, dml: usize, out: &mut Vec<Target<'p>>) {
         | RelPlan::WithScope { .. }
         | RelPlan::DerivedTable { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::Unnest { .. }
         | RelPlan::Pivot { .. }
         | RelPlan::Unpivot { .. }
@@ -1108,7 +1131,12 @@ mod tests {
         assert_eq!(ctes.len(), 1, "expected one binding, got {ctes:#?}");
         let paired = demanded
             .iter()
-            .map(|d| ctes[0].slot_columns.get(d.slot as usize).copied().flatten())
+            .map(|d| {
+                ctes[0]
+                    .slot_columns
+                    .get(d.slot as usize)
+                    .and_then(|slot| slot.column())
+            })
             .collect();
         (ctes, items, paired)
     }
@@ -1192,7 +1220,12 @@ mod tests {
             })
             .collect();
         assert!(returned.iter().all(Option::is_some), "{returning:#?}");
-        assert_eq!(ctes[0].slot_columns, returned);
+        let slots: Vec<Option<ColumnId>> = ctes[0]
+            .slot_columns
+            .iter()
+            .map(|slot| slot.column())
+            .collect();
+        assert_eq!(slots, returned);
         let violations = check_plan_identity(&plan, &bindings);
         assert!(violations.is_empty(), "{violations:?}\n{plan:#?}");
         // The pairing is still asked for.
@@ -1251,11 +1284,13 @@ mod tests {
             display_name: "EMAIL".to_string(),
             origin: ColumnOrigin::Table {
                 table_node: *node_id,
-                column_name: "email".to_string(),
+                column: WrittenColumn::Name("email".to_string()),
                 span: *span,
             },
             ty: None,
             explicit_alias: None,
+            name_written_at: None,
+            name_text_at: None,
         });
         *column = on_block;
         let violations = check_plan_identity(&plan, &bindings);
@@ -1354,11 +1389,13 @@ mod tests {
             display_name: "ID".to_string(),
             origin: ColumnOrigin::Table {
                 table_node: *node_id,
-                column_name: "id".to_string(),
+                column: WrittenColumn::Name("id".to_string()),
                 span: *span,
             },
             ty: None,
             explicit_alias: None,
+            name_written_at: None,
+            name_text_at: None,
         });
         let violations = check_hosted_plan_identity(&plans, &bindings, host);
         let reported: Vec<(IdentityCheck, Option<ColumnId>)> =
@@ -1608,6 +1645,25 @@ mod tests {
             // Three items precede the star.
             assert_eq!(reported, wrong > 3, "{violations:?}");
         }
+    }
+
+    #[test]
+    fn a_star_that_is_not_complete_and_counts_columns_out_of_order_is_reported() {
+        let _folding = crate::ir::normalize::default_folding();
+        let sql = "SELECT d.a AS first, * FROM (SELECT a, b FROM t) d";
+        let (mut plan, bindings) = lower_with_bindings(sql);
+        let RelPlan::Project { items, .. } = &mut plan else {
+            panic!("expected Project, got {plan:#?}");
+        };
+        let Some(ProjectItem::Star(star)) = items.last_mut() else {
+            panic!("expected the star last, got {items:#?}");
+        };
+        assert_eq!((star.complete, star.unordered, star.unplaced), (true, 0, 0));
+        // Two items it made precede it, so the count holds; an incomplete
+        // star places none of them as `unordered`.
+        star.complete = false;
+        star.unordered = 2;
+        assert_breaks_plan(&plan, &bindings, IdentityCheck::StarSources);
     }
 
     #[test]

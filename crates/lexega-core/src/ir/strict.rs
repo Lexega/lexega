@@ -5,17 +5,21 @@
 
 use crate::lexer::Span;
 
-/// How strictly the IR pipeline treats fallbacks.
+/// How a run treats SQL it could not fully check.
 ///
-/// - `Permissive`: `RelPlan::Opaque` nodes are allowed; analyses skip them.
-///   Default for LSP and interactive CLI use.
-/// - `Strict`: Lowering must produce a fully-typed plan with no
-///   `Opaque` fallbacks. Intended for CI (`LEXEGA_STRICT=1`).
-/// - `Pedantic`: `Strict` plus a violation for every statement whose
-///   analysis could not be completed. Intended for release validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// - `off`: what was not checked is reported, and the run decides on what
+///   it read.
+/// - `strict`: the run fails on anything it did not fully check of what
+///   runs (for a change, its head side): a statement not parsed, read in
+///   part or not analyzed, or a file not read.
+/// - `pedantic`: as `strict`, and also on each statement whose analysis met
+///   a limitation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
 pub enum StrictMode {
     #[default]
+    #[serde(rename = "off")]
     Permissive,
     Strict,
     Pedantic,

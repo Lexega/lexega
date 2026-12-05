@@ -437,9 +437,11 @@ fn adjacent_strings_are_one_literal_where_the_dialect_joins_them() {
         };
         (
             item.expr.clone(),
-            item.alias
-                .as_ref()
-                .map(|a| sql[a.ident.span.start as usize..a.ident.span.end as usize].to_string()),
+            item.alias.as_ref().map(|a| {
+                sql[a.name().expect("a name").span.start as usize
+                    ..a.name().expect("a name").span.end as usize]
+                    .to_string()
+            }),
         )
     };
     for (dialect, sql) in [
@@ -487,7 +489,9 @@ fn mysql_select_options_are_no_columns() {
             .map(|item| match &item.kind {
                 ProjectionItemKind::SelectItem(item) => (
                     text(sql, item.expr.span()),
-                    item.alias.as_ref().map(|a| text(sql, a.ident.span)),
+                    item.alias
+                        .as_ref()
+                        .map(|a| text(sql, a.name().expect("a name").span)),
                 ),
                 ProjectionItemKind::JinjaBlock(_) => panic!("{sql}"),
             })

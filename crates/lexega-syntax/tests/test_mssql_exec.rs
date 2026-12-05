@@ -267,6 +267,154 @@ fn test_exec_dynamic_at_with_params() {
     assert_parses_as_exec("EXEC ('SELECT ?', 42) AT PAYROLL_LINK;");
 }
 
+/// The text `span` covers in `sql`.
+fn at(sql: &str, span: lexega_syntax::Span) -> &str {
+    &sql[span.start as usize..span.end as usize]
+}
+
+/// The one EXEC `sql` parses to, which leaves no text unread.
+fn read_exec(script: &lexega_syntax::AstScript, sql: &str) -> lexega_syntax::ast::AstMssqlExec {
+    let [stmt @ AstStmt::MssqlExec(exec)] = script.stmts.as_slice() else {
+        panic!("{sql}: expected one EXEC, got {:?}", script.stmts);
+    };
+    assert!(stmt.unread().is_empty(), "{sql}: {:?}", stmt.unread());
+    (**exec).clone()
+}
+
+#[test]
+fn a_pass_through_exec_reads_the_values_it_binds() {
+    let sql =
+        "EXEC ('SELECT * FROM t WHERE id = ? AND k = ?' + @tail, 42, N'x', @id, @out OUTPUT) \
+               AT PAYROLL_LINK;";
+    let script = parse_sql_with_dialect(sql, &MsSqlDialect).expect("should parse");
+    let exec = read_exec(&script, sql);
+    let args = exec.args.as_ref().expect("the list is read");
+    let written: Vec<(&str, &str)> = args
+        .iter()
+        .map(|arg| (at(sql, arg.span), at(sql, arg.value.span())))
+        .collect();
+    assert_eq!(
+        written,
+        [
+            (
+                "'SELECT * FROM t WHERE id = ? AND k = ?' + @tail",
+                "'SELECT * FROM t WHERE id = ? AND k = ?' + @tail"
+            ),
+            ("42", "42"),
+            ("N'x'", "N'x'"),
+            ("@id", "@id"),
+            ("@out OUTPUT", "@out"),
+        ]
+    );
+    assert!(args.iter().all(|arg| arg.name.is_none()), "{args:?}");
+    assert_eq!(
+        exec.at_linked_server_span.map(|s| at(sql, s)),
+        Some("PAYROLL_LINK")
+    );
+    assert_format_roundtrip(sql);
+}
+
+#[test]
+fn a_dynamic_exec_reads_its_run_as_and_data_source_clauses() {
+    use lexega_syntax::ast::AstImpersonationPrincipalKind::{Login, User};
+
+    for (sql, kind, principal, server, source) in [
+        (
+            "EXEC ('SELECT ?', 42) AS LOGIN = 'admin' AT srv;",
+            Some(Login),
+            Some("'admin'"),
+            Some("srv"),
+            None,
+        ),
+        (
+            "EXECUTE ('SELECT 1') AS USER = 'app_user';",
+            Some(User),
+            Some("'app_user'"),
+            None,
+            None,
+        ),
+        (
+            "EXEC ('SELECT ?', 42) AT DATA_SOURCE ds;",
+            None,
+            None,
+            None,
+            Some("ds"),
+        ),
+        (
+            "EXEC (@sql, @id OUTPUT) AS USER = N'u' AT srv AT DATA_SOURCE ds;",
+            Some(User),
+            Some("N'u'"),
+            Some("srv"),
+            Some("ds"),
+        ),
+    ] {
+        let script = parse_sql_with_dialect(sql, &MsSqlDialect).expect("should parse");
+        let exec = read_exec(&script, sql);
+        assert!(exec.args.is_ok(), "{sql}: {:?}", exec.args);
+        assert_eq!(
+            exec.run_as.map(|r| r.principal_kind),
+            kind,
+            "{sql}: {:?}",
+            exec.run_as
+        );
+        assert_eq!(
+            exec.run_as.map(|r| at(sql, r.principal_span)),
+            principal,
+            "{sql}"
+        );
+        assert_eq!(
+            exec.at_linked_server_span.map(|s| at(sql, s)),
+            server,
+            "{sql}"
+        );
+        assert_eq!(
+            exec.at_data_source_span.map(|s| at(sql, s)),
+            source,
+            "{sql}"
+        );
+        assert_eq!(at(sql, exec.span), sql.trim_end_matches(';'), "{sql}");
+        assert_format_roundtrip(sql);
+    }
+}
+
+#[test]
+fn a_dynamic_exec_whose_text_is_not_one_expression_holds_it_unread() {
+    for (sql, text) in [
+        ("EXEC ('SELECT 1' + );", "'SELECT 1' +"),
+        ("EXEC (N'SELECT 1' 'x');", "N'SELECT 1' 'x'"),
+        // A pass-through command binds values by position only, and
+        // `OUTPUT` follows a variable.
+        ("EXEC ('SELECT ?', @p = 1) AT srv;", "'SELECT ?', @p = 1"),
+        ("EXEC ('SELECT ?', ) AT srv;", "'SELECT ?',"),
+        ("EXEC ('SELECT ?', 42 43) AT srv;", "'SELECT ?', 42 43"),
+        (
+            "EXEC ('SELECT ?', 42 OUTPUT) AT srv;",
+            "'SELECT ?', 42 OUTPUT",
+        ),
+    ] {
+        let script = parse_sql_with_dialect(sql, &MsSqlDialect).expect("should parse");
+        let [stmt @ AstStmt::MssqlExec(exec)] = script.stmts.as_slice() else {
+            panic!("{sql}: expected one EXEC, got {:?}", script.stmts);
+        };
+        let Err(unread) = &exec.args else {
+            panic!("{sql}: expected its text unread, got {:?}", exec.args);
+        };
+        assert_eq!(at(sql, unread.span), text, "{sql}");
+        assert_eq!(stmt.unread(), [unread.span], "{sql}");
+        assert_format_roundtrip(sql);
+    }
+    // One expression is read; a procedure's arguments are read up to the
+    // first that does not parse, the rest being the statement after it.
+    for sql in ["EXEC ('SELECT ' + @c);", "EXEC p @x = , 1;"] {
+        let script = parse_sql_with_dialect(sql, &MsSqlDialect).expect("should parse");
+        let Some(AstStmt::MssqlExec(exec)) = script.stmts.first() else {
+            panic!("{sql}: expected an EXEC, got {:?}", script.stmts);
+        };
+        assert!(exec.args.is_ok(), "{sql}: {:?}", exec.args);
+        assert!(script.stmts[0].unread().is_empty(), "{sql}");
+    }
+}
+
 #[test]
 fn test_exec_at_linked_server_roundtrip() {
     assert_format_roundtrip("EXEC ('SELECT * FROM payroll.dbo.t') AT PAYROLL_LINK;");

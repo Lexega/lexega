@@ -21,7 +21,7 @@ use crate::ast::{
 };
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{decode_string_literal, Keyword, Operator, Punctuation, Span, TokenKind};
-use crate::parser::core::Parser;
+use crate::parser::core::{Parser, StatementContext};
 use crate::parser::create_stage::try_parse_credential_option;
 use crate::parser::tag::TagListShape;
 
@@ -216,9 +216,12 @@ impl<'a> Parser<'a> {
         // Note: Unknown SET properties are already added to extras by parse_set_property.
         // Only add here for completely unknown action types (not SET with unknown props).
         // Check if this is a top-level unknown action (not already captured in extras)
-        if let AstAlterStageActionKind::Unknown { span } = &action.kind {
+        if let AstAlterStageActionKind::Unknown {
+            text: crate::ast::UnreadText { span },
+        } = &action.kind
+        {
             // Only add if not already in extras (SET already adds its unknowns)
-            let already_captured = extras.iter().any(|e| e.span == *span);
+            let already_captured = extras.iter().any(|e| e.text.span == *span);
             if !already_captured {
                 let introducer = if span.start < span.end {
                     Some(Span {
@@ -231,7 +234,7 @@ impl<'a> Parser<'a> {
 
                 extras.push(AstUnknownClause {
                     introducer,
-                    span: *span,
+                    text: crate::ast::UnreadText { span: *span },
                     kind: UnknownKind::Clause,
                     node_id: self.id_gen.next(),
                 });
@@ -253,7 +256,7 @@ impl<'a> Parser<'a> {
                     boxed
                         .kms_key_id_span
                         .as_ref()
-                        .or(boxed.master_key_span.as_ref())
+                        .or(boxed.master_key.as_ref().map(|key| &key.span))
                         .or(boxed.encryption_type_span.as_ref())
                         .or(boxed.type_spec_span.as_ref())
                         .map(|s| s.end)
@@ -278,7 +281,9 @@ impl<'a> Parser<'a> {
             AstAlterStageActionKind::Set {
                 parameters_span, ..
             } => parameters_span.end,
-            AstAlterStageActionKind::Unknown { span } => span.end,
+            AstAlterStageActionKind::Unknown {
+                text: crate::ast::UnreadText { span },
+            } => span.end,
         };
 
         let start = match action_kind {
@@ -348,7 +353,9 @@ impl<'a> Parser<'a> {
                 set_span,
                 parameters_span,
             } => set_span.map(|s| s.start).unwrap_or(parameters_span.start),
-            AstAlterStageActionKind::Unknown { span } => span.start,
+            AstAlterStageActionKind::Unknown {
+                text: crate::ast::UnreadText { span },
+            } => span.start,
         };
 
         Span { start, end }
@@ -381,8 +388,13 @@ impl<'a> Parser<'a> {
                 (self.parse_refresh_action()?, Vec::new())
             } else {
                 // Unknown action - consume rest as span
-                let span = self.consume_until_statement_end()?;
-                (AstAlterStageActionKind::Unknown { span }, Vec::new())
+                let span = self.consume_rest_to_next_statement();
+                (
+                    AstAlterStageActionKind::Unknown {
+                        text: crate::ast::UnreadText { span },
+                    },
+                    Vec::new(),
+                )
             };
 
         let primary_span = self.action_kind_span(&action_kind, start);
@@ -549,12 +561,14 @@ impl<'a> Parser<'a> {
             // Add to extras for governance tracking
             extras.push(AstUnknownClause {
                 introducer: Some(property_tok.span),
-                span: unknown_span,
+                text: crate::ast::UnreadText { span: unknown_span },
                 kind: UnknownKind::Property,
                 node_id: self.id_gen.next(),
             });
 
-            Ok(AstAlterStageActionKind::Unknown { span: unknown_span })
+            Ok(AstAlterStageActionKind::Unknown {
+                text: crate::ast::UnreadText { span: unknown_span },
+            })
         }
     }
 
@@ -599,7 +613,7 @@ impl<'a> Parser<'a> {
 
         let mut type_spec_span = None;
         let mut encryption_type_span = None;
-        let mut master_key_span = None;
+        let mut master_key = None;
         let mut kms_key_id_span = None;
         let mut encryption_spec_span = None;
         let mut lparen_token = None;
@@ -647,22 +661,8 @@ impl<'a> Parser<'a> {
                             });
                         }
                     } else if tok.lexeme(self.source).eq_ignore_ascii_case("MASTER_KEY") {
-                        let key_start = tok.span.start;
-                        self.advance();
-                        // Expect =
-                        if let Some(eq_tok) = self.peek_non_trivia() {
-                            if matches!(eq_tok.kind, TokenKind::Operator(Operator::Eq)) {
-                                self.advance();
-                            }
-                        }
-                        // Get key value
-                        if let Some(val_tok) = self.peek_non_trivia() {
-                            self.advance();
-                            master_key_span = Some(Span {
-                                start: key_start,
-                                end: val_tok.span.end,
-                            });
-                        }
+                        // The reader consumes the key's name at least.
+                        master_key = try_parse_credential_option(self).or(master_key);
                     } else if tok.lexeme(self.source).eq_ignore_ascii_case("KMS_KEY_ID") {
                         let key_start = tok.span.start;
                         self.advance();
@@ -694,7 +694,7 @@ impl<'a> Parser<'a> {
                 encryption_spec_span,
                 type_spec_span,
                 encryption_type_span,
-                master_key_span,
+                master_key,
                 kms_key_id_span,
                 lparen_token,
                 rparen_token,
@@ -724,10 +724,7 @@ impl<'a> Parser<'a> {
             let consumed = self
                 .advance()
                 .expect_invariant("URL value token consumed after peek");
-            let text = if matches!(
-                consumed.kind,
-                TokenKind::Literal(crate::lexer::LiteralKind::String)
-            ) {
+            let text = if consumed.kind.is_string_literal() {
                 let written = consumed.lexeme(self.source);
                 decode_string_literal(written, self.dialect)
                     .map_or_else(|| written.to_string(), |d| d.value)
@@ -1039,7 +1036,7 @@ impl<'a> Parser<'a> {
             self.parse_unset_tag_action(unset_span)
         } else {
             // Generic UNSET
-            let parameters_span = self.consume_until_statement_end()?;
+            let parameters_span = self.consume_rest_to_next_statement();
             Ok(AstAlterStageActionKind::Set {
                 set_span: unset_span,
                 parameters_span,
@@ -1172,65 +1169,58 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn consume_until_statement_end(&mut self) -> ParseResult<Span> {
-        let from = self.idx;
+    /// The rest of the statement, consumed to its end
+    /// ([`Parser::statement_end`]) or, where its `;` is missing, to the
+    /// first word that starts the next one ([`Parser::is_statement_keyword`]);
+    /// empty at the current token where nothing is left.
+    fn consume_rest_to_next_statement(&mut self) -> Span {
+        self.skip_trivia();
         let start = self.current_span().start;
-        let mut end = start;
-
-        while let Some(tok) = self.peek_non_trivia() {
-            // Stop at semicolon or statement-ending keywords
-            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi)) {
-                break;
-            }
-            if self.is_statement_keyword(tok) {
-                break;
-            }
-
-            let t = self
-                .advance()
-                .expect_invariant("token consumed in statement-end loop");
-            end = t.span.end;
+        let end = self.statement_end(self.idx);
+        let bound = (self.idx..end)
+            .find(|&i| self.starts_statement(i, StatementContext::OptionTail))
+            .unwrap_or(end);
+        let rest = self.record_unparsed_secrets_of(|p| p.consume_statement_rest_before(bound));
+        Span {
+            start,
+            end: rest.map_or(start, |rest| rest.end),
         }
-
-        // The text is not read: its secrets are recorded as unparsed text's are.
-        self.record_unparsed_secrets(from, self.idx);
-        Ok(Span { start, end })
     }
 
-    /// Consume tokens until matching closing paren, handling nested parens
+    /// Consumes the `( … )` at the current token, nested brackets included,
+    /// and returns its span. A `(` that does not close before its
+    /// statement or batch ends ([`Self::closing_paren_index`]) is an error
+    /// at the `(`, and nothing is consumed.
     pub(crate) fn consume_balanced_parens(&mut self) -> ParseResult<Span> {
-        let from = self.idx;
+        self.skip_trivia();
+        let open = self.idx;
         let lparen = self
-            .advance()
-            .expect_invariant("LParen consumed after caller verified"); // consume opening (
-        let start = lparen.span.start;
-        let mut end = lparen.span.end;
-        let mut depth = 1;
-
-        while depth > 0 {
-            let Some(tok) = self.peek_non_trivia() else {
-                return Err(ParseError::new(
-                    Span { start, end },
+            .tokens
+            .get(open)
+            .filter(|tok| matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)))
+            .ok_or_else(|| {
+                ParseError::new(
+                    self.current_span(),
                     ParseErrorKind::UnexpectedEof {
-                        expected: vec![")".to_string()],
+                        expected: vec!["(".to_string()],
                     },
-                ));
-            };
-
-            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-                depth += 1;
-            } else if matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen)) {
-                depth -= 1;
-            }
-
-            let t = self
-                .advance()
-                .expect_invariant("token consumed in balanced paren loop");
-            end = t.span.end;
-        }
-
+                )
+            })?;
+        let Some(close) = self.closing_paren_index(open) else {
+            return Err(ParseError::new(
+                lparen.span,
+                ParseErrorKind::InvalidStatement {
+                    message: "Unmatched parenthesis".to_string(),
+                },
+            ));
+        };
+        let span = Span {
+            start: lparen.span.start,
+            end: self.tokens[close].span.end,
+        };
+        self.idx = close + 1;
         // The text is not read: its secrets are recorded as unparsed text's are.
-        self.record_unparsed_secrets(from, self.idx);
-        Ok(Span { start, end })
+        self.record_unparsed_secrets(open, self.idx);
+        Ok(span)
     }
 }

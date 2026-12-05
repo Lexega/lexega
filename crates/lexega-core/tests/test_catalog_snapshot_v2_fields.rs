@@ -42,6 +42,7 @@ fn catalog_snapshot_loads_row_and_bytes_estimates_and_constraints() {
             {
               "name": { "name": "T1", "case_sensitive": false },
               "kind": "Table",
+              "columns_in_order": true,
               "columns": [
                 { "name": { "name": "ID", "case_sensitive": false }, "data_type": "NUMBER", "nullable": false },
                 { "name": { "name": "EMAIL", "case_sensitive": false }, "data_type": "VARCHAR", "nullable": true }
@@ -121,9 +122,11 @@ fn catalog_snapshot_rejects_non_v2_schema() {
 #[ignore = "reads .lexega/catalog.v2.json, which only a local catalog pull creates"]
 fn local_catalog_v2_snapshot_loads_if_present() {
     let path = std::path::Path::new(".lexega/catalog.v2.json");
-    if !path.is_file() {
-        return;
-    }
+    assert!(
+        path.is_file(),
+        "local catalog not found at {}",
+        path.display()
+    );
 
     let snapshot =
         CatalogSnapshot::load_from_path(path).expect("local catalog snapshot should load");

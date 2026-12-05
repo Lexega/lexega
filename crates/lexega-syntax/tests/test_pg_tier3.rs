@@ -240,9 +240,16 @@ fn a_create_rule_reads_its_header_condition_and_commands() {
             "{src}"
         );
         assert_eq!(r.instead, instead, "{src}");
-        assert_eq!(r.or_replace, src.starts_with("CREATE OR REPLACE"), "{src}");
         assert_eq!(
-            r.actions.iter().map(kind).collect::<Vec<_>>(),
+            r.or_clause.is_some(),
+            src.starts_with("CREATE OR REPLACE"),
+            "{src}"
+        );
+        let Ok(actions) = &r.actions else {
+            panic!("{src}: commands unread");
+        };
+        assert_eq!(
+            actions.iter().map(kind).collect::<Vec<_>>(),
             commands,
             "{src}"
         );
@@ -255,7 +262,11 @@ fn a_create_rule_reads_its_header_condition_and_commands() {
     let AstStmt::PgCreateRule(r) = &script.stmts[0] else {
         panic!("a rule: {:?}", script.stmts[0]);
     };
-    assert!(r.actions.is_empty());
+    let Err(unread) = &r.actions else {
+        panic!("commands read: {:?}", r.actions);
+    };
+    assert_eq!(text(src, unread.span), "FROB THE t");
+    assert_eq!(script.stmts[0].unread(), [unread.span]);
     assert_eq!(
         text(src, r.span),
         "CREATE RULE r AS ON INSERT TO t DO ALSO FROB THE t"

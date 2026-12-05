@@ -178,6 +178,7 @@ fn test_inline_password_redacted() {
     let display = redact_secrets_for_display(
         "OPEN MASTER KEY DECRYPTION BY PASSWORD = 'dmk_secret_xyz';",
         &dialect::mssql(),
+        &lexega_core::template::WithheldTexts::default(),
     );
     assert!(
         !display.contains("dmk_secret_xyz"),

@@ -20,6 +20,7 @@
 
 use crate::ast::NodeId;
 use crate::context::node_metadata::IdentKey;
+use crate::error::ExpectInvariant;
 use crate::ir::plan::JoinKind;
 use crate::lexer::Span;
 use std::collections::BTreeMap;
@@ -56,8 +57,7 @@ impl fmt::Display for ColumnId {
 /// Monotonic allocator for [`ColumnId`]s that simultaneously
 /// populates a [`BindingTable`] side-table.
 ///
-/// One allocator per lowered statement (or per script, if columns cross
-/// statement boundaries via scripting variables — see `ScriptPlan`).
+/// One allocator per lowered statement.
 ///
 /// The only way to mint a [`ColumnId`] is via [`Self::fresh`], which
 /// takes the origin + display name up front and records the binding
@@ -81,20 +81,24 @@ impl ColumnIdAllocator {
     /// Allocate a fresh [`ColumnId`] and atomically record its
     /// [`ColumnBinding`] in the internal [`BindingTable`].
     ///
-    /// The `display_name` is the name as the user would write it
-    /// post-alias resolution (for SetOp-unified ids, the first
-    /// branch's display name is conventional). Empty strings are
-    /// tolerated for anonymous intermediate columns but should be
-    /// avoided when a meaningful name is in scope.
+    /// `display_name` is the name the column is looked up and compared by
+    /// ([`ColumnBinding::display_name`]); for SetOp-unified ids, the first
+    /// branch's. Empty strings are tolerated for anonymous intermediate
+    /// columns but should be avoided when a meaningful name is in scope.
     pub fn fresh(&mut self, origin: ColumnOrigin, display_name: impl Into<String>) -> ColumnId {
         let id = ColumnId(self.next);
-        self.next = self.next.checked_add(1).expect("ColumnId overflow");
+        self.next = self
+            .next
+            .checked_add(1)
+            .expect_invariant("ColumnId overflow");
         let binding = ColumnBinding {
             id,
             display_name: display_name.into(),
             origin,
             ty: None,
             explicit_alias: None,
+            name_written_at: None,
+            name_text_at: None,
         };
         self.bindings.insert(binding);
         id
@@ -112,6 +116,30 @@ impl ColumnIdAllocator {
     /// `BindingTable` directly instead of re-walking projections.
     pub fn stamp_alias_if_computed(&mut self, id: ColumnId, alias: IdentKey) {
         self.bindings.stamp_alias_if_computed(id, alias);
+    }
+
+    /// Record that the statement writes `id`'s name, which a list or a
+    /// clause gives it, as the identifier at `span`.
+    pub(crate) fn name_written_at(&mut self, id: ColumnId, span: Span) {
+        if let Some(binding) = self.bindings.entries.get_mut(&id) {
+            binding.name_written_at = Some(span);
+        }
+    }
+
+    /// Record that `id`, a computed column with no name of its own, is
+    /// named by the text the statement writes at `span`.
+    pub(crate) fn name_text_at(&mut self, id: ColumnId, span: Span) {
+        if let Some(binding) = self.bindings.entries.get_mut(&id) {
+            binding.name_text_at = Some(span);
+        }
+    }
+
+    /// Record that `id` is named as `named` is: by the same text, where a
+    /// text names `named`.
+    pub(crate) fn name_text_as(&mut self, id: ColumnId, named: ColumnId) {
+        if let Some(span) = self.bindings.name_text(named) {
+            self.name_text_at(id, span);
+        }
     }
 
     /// Total number of ids allocated (== number of bindings recorded).
@@ -169,6 +197,22 @@ impl BindingTable {
         Self {
             entries: BTreeMap::new(),
         }
+    }
+
+    /// Where the statement writes `id`'s name as an identifier, for a
+    /// computed column a list or a clause names; `None` for any other.
+    pub(crate) fn written_name(&self, id: ColumnId) -> Option<Span> {
+        self.entries
+            .get(&id)
+            .and_then(|binding| binding.name_written_at)
+    }
+
+    /// Where the statement writes the text `id`, a computed column with no
+    /// name of its own, is named by ([`ColumnBinding::name_text_at`]).
+    pub(crate) fn name_text(&self, id: ColumnId) -> Option<Span> {
+        self.entries
+            .get(&id)
+            .and_then(|binding| binding.name_text_at)
     }
 
     pub fn insert(&mut self, binding: ColumnBinding) {
@@ -230,7 +274,12 @@ impl BindingTable {
 #[derive(Debug, Clone)]
 pub struct ColumnBinding {
     pub id: ColumnId,
-    /// Human-readable name as the user would write it (post-alias resolution).
+    /// The name the column is looked up and compared by: for a column a
+    /// source lists, an alias, and a name a CTE's or a derived table's
+    /// column list declares, its folded form (a position as `$<n>`); for a
+    /// column with no name of its own, the text of what makes it, a select
+    /// item with no alias by its own text. How the statement spells a name
+    /// is [`crate::facts::extract::WrittenColumnNames`]'s.
     pub display_name: String,
     pub origin: ColumnOrigin,
     /// Optional resolved SQL type. `None` when the catalog cannot resolve it.
@@ -242,6 +291,17 @@ pub struct ColumnBinding {
     /// analyses (e.g. diff aggregate pairing) recover the user's name
     /// without re-walking enclosing projections.
     pub explicit_alias: Option<IdentKey>,
+    /// Where the statement writes, as an identifier, the name a list or a
+    /// clause gives this computed column (`AS v (a, b)`, `'x' AS a`);
+    /// `None` for any other.
+    pub name_written_at: Option<Span>,
+    /// Where the statement writes the text this computed column, which has
+    /// no name of its own, is named by: the expression of a select or
+    /// returned item with no alias that reads no column by name (the call,
+    /// for an ODBC escape), of a computed group key, of an aggregate or a
+    /// window call; a group key holding such an item's expression is named
+    /// by the item's text. `None` for any other.
+    pub name_text_at: Option<Span>,
 }
 
 /// What a merged column holds on each row of its join, in terms of the
@@ -262,6 +322,16 @@ pub enum MergedValue {
 }
 
 impl MergedValue {
+    /// The two columns merged.
+    pub fn columns(&self) -> [ColumnId; 2] {
+        match *self {
+            MergedValue::Both { left, right } | MergedValue::Either { left, right } => {
+                [left, right]
+            }
+            MergedValue::Side { kept, other } => [kept, other],
+        }
+    }
+
     /// What a join of `kind` makes of the `left` and `right` columns it
     /// merges.
     pub fn of(kind: JoinKind, left: ColumnId, right: ColumnId) -> Self {
@@ -293,6 +363,77 @@ impl MergedValue {
     }
 }
 
+/// How a statement reads a column of a source.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum WrittenColumn {
+    /// By a name: the identifier as first written, quotes kept.
+    Name(String),
+    /// By position, from 0 (`$1` is 0), where nothing the plan or the
+    /// catalog fixes says which column is there.
+    Position(u32),
+}
+
+impl WrittenColumn {
+    /// What the column is registered and compared under: a name folded
+    /// as a column name, or the position.
+    pub fn key(&self) -> ColumnKey {
+        match self {
+            WrittenColumn::Name(name) => ColumnKey::Name(IdentKey::new_as(
+                name,
+                crate::ir::normalize::NameKind::Column,
+            )),
+            WrittenColumn::Position(index) => ColumnKey::Position(*index),
+        }
+    }
+
+    /// The name as written, or `$<index + 1>`.
+    pub fn text(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            WrittenColumn::Name(name) => std::borrow::Cow::Borrowed(name),
+            WrittenColumn::Position(index) => std::borrow::Cow::Owned(position_text(*index)),
+        }
+    }
+
+    /// The name as written; `None` for a position.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            WrittenColumn::Name(name) => Some(name),
+            WrittenColumn::Position(_) => None,
+        }
+    }
+}
+
+/// What a column of a source is registered and compared under.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ColumnKey {
+    Name(IdentKey),
+    /// From 0.
+    Position(u32),
+}
+
+impl ColumnKey {
+    /// The folded name; `None` for a position.
+    pub fn name(&self) -> Option<&IdentKey> {
+        match self {
+            ColumnKey::Name(name) => Some(name),
+            ColumnKey::Position(_) => None,
+        }
+    }
+
+    /// The folded name, or `$<index + 1>`.
+    pub fn display_name(&self) -> String {
+        match self {
+            ColumnKey::Name(name) => name.as_str().to_string(),
+            ColumnKey::Position(index) => position_text(*index),
+        }
+    }
+}
+
+/// `$<index + 1>`: how a statement writes the position `index`, from 0.
+fn position_text(index: u32) -> String {
+    format!("${}", u64::from(index) + 1)
+}
+
 /// Where a column's value originates.
 ///
 /// Correlated outer references get their own variant so subquery
@@ -302,11 +443,12 @@ pub enum ColumnOrigin {
     /// Direct reference to a base-table column.
     ///
     /// `table_node` is the `NodeId` of the AST table reference (useful for
-    /// mapping back to source spans); `column_name` is the raw identifier
-    /// text — normalization happens at lookup time.
+    /// mapping back to source spans); `column` is how the statement reads
+    /// it: by its raw identifier text, normalized at lookup time, or by
+    /// position.
     Table {
         table_node: NodeId,
-        column_name: String,
+        column: WrittenColumn,
         span: Span,
     },
     /// Computed by an expression in some ancestor plan node.
@@ -339,11 +481,43 @@ pub enum ColumnOrigin {
     /// several sources of its block could have, or none; a qualifier
     /// that names no source in scope. No source lists it.
     ///
-    /// `qualifier` and `name` are the raw text of the first reference's
-    /// qualifier and identifier, and `span` is that identifier's.
+    /// `qualifier` is the raw text of the first reference's qualifier,
+    /// `column` how it reads the column, and `span` the identifier's.
     Unattributed {
         qualifier: Option<String>,
-        name: String,
+        column: WrittenColumn,
         span: Span,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_position_is_written_from_one() {
+        let _folding = crate::ir::normalize::default_folding();
+        assert_eq!(WrittenColumn::Position(0).text(), "$1");
+        assert_eq!(ColumnKey::Position(0).display_name(), "$1");
+        assert_eq!(ColumnKey::Position(u32::MAX).display_name(), "$4294967296");
+        assert_eq!(WrittenColumn::Position(0).key(), ColumnKey::Position(0));
+        assert_eq!(WrittenColumn::Position(0).name(), None);
+    }
+
+    #[test]
+    fn a_name_is_kept_as_written_and_keyed_folded() {
+        let _folding = crate::ir::normalize::default_folding();
+        let written = WrittenColumn::Name("Email".to_string());
+        assert_eq!(written.text(), "Email");
+        assert_eq!(written.name(), Some("Email"));
+        let key = written.key();
+        assert_eq!(
+            key.name(),
+            Some(&IdentKey::new_as(
+                "EMAIL",
+                crate::ir::normalize::NameKind::Column
+            ))
+        );
+        assert_eq!(key.display_name(), "EMAIL");
+    }
 }

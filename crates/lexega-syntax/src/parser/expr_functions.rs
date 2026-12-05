@@ -63,6 +63,13 @@ impl<'a> Parser<'a> {
         site: CallSite,
     ) -> ParseResult<AstExpr> {
         let _guard = track_depth("parse_function_call_from_lparen", func_name_span)?;
+        // A table function's arguments close before its statement or batch
+        // ends: its reader keeps an argument it can't read as text up to
+        // the `)`.
+        if matches!(site, CallSite::TableFunction) {
+            self.skip_trivia();
+            self.closing_paren_or_err(self.idx)?;
+        }
 
         // Redshift `APPROXIMATE` aggregate modifier, threaded in by the caller
         // (it precedes the function name). Its keyword token is recorded on the
@@ -214,6 +221,8 @@ impl<'a> Parser<'a> {
                 let rparen = self
                     .advance()
                     .expect_invariant("RParen token should be available after peek");
+                // The call's own `)`, before a WITHIN GROUP or FILTER after it.
+                let rparen_token_id = self.last_token_id();
 
                 // Check for WITHIN GROUP before OVER
                 let within_group = self.parse_within_group()?;
@@ -280,9 +289,6 @@ impl<'a> Parser<'a> {
                         .unwrap_or(rparen.span.end),
                 };
 
-                // Capture closing paren token ID for the syntax layer
-                let rparen_token_id = self.last_token_id();
-
                 let syntax_fn = crate::syntax::SyntaxFunctionCall {
                     func_name: func_name_token_id,
                     l_paren: lparen_token_id,
@@ -342,6 +348,8 @@ impl<'a> Parser<'a> {
                             rp.kind,
                             TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
                         ) {
+                            // The call's own `)`, before a WITHIN GROUP or FILTER after it.
+                            let rparen_token_id = self.last_token_id();
                             // Parse optional WITHIN GROUP clause
                             let within_group = self.parse_within_group()?;
 
@@ -407,8 +415,6 @@ impl<'a> Parser<'a> {
                                     }
                                 }
                             }
-
-                            let rparen_token_id = self.last_token_id();
 
                             let syntax_fn = crate::syntax::SyntaxFunctionCall {
                                 func_name: func_name_token_id,
@@ -513,27 +519,6 @@ impl<'a> Parser<'a> {
                 | crate::ast::AstFunctionArg::Introduced { .. }) => other,
             };
 
-            // `OPENROWSET(BULK 'file', name = value, …)`: an option of the
-            // bulk read.
-            if let (Some(first), crate::ast::AstFunctionArg::Positional(option)) =
-                (args.first(), &arg)
-            {
-                if let (
-                    crate::ast::AstFunctionArg::BulkArg { .. },
-                    AstExpr::BinaryOp {
-                        left,
-                        operator: crate::ast::BinaryOperator::Equal,
-                        right,
-                        ..
-                    },
-                ) = (first.as_ref(), option.as_ref())
-                {
-                    self.bulk_options.push(crate::ast::BulkOption {
-                        name: left.span(),
-                        value: right.span(),
-                    });
-                }
-            }
             args.push(Box::new(arg));
 
             // An argument a keyword introduces follows with no comma.
@@ -554,12 +539,9 @@ impl<'a> Parser<'a> {
                     ) && sep_tok
                         .lexeme(self.source)
                         .eq_ignore_ascii_case("SEPARATOR")
-                        && self.peek_ahead(1).is_some_and(|t| {
-                            matches!(
-                                t.kind,
-                                TokenKind::Literal(crate::lexer::LiteralKind::String)
-                            )
-                        })
+                        && self
+                            .peek_ahead(1)
+                            .is_some_and(|t| t.kind.is_string_literal())
                     {
                         let sep = self.advance().expect_invariant("SEPARATOR after peek");
                         let sep_start = sep.span.start;
@@ -604,20 +586,11 @@ impl<'a> Parser<'a> {
                         // Parse order items until we hit RParen
                         let mut order_by_end = by_tok.span.end;
                         let mut order_items: Vec<Box<crate::ast::AstOrderItem>> = Vec::new();
-                        while let Some(item) = self.parse_order_by_item()? {
+                        let mut next = self.parse_order_by_item()?;
+                        while let Some(item) = next {
                             order_by_end = item.span.end;
                             order_items.push(Box::new(item));
-                            // Check for comma (more order items) or RParen
-                            if let Some(t) = self.peek() {
-                                if matches!(
-                                    t.kind,
-                                    TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
-                                ) {
-                                    let _ = self.advance(); // consume comma
-                                    continue;
-                                }
-                            }
-                            break;
+                            next = self.order_item_after_comma()?;
                         }
 
                         let order_by_span = Some(Span {
@@ -677,12 +650,9 @@ impl<'a> Parser<'a> {
                                 ) && sep_tok
                                     .lexeme(self.source)
                                     .eq_ignore_ascii_case("SEPARATOR")
-                                    && self.peek_ahead(1).is_some_and(|t| {
-                                        matches!(
-                                            t.kind,
-                                            TokenKind::Literal(crate::lexer::LiteralKind::String)
-                                        )
-                                    })
+                                    && self
+                                        .peek_ahead(1)
+                                        .is_some_and(|t| t.kind.is_string_literal())
                                 {
                                     let sep =
                                         self.advance().expect_invariant("SEPARATOR after peek");
@@ -723,6 +693,8 @@ impl<'a> Parser<'a> {
                                 },
                             ));
                         };
+                        // The call's own `)`, before a WITHIN GROUP or FILTER after it.
+                        let rparen_token_id = self.last_token_id();
 
                         // Parse optional WITHIN GROUP clause
                         let within_group = self.parse_within_group()?;
@@ -790,8 +762,6 @@ impl<'a> Parser<'a> {
                             }
                         }
 
-                        let rparen_token_id = self.last_token_id();
-
                         let syntax_fn = crate::syntax::SyntaxFunctionCall {
                             func_name: func_name_token_id,
                             l_paren: lparen_token_id,
@@ -831,6 +801,8 @@ impl<'a> Parser<'a> {
                         let rparen = self
                             .advance()
                             .expect_invariant("RParen should be available after matching in peek");
+                        // The call's own `)`, before a WITHIN GROUP or FILTER after it.
+                        let rparen_token_id = self.last_token_id();
 
                         // Parse optional WITHIN GROUP clause
                         let within_group = self.parse_within_group()?;
@@ -902,8 +874,6 @@ impl<'a> Parser<'a> {
                                 }
                             }
                         }
-
-                        let rparen_token_id = self.last_token_id();
 
                         let syntax_fn = crate::syntax::SyntaxFunctionCall {
                             func_name: func_name_token_id,
@@ -1030,12 +1000,9 @@ impl<'a> Parser<'a> {
             if is_openrowset
                 && matches!(tok.kind, TokenKind::Identifier { .. })
                 && tok.lexeme(self.source).eq_ignore_ascii_case("BULK")
-                && self.peek_ahead(1).is_some_and(|t| {
-                    matches!(
-                        t.kind,
-                        TokenKind::Literal(crate::lexer::LiteralKind::String)
-                    )
-                })
+                && self
+                    .peek_ahead(1)
+                    .is_some_and(|t| t.kind.is_string_literal())
             {
                 let bulk_tok = self
                     .advance()
@@ -1592,11 +1559,8 @@ impl<'a> Parser<'a> {
     /// written after the list makes it an unparsed argument declaring
     /// nothing. `None` where the argument is not one.
     fn columns_argument(&mut self, from: usize) -> ParseResult<Option<crate::ast::AstFunctionArg>> {
-        use crate::lexer::{LiteralKind, Punctuation};
-        if !self
-            .peek()
-            .is_some_and(|t| matches!(t.kind, TokenKind::Literal(LiteralKind::String)))
-        {
+        use crate::lexer::Punctuation;
+        if !self.peek().is_some_and(|t| t.kind.is_string_literal()) {
             return Ok(None);
         }
         let named = self
@@ -1641,10 +1605,8 @@ impl<'a> Parser<'a> {
     /// `None`, consuming nothing, where a string followed by `;` does not
     /// start the argument.
     fn openrowset_login_run(&mut self) -> Option<crate::ast::AstFunctionArg> {
-        use crate::lexer::{LiteralKind, Punctuation};
-        let is_string = |t: Option<&Token>| {
-            t.is_some_and(|t| matches!(t.kind, TokenKind::Literal(LiteralKind::String)))
-        };
+        use crate::lexer::Punctuation;
+        let is_string = |t: Option<&Token>| t.is_some_and(|t| t.kind.is_string_literal());
         let is_semi = |t: Option<&Token>| {
             t.is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::Semi)))
         };
@@ -2295,10 +2257,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-            } else if matches!(
-                tok.kind,
-                TokenKind::Literal(crate::lexer::LiteralKind::StringFragment)
-            ) {
+            } else if tok.kind.is_string_fragment() {
                 past = at + 1;
                 // A fragment written after a template closes the string with
                 // a quote not doubled: its trailing run of quotes is odd.
@@ -2663,7 +2622,32 @@ impl<'a> Parser<'a> {
                 Parser::token_description(lparen_tok, self.source),
             ));
         }
+        let lparen_span = lparen_tok.span;
         let _ = self.advance();
+
+        // SQL Server's `WITHIN GROUP (GRAPH PATH)`.
+        self.skip_trivia();
+        if self.words_end(self.idx, &["GRAPH", "PATH", ")"]).is_some() {
+            let graph_span = self.advance().expect_invariant("GRAPH after check").span;
+            let path_span = self.advance().expect_invariant("PATH after check").span;
+            let rparen_span = self.advance().expect_invariant(") after check").span;
+            return Ok(Some(Box::new(crate::ast::AstWithinGroup {
+                node_id: self.id_gen.next(),
+                within_span,
+                group_span,
+                lparen_span,
+                order: crate::ast::AstWithinGroupOrder::GraphPath {
+                    graph_span,
+                    path_span,
+                },
+                order_by: Vec::new(),
+                rparen_span,
+                span: Span {
+                    start: within_span.start,
+                    end: rparen_span.end,
+                },
+            })));
+        }
 
         // Expect ORDER BY
         let order_tok = self
@@ -2676,6 +2660,7 @@ impl<'a> Parser<'a> {
                 Parser::token_description(order_tok, self.source),
             ));
         }
+        let order_span = order_tok.span;
         let _ = self.advance();
 
         let by_tok = self
@@ -2688,6 +2673,7 @@ impl<'a> Parser<'a> {
                 Parser::token_description(by_tok, self.source),
             ));
         }
+        let by_span = by_tok.span;
         let _ = self.advance();
 
         // Parse ORDER BY items
@@ -2740,7 +2726,13 @@ impl<'a> Parser<'a> {
             node_id: self.id_gen.next(),
             within_span,
             group_span,
+            lparen_span,
+            order: crate::ast::AstWithinGroupOrder::OrderBy {
+                order_span,
+                by_span,
+            },
             order_by: order_items,
+            rparen_span,
             span,
         })))
     }
@@ -2771,18 +2763,10 @@ impl<'a> Parser<'a> {
     /// the cursor past `BY`.
     pub(crate) fn parse_order_by_list(&mut self) -> ParseResult<Vec<AstOrderItem>> {
         let mut items = Vec::new();
-        while let Some(item) = self.parse_order_by_item()? {
+        let mut next = self.parse_order_by_item()?;
+        while let Some(item) = next {
             items.push(item);
-            if self.peek().is_some_and(|comma| {
-                matches!(
-                    comma.kind,
-                    TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
-                )
-            }) {
-                self.advance();
-                continue;
-            }
-            break;
+            next = self.order_item_after_comma()?;
         }
         Ok(items)
     }
@@ -2799,11 +2783,15 @@ impl<'a> Parser<'a> {
             return None;
         }
         // Capture token ID BEFORE advancing
+        let over = self.idx;
         let over_token_id = self.current_token_id();
         let over_start = self.advance()?.span.start;
 
         // Check what follows OVER: either '(' for parenthesized spec, or identifier for bare ref
-        let next = self.peek()?;
+        let Some(next) = self.peek() else {
+            self.idx = over;
+            return None;
+        };
         if !matches!(
             next.kind,
             TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
@@ -2849,7 +2837,9 @@ impl<'a> Parser<'a> {
 
                 return Some(Ok((over_span, window_spec)));
             }
-            // Not an identifier after OVER and not '(' - return None (not a window spec)
+            // Not an identifier after OVER and not '(': no window, and OVER
+            // is left to read.
+            self.idx = over;
             return None;
         }
 
@@ -2865,7 +2855,35 @@ impl<'a> Parser<'a> {
     /// `( [existing_name] [PARTITION BY ...] [ORDER BY ...] [frame] )`.
     /// Shared by inline `OVER (...)` and the named `WINDOW w AS (...)` clause
     /// (`over_token_id` / `over_start` are absent in the named form).
+    ///
+    /// Where the text up to its `)` is no specification, the error expects
+    /// that `)`: the `(` is left open, and nothing reads on from inside it.
     pub(crate) fn parse_parenthesized_window_spec(
+        &mut self,
+        null_handling_tokens: Option<(crate::cst::TokenId, crate::cst::TokenId)>,
+        over_token_id: Option<crate::cst::TokenId>,
+        over_start: Option<u32>,
+    ) -> Option<ParseResult<(Span, crate::ast::AstWindowSpec)>> {
+        match self.window_spec_in_parens(null_handling_tokens, over_token_id, over_start) {
+            Some(Ok(spec)) => Some(Ok(spec)),
+            Some(Err(e)) if e.kind.is_resource_exhaustion() => Some(Err(e)),
+            Some(Err(_)) | None => {
+                let expected = vec![")".to_string()];
+                Some(Err(match self.peek() {
+                    Some(tok) => ParseError::unexpected_token(
+                        tok.span,
+                        expected,
+                        Parser::token_description(tok, self.source),
+                    ),
+                    None => ParseError::unexpected_eof(self.current_span(), expected),
+                }))
+            }
+        }
+    }
+
+    /// [`Self::parse_parenthesized_window_spec`]; `None` where the text
+    /// after the `(` is no specification or no `)` ends it.
+    fn window_spec_in_parens(
         &mut self,
         null_handling_tokens: Option<(crate::cst::TokenId, crate::cst::TokenId)>,
         over_token_id: Option<crate::cst::TokenId>,
@@ -3571,6 +3589,9 @@ impl<'a> Parser<'a> {
                 }
                 _ => break,
             }
+        }
+        if rparen_token_id == lparen_token_id {
+            return None;
         }
 
         let over_span = Span {

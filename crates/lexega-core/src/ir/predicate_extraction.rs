@@ -545,6 +545,13 @@ fn collect_subquery_plans_with_lift_info<'a>(
                         );
                     }
                 }
+                QuantifiedRhs::Array(array) => collect_subquery_plans_with_lift_info(
+                    array,
+                    outer_is_negated,
+                    outer_in_or,
+                    false,
+                    out,
+                ),
             }
         }
         // As the comparison of a row with a scalar subquery, or the
@@ -825,11 +832,9 @@ fn collect_scope_owned_identities(
             collect_scope_owned_identities(input, cols, scan_nodes);
         }
         RelPlan::SetOp {
-            output_columns,
-            inputs,
-            ..
+            columns, inputs, ..
         } => {
-            cols.extend(output_columns.iter().copied());
+            cols.extend(columns.iter().map(|column| column.output));
             for inp in inputs {
                 collect_scope_owned_identities(inp, cols, scan_nodes);
             }
@@ -904,6 +909,11 @@ fn collect_scope_owned_identities(
         RelPlan::CreateAsQuery { body, .. } => {
             if let Some(b) = body {
                 collect_scope_owned_identities(b, cols, scan_nodes);
+            }
+        }
+        RelPlan::Lockstep { functions, .. } => {
+            for function in functions {
+                collect_scope_owned_identities(function, cols, scan_nodes);
             }
         }
         // Terminal / opaque variants own no observable identities.
@@ -1423,7 +1433,9 @@ fn is_outer_ref_column(col: ColumnId, bindings: &BindingTable) -> bool {
 fn first_scan_table_from_plan(plan: &RelPlan) -> Option<TableRef> {
     match plan {
         RelPlan::Scan { table, .. } => Some(table.clone()),
-        RelPlan::CteRef { name, .. } => Some(TableRef::new(name.as_str().to_string())),
+        RelPlan::CteRef { name, span, .. } => {
+            Some(TableRef::written(name.as_str().to_string(), *span))
+        }
         RelPlan::Filter { input, .. }
         | RelPlan::Project { input, .. }
         | RelPlan::Aggregate { input, .. }
@@ -1450,6 +1462,7 @@ fn first_scan_table_from_plan(plan: &RelPlan) -> Option<TableRef> {
         | RelPlan::Values { .. }
         | RelPlan::ModelRef { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::CreateTableForm { .. }
         | RelPlan::ParseRecovery { .. }
         | RelPlan::InvalidInput { .. }
@@ -2191,15 +2204,17 @@ pub(crate) fn extract_scalar_predicates(
                     Quantifier::Any => PredicateQuantifier::Any,
                     Quantifier::All => PredicateQuantifier::All,
                 };
+                // Which elements an array holds is not known: it is no list.
+                let listed = !matches!(right, QuantifiedRhs::Array(_));
                 let operator = match (op, quantifier) {
-                    (ComparisonOp::Eq, Quantifier::Any) => {
+                    (ComparisonOp::Eq, Quantifier::Any) if listed => {
                         if effective_negated {
                             PredicateOp::NotIn
                         } else {
                             PredicateOp::In
                         }
                     }
-                    (ComparisonOp::NotEq, Quantifier::All) => {
+                    (ComparisonOp::NotEq, Quantifier::All) if listed => {
                         if effective_negated {
                             PredicateOp::In
                         } else {
@@ -2216,7 +2231,7 @@ pub(crate) fn extract_scalar_predicates(
                     QuantifiedRhs::Subquery(plan, _) => {
                         subquery_column_and_table_from_plan(plan, bindings)
                     }
-                    QuantifiedRhs::List(_) => (None, None),
+                    QuantifiedRhs::List(_) | QuantifiedRhs::Array(_) => (None, None),
                 };
                 let outer_refs = if is_outer_ref_column(*column, bindings) {
                     vec![col_ref.clone()]
@@ -2723,7 +2738,7 @@ fn walk_plan(
 
         // ── DerivedTable: scope boundary ──────────────────────────────────
         RelPlan::DerivedTable { input, alias, .. } => {
-            let alias_str = alias.as_ref().map(|a| a.as_str().to_string());
+            let alias_str = alias.as_ref().map(|a| a.name.as_str().to_string());
             let derived_scope_id = {
                 let id = *scope_id_gen;
                 *scope_id_gen += 1;
@@ -3272,6 +3287,27 @@ fn walk_plan(
             }
         }
 
+        // Functions in lockstep are paired by position: no predicate.
+        RelPlan::Lockstep { functions, .. } => {
+            for function in functions {
+                walk_plan(
+                    source,
+                    function,
+                    bindings,
+                    scan_index,
+                    func_catalog,
+                    scope_path,
+                    scope_id,
+                    parent_scope_id,
+                    or_counter,
+                    not_isolation_counter,
+                    scope_id_gen,
+                    join_scope_counter,
+                    result,
+                );
+            }
+        }
+
         // ── SetOp: independent scopes — not merged into outer where_predicates
         RelPlan::SetOp { inputs, .. } => {
             for branch in inputs {
@@ -3412,7 +3448,7 @@ fn walk_plan(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // the walk's inputs, scope position and counters, as each level passes them on
 fn walk_cte_body(
     source: &str,
     body: &CteBody,
@@ -3481,7 +3517,7 @@ fn walk_cte_body(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // the walk's inputs, scope position and counters, as each level passes them on
 fn walk_insert_source(
     sql: &str,
     source: &InsertSource,

@@ -13,6 +13,7 @@
 //! whether a TYPE clause and an OPTIONS bag are present. OPTION values are
 //! dropped at the AST→IR boundary — they can name hosts and are not surfaced.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::types::{AstAlterForeignServer, AstCreateForeignServer};
 use crate::ast::NodeId;
 use crate::lexer::token::Span;
@@ -29,8 +30,8 @@ pub struct ForeignServerPlan {
     pub action: ForeignServerAction,
     pub name: String,
     pub name_span: Span,
-    /// `IF NOT EXISTS` present (CREATE only).
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     /// `TYPE '…'` clause present (CREATE only).
     pub type_present: bool,
     /// Lowercased foreign-data-wrapper name (CREATE only — `ALTER SERVER`
@@ -55,7 +56,7 @@ pub fn lower_create_foreign_server_to_plan(
         action: ForeignServerAction::Create,
         name,
         name_span: s.name_span,
-        if_not_exists: s.if_not_exists,
+        disposition: CreateDisposition::of(None, s.if_not_exists),
         type_present: s.type_present,
         wrapper: s.wrapper.clone(),
         options_present: s.options_present,
@@ -77,7 +78,7 @@ pub fn lower_alter_foreign_server_to_plan(
         action: ForeignServerAction::Alter,
         name,
         name_span: s.name_span,
-        if_not_exists: false,
+        disposition: CreateDisposition::Create,
         type_present: false,
         wrapper: None,
         options_present: s.options_present,

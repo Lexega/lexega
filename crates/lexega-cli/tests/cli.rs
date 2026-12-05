@@ -114,6 +114,40 @@ fn licenses_prints_the_notices_for_this_binary() {
     }
 }
 
+// The binary carries the Business Source License of each open unit it is
+// built from, so a copy of it on its own still shows its license.
+#[test]
+fn licenses_prints_the_business_source_license_of_each_open_unit() {
+    let out = run(&["--licenses"], None);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    for unit in [
+        "lexega-syntax",
+        "lexega-core",
+        "Lexega built-in rule corpus",
+        "lexega-cli",
+    ] {
+        assert!(
+            out.stdout
+                .contains(&format!("{unit}: Business Source License 1.1")),
+            "{unit} has no heading"
+        );
+        assert!(
+            out.stdout
+                .contains(&format!("Licensed Work:        {unit}")),
+            "{unit}'s license is not printed"
+        );
+    }
+    let notices = out
+        .stdout
+        .find("THIRD-PARTY LICENSES")
+        .expect("third-party notices");
+    let last_license = out
+        .stdout
+        .find("Licensed Work:        lexega-cli")
+        .expect("lexega-cli's license");
+    assert!(last_license < notices, "the notices come last");
+}
+
 #[test]
 fn analyze_reports_findings_and_its_depth() {
     let out = run(
@@ -1305,8 +1339,109 @@ fn a_catalog_snapshot_is_loaded() {
     assert_eq!(report["catalog_info"]["catalog_loaded"], true);
 }
 
+/// A dbt project for dbt-databricks whose profile's schema is `schema`, and
+/// a file in it writing a table it names bare from one it names in full, in
+/// the schema `source_schema`.
+fn profiled_project(schema: &str, source_schema: &str) -> TempDir {
+    let dir = TempDir::new().expect("temp dir");
+    std::fs::write(
+        dir.path().join("dbt_project.yml"),
+        "name: shop\nprofile: shop\n",
+    )
+    .expect("write dbt_project.yml");
+    std::fs::write(
+        dir.path().join("profiles.yml"),
+        format!(
+            "shop:\n  target: dev\n  outputs:\n    dev:\n      type: databricks\n      catalog: analytics\n      schema: {schema}\n"
+        ),
+    )
+    .expect("write profiles.yml");
+    std::fs::create_dir(dir.path().join("pipelines")).expect("make pipelines");
+    std::fs::write(
+        dir.path().join("pipelines/load.sql"),
+        format!("INSERT INTO silver_orders SELECT * FROM analytics.{source_schema}.orders_2023;\n"),
+    )
+    .expect("write load.sql");
+    dir
+}
+
+/// The context rules a run of `pipelines/load.sql` in `dir` raises, with
+/// `extra` arguments, and its standard error.
+fn profiled_context(dir: &TempDir, extra: &[&str]) -> (Vec<String>, String) {
+    let mut args = vec![
+        "analyze",
+        "pipelines/load.sql",
+        "--dialect",
+        "databricks",
+        "--min-severity",
+        "info",
+        "--format",
+        "json",
+    ];
+    args.extend_from_slice(extra);
+    let profiles_dir = dir.path().to_str().expect("utf-8 path");
+    let out = run_env(
+        dir.path(),
+        &args,
+        None,
+        &[("DBT_PROFILES_DIR", profiles_dir)],
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let report: serde_json::Value = serde_json::from_str(&out.stdout).expect("json report");
+    let context = match report.get("context") {
+        Some(context) => rule_ids(context),
+        None => Vec::new(),
+    };
+    (context, out.stderr)
+}
+
+// A file in a dbt project starts in the catalog and schema of the project's
+// profile, so the bare target is a second schema beside `archive`; the run's
+// own `--default-schema` comes first.
+#[test]
+fn a_file_in_a_dbt_project_starts_in_its_profiles_catalog_and_schema() {
+    let dir = profiled_project("dbt", "archive");
+    let (context, stderr) = profiled_context(&dir, &[]);
+    assert!(
+        context.contains(&"DML-WRITE-XSCHEMA".to_string()),
+        "{context:?}"
+    );
+    assert!(!stderr.contains("does not render"), "{stderr}");
+    let (context, _) = profiled_context(&dir, &["--default-schema", "analytics.archive"]);
+    assert!(
+        !context.contains(&"DML-WRITE-XSCHEMA".to_string()),
+        "{context:?}"
+    );
+}
+
+// A profile's schema written as a template is not rendered by this build:
+// the run says so and does not start in the schema the template would give
+// (`dbt`, where the variable is not set), so the bare target is in the
+// catalog's default schema, never the same as the source's `dbt`.
+#[test]
+fn a_templated_profile_schema_is_said_and_not_taken() {
+    let dir = profiled_project("\"{{ env_var('DBT_SCHEMA', 'dbt') }}\"", "dbt");
+    let (context, stderr) = profiled_context(&dir, &[]);
+    assert!(
+        context.contains(&"DML-WRITE-XSCHEMA".to_string()),
+        "{context:?}"
+    );
+    let plain = profiled_project("dbt", "dbt");
+    let (context, _) = profiled_context(&plain, &[]);
+    assert!(
+        !context.contains(&"DML-WRITE-XSCHEMA".to_string()),
+        "{context:?}"
+    );
+    assert!(
+        stderr.contains(
+            "dbt profile 'shop', target 'dev': `schema` does not render: this build does not render templates. The run does not start in this profile's schema."
+        ),
+        "{stderr}"
+    );
+}
+
 /// A catalog of one table, declared with a quoted mixed-case name.
-const QUOTED_NAME_CATALOG: &str = r#"{"schema_version": 2, "generated_at": "2026-01-01T00:00:00Z", "source": "test", "databases": [{"name": "ANALYTICS", "schemas": [{"name": "PUBLIC", "tables": [{"name": {"name": "MyTable", "case_sensitive": true}, "kind": "Table", "columns": [{"name": "ID", "data_type": "NUMBER", "nullable": false}]}]}]}]}"#;
+const QUOTED_NAME_CATALOG: &str = r#"{"schema_version": 2, "generated_at": "2026-01-01T00:00:00Z", "source": "test", "databases": [{"name": "ANALYTICS", "schemas": [{"name": "PUBLIC", "tables": [{"name": {"name": "MyTable", "case_sensitive": true}, "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID", "data_type": "NUMBER", "nullable": false}]}]}]}]}"#;
 
 /// The tables `sql` names that a run under `dialect` does not find in
 /// [`QUOTED_NAME_CATALOG`].
@@ -1559,6 +1694,324 @@ fn a_batch_markdown_report_counts_the_occurrences_beyond_the_one_listed() {
     );
 }
 
+// With `--detail`, a batch's text and Markdown list every place of a
+// finding, with no count of places left out.
+#[test]
+fn a_detailed_batch_report_lists_every_place_of_a_finding() {
+    let dir = TempDir::new().expect("temp dir");
+    std::fs::write(
+        dir.path().join("a_four.sql"),
+        "DELETE FROM orders;\nDELETE FROM users;\nDELETE FROM archive;\nDELETE FROM accounts;\n",
+    )
+    .expect("write");
+    let path = dir.path().to_str().expect("utf-8 path");
+    let markdown = run(
+        &["analyze", "-r", path, "--detail", "--format", "markdown"],
+        None,
+    );
+    assert_eq!(markdown.code, 0, "stderr: {}", markdown.stderr);
+    let places = (1..=4)
+        .map(|line| format!("Line {line}: `DML-WRITE-UNBOUNDED`"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    assert!(
+        markdown.stdout.contains(&format!("| {places} |")),
+        "{}",
+        markdown.stdout
+    );
+    let text = run(
+        &["analyze", "-r", path, "--detail", "--format", "text"],
+        None,
+    );
+    assert_eq!(text.code, 0, "stderr: {}", text.stderr);
+    for line in 1..=4 {
+        assert!(
+            text.stdout
+                .contains(&format!("Line {line} • `DML-WRITE-UNBOUNDED`")),
+            "line {line}:\n{}",
+            text.stdout
+        );
+    }
+    assert!(!text.stdout.contains("more occurrences"), "{}", text.stdout);
+}
+
+// A message of several lines keeps its table row on one line: each line
+// break is `<br>` in the cell, the lines those the text report prints. The
+// Markdown is also the pull-request comment.
+#[test]
+fn a_batch_markdown_row_holds_a_multi_line_message_on_one_line() {
+    let dir = TempDir::new().expect("temp dir");
+    std::fs::write(
+        dir.path().join("q.sql"),
+        "SELECT a, (SELECT MAX(b) FROM t2) AS m FROM t1 WHERE a = 1;\n",
+    )
+    .expect("write");
+    let path = dir.path().to_str().expect("utf-8 path");
+    let json = run(
+        &[
+            "analyze",
+            "-r",
+            path,
+            "--min-severity",
+            "low",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(json.code, 0, "stderr: {}", json.stderr);
+    let report: serde_json::Value = serde_json::from_str(&json.stdout).expect("JSON report");
+    let message = report["files"][0]["result"]["report"]["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .find(|finding| finding["matched_rule"] == "Q-SUBQ-SCALAR")
+        .and_then(|finding| finding["message"].as_str())
+        .expect("Q-SUBQ-SCALAR's message")
+        .to_string();
+    let lines: Vec<&str> = message.lines().collect();
+    assert!(lines.len() > 2, "a message of several lines: {message:?}");
+
+    let markdown = run(
+        &[
+            "analyze",
+            "-r",
+            path,
+            "--min-severity",
+            "low",
+            "--format",
+            "markdown",
+        ],
+        None,
+    );
+    assert_eq!(markdown.code, 0, "stderr: {}", markdown.stderr);
+    let row = format!(
+        "| 🟢 low | {} | Line 1: `Q-SUBQ-SCALAR` |",
+        lines.join("<br>")
+    );
+    assert!(
+        markdown.stdout.lines().any(|line| line == row),
+        "no row `{row}` in:\n{}",
+        markdown.stdout
+    );
+    let table_at = markdown
+        .stdout
+        .find("| Level | Finding | Evidence |")
+        .expect("per-file table");
+    for line in markdown.stdout[table_at..]
+        .lines()
+        .take_while(|line| !line.is_empty())
+    {
+        assert!(
+            line.starts_with('|') && line.ends_with('|'),
+            "a row split over lines at `{line}`:\n{}",
+            markdown.stdout
+        );
+    }
+
+    let text = run(
+        &[
+            "analyze",
+            "-r",
+            path,
+            "--min-severity",
+            "low",
+            "--format",
+            "text",
+        ],
+        None,
+    );
+    assert_eq!(text.code, 0, "stderr: {}", text.stderr);
+    assert!(
+        text.stdout.contains(&format!("[LOW] {}", lines.join("\n"))),
+        "{}",
+        text.stdout
+    );
+}
+
+// A YAML report holds its JSON report's document, read by a YAML reader that
+// knows none of Lexega's types: an enum the JSON report writes as a field,
+// such as a column's type in a statement's facts, is no YAML tag. So for one
+// source, a folder, and a `--report-out` file.
+#[test]
+fn a_yaml_report_reads_back_as_its_json_report() {
+    let dir = TempDir::new().expect("temp dir");
+    std::fs::write(
+        dir.path().join("q.sql"),
+        "CREATE TABLE app.t (id INT, tag MY_TYPE);\nSELECT CAST(id AS MY_TYPE) AS x FROM app.t;\n",
+    )
+    .expect("write q.sql");
+    // A report without the time each run stamps on it.
+    fn untimed(mut report: serde_json::Value) -> serde_json::Value {
+        fn strip(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    fields.remove("timestamp");
+                    fields.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                serde_json::Value::Null
+                | serde_json::Value::Bool(_)
+                | serde_json::Value::Number(_)
+                | serde_json::Value::String(_) => {}
+            }
+        }
+        strip(&mut report);
+        report
+    }
+    // `command` with each statement's facts traced, its report printed as
+    // `format` and `extra` given.
+    let analyze = |command: &[&str], format: &str, extra: &[&str]| -> String {
+        let args = [command, &["--trace", "--format", format], extra].concat();
+        let out = run_in(dir.path(), &args, None);
+        assert_eq!(out.code, 0, "{args:?}\nstderr: {}", out.stderr);
+        out.stdout
+    };
+    let read_yaml = |text: &str, what: &str| -> serde_json::Value {
+        serde_yaml_ng::from_str(text)
+            .unwrap_or_else(|e| panic!("a YAML reader refuses {what} ({e}):\n{text}"))
+    };
+    for (command, traces) in [
+        (&["analyze", "q.sql"][..], "/statement_traces"),
+        (
+            &["analyze", "-r", "."],
+            "/files/0/result/report/statement_traces",
+        ),
+    ] {
+        let json: serde_json::Value =
+            serde_json::from_str(&analyze(command, "json", &[])).expect("JSON report");
+        assert!(
+            json.pointer(traces)
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|traces| !traces.is_empty()),
+            "{command:?}: no facts traced in {json}"
+        );
+        let yaml = read_yaml(&analyze(command, "yaml", &[]), "the YAML report");
+        assert_eq!(untimed(yaml), untimed(json), "{command:?}");
+
+        let written = |file: &str| -> String {
+            let path = dir.path().join(file);
+            analyze(
+                command,
+                "json",
+                &["--report-out", path.to_str().expect("utf-8 path")],
+            );
+            std::fs::read_to_string(&path).expect("report file")
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&written("report.json")).expect("JSON report file");
+        let yaml = read_yaml(&written("report.yaml"), "the --report-out file");
+        assert_eq!(untimed(yaml), untimed(json), "{command:?} --report-out");
+    }
+}
+
+/// The Markdown report of `DELETE FROM orders;` with a rule file holding
+/// one rule on a delete, whose message is the YAML scalar `message`.
+fn markdown_of_a_delete(message: &str) -> Run {
+    let dir = TempDir::new().expect("temp dir");
+    std::fs::write(
+        dir.path().join("rules.yaml"),
+        format!(
+            "schema_version: 1\nrules:\n  - id: MY-DELETE\n    risk_level: high\n    message: {message}\n    triggers:\n      kind: delete\n"
+        ),
+    )
+    .expect("write rules");
+    run_in(
+        dir.path(),
+        &[
+            "analyze",
+            "--stdin",
+            "--custom-rules",
+            "rules.yaml",
+            "--format",
+            "markdown",
+        ],
+        Some("DELETE FROM orders;"),
+    )
+}
+
+// One source's Markdown table prints a message whole, as the text report
+// does: a message of characters of more than one byte is not cut inside one.
+#[test]
+fn a_markdown_row_holds_a_message_of_multi_byte_characters_whole() {
+    let message =
+        "A DELETE with no WHERE removes every row from the table »orders« — check the filter.";
+    assert!(!message.is_char_boundary(57), "a character across byte 57");
+    let out = markdown_of_a_delete(&format!("\"{message}\""));
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let row = format!("| {message} | Line 1 |");
+    assert!(
+        out.stdout.lines().any(|line| line == row),
+        "no row `{row}` in:\n{}",
+        out.stdout
+    );
+}
+
+// A cell of one source's Markdown table writes `|` as `\|` and each line
+// break as `<br>`, so the row stays whole.
+#[test]
+fn a_markdown_row_escapes_a_pipe_and_a_line_break_in_a_message() {
+    let out = markdown_of_a_delete(r#""Deletes every row | no WHERE.\nCheck the filter.""#);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let row = r"| Deletes every row \| no WHERE.<br>Check the filter. | Line 1 |";
+    assert!(
+        out.stdout.lines().any(|line| line == row),
+        "no row `{row}` in:\n{}",
+        out.stdout
+    );
+}
+
+// Where a report merges a rule's findings, the count follows the message's
+// last line, also where the message ends with a line break.
+#[test]
+fn the_count_of_merged_findings_follows_a_multi_line_messages_last_line() {
+    let sql = "SELECT a, (SELECT MAX(b) FROM t2) AS m FROM t1 WHERE a = 1;\n\
+               SELECT c, (SELECT MIN(d) FROM t4) AS n FROM t3 WHERE c = 2;\n";
+    let analyze = |format: &str| {
+        let out = run(
+            &[
+                "analyze",
+                "--stdin",
+                "--min-severity",
+                "low",
+                "--format",
+                format,
+            ],
+            Some(sql),
+        );
+        assert_eq!(out.code, 0, "{format}\nstderr: {}", out.stderr);
+        out.stdout
+    };
+    let report: serde_json::Value = serde_json::from_str(&analyze("json")).expect("JSON report");
+    let message = report["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .find(|finding| finding["matched_rule"] == "Q-SUBQ-SCALAR")
+        .and_then(|finding| finding["message"].as_str())
+        .expect("Q-SUBQ-SCALAR's message")
+        .to_string();
+    let lines: Vec<&str> = message.lines().collect();
+    assert!(lines.len() > 2, "a message of several lines: {message:?}");
+    let last = lines.last().copied().unwrap_or_default();
+    assert!(
+        last.ends_with(" (2 occurrences)") && last.trim() != "(2 occurrences)",
+        "the count after the last line's text: {message:?}"
+    );
+
+    let markdown = analyze("markdown");
+    let row = format!("| {} | Line 1 (+1 more) |", lines.join("<br>"));
+    assert!(
+        markdown.lines().any(|line| line == row),
+        "no row `{row}` in:\n{markdown}"
+    );
+    let text = analyze("text");
+    assert!(
+        text.contains(&format!("[LOW] {}", lines.join("\n"))),
+        "{text}"
+    );
+}
+
 #[test]
 fn a_batch_text_report_shows_a_multi_line_preview_on_one_line() {
     let dir = TempDir::new().expect("temp dir");
@@ -1802,7 +2255,7 @@ fn an_embedded_fragment_is_read_in_the_runs_dialect() {
 }
 
 /// A catalog that declares two tables whose quoted names differ only in case.
-const CASE_TWIN_CATALOG: &str = r#"{"schema_version": 2, "generated_at": "2026-01-01T00:00:00Z", "source": "test", "databases": [{"name": "ANALYTICS", "schemas": [{"name": "PUBLIC", "tables": [{"name": {"name": "MyTable", "case_sensitive": true}, "kind": "Table", "columns": [{"name": "ID", "data_type": "NUMBER", "nullable": false}]}, {"name": {"name": "MYTABLE", "case_sensitive": true}, "kind": "Table", "columns": [{"name": "ID", "data_type": "NUMBER", "nullable": false}]}]}]}]}"#;
+const CASE_TWIN_CATALOG: &str = r#"{"schema_version": 2, "generated_at": "2026-01-01T00:00:00Z", "source": "test", "databases": [{"name": "ANALYTICS", "schemas": [{"name": "PUBLIC", "tables": [{"name": {"name": "MyTable", "case_sensitive": true}, "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID", "data_type": "NUMBER", "nullable": false}]}, {"name": {"name": "MYTABLE", "case_sensitive": true}, "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID", "data_type": "NUMBER", "nullable": false}]}]}]}]}"#;
 
 // A catalog either loads for the run's dialect, and every fragment is
 // analysed against it, or it does not, and the run stops.
@@ -2394,6 +2847,45 @@ fn ci_reads_a_directory_it_is_given_with_its_subdirectories() {
     }
 }
 
+// Run from a folder below the repository root with no path, `review` and
+// `ci` check every file the range changes, and a snapshot every file of the
+// repository, as from the root; `.` limits them to that folder.
+#[test]
+fn review_and_ci_from_a_subfolder_with_no_path_cover_the_whole_repository() {
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    std::fs::create_dir_all(root.join("sub")).expect("mkdir");
+    for name in ["top.sql", "sub/a.sql"] {
+        std::fs::write(root.join(name), "SELECT 1;\n").expect("write");
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "base"]);
+    for name in ["top.sql", "sub/a.sql"] {
+        std::fs::write(root.join(name), "DELETE FROM orders;\n").expect("write");
+    }
+    git(root, &["commit", "-q", "-am", "change"]);
+
+    let whole = ["sub/a.sql", "top.sql"];
+    let sub = ["sub/a.sql"];
+    for (args, expected) in [
+        (&["review", "HEAD~1..HEAD"][..], &whole[..]),
+        (&["review", "HEAD~1..HEAD", "."], &sub),
+        (&["ci", "--range", "HEAD~1..HEAD"], &whole),
+        (&["ci", ".", "--range", "HEAD~1..HEAD"], &sub),
+        (&["ci", "--snapshot"], &whole),
+        (&["ci", ".", "--snapshot"], &sub),
+    ] {
+        let mut all = args.to_vec();
+        all.extend(["--format", "json", "--quiet"]);
+        let out = run_in_ci(&root.join("sub"), &all, &[]);
+        assert_eq!(out.code, 0, "{all:?}: stderr: {}", out.stderr);
+        let mut files: Vec<String> = reviewed(&out).into_iter().map(|(file, _)| file).collect();
+        files.sort();
+        assert_eq!(files, expected, "{all:?}");
+    }
+}
+
 #[test]
 fn a_batch_says_its_depth_in_sarif_on_stdout_and_in_the_report_file() {
     let repo = repo_with_a_change();
@@ -2556,8 +3048,9 @@ fn a_block_statement_kept_as_written_is_counted_as_skipped() {
         None,
     );
     assert!(
-        md.stdout
-            .contains("| SQL Statements | 2 |\n| Unrecognized (opaque) | 1 |"),
+        md.stdout.contains(
+            "| SQL Statements | 2 |\n| Unrecognized (could not parse, no analysis) | 1 |"
+        ),
         "{}",
         md.stdout
     );
@@ -2787,8 +3280,9 @@ fn review_reads_every_changed_sql_file_or_lists_it_as_skipped() {
 }
 
 // Under `--strict`, a changed file the review could not read fails the run
-// and is named; a file the range removes and a macro file of the dbt project
-// are listed beside a file it analyzes, and fail nothing.
+// and is named; a file the range removes is listed beside a file it
+// analyzes and fails nothing; a macro file of the dbt project no model the
+// run analyzed calls is not covered and fails it.
 #[test]
 fn a_strict_review_fails_on_a_changed_file_it_did_not_analyze() {
     let dir = TempDir::new().expect("temp dir");
@@ -2825,9 +3319,17 @@ fn a_strict_review_fails_on_a_changed_file_it_did_not_analyze() {
             args.extend_from_slice(&["--format", "json", "--quiet"]);
             run_in(root, &args, None)
         };
-        // The range that removes a file, adds a macro and a file passes.
+        // The range that removes a file, adds a macro and a file fails on
+        // the macro alone.
         let out = run_with("HEAD~2..HEAD~1", &["--strict"]);
-        assert_eq!(out.code, 0, "{command:?}\nstderr: {}", out.stderr);
+        assert_eq!(out.code, 1, "{command:?}\nstderr: {}", out.stderr);
+        assert!(
+            out.stderr
+                .contains("macros/m.sql: [E_STRICT_NOT_ANALYZED] not analyzed: ")
+                && !out.stderr.contains("gone.sql:"),
+            "{command:?}\nstderr: {}",
+            out.stderr
+        );
         let batch: serde_json::Value = serde_json::from_str(&out.stdout).expect("json batch");
         assert_eq!(batch["batch_summary"]["files_skipped"], 2, "{}", out.stdout);
 
@@ -3041,6 +3543,72 @@ fn a_strict_batch_fails_on_a_file_it_could_not_read() {
             );
         }
     }
+}
+
+// `--scan-embedded` lists each place whose SQL it could not read as not
+// analyzed: a call whose SQL is built while the program runs, and Python
+// that does not parse; `--strict` fails on each. A `.sql` notebook's
+// `%python` cells are read beside its SQL, in a batch or named alone.
+#[test]
+fn an_embedded_place_whose_sql_is_not_read_is_not_analyzed() {
+    let dir = TempDir::new().expect("temp dir");
+    std::fs::write(dir.path().join("job.py"), "spark.sql(build())\n").expect("write job.py");
+    std::fs::write(dir.path().join("broken.py"), "def broken(:\n").expect("write broken.py");
+    std::fs::write(
+        dir.path().join("nb.sql"),
+        "-- Databricks notebook source\nSELECT 1;\n\n-- COMMAND ----------\n\n-- MAGIC %python\n-- MAGIC spark.sql(\"DROP TABLE main.s.t\")\n",
+    )
+    .expect("write nb.sql");
+    let mut args = vec![
+        "analyze",
+        ".",
+        "-r",
+        "--scan-embedded",
+        "--format",
+        "json",
+        "--quiet",
+    ];
+    let out = run_in(dir.path(), &args, None);
+    let batch: serde_json::Value = serde_json::from_str(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}\nstdout: {}\nstderr: {}", out.stdout, out.stderr));
+    let skipped = batch["skipped_files"].to_string();
+    assert!(skipped.contains("job.py:1:11"), "{skipped}");
+    assert!(
+        skipped.contains("`spark.sql(…)` runs SQL that is not a string written in the file"),
+        "{skipped}"
+    );
+    assert!(skipped.contains("broken.py:1:"), "{skipped}");
+    assert!(skipped.contains("Python that does not parse"), "{skipped}");
+    let mut rules = Vec::new();
+    matched_rules_in(&batch, &mut rules);
+    assert!(rules.iter().any(|id| id == "TBL-DROP"), "{rules:?}");
+
+    let alone = run_in(
+        dir.path(),
+        &[
+            "analyze",
+            "nb.sql",
+            "--scan-embedded",
+            "--format",
+            "json",
+            "--quiet",
+        ],
+        None,
+    );
+    let batch: serde_json::Value = serde_json::from_str(&alone.stdout)
+        .unwrap_or_else(|e| panic!("{e}\nstdout: {}\nstderr: {}", alone.stdout, alone.stderr));
+    let mut rules = Vec::new();
+    matched_rules_in(&batch, &mut rules);
+    assert!(rules.iter().any(|id| id == "TBL-DROP"), "{rules:?}");
+
+    args.push("--strict");
+    let out = run_in(dir.path(), &args, None);
+    assert_eq!(out.code, 1, "stdout: {}", out.stdout);
+    assert!(
+        out.stderr.contains("job.py:1:11: [E_STRICT_NOT_ANALYZED]"),
+        "{}",
+        out.stderr
+    );
 }
 
 // A template this build does not render is analyzed as its template text,
@@ -3749,19 +4317,29 @@ fn a_run_of_macro_files_alone_is_named_and_not_all_clear() {
             text.stdout
         );
 
+        // A scan's macro files are covered; a changed one no model the run
+        // analyzed calls is not, and `--strict` fails on it.
         let strict = with(&["--format", "json", "--strict"]);
-        assert_eq!(strict.code, 1, "{args:?}: {}", strict.stderr);
-        assert!(
-            strict
-                .stderr
-                .contains("macros/cents.sql: [E_STRICT_NOT_ANALYZED] not analyzed: "),
+        let changed = args[0] == "review";
+        assert_eq!(
+            strict.code,
+            i32::from(changed),
+            "{args:?}: {}",
+            strict.stderr
+        );
+        assert_eq!(
+            strict.stderr.contains(
+                "macros/cents.sql: [E_STRICT_NOT_ANALYZED] not analyzed: in a macro path of dbt_project.yml: macro definitions, not statements; no model the run analyzed calls it"
+            ),
+            changed,
             "{args:?}: {}",
             strict.stderr
         );
     }
 
-    // A change to the macro and a model: the model is analyzed, the macro
-    // file still named.
+    // A change to the macro and a model that does not call it: the model is
+    // analyzed, the macro file still named and, called by no model the run
+    // analyzed, not covered.
     std::fs::write(
         root.join("macros/cents.sql"),
         "{% macro cents(c) %}{{ c }} / 10{% endmacro %}\n",
@@ -3777,14 +4355,17 @@ fn a_run_of_macro_files_alone_is_named_and_not_all_clear() {
         macro_notes(&sarif),
         [("macros/cents.sql".to_string(), reason.to_string())]
     );
-    assert_eq!(sarif["runs"][0]["properties"]["analysisConfidence"], "high");
+    assert_eq!(
+        sarif["runs"][0]["properties"]["analysisConfidence"],
+        "medium"
+    );
     assert!(!notes_text(&sarif).contains(nothing), "{sarif}");
     let strict = run_in(
         root,
         &["review", "HEAD~1..HEAD", "--format", "json", "--strict"],
         None,
     );
-    assert_eq!(strict.code, 0, "{}", strict.stderr);
+    assert_eq!(strict.code, 1, "{}", strict.stderr);
 
     // A change with no SQL file has nothing to analyze.
     edit("README.md", "shop, again\n", "readme");
@@ -3937,9 +4518,11 @@ fn a_macro_path_never_takes_another_projects_files() {
     assert_eq!(review.code, 0, "stderr: {}", review.stderr);
     let reviewed = ["scripts/load.sql", "shop/models/m.sql"];
     assert_eq!(entries(&review, "files", "file"), reviewed);
+    // The project file the change adds is its project's configuration, which
+    // is not compared.
     assert_eq!(
         entries(&review, "skipped_files", "path"),
-        Vec::<String>::new()
+        ["tools/dbt_project.yml"]
     );
     let batch: serde_json::Value = serde_json::from_str(&review.stdout).expect("json batch");
     for file in batch["files"].as_array().expect("files") {
@@ -6145,6 +6728,33 @@ fn a_custom_rules_file_is_yaml_json_or_toml() {
     assert!(out.stderr.contains("bad.toml"), "{}", out.stderr);
 }
 
+// A rule comparing a field whose values are a closed set with a value it
+// never holds stops the run, naming the rule, the path and the value.
+#[test]
+fn a_custom_rule_with_a_value_its_field_never_holds_is_refused() {
+    let dir = TempDir::new().expect("temp dir");
+    let sandbox = TempDir::new().expect("sandbox");
+    std::fs::write(
+        dir.path().join("rules.yaml"),
+        "rules:\n  - id: MY-GRANT\n    risk_level: high\n    message: a grant\n    triggers:\n      all_of:\n        - kind: grant\n        - privilege.target.kind: { in: [table, database_role] }\n",
+    )
+    .expect("write rules");
+    let out = run_sandboxed_in(
+        &sandbox,
+        dir.path(),
+        &["analyze", "--stdin", "--custom-rules", "rules.yaml"],
+        Some("GRANT SELECT ON TABLE t TO ROLE r;"),
+    );
+    assert_eq!(out.code, 1, "stderr: {}", out.stderr);
+    assert!(
+        out.stderr.contains(
+            "rule 'MY-GRANT': triggers predicate compile error: path 'privilege.target.kind' never holds 'database_role'"
+        ),
+        "{}",
+        out.stderr
+    );
+}
+
 // `--report-out` is written in the format `--report-artifact-format` names,
 // else the one its extension names, else JSON, for one file and a batch
 // alike; a format that contradicts the extension is refused, and `--format`
@@ -7446,17 +8056,15 @@ fn a_comment_inside_a_statement_is_printed_in_no_report() {
 }
 
 // `ci` names a file alike on a push and on a pull request, run from the
-// repository root or from a subdirectory of it.
+// repository root or from a subdirectory of it; with no path, a push
+// analyzes the whole repository from either.
 #[test]
 fn ci_names_a_file_alike_on_a_push_and_on_a_pull_request() {
     let (dir, _) = repository_with_a_subdirectory();
     let repo = dir.path().join("repo");
-    for (cwd, pushed) in [
-        (repo.join("sub"), &["sub/a.sql"][..]),
-        (repo.clone(), &["sub/a.sql", "top.sql"][..]),
-    ] {
+    for cwd in [repo.join("sub"), repo.clone()] {
         for (mode, expected) in [
-            (&["--snapshot"][..], pushed),
+            (&["--snapshot"][..], &["sub/a.sql", "top.sql"][..]),
             (&["--range", "HEAD~1..HEAD"][..], &["sub/a.sql"][..]),
         ] {
             let mut args = vec!["ci"];
@@ -7550,7 +8158,18 @@ fn a_batch_of_unrendered_templates_says_so_in_every_format() {
         .filter(|n| n["descriptor"]["id"] == "run-limited")
         .filter_map(|n| n["message"]["text"].as_str())
         .collect();
-    assert_eq!(notes, [format!("{UNRENDERED_NOTE} {RENDERING_OFFER}")]);
+    // The run's note, then its coverage: each template analyzed as written.
+    assert_eq!(
+        notes.first().copied(),
+        Some(format!("{UNRENDERED_NOTE} {RENDERING_OFFER}").as_str())
+    );
+    assert!(
+        notes.get(1).is_some_and(|note| note
+            .starts_with("Coverage: 2 of 3 files not fully checked: ")
+            && note.contains("template analyzed as written, not rendered")),
+        "{notes:?}"
+    );
+    assert_eq!(notes.len(), 2, "{notes:?}");
 
     let out = run_in(dir.path(), &args("gl-sast"), None);
     assert_eq!(out.code, 0, "{}", out.stderr);
@@ -7954,7 +8573,7 @@ fn a_column_counts_characters_and_sarif_counts_utf16_units() {
 }
 
 /// A T-SQL catalog of the database `SalesDb`: `dbo.Customers` and `hr.Emp`.
-const SCHEMAS_CATALOG: &str = r#"{"schema_version": 2, "provider": "mssql", "generated_at": "2026-01-01T00:00:00Z", "databases": [{"name": "SalesDb", "schemas": [{"name": "dbo", "tables": [{"name": "Customers", "kind": "Table", "columns": [{"name": "Id", "data_type": "int", "nullable": false}]}]}, {"name": "hr", "tables": [{"name": "Emp", "kind": "Table", "columns": [{"name": "SSN", "data_type": "nvarchar", "nullable": true}]}]}]}]}"#;
+const SCHEMAS_CATALOG: &str = r#"{"schema_version": 2, "provider": "mssql", "generated_at": "2026-01-01T00:00:00Z", "databases": [{"name": "SalesDb", "schemas": [{"name": "dbo", "tables": [{"name": "Customers", "kind": "Table", "columns_in_order": true, "columns": [{"name": "Id", "data_type": "int", "nullable": false}]}]}, {"name": "hr", "tables": [{"name": "Emp", "kind": "Table", "columns_in_order": true, "columns": [{"name": "SSN", "data_type": "nvarchar", "nullable": true}]}]}]}]}"#;
 
 /// What a T-SQL run in `dir` with `extra` options reports reading
 /// `SELECT SSN FROM Emp; SELECT Id FROM Customers;` against
@@ -8075,23 +8694,32 @@ fn analyzed_folder(files: &[(&str, &str)], dialect: &str) -> String {
     out.stdout + &std::fs::read_to_string(&report).unwrap_or_default()
 }
 
+/// Each file of a folder is analysed alone: a file that stores text
+/// another file reads back and runs holds no evidence that the text is
+/// run, and prints it as written. In one file, the text the script reads
+/// back and runs is SQL whose password is masked.
 #[test]
-fn a_value_one_file_stores_and_a_later_file_runs_is_masked() {
+fn a_value_a_later_file_runs_prints_where_the_files_are_analysed_apart() {
     let seed = "INSERT INTO jobs (q) VALUES ('ALTER ROLE a PASSWORD ''XpXf01canary''');\nINSERT INTO audit (at) VALUES (DATE '2024-06-01');\n";
     let run = "DO $$ DECLARE s text; BEGIN SELECT q INTO s FROM jobs; EXECUTE s; END $$;\n";
-    for files in [
-        &[("V1__seed.sql", seed), ("V2__run.sql", run)][..],
-        &[("V1__seed.sql", seed)][..],
+    let both = format!("{seed}{run}");
+    for (files, masked) in [
+        (&[("V1__seed.sql", seed), ("V2__run.sql", run)][..], false),
+        (&[("V1__seed.sql", seed)][..], false),
+        (&[("V1__seed_and_run.sql", both.as_str())][..], true),
     ] {
         let printed = analyzed_folder(files, "postgresql");
-        assert!(!printed.contains("XpXf01canary"), "{printed}");
-        // A value that is no text is shown, whatever another file runs.
+        assert_eq!(printed.contains("XpXf01canary"), !masked, "{printed}");
         assert!(printed.contains("DATE '2024-06-01'"), "{printed}");
     }
 }
 
+/// A runner one file defines (a procedure looping over the rows, a
+/// trigger's function, a task) is no evidence for a file analysed apart
+/// that stores the text: it prints. Beside the runner, in one file, the
+/// stored text's password is masked.
 #[test]
-fn a_value_stored_where_a_runner_an_earlier_file_defines_runs_it_is_masked() {
+fn a_value_a_runner_runs_prints_in_a_file_apart_and_is_masked_beside_the_runner() {
     let cases: [(&str, &[(&str, &str)]); 3] = [
         (
             "postgresql",
@@ -8117,50 +8745,38 @@ fn a_value_stored_where_a_runner_an_earlier_file_defines_runs_it_is_masked() {
         ),
     ];
     for (dialect, files) in cases {
-        let printed = analyzed_folder(files, dialect);
-        assert!(!printed.contains("XpXg0"), "{dialect}\n{printed}");
+        let apart = analyzed_folder(files, dialect);
+        assert!(apart.contains("XpXg0"), "{dialect}\n{apart}");
+        let one: String = files.iter().map(|(_, text)| *text).collect();
+        let beside = analyzed_folder(&[("V1__all.sql", one.as_str())], dialect);
+        assert!(!beside.contains("XpXg0"), "{dialect}\n{beside}");
     }
 }
 
+/// A value written into a view's column that shows a column named for a
+/// secret prints where another file analysed apart makes the view, and is
+/// masked where the same file makes it.
 #[test]
-fn a_value_written_into_a_view_another_file_makes_is_masked() {
-    let dir = TempDir::new().expect("temp dir");
-    std::fs::write(
-        dir.path().join("V1__view.sql"),
-        "CREATE VIEW v_users AS SELECT id, password AS p FROM users;\n",
-    )
-    .expect("write view");
-    std::fs::write(
-        dir.path().join("V2__upd.sql"),
-        "UPDATE v_users SET p = 'XpXf02canary' WHERE id = 1;\n",
-    )
-    .expect("write update");
-    let report = dir.path().join("report.json");
-    let report_arg = report.display().to_string();
-    let out = run_in(
-        dir.path(),
-        &[
-            "analyze",
-            ".",
-            "-r",
-            "--min-severity",
-            "info",
-            "--format",
-            "json",
-            "--trace",
-            "--report-out",
-            &report_arg,
-        ],
-        None,
-    );
-    let printed = out.stdout + &std::fs::read_to_string(&report).unwrap_or_default();
-    assert!(!printed.contains("XpXf02canary"), "{printed}");
+fn a_value_written_into_a_view_another_file_makes_prints() {
+    let view = "CREATE VIEW v_users AS SELECT id, password AS p FROM users;\n";
+    let update = "UPDATE v_users SET p = 'XpXf02canary' WHERE id = 1;\n";
+    let both = format!("{view}{update}");
+    for (files, masked) in [
+        (
+            &[("V1__view.sql", view), ("V2__upd.sql", update)][..],
+            false,
+        ),
+        (&[("V1__view_and_upd.sql", both.as_str())][..], true),
+    ] {
+        let printed = analyzed_folder(files, "snowflake");
+        assert_eq!(printed.contains("XpXf02canary"), !masked, "{printed}");
+    }
 }
 
 // A sqlcmd command that runs what the analysis did not read is said in
 // every format: an included file, a batch sent to another server, an
-// operating-system command. `--strict` fails on it, and no format quotes
-// the rest of a `:connect` line or the operating-system command.
+// operating-system command. `--strict` fails on it. Each line is quoted as
+// written, but for the password `-P` gives.
 #[test]
 fn every_format_names_a_sqlcmd_command_that_runs_what_was_not_read() {
     let sql = ":r .\\deploy\\tables.sql\n:connect srv2 -U sa -P Zq9ConnectPw\n!! del Zq9ShellArg\nGO\nSELECT a FROM dbo.t\nGO\n";
@@ -8199,7 +8815,16 @@ fn every_format_names_a_sqlcmd_command_that_runs_what_was_not_read() {
                 out.stdout
             );
         }
-        assert!(!out.stdout.contains("Zq9"), "{format}\n{}", out.stdout);
+        assert!(
+            !out.stdout.contains("Zq9ConnectPw"),
+            "{format}\n{}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("Zq9ShellArg"),
+            "{format}\n{}",
+            out.stdout
+        );
     }
     let out = run(
         &["analyze", "--stdin", "--dialect", "mssql", "--strict"],
@@ -8212,11 +8837,291 @@ fn every_format_names_a_sqlcmd_command_that_runs_what_was_not_read() {
         "{}",
         out.stderr
     );
-    assert!(!out.stderr.contains("Zq9"), "{}", out.stderr);
+    assert!(!out.stderr.contains("Zq9ConnectPw"), "{}", out.stderr);
+    assert!(out.stderr.contains("Zq9ShellArg"), "{}", out.stderr);
     let client = ":setvar Db Prod\n:on error exit\nGO\nSELECT a FROM dbo.t\nGO\n";
     let out = run(
         &["analyze", "--stdin", "--dialect", "mssql", "--strict"],
         Some(client),
     );
     assert_eq!(out.code, 0, "{}", out.stderr);
+}
+
+/// Each entry of a JSON report's coverage ledger as `(path, status)`.
+fn coverage_statuses(summary: &serde_json::Value) -> Vec<(String, String)> {
+    summary["coverage"]["entries"]
+        .as_array()
+        .expect("coverage entries")
+        .iter()
+        .map(|entry| {
+            (
+                entry["path"].as_str().unwrap_or_default().to_string(),
+                entry["coverage"]["status"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        })
+        .collect()
+}
+
+// `review` at recognition depth keeps a coverage ledger of every changed
+// path: a file of a SQL name other than `.sql` is read, one that is not
+// UTF-8 is a gap the summary and the comment name, a README is not SQL; the
+// gap leaves the exit code alone and fails `--strict`.
+#[test]
+fn review_keeps_a_coverage_ledger_of_every_changed_path() {
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    std::fs::write(root.join("purge.ddl"), "DELETE FROM t WHERE id = 1;\n").expect("write");
+    std::fs::write(root.join("README.md"), "# a\n").expect("write");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "base"]);
+    std::fs::write(root.join("purge.ddl"), "DELETE FROM t;\n").expect("write");
+    std::fs::write(root.join("latin1.sql"), b"SELECT 'caf\xe9';\n").expect("write");
+    std::fs::write(root.join("README.md"), "# b\n").expect("write");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "head"]);
+
+    let out = run_in(
+        root,
+        &["review", "HEAD~1..HEAD", "--format", "json", "--quiet"],
+        None,
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let batch: serde_json::Value = serde_json::from_str(&out.stdout).expect("json");
+    let summary = &batch["batch_summary"];
+    assert_eq!(
+        coverage_statuses(summary),
+        [
+            ("README.md", "not_sql"),
+            ("latin1.sql", "not_covered"),
+            ("purge.ddl", "covered"),
+        ]
+        .map(|(path, status)| (path.to_string(), status.to_string())),
+        "{summary}"
+    );
+    assert_eq!(summary["coverage"]["gaps"], 1, "{summary}");
+    let found = batch["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .find(|file| file["file"] == "purge.ddl")
+        .map(|file| rule_ids(&file["result"]["report"]["findings"]))
+        .unwrap_or_default();
+    assert!(
+        found.iter().any(|rule| rule == "DML-WRITE-UNBOUNDED"),
+        "{found:?}"
+    );
+
+    let comment = run_in(root, &["review", "HEAD~1..HEAD", "--quiet"], None);
+    assert_eq!(comment.code, 0, "{}", comment.stderr);
+    assert!(
+        comment
+            .stdout
+            .contains("**⚠️ Coverage: 1 of 2 changed files not fully checked**")
+            && comment
+                .stdout
+                .contains("- `latin1.sql`: The file is not UTF-8 text")
+            && comment.stdout.contains("1 changed path not read as SQL"),
+        "{}",
+        comment.stdout
+    );
+    let text = run_in(
+        root,
+        &["review", "HEAD~1..HEAD", "--format", "text", "--quiet"],
+        None,
+    );
+    assert!(
+        text.stdout
+            .contains("Coverage: 1 of 2 changed files not fully checked\n  - latin1.sql: "),
+        "{}",
+        text.stdout
+    );
+    let strict = run_in(
+        root,
+        &["review", "HEAD~1..HEAD", "--strict", "--quiet"],
+        None,
+    );
+    assert_eq!(strict.code, 1, "{}", strict.stderr);
+    assert!(
+        strict.stderr.contains(
+            "latin1.sql: [E_STRICT_NOT_ANALYZED] not analyzed: The file is not UTF-8 text"
+        ),
+        "{}",
+        strict.stderr
+    );
+}
+
+// `analyze` reads as SQL a file of a SQL name a scan finds, a file a
+// `[files] read_as_sql` glob of `.lexega.toml` matches, and a file named on
+// the command line whatever its name; its ledger lists each, and a file a
+// scan finds that is not UTF-8 is a gap `--strict` refuses.
+#[test]
+fn analyze_reads_the_files_its_names_and_globs_say_are_sql() {
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("etl")).expect("mkdir");
+    std::fs::write(
+        root.join(".lexega.toml"),
+        "[files]\nread_as_sql = [\"etl/*.bteq\"]\n",
+    )
+    .expect("write");
+    std::fs::write(root.join("a.pgsql"), "DELETE FROM a;\n").expect("write");
+    std::fs::write(root.join("etl/load.bteq"), "DELETE FROM b;\n").expect("write");
+    std::fs::write(root.join("notes.txt"), "DELETE FROM c;\n").expect("write");
+    let out = run_in(
+        root,
+        &["analyze", ".", "-r", "--format", "json", "--quiet"],
+        None,
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let batch: serde_json::Value = serde_json::from_str(&out.stdout).expect("json");
+    assert_eq!(
+        coverage_statuses(&batch["batch_summary"]),
+        [("a.pgsql", "covered"), ("etl/load.bteq", "covered")]
+            .map(|(path, status)| (path.to_string(), status.to_string())),
+        "{batch}"
+    );
+
+    let named = run_in(
+        root,
+        &[
+            "analyze",
+            "notes.txt",
+            "a.pgsql",
+            "--format",
+            "json",
+            "--quiet",
+        ],
+        None,
+    );
+    assert_eq!(named.code, 0, "{}", named.stderr);
+    let batch: serde_json::Value = serde_json::from_str(&named.stdout).expect("json");
+    assert_eq!(
+        coverage_statuses(&batch["batch_summary"]),
+        [("a.pgsql", "covered"), ("notes.txt", "covered")]
+            .map(|(path, status)| (path.to_string(), status.to_string())),
+        "{batch}"
+    );
+
+    std::fs::write(root.join("latin1.ddl"), b"SELECT 'caf\xe9';\n").expect("write");
+    let scan = run_in(root, &["analyze", ".", "-r", "--quiet"], None);
+    assert_eq!(scan.code, 0, "{}", scan.stderr);
+    assert!(
+        scan.stdout.contains(
+            "Coverage: 1 of 3 files not fully checked\n  - latin1.ddl: The file is not UTF-8 text"
+        ),
+        "{}",
+        scan.stdout
+    );
+    let strict = run_in(root, &["analyze", ".", "-r", "--strict", "--quiet"], None);
+    assert_eq!(strict.code, 1, "{}", strict.stderr);
+    assert!(
+        strict.stderr.contains(
+            "latin1.ddl: [E_STRICT_NOT_ANALYZED] not analyzed: The file is not UTF-8 text"
+        ),
+        "{}",
+        strict.stderr
+    );
+}
+
+// At recognition depth, a range that deletes a model and edits a macro has
+// no model the run analyzed call the macro: the macro file is not covered
+// and `--strict` fails the run; a range that only deletes a model passes.
+#[test]
+fn review_refuses_a_changed_macro_no_analyzed_model_calls() {
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    std::fs::write(root.join("dbt_project.yml"), "name: 'shop'\n").expect("write");
+    std::fs::create_dir_all(root.join("macros")).expect("mkdir");
+    std::fs::create_dir_all(root.join("models")).expect("mkdir");
+    std::fs::write(
+        root.join("macros/m.sql"),
+        "{% macro m() %}1{% endmacro %}\n",
+    )
+    .expect("write");
+    std::fs::write(root.join("models/old.sql"), "SELECT 1 AS one\n").expect("write");
+    std::fs::write(root.join("models/kept.sql"), "SELECT 2 AS two\n").expect("write");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "base"]);
+    std::fs::remove_file(root.join("models/old.sql")).expect("remove");
+    std::fs::write(
+        root.join("macros/m.sql"),
+        "{% macro m() %}2{% endmacro %}\n",
+    )
+    .expect("write");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "head"]);
+    let out = run_in(
+        root,
+        &["review", "HEAD~1..HEAD", "--strict", "--quiet"],
+        None,
+    );
+    assert_eq!(out.code, 1, "{}", out.stderr);
+    assert!(
+        out.stderr.contains(
+            "macros/m.sql: [E_STRICT_NOT_ANALYZED] not analyzed: in a macro path of dbt_project.yml: macro definitions, not statements; no model the run analyzed calls it"
+        ),
+        "{}",
+        out.stderr
+    );
+    std::fs::remove_file(root.join("models/kept.sql")).expect("remove");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "delete"]);
+    let out = run_in(
+        root,
+        &["review", "HEAD~1..HEAD", "--strict", "--quiet"],
+        None,
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+}
+
+// `review` shows the findings a change introduces: the finding of a
+// statement it leaves alone is the base's, left out and counted.
+#[test]
+fn review_shows_the_findings_the_change_introduces() {
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    std::fs::write(
+        root.join("a.sql"),
+        "DROP TABLE prod.s.old_orders;\nSELECT id FROM prod.s.customers;\n",
+    )
+    .expect("write");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "base"]);
+    std::fs::write(
+        root.join("a.sql"),
+        "DROP TABLE prod.s.old_orders;\nSELECT id FROM prod.s.customers WHERE id > 1;\nDELETE FROM prod.s.customers;\n",
+    )
+    .expect("write");
+    git(root, &["commit", "-q", "-am", "head"]);
+    let out = run_in(
+        root,
+        &[
+            "review",
+            "HEAD~1..HEAD",
+            "--min-severity",
+            "info",
+            "--format",
+            "json",
+            "--quiet",
+        ],
+        None,
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let report: serde_json::Value = serde_json::from_str(&out.stdout).expect("json");
+    let file = &report["files"][0]["result"]["report"];
+    assert_eq!(rule_ids(&file["findings"]), ["DML-WRITE-UNBOUNDED"]);
+    assert_eq!(
+        report["batch_summary"]["already_at_base"],
+        serde_json::json!({"findings": 1, "context": 0})
+    );
+    assert_eq!(
+        file["summary"]["already_at_base"],
+        serde_json::json!({"findings": 1, "context": 0})
+    );
 }

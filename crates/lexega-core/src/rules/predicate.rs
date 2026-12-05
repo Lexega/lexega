@@ -7,6 +7,7 @@
 //! file), then compile the AST to a closure (`compile.rs`). YAML/JSON
 //! syntax errors surface here; type errors surface in compile.
 
+use crate::error::ExpectInvariant;
 use crate::facts::LiteralValue;
 
 /// Parsed predicate AST. Closure-compiled at rule-load time; never
@@ -370,7 +371,7 @@ pub fn parse_predicate(value: &serde_json::Value) -> Result<Predicate, ParseErro
     // Each top-level key is a path; each value is either a literal
     // (sugar for eq) or an op-block.
     if map.len() == 1 {
-        let (path_str, val) = map.iter().next().expect("non-empty map");
+        let (path_str, val) = map.iter().next().expect_invariant("non-empty map");
         return parse_path_match(path_str, val);
     }
 

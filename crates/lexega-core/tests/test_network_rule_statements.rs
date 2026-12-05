@@ -94,6 +94,27 @@ fn test_network_rule_values_changed_medium() {
     );
 }
 
+/// `SET COMMENT` writes a property of the rule, as `UNSET COMMENT` removes
+/// one; the value list alone has a rule of its own.
+#[test]
+fn a_comment_set_on_a_network_rule_changes_its_properties() {
+    for sql in [
+        "ALTER NETWORK RULE r1 SET COMMENT = 'updated';",
+        "ALTER NETWORK RULE IF EXISTS d1.s1.r1 SET COMMENT = 'updated';",
+        "ALTER NETWORK RULE r1 SET VALUE_LIST = ('api.example.com:443') COMMENT = 'updated';",
+        "ALTER NETWORK RULE r1 UNSET COMMENT;",
+    ] {
+        let entries = analyze_and_get_entries(sql);
+        assert!(
+            entries.contains("SNW-NETRULE-CHG"),
+            "{sql}: got {entries:?}"
+        );
+    }
+    let entries =
+        analyze_and_get_entries("ALTER NETWORK RULE r1 SET VALUE_LIST = ('api.example.com:443');");
+    assert!(!entries.contains("SNW-NETRULE-CHG"), "got {entries:?}");
+}
+
 #[test]
 fn test_network_rule_drop() {
     let rules = analyze_and_get_rules("DROP NETWORK RULE IF EXISTS r1;");

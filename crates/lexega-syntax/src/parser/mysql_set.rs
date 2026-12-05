@@ -25,10 +25,21 @@ use crate::ast::types::{
     AstMysqlSetCharacterSet, AstMysqlSetDefaultRole, AstMysqlSetKind, AstMysqlSetNames,
     AstMysqlSetPassword, AstMysqlSetRole, AstMysqlSetTarget, AstMysqlSetTransaction, AstStmt,
 };
-use crate::error::{ParseError, ParseErrorKind, ParseResult, ParseResultExt};
+use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Operator, Punctuation, Span, TokenKind};
-use crate::parser::core::Parser;
+use crate::parser::core::{NamePosition, Parser};
 use crate::parser::principal::LiteralSpelling;
+
+/// The levels of `SET TRANSACTION ISOLATION LEVEL`.
+const ISOLATION_LEVELS: &[&[&str]] = &[
+    &["REPEATABLE", "READ"],
+    &["READ", "COMMITTED"],
+    &["READ", "UNCOMMITTED"],
+    &["SERIALIZABLE"],
+];
+
+/// The access modes of `SET TRANSACTION`.
+const ACCESS_MODES: &[&[&str]] = &[&["READ", "WRITE"], &["READ", "ONLY"]];
 
 impl<'a> Parser<'a> {
     pub(crate) fn try_parse_mysql_set_stmt(&mut self) -> ParseResult<AstStmt> {
@@ -165,17 +176,7 @@ impl<'a> Parser<'a> {
 
         let value = crate::parser::scripting::try_parse_expr_scripting(self)?;
         self.record_assigned_secret(mysql_set_target_span(&target), &value);
-        // A user variable names no setting; a system variable is one, by
-        // its name without `@@` and the scope written before it.
-        let setting = match &target {
-            AstMysqlSetTarget::UserVar { .. } => None,
-            AstMysqlSetTarget::SystemAtAt { name_span } => {
-                Some(system_variable_name(*name_span, self.source))
-            }
-            AstMysqlSetTarget::System { name_span, .. } => Some(*name_span),
-        };
-        self.record_setting_expression(setting, value.span());
-        let end = crate::parser::scripting::expr_span_end(&value);
+        let end = value.span().end;
 
         Ok(AstMysqlSetAssignment {
             node_id: self.id_gen.next(),
@@ -494,34 +495,58 @@ impl<'a> Parser<'a> {
             }
             Some(tok) if tok.lexeme(self.source).eq_ignore_ascii_case("ALL") => {
                 let all_span = self.consume_one_token_span().unwrap_or(role_span);
-                let except_roles_span = if let Some(next) = self.peek_non_trivia() {
-                    if next.lexeme(self.source).eq_ignore_ascii_case("EXCEPT") {
-                        let start = next.span.start;
-                        self.advance(); // EXCEPT
-                        let end = self.consume_to_stmt_end(start);
-                        Some(Span { start, end })
-                    } else {
-                        None
+                let except = self
+                    .peek_non_trivia()
+                    .is_some_and(|next| next.lexeme(self.source).eq_ignore_ascii_case("EXCEPT"));
+                let except_roles_span = except.then(|| {
+                    let except = self.advance().expect_invariant("EXCEPT peeked above").span;
+                    let roles = self.take_accounts().unwrap_or(except);
+                    Span {
+                        start: except.start,
+                        end: roles.end,
                     }
-                } else {
-                    None
-                };
+                });
                 AstMysqlRoleSpec::All {
                     span: all_span,
                     except_roles_span,
                 }
             }
-            Some(tok) => {
-                let start = tok.span.start;
-                let end = self.consume_to_stmt_end(start);
-                AstMysqlRoleSpec::Roles {
-                    span: Span { start, end },
-                }
-            }
-            None => AstMysqlRoleSpec::Roles { span: role_span },
+            Some(_) | None => AstMysqlRoleSpec::Roles {
+                span: self.take_accounts().unwrap_or(role_span),
+            },
         };
 
         Ok(AstMysqlSetRole { role_span, spec })
+    }
+
+    /// The index past the user or role name at `i`: a string or a name, and
+    /// its `@host`. A template may write any of them.
+    fn mysql_account_end(&self, i: usize) -> Option<usize> {
+        let part = |i: usize| {
+            self.literal_end(i).or_else(|| {
+                self.name_span_at(i, NamePosition::Object)
+                    .map(|(past, _)| past)
+            })
+        };
+        let user = part(i)?;
+        let host = self.mysql_account_host_at(user).map(|(past, _)| past);
+        let templated_host = || {
+            let at = self.tokens.get(user)?;
+            matches!(at.kind, TokenKind::Operator(Operator::At))
+                .then(|| part(user + 1))
+                .flatten()
+        };
+        Some(host.or_else(templated_host).unwrap_or(user))
+    }
+
+    /// Takes the user or role names, apart by commas, at the current token;
+    /// their span. `None`, taking nothing, where none is written.
+    fn take_accounts(&mut self) -> Option<Span> {
+        self.skip_trivia();
+        let from = self.idx;
+        let end = self.comma_list_end(from, |i| self.mysql_account_end(i))?;
+        self.record_unparsed_secrets_of(|p| p.idx = end);
+        self.tokens_span(from, end)
     }
 
     fn parse_set_default_role(&mut self) -> ParseResult<AstMysqlSetDefaultRole> {
@@ -529,51 +554,40 @@ impl<'a> Parser<'a> {
             .advance()
             .map(|t| t.span)
             .unwrap_or_else(|| self.current_span());
-        let role_span = self.advance().map(|t| t.span).unwrap_or(default_span);
-
-        // roles: NONE | ALL | role list — up to TO.
-        let roles_start = self
+        let empty = |at: u32| Span { start: at, end: at };
+        let role = self
             .peek_non_trivia()
-            .map(|t| t.span.start)
-            .unwrap_or(role_span.end);
-        let mut roles_end = roles_start;
-        let mut to_span = Span {
-            start: roles_start,
-            end: roles_start,
-        };
-        while let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::To))
-                || tok.lexeme(self.source).eq_ignore_ascii_case("TO")
-            {
-                to_span = tok.span;
-                self.advance(); // TO
-                break;
-            }
-            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Semi))
-                || matches!(tok.kind, TokenKind::Eof)
-            {
-                break;
-            }
-            if let Some(t) = self.advance() {
-                roles_end = t.span.end;
-            } else {
-                break;
-            }
-        }
-        let roles_span = Span {
-            start: roles_start,
-            end: roles_end,
+            .is_some_and(|t| t.lexeme(self.source).eq_ignore_ascii_case("ROLE"));
+        let role_span = match role {
+            true => self.advance().expect_invariant("ROLE peeked above").span,
+            false => empty(default_span.end),
         };
 
-        let users_start = self
+        // roles: NONE | ALL | role list.
+        self.skip_trivia();
+        let roles_from = self.idx;
+        let roles_end = self
+            .any_words_end(roles_from, &[&["NONE"], &["ALL"]])
+            .or_else(|| self.comma_list_end(roles_from, |i| self.mysql_account_end(i)))
+            .filter(|_| role)
+            .unwrap_or(roles_from);
+        self.idx = roles_end;
+        let roles_span = self
+            .tokens_span(roles_from, roles_end)
+            .unwrap_or(empty(role_span.end));
+
+        let to = self
             .peek_non_trivia()
-            .map(|t| t.span.start)
-            .unwrap_or(to_span.end);
-        let users_end = self.consume_to_stmt_end(users_start);
-        let users_span = Span {
-            start: users_start,
-            end: users_end,
+            .is_some_and(|t| t.lexeme(self.source).eq_ignore_ascii_case("TO"));
+        let to_span = match to && role {
+            true => self.advance().expect_invariant("TO peeked above").span,
+            false => empty(roles_span.end),
         };
+        let users = match to && role {
+            true => self.take_accounts(),
+            false => None,
+        };
+        let users_span = users.unwrap_or(empty(to_span.end));
 
         Ok(AstMysqlSetDefaultRole {
             default_span,
@@ -592,45 +606,30 @@ impl<'a> Parser<'a> {
             .advance()
             .map(|t| t.span)
             .unwrap_or_else(|| self.current_span());
-        let chars_start = self
-            .peek_non_trivia()
-            .map(|t| t.span.start)
-            .unwrap_or(transaction_span.end);
-        let chars_end = self.consume_to_stmt_end(chars_start);
+        self.skip_trivia();
+        let from = self.idx;
+        let characteristic = |i: usize| {
+            let level = self
+                .words_end(i, &["ISOLATION", "LEVEL"])
+                .and_then(|level| {
+                    self.any_words_end(level, ISOLATION_LEVELS)
+                        .or_else(|| self.template_word_end(level))
+                });
+            level
+                .or_else(|| self.any_words_end(i, ACCESS_MODES))
+                .or_else(|| self.template_word_end(i))
+        };
+        let end = self.comma_list_end(from, characteristic).unwrap_or(from);
+        self.record_unparsed_secrets_of(|p| p.idx = end);
+        let characteristics_span = self.tokens_span(from, end).unwrap_or(Span {
+            start: transaction_span.end,
+            end: transaction_span.end,
+        });
         Ok(AstMysqlSetTransaction {
             scope_span,
             transaction_span,
-            characteristics_span: Span {
-                start: chars_start,
-                end: chars_end,
-            },
+            characteristics_span,
         })
-    }
-
-    /// Consume significant tokens up to (not including) a top-level
-    /// semicolon or EOF, returning the end position of the last consumed
-    /// token. Parenthesised content is consumed wholesale.
-    fn consume_to_stmt_end(&mut self, start: u32) -> u32 {
-        let from = self.idx;
-        let mut end = start;
-        let mut depth: i32 = 0;
-        while let Some(tok) = self.peek_non_trivia() {
-            match tok.kind {
-                TokenKind::Eof => break,
-                TokenKind::Punctuation(Punctuation::Semi) if depth == 0 => break,
-                TokenKind::Punctuation(Punctuation::LParen) => depth += 1,
-                TokenKind::Punctuation(Punctuation::RParen) => depth -= 1,
-                _ => {}
-            }
-            if let Some(t) = self.advance() {
-                end = t.span.end;
-            } else {
-                break;
-            }
-        }
-        // The text is not read: its secrets are recorded as unparsed text's are.
-        self.record_unparsed_secrets(from, self.idx);
-        end
     }
 
     fn mysql_set_kind_end(&self, kind: &AstMysqlSetKind, fallback: u32) -> u32 {
@@ -649,7 +648,7 @@ impl<'a> Parser<'a> {
                 .or(c.default_span)
                 .map(|s| s.end)
                 .unwrap_or(c.keyword_span.end),
-            AstMysqlSetKind::Password(p) => crate::parser::scripting::expr_span_end(&p.value),
+            AstMysqlSetKind::Password(p) => p.value.span().end,
             AstMysqlSetKind::Role(r) => match &r.spec {
                 AstMysqlRoleSpec::Default { span }
                 | AstMysqlRoleSpec::None { span }
@@ -672,30 +671,6 @@ pub fn mysql_set_target_name_span(target: &AstMysqlSetTarget) -> Span {
         AstMysqlSetTarget::UserVar { name_span }
         | AstMysqlSetTarget::SystemAtAt { name_span }
         | AstMysqlSetTarget::System { name_span, .. } => *name_span,
-    }
-}
-
-/// The name of the system variable `@@[scope.]name` written at `span`:
-/// without its `@@` and the `GLOBAL`, `SESSION`, `LOCAL`, `PERSIST` or
-/// `PERSIST_ONLY` scope written before it ("Using System Variables").
-fn system_variable_name(span: Span, source: &str) -> Span {
-    let Some(written) = source.get(span.start as usize..span.end as usize) else {
-        return span;
-    };
-    let mut skip = written.len() - written.trim_start_matches('@').len();
-    let rest = &written[skip..];
-    if let Some(scope) = ["global.", "session.", "local.", "persist.", "persist_only."]
-        .iter()
-        .find(|scope| {
-            rest.get(..scope.len())
-                .is_some_and(|written| written.eq_ignore_ascii_case(scope))
-        })
-    {
-        skip += scope.len();
-    }
-    Span {
-        start: span.start + skip as u32,
-        end: span.end,
     }
 }
 

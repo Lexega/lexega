@@ -10,6 +10,7 @@
 //! `SECURE` hides the function definition — the only governance-relevant
 //! recognition primitive at the CREATE site.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::types::AstCreateDataMetricFunction;
 use crate::ast::{AstDrop, NodeId};
 use crate::ir::utils::slice_span;
@@ -40,8 +41,8 @@ pub struct DataMetricFunctionTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct DataMetricFunctionOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -55,8 +56,7 @@ pub fn lower_create_data_metric_function_to_plan(
         target: Some(target_from_span(source, s.name_span)),
         is_secure: s.secure_span.is_some(),
         options: DataMetricFunctionOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         node_id: s.node_id,
@@ -78,8 +78,7 @@ pub fn lower_drop_data_metric_function_to_plan(
             .map(|name| target_from_span(source, name.span)),
         is_secure: false,
         options: DataMetricFunctionOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         node_id: s.node_id,

@@ -283,9 +283,14 @@ END;"#;
     assert_eq!(stmts.len(), 1, "Should parse as a single statement");
     match &stmts[0] {
         AstStmt::CreateProcedure(proc) => {
-            assert!(proc.or_alter_span.is_some(), "or_alter_span should be set");
             assert!(
-                proc.or_replace_span.is_none(),
+                proc.or_clause
+                    .is_some_and(|c| c.word == lexega_syntax::ast::AstOrWord::Alter),
+                "or_alter_span should be set"
+            );
+            assert!(
+                proc.or_clause
+                    .is_none_or(|c| c.word != lexega_syntax::ast::AstOrWord::Replace),
                 "or_replace_span should be None"
             );
         }
@@ -308,9 +313,14 @@ END;"#;
     assert_eq!(stmts.len(), 1, "Should parse as a single statement");
     match &stmts[0] {
         AstStmt::CreateFunction(func) => {
-            assert!(func.or_alter_span.is_some(), "or_alter_span should be set");
             assert!(
-                func.or_replace_span.is_none(),
+                func.or_clause
+                    .is_some_and(|c| c.word == lexega_syntax::ast::AstOrWord::Alter),
+                "or_alter_span should be set"
+            );
+            assert!(
+                func.or_clause
+                    .is_none_or(|c| c.word != lexega_syntax::ast::AstOrWord::Replace),
                 "or_replace_span should be None"
             );
         }
@@ -328,9 +338,14 @@ fn test_ast_create_or_alter_view_has_or_alter_span() {
     assert_eq!(stmts.len(), 1, "Should parse as a single statement");
     match &stmts[0] {
         AstStmt::CreateView(view) => {
-            assert!(view.or_alter_span.is_some(), "or_alter_span should be set");
             assert!(
-                view.or_replace_span.is_none(),
+                view.or_clause
+                    .is_some_and(|c| c.word == lexega_syntax::ast::AstOrWord::Alter),
+                "or_alter_span should be set"
+            );
+            assert!(
+                view.or_clause
+                    .is_none_or(|c| c.word != lexega_syntax::ast::AstOrWord::Replace),
                 "or_replace_span should be None"
             );
         }
@@ -353,11 +368,13 @@ END;"#;
     match &stmts[0] {
         AstStmt::CreateProcedure(proc) => {
             assert!(
-                proc.or_alter_span.is_none(),
+                proc.or_clause
+                    .is_none_or(|c| c.word != lexega_syntax::ast::AstOrWord::Alter),
                 "or_alter_span should be None for plain CREATE"
             );
             assert!(
-                proc.or_replace_span.is_none(),
+                proc.or_clause
+                    .is_none_or(|c| c.word != lexega_syntax::ast::AstOrWord::Replace),
                 "or_replace_span should be None for plain CREATE"
             );
         }

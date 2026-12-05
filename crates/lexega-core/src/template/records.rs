@@ -24,9 +24,15 @@ pub enum PlaceholderKind {
     Var,
     /// Invocation context (run_started_at, etc.)
     InvocationContext,
-    /// Unrecognized macro, filter, or test that rendered with a lenient
-    /// fallback value instead of failing
+    /// Unrecognized filter or test, or a function dbt defines that the
+    /// renderer does not compute, that rendered with a lenient fallback
+    /// value instead of failing
     UnknownConstruct,
+    /// A call of a macro that neither the project, its packages, dbt nor
+    /// Jinja defines, which dbt refuses to compile. Its stand-in is SQL
+    /// text the run cannot see: an expression read as an unknown value,
+    /// text where a statement starts read as a statement not parsed.
+    UnresolvedMacro,
     /// Undefined Jinja variable interpolation (`{{ user_input }}`) — a template
     /// hole where a value splices in at run time. Rendered as a placeholder
     /// sentinel rather than an empty string so downstream analysis sees the
@@ -35,7 +41,7 @@ pub enum PlaceholderKind {
 }
 
 /// Record of a placeholder inserted during rendering
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaceholderRecord {
     /// Unique ID for this placeholder (used in sentinel token)
     pub placeholder_id: u32,
@@ -72,8 +78,6 @@ pub enum DependencyKind {
         name: String,
         default_value: Option<String>,
     },
-    /// config(...) - model configuration
-    Config { args: Vec<(String, String)> },
 }
 
 /// Record of a dbt dependency discovered during rendering

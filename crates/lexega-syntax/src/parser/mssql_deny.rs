@@ -11,7 +11,7 @@
 //! - `grantees: Vec<AstGrantee>` — who is denied (consumers normalize
 //!   the names, e.g. to recognize `public`).
 //! - `cascade: Option<Span>` — the `CASCADE` option.
-//! - `as_principal: Option<AstDenyAs>` — the `AS <principal>` clause.
+//! - `grantor: Option<AstGrantor>` — the `AS <principal>` clause.
 //!
 //! The `ON [class::]securable` clause is kept typed as a GRANT's object is.
 //!
@@ -31,16 +31,18 @@
 //! empty, no grantees, and `object_span = None`. This keeps parsing
 //! permissive: malformed DENY never aborts the script.
 
-use crate::ast::{AstDeny, AstDenyAs, AstDenyObject, AstGrantee, AstPrivilegeList, AstStmt};
+use crate::ast::{
+    AstDeny, AstDenyObject, AstGrantee, AstGrantor, AstImpliedSecurable, AstPrivilegeList, AstStmt,
+};
 use crate::error::{ParseResult, ParseResultExt};
 use crate::lexer::token::{Span, TokenKind};
 use crate::lexer::{Keyword, Punctuation};
 use crate::parser::core::Parser;
 use crate::parser::grant::{
-    body_start_pos_after, consume_to_terminator, current_position, expect_keyword, parse_grantee,
-    parse_privilege_list, peek_lexeme_eq,
+    body_start_pos_after, current_position, expect_keyword, parse_grantee, parse_privilege_list,
+    peek_lexeme_eq,
 };
-use crate::parser::mssql_grant::parse_mssql_grant_object;
+use crate::parser::mssql_grant::{implied_securable, parse_mssql_grant_object};
 
 /// Parse a `DENY ...` statement. Always succeeds: typed-parse failure
 /// degrades to an [`AstDeny`] with empty `privileges` / `grantees`, so
@@ -54,29 +56,39 @@ pub(crate) fn parse_deny(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
     let body_start_idx = p.idx;
     let body_start_pos = body_start_pos_after(deny_kw);
 
-    let (privileges, object_span, grantees, cascade, as_principal) = match try_parse_deny_body(p) {
-        Ok(parts) => parts,
+    let DenyBody {
+        privileges,
+        object_span,
+        implied_securable,
+        grantees,
+        cascade,
+        grantor,
+    } = match try_parse_deny_body(p) {
+        Ok(body) => body,
         Err(_) => {
             // Roll back and consume to semicolon. The unparsed
             // body becomes a synthetic `privileges` list with no
             // entries.
             p.idx = body_start_idx;
-            let body_end = consume_to_terminator(p);
+            let body_end = p
+                .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                .end;
             let synthetic_span = Span {
                 start: body_start_pos,
                 end: body_end,
             };
-            (
-                AstPrivilegeList {
+            DenyBody {
+                privileges: AstPrivilegeList {
                     all: None,
                     privileges: Vec::new(),
                     span: synthetic_span,
                 },
-                None,
-                Vec::new(),
-                None,
-                None,
-            )
+                object_span: None,
+                implied_securable: None,
+                grantees: Vec::new(),
+                cascade: None,
+                grantor: None,
+            }
         }
     };
 
@@ -91,23 +103,25 @@ pub(crate) fn parse_deny(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         keyword_span,
         privileges,
         object_span,
+        implied_securable,
         grantees,
         cascade,
-        as_principal,
+        grantor,
         semicolon_token: None,
     })))
 }
 
-#[allow(clippy::type_complexity)]
-fn try_parse_deny_body(
-    p: &mut Parser<'_>,
-) -> ParseResult<(
-    AstPrivilegeList,
-    Option<AstDenyObject>,
-    Vec<AstGrantee>,
-    Option<Span>,
-    Option<AstDenyAs>,
-)> {
+/// The parts of a `DENY` after its keyword.
+struct DenyBody {
+    privileges: AstPrivilegeList,
+    object_span: Option<AstDenyObject>,
+    implied_securable: Option<AstImpliedSecurable>,
+    grantees: Vec<AstGrantee>,
+    cascade: Option<Span>,
+    grantor: Option<AstGrantor>,
+}
+
+fn try_parse_deny_body(p: &mut Parser<'_>) -> ParseResult<DenyBody> {
     // 1) Privilege list (or `ALL [PRIVILEGES]`).
     let privileges = parse_privilege_list(p)?;
 
@@ -168,6 +182,10 @@ fn try_parse_deny_body(
     } else {
         None
     };
+    // A permission written with no ON is on the securable its names imply.
+    let implied = object_span
+        .is_none()
+        .then(|| implied_securable(&privileges));
 
     // 3) `TO <principal> [, <principal>]*`.
     expect_keyword(p, Keyword::To, "TO")?;
@@ -192,12 +210,12 @@ fn try_parse_deny_body(
     };
 
     // 5) Trailing `AS <principal>` (optional).
-    let as_principal = if peek_token_kind(p, TokenKind::Keyword(Keyword::As)) {
+    let grantor = if peek_token_kind(p, TokenKind::Keyword(Keyword::As)) {
         let as_tok = p
             .advance()
             .ok_or_eof(p.current_span(), vec!["AS".to_string()])?;
-        let principal_name_span = p.parse_qualified_name_span()?;
-        Some(AstDenyAs {
+        let principal_name_span = p.parse_principal_span()?;
+        Some(AstGrantor {
             keyword_span: as_tok.span,
             principal_name_span,
         })
@@ -205,7 +223,14 @@ fn try_parse_deny_body(
         None
     };
 
-    Ok((privileges, object_span, grantees, cascade, as_principal))
+    Ok(DenyBody {
+        privileges,
+        object_span,
+        implied_securable: implied,
+        grantees,
+        cascade,
+        grantor,
+    })
 }
 
 #[inline]

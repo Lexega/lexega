@@ -8,7 +8,7 @@
 //! (WHERE, FROM, JOIN, SELECT, etc.) without full parsing.
 
 use crate::analyzer::ImpactZone;
-use crate::lexer::{tokenize, Keyword, Punctuation, TokenKind};
+use crate::lexer::{Keyword, Punctuation, TokenKind};
 use crate::template::records::PlaceholderRecord;
 
 /// Classify a placeholder's impact zone based on its position in rendered SQL
@@ -29,12 +29,28 @@ pub fn classify_placeholders(
     placeholders: &[PlaceholderRecord],
 ) -> Vec<ImpactZone> {
     // A placeholder with no position (control flow, or one in a branch not
-    // rendered) is not in the SQL output.
-    let mut zones = vec![ImpactZone::Other; placeholders.len()];
+    // rendered) is not in the SQL output. The stand-in of a macro call the
+    // run could not resolve is SQL text of any shape: wherever it stands,
+    // what it does to the statement is not known.
+    let placed = |placeholder: &PlaceholderRecord| {
+        placeholder.render_start != 0 || placeholder.render_end != 0
+    };
+    let unresolved_macro = |placeholder: &PlaceholderRecord| {
+        placeholder.kind == crate::template::records::PlaceholderKind::UnresolvedMacro
+    };
+    let mut zones: Vec<ImpactZone> = placeholders
+        .iter()
+        .map(
+            |placeholder| match placed(placeholder) && unresolved_macro(placeholder) {
+                true => ImpactZone::Unknown,
+                false => ImpactZone::Other,
+            },
+        )
+        .collect();
     let mut positioned: Vec<(usize, usize)> = placeholders
         .iter()
         .enumerate()
-        .filter(|(_, placeholder)| placeholder.render_start != 0 || placeholder.render_end != 0)
+        .filter(|(_, placeholder)| placed(placeholder) && !unresolved_macro(placeholder))
         .map(|(index, placeholder)| (placeholder.render_start, index))
         .collect();
     if positioned.is_empty() {
@@ -44,7 +60,8 @@ pub fn classify_placeholders(
     let mut pending = positioned.into_iter().peekable();
 
     // Tokenize and track clause context
-    let lex_result = tokenize(rendered_sql);
+    let lex_result =
+        crate::ir::normalize::tokenize_in_force(rendered_sql, &crate::dialect::SnowflakeDialect);
 
     // Track the current clause context as we scan tokens
     let mut current_zone = ImpactZone::Unknown;

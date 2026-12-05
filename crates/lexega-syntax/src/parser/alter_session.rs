@@ -17,7 +17,7 @@
 
 use crate::ast::{
     AstAlterSession, AstAlterSessionAction, AstSessionSetParam, AstSessionUnsetParam,
-    AstSessionValueKind, AstStmt,
+    AstSettingValueKind, AstStmt,
 };
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::token::LiteralKind;
@@ -164,9 +164,8 @@ impl<'a> Parser<'a> {
             let value_tok = self
                 .advance()
                 .ok_or_eof(self.current_span(), vec!["parameter value".to_string()])?;
-            let value_kind = session_value_kind(&value_tok.kind);
+            let value_kind = setting_value_kind(&value_tok.kind);
             let value_span = value_tok.span;
-            self.record_setting_expression(Some(name_span), value_span);
 
             params.push(AstSessionSetParam {
                 name_span,
@@ -218,19 +217,57 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Map a value token's kind to the captured [`AstSessionValueKind`]. The outer
-/// non-literal fallback is the sanctioned TokenKind-fallback idiom for parsers.
-fn session_value_kind(kind: &TokenKind) -> AstSessionValueKind {
+/// The kind of a value written as the one token of `kind`.
+pub(crate) fn setting_value_kind(kind: &TokenKind) -> AstSettingValueKind {
     match kind {
         TokenKind::Literal(lit) => match lit {
-            LiteralKind::String | LiteralKind::StringFragment => AstSessionValueKind::String,
-            LiteralKind::Number => AstSessionValueKind::Number,
-            LiteralKind::Boolean => AstSessionValueKind::Boolean,
-            LiteralKind::Position
-            | LiteralKind::Parameter
-            | LiteralKind::Money
-            | LiteralKind::Null => AstSessionValueKind::Other,
+            LiteralKind::String | LiteralKind::StringFragment => AstSettingValueKind::String,
+            LiteralKind::Number => AstSettingValueKind::Number,
+            LiteralKind::Boolean => AstSettingValueKind::Boolean,
+            LiteralKind::Null => AstSettingValueKind::Null,
+            LiteralKind::Position | LiteralKind::Parameter | LiteralKind::Money => {
+                AstSettingValueKind::Other
+            }
         },
-        _ => AstSessionValueKind::Other,
+        TokenKind::Identifier { .. } | TokenKind::Keyword(_) => AstSettingValueKind::Name,
+        TokenKind::Operator(_)
+        | TokenKind::Punctuation(_)
+        | TokenKind::LineComment
+        | TokenKind::BlockComment
+        | TokenKind::JinjaComment
+        | TokenKind::JinjaExprOpen
+        | TokenKind::JinjaExprClose
+        | TokenKind::JinjaStmtOpen
+        | TokenKind::JinjaStmtClose
+        | TokenKind::JinjaPipe
+        | TokenKind::JinjaTilde
+        | TokenKind::JinjaDoubleStar
+        | TokenKind::JinjaDoubleSlash
+        | TokenKind::JinjaDoubleEq
+        | TokenKind::JinjaAnd
+        | TokenKind::JinjaOr
+        | TokenKind::JinjaNot
+        | TokenKind::JinjaIn
+        | TokenKind::JinjaIs
+        | TokenKind::JinjaTrue
+        | TokenKind::JinjaFalse
+        | TokenKind::JinjaNull
+        | TokenKind::JinjaIf
+        | TokenKind::JinjaElif
+        | TokenKind::JinjaElse
+        | TokenKind::JinjaEndIf
+        | TokenKind::JinjaFor
+        | TokenKind::JinjaEndFor
+        | TokenKind::JinjaSet
+        | TokenKind::JinjaEndSet
+        | TokenKind::JinjaDocs
+        | TokenKind::JinjaEndDocs
+        | TokenKind::JinjaFilter
+        | TokenKind::JinjaEndFilter
+        | TokenKind::JinjaCall
+        | TokenKind::JinjaEndCall
+        | TokenKind::Placeholder
+        | TokenKind::Eof
+        | TokenKind::Unknown => AstSettingValueKind::Other,
     }
 }

@@ -68,7 +68,7 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         // BqExportData reads a table and writes to external storage;
         // classifies as DmlRead for read-set attribution. The
         // destination (GCS / file) is not tracked as a table.
-        K::BqExportData => StatementClassification::DmlRead,
+        K::BqExportData | K::DbxInsertDirectory => StatementClassification::DmlRead,
 
         // Security: privileges, policies, principals, server config
         K::Grant
@@ -132,6 +132,9 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::CreateSecurityIntegration
         | K::AlterSecurityIntegration
         | K::DropSecurityIntegration
+        | K::CreateCatalogIntegration
+        | K::AlterCatalogIntegration
+        | K::DropCatalogIntegration
         | K::AlterReplicationGroup
         | K::AlterFailoverGroup
         | K::CreateReplicationGroup
@@ -155,6 +158,7 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::RenameTable
         | K::CloneTable
         | K::UndropTable
+        | K::UndropVolume
         | K::DropAllRowAccessPolicies
         | K::CreateView
         | K::AlterView
@@ -206,6 +210,7 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::DropProcedure
         | K::CreateFunction
         | K::AlterFunction
+        | K::AlterRoutine
         | K::DropFunction
         | K::CreateExternalFunction
         | K::CreateDataMetricFunction
@@ -237,6 +242,9 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::DropTask
         | K::CreateEvent
         | K::AlterEvent
+        | K::MssqlCreateEventSession
+        | K::MssqlAlterEventSession
+        | K::MssqlCreateEventNotification
         | K::CreateMysqlTrigger
         | K::CreateDynamicTable
         | K::AlterDynamicTable
@@ -275,12 +283,23 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::CreateNotebook
         | K::AlterNotebook
         | K::DropNotebook
+        | K::CreateSnapshot
+        | K::AlterSnapshot
+        | K::DropSnapshot
+        | K::DropObject
+        | K::CreateContact
+        | K::AlterContact
+        | K::DropContact
         | K::CreateSemanticView
         | K::AlterSemanticView
         | K::DropSemanticView
         | K::CreateCortexSearchService
         | K::AlterCortexSearchService
         | K::DropCortexSearchService
+        | K::CreateMcpServer
+        | K::DropMcpServer
+        | K::CreateExternalMcpServer
+        | K::DropExternalMcpServer
         | K::CreateApplication
         | K::AlterApplication
         | K::DropApplication
@@ -351,7 +370,7 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::PgCreatePublication
         | K::PgAlterPublication
         | K::PgDropPublication
-        | K::PgRefreshMatview
+        | K::Refresh
         | K::PgReindex
         | K::PgCluster
         | K::PgCreateAggregate
@@ -371,7 +390,11 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::BqDropSearchIndex
         | K::BqCreateVectorIndex
         | K::BqAlterVectorIndex
-        | K::BqDropVectorIndex => StatementClassification::Ddl,
+        | K::BqDropVectorIndex
+        | K::DbxSetTag
+        | K::DbxUnsetTag
+        | K::DbxSync
+        | K::MssqlCreateRule => StatementClassification::Ddl,
 
         // Control: session state, scripting, transactions, dynamic SQL,
         // observability statements (EXPORT / ASSERT / OPTIMIZE / VACUUM)
@@ -419,7 +442,9 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::CloseCursor
         | K::DeclareHandler
         | K::PgLockTable
-        | K::PgSet
+        | K::SetParameter
+        | K::ResetParameter
+        | K::ShowParameter
         | K::PgDiscard
         | K::PgListen
         | K::PgNotify
@@ -443,7 +468,6 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::Kill
         | K::AlterInstance
         | K::XaTransaction
-        | K::AlterSession
         | K::BqAssert
         | K::Assert
         | K::BqExportModel
@@ -453,7 +477,38 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::DbxDescribeHistory
         | K::DbxRepairTable
         | K::DbxCacheTable
-        | K::DbxUncacheTable => StatementClassification::Control,
+        | K::DbxUncacheTable
+        | K::DbxCreateWidget
+        | K::DbxRemoveWidget
+        | K::DbxCacheSelect
+        | K::DbxClearCache
+        | K::DbxConvertToDelta
+        | K::DbxReorg
+        | K::DeclareCondition
+        | K::Signal
+        | K::Resignal
+        | K::Raise
+        | K::GetDiagnostics
+        | K::Return
+        | K::Break
+        | K::Continue
+        | K::Assign
+        | K::Null
+        | K::Await
+        | K::Cancel
+        | K::Goto
+        | K::Label
+        | K::DropVariable
+        | K::UnlockTables
+        | K::DbxGenerate => StatementClassification::Control,
+        K::DbxCreateRecipient | K::DbxAlterRecipient | K::DbxAlterProvider => {
+            StatementClassification::Ddl
+        }
+        K::DbxAddJar | K::DbxAddFile | K::DbxAddArchive => StatementClassification::Control,
+        K::DbxListJar | K::DbxListFile | K::DbxListArchive => StatementClassification::Control,
+        K::DbxCreatePolicy | K::DbxDropPolicy => StatementClassification::Ddl,
+        K::DbxFsckRepair | K::DbxRepairPrivileges => StatementClassification::Control,
+        K::DbxLoadData => StatementClassification::DmlWrite,
 
         // Unknown: lowering failure
         K::Opaque => StatementClassification::Unknown,
@@ -517,6 +572,17 @@ pub struct StatementSemantics {
     /// The routine, task or prepared statement the statement runs, and its
     /// kind.
     pub(crate) run_target: Option<(ObjectKind, TableRef)>,
+
+    /// Objects the statement reads that no query of it reads, with their
+    /// kinds: the source a `CLONE` copies.
+    pub(crate) further_reads: Vec<(ObjectKind, TableRef)>,
+
+    /// What the statement reads from that it cannot name, as written, with
+    /// its kind: each table function the function catalog does not hold
+    /// (`read_files`, `OPENROWSET`, a user's function), whose rows may come
+    /// from any table or file; and the files a load into a table reads, a
+    /// stage, named by the URL the statement writes where it writes one.
+    pub(crate) unnamed_reads: Vec<(ObjectKind, String)>,
 
     /// The tables of the three lists that an attached catalog is asked
     /// for, from every fact of the statement.
@@ -905,12 +971,25 @@ impl StatementLedger {
                     .filter(|te| te.in_catalog.is_some())
                     .map(|te| subject(te, span.end)),
             );
-            catalog_subjects.extend(q.writes_table.iter().map(|te| subject(te, span.start)));
+            // The table a `CREATE TABLE … AS` makes is the DDL target below.
+            catalog_subjects.extend(
+                q.writes_table
+                    .iter()
+                    .filter(|te| {
+                        !matches!(
+                            te.access_kind,
+                            crate::facts::query::TableAccessKind::Created
+                        )
+                    })
+                    .map(|te| subject(te, span.start)),
+            );
         }
-        if let Some(target) = ddl_target
-            .as_ref()
-            .filter(|_| target_listed && !self.uncatalogued_ddl_targets.contains(&span.start))
-        {
+        // A name the check does not know is asked of no catalog.
+        if let Some(target) = ddl_target.as_ref().filter(|target| {
+            target_listed
+                && !target.is_unknown()
+                && !self.uncatalogued_ddl_targets.contains(&span.start)
+        }) {
             catalog_subjects.push(CatalogSubject {
                 at: span.start,
                 table: target.clone(),
@@ -944,6 +1023,7 @@ impl StatementLedger {
                 | DdlAction::Grant
                 | DdlAction::Revoke => true,
                 DdlAction::Configure
+                | DdlAction::Inspect
                 | DdlAction::ControlFlow
                 | DdlAction::Transaction
                 | DdlAction::Backup
@@ -969,10 +1049,79 @@ impl StatementLedger {
             .filter(|_| changes_target)
             .flat_map(|d| d.targets.iter().skip(1));
         let granted_further = fact.privilege.iter().flat_map(|p| p.targets.iter().skip(1));
+        // A flow writes its target table, whatever the statement names.
+        let flow_target = fact
+            .ddl
+            .iter()
+            .filter_map(|ddl| ddl.flow.as_ref()?.target.as_ref())
+            .map(|table| (ObjectKind::Table, facts_tableref_to_metadata(table)));
         let further_objects: Vec<(ObjectKind, TableRef)> = changed_further
             .chain(granted_further)
             .map(|obj| (obj.kind, facts_tableref_to_metadata(&obj.name)))
+            .chain(flow_target)
             .collect();
+        // The object a `SHOW` or `DESCRIBE` reads the definition of.
+        let inspected = fact
+            .ddl
+            .iter()
+            .filter(|ddl| ddl.action == crate::facts::DdlAction::Inspect)
+            .filter_map(|ddl| ddl.target.as_ref());
+        let further_reads: Vec<(ObjectKind, TableRef)> = fact
+            .ddl
+            .iter()
+            .filter_map(|ddl| ddl.options.clone_source.as_ref())
+            .chain(inspected)
+            .map(|object| (object.kind, facts_tableref_to_metadata(&object.name)))
+            .collect();
+        // Every function the statement reads rows from, a subquery's too.
+        let functions_read = fact
+            .query
+            .iter()
+            .flat_map(|q| &q.reads_function)
+            .filter(|function| match function.origin {
+                crate::facts::query::FunctionOrigin::User => true,
+                crate::facts::query::FunctionOrigin::BuiltIn => false,
+            })
+            .map(|function| (ObjectKind::Function, function.name.raw.clone()));
+        // The files a load into a table reads: a path or a stage, which no
+        // catalog names; named by the URL where the statement writes one.
+        let loads_files = fact.ddl.as_ref().filter(|ddl| {
+            use crate::facts::DdlAction;
+            let loads = match ddl.action {
+                DdlAction::BulkLoad => true,
+                DdlAction::Create
+                | DdlAction::Alter
+                | DdlAction::Drop
+                | DdlAction::Rename
+                | DdlAction::Truncate
+                | DdlAction::Comment
+                | DdlAction::Refresh
+                | DdlAction::Maintenance
+                | DdlAction::Restore
+                | DdlAction::Grant
+                | DdlAction::Revoke
+                | DdlAction::Configure
+                | DdlAction::Inspect
+                | DdlAction::ControlFlow
+                | DdlAction::Transaction
+                | DdlAction::Backup
+                | DdlAction::Execute => false,
+            };
+            loads
+                && ddl
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.kind == ObjectKind::Table)
+        });
+        let files_loaded = loads_files.map(|ddl| {
+            let source = ddl
+                .stage
+                .as_ref()
+                .and_then(|stage| stage.url_literal.as_ref())
+                .map_or_else(String::new, |url| url.text.clone());
+            (ObjectKind::Stage, source)
+        });
+        let unnamed_reads: Vec<(ObjectKind, String)> = functions_read.chain(files_loaded).collect();
 
         let semantics = StatementSemantics {
             classification,
@@ -991,6 +1140,8 @@ impl StatementLedger {
             privilege_target,
             further_objects,
             run_target,
+            further_reads,
+            unnamed_reads,
             catalog_subjects,
         };
 
@@ -1007,37 +1158,13 @@ impl StatementLedger {
 
     /// Derive all metrics from ledger (never store derived values)
     pub fn derive_metrics(&self) -> DerivedMetrics {
-        self.derive_metrics_masking(&|_| false)
-    }
-
-    /// [`Self::derive_metrics`], each table whose text `masked` says a
-    /// report masks named masked whole: the source writes a string literal
-    /// the report does not show in it (`IDENTIFIER('…')`, template code).
-    pub fn derive_metrics_masking(&self, masked: &dyn Fn(Span) -> bool) -> DerivedMetrics {
-        let shown = |t: &TableRef| -> TableRef {
-            match t.span.is_some_and(masked) {
-                true => {
-                    let part = |p: &Option<String>| {
-                        p.as_ref().map(|_| crate::facts::MASKED_VALUE.to_string())
-                    };
-                    TableRef {
-                        server: part(&t.server),
-                        db: part(&t.db),
-                        schema: part(&t.schema),
-                        name: crate::facts::MASKED_VALUE.to_string(),
-                        span: t.span,
-                    }
-                }
-                false => t.clone(),
-            }
-        };
         // Tables Written (DML) = unique set of DmlWrite targets
         let tables_written: HashSet<String> = self
             .entries
             .values()
             .filter(|s| s.classification == StatementClassification::DmlWrite)
             .flat_map(|s| s.tables_written_dml())
-            .map(|t| shown(t).canonical())
+            .map(|t| t.canonical())
             .collect();
 
         // Tables Read = tables from:
@@ -1060,7 +1187,7 @@ impl StatementLedger {
                 )
             })
             .flat_map(|s| s.tables_read())
-            .map(|t| shown(t).canonical())
+            .map(|t| t.canonical())
             .collect();
 
         // DDL Operations = count of statements with classification == Ddl
@@ -1093,7 +1220,7 @@ impl StatementLedger {
                     .iter()
                     .chain(s.tables_written_dml().iter())
                     .chain(s.ddl_object())
-                    .map(shown)
+                    .cloned()
                     .filter_map(|t| t.db)
                     .map(|db| db.to_uppercase())
             })
@@ -1108,7 +1235,7 @@ impl StatementLedger {
                     .iter()
                     .chain(s.tables_written_dml().iter())
                     .chain(s.ddl_object())
-                    .map(shown)
+                    .cloned()
                     .filter_map(|t| {
                         t.schema.as_ref().map(|schema| {
                             if let Some(db) = &t.db {
@@ -1142,24 +1269,36 @@ impl StatementLedger {
             .values()
             .filter(|s| s.classification == StatementClassification::DmlWrite)
             .flat_map(|s| s.tables_written_dml())
-            .map(|t| shown(t).canonical())
+            .map(|t| t.canonical())
             .collect();
 
-        // One subject per statement, in script order: the tables its DML
-        // writes, then the object its DDL changes and the object whose
-        // privileges it changes, each unless already named.
+        // One subject per statement, in script order: the tables it writes
+        // (a DML statement's, a change flow's target, the table a
+        // `CREATE TABLE … AS` fills), then the object its DDL changes and
+        // the object whose privileges it changes, each unless already
+        // named.
         let subjects: Vec<StatementSubject> = self
             .entries
             .values()
             .map(|s| {
-                let mut objects: Vec<SubjectObject> = s
-                    .tables_written_dml()
-                    .iter()
-                    .map(|t| SubjectObject {
-                        kind: ObjectKind::Table,
-                        name: crate::context::node_metadata::TableKey::of(&shown(t)).to_string(),
-                    })
-                    .collect();
+                // Two objects are one where they are the same object, not
+                // where a report shows them alike.
+                let mut objects: Vec<SubjectObject> = Vec::new();
+                // A table a DDL statement writes as its own object (one it
+                // creates and fills) is named below, as the object its DDL
+                // changes, by its own kind.
+                let created = s
+                    .ddl_target
+                    .as_ref()
+                    .filter(|_| s.classification == StatementClassification::Ddl)
+                    .map(|target| SubjectObject::of(ObjectKind::Table, target));
+                for t in &s.tables_written {
+                    let object = SubjectObject::of(ObjectKind::Table, t);
+                    let own = created.as_ref().is_some_and(|created| created.is(&object));
+                    if !own && !objects.iter().any(|o| o.is(&object)) {
+                        objects.push(object);
+                    }
+                }
                 let changed = s.changed_object_kind.zip(s.ddl_target.as_ref());
                 let granted = s
                     .privilege_target
@@ -1171,15 +1310,35 @@ impl StatementLedger {
                     .map(|(kind, target)| (*kind, target));
                 let run = s.run_target.as_ref().map(|(kind, target)| (*kind, target));
                 for (kind, target) in changed.into_iter().chain(granted).chain(further).chain(run) {
-                    let name =
-                        crate::context::node_metadata::TableKey::of(&shown(target)).to_string();
-                    if !objects.iter().any(|o| o.name == name) {
-                        objects.push(SubjectObject { kind, name });
+                    let object = SubjectObject::of(kind, target);
+                    if !objects.iter().any(|o| o.is(&object)) {
+                        objects.push(object);
+                    }
+                }
+                let mut reads: Vec<SubjectObject> = Vec::new();
+                let named = s
+                    .tables_read()
+                    .iter()
+                    .map(|table| SubjectObject::of(ObjectKind::Table, table))
+                    .chain(
+                        s.further_reads
+                            .iter()
+                            .map(|(kind, target)| SubjectObject::of(*kind, target)),
+                    );
+                let unnamed = s.unnamed_reads.iter().map(|(kind, name)| SubjectObject {
+                    kind: *kind,
+                    name: name.clone(),
+                    parts: Vec::new(),
+                });
+                for read in named.chain(unnamed) {
+                    if !reads.iter().any(|r| r.is(&read)) {
+                        reads.push(read);
                     }
                 }
                 StatementSubject {
                     kind: s.kind,
                     objects,
+                    reads,
                     defined: s.defined,
                     runs: Vec::new(),
                     span: s.span,
@@ -1215,6 +1374,10 @@ pub struct StatementSubject {
     /// procedure it calls, a task it executes). Empty for a statement that
     /// acts on none, or none it names.
     pub objects: Vec<SubjectObject>,
+    /// The tables the statement reads, as it names them: a query's, the
+    /// source of a write, the query of a view or `CREATE TABLE … AS`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<SubjectObject>,
     /// The statement is in the body of a procedure, function, trigger,
     /// event, task or rule: the statement that creates that defines it,
     /// and it runs only when that is called or fires.
@@ -1241,6 +1404,35 @@ pub struct SubjectObject {
     /// (quotes removed, unquoted case folded), so two spellings of one
     /// object name it alike; masked where a report masks it.
     pub name: String,
+    /// The parts of the name the statement writes, folded as `name` is
+    /// and never masked: what a policy matches the object by. Empty for a
+    /// name the statement computes when it runs. Never written to a report.
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub parts: Vec<String>,
+}
+
+impl SubjectObject {
+    /// Whether `other` is this object: the same parts, or, for names
+    /// computed when the statement runs, which have none, the same text.
+    fn is(&self, other: &SubjectObject) -> bool {
+        self.parts == other.parts && self.name == other.name
+    }
+
+    /// The object of `kind` the statement names as `table`.
+    fn of(kind: ObjectKind, table: &TableRef) -> Self {
+        let key = crate::context::node_metadata::TableKey::of(table).to_string();
+        // A name the check does not know has no parts a policy can match.
+        let parts = match table.unknown {
+            Some(_) => Vec::new(),
+            None => crate::facts::identity::split_canonical(&key),
+        };
+        Self {
+            kind,
+            parts,
+            name: key,
+        }
+    }
 }
 
 /// All metrics derived from ledger (never stored in ledger)
@@ -1274,6 +1466,10 @@ fn facts_tableref_to_metadata(t: &crate::facts::identity::TableRef) -> TableRef 
         schema: t.schema.as_ref().map(|id| id.raw.clone()),
         name: t.name.raw.clone(),
         span: t.source_span,
+        unknown: t
+            .unknown
+            .as_ref()
+            .map(crate::facts::identity::UnknownTable::name),
     }
 }
 
@@ -1288,8 +1484,7 @@ impl MetricsCollector {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_statement_kind, CatalogSubject, StatementLedger, StatementSemantics,
-        StatementSubject, SubjectObject,
+        classify_statement_kind, CatalogSubject, StatementLedger, StatementSemantics, SubjectObject,
     };
     use crate::ast::NodeId;
     use crate::context::node_metadata::TableRef;
@@ -1305,6 +1500,7 @@ mod tests {
                 schema: None,
                 name: "t".to_string(),
                 span: None,
+                unknown: None,
             },
             in_catalog: None,
             queried: false,
@@ -1358,6 +1554,8 @@ mod tests {
                 privilege_target: None,
                 further_objects: Vec::new(),
                 run_target: None,
+                further_reads: Vec::new(),
+                unnamed_reads: Vec::new(),
                 catalog_subjects: Vec::new(),
             },
         );
@@ -1371,39 +1569,8 @@ mod tests {
             schema: None,
             name: name.to_string(),
             span: Some(span),
+            unknown: None,
         }
-    }
-
-    #[test]
-    fn a_subject_names_a_masked_object_masked() {
-        let _folding = crate::ir::normalize::default_folding();
-        let statement = Span { start: 0, end: 40 };
-        let name = Span { start: 12, end: 20 };
-        let ledger = ledger_of(
-            StatementKind::Delete,
-            statement,
-            vec![table_at("orders", name)],
-            None,
-        );
-        let subject = |masked: bool| ledger.derive_metrics_masking(&|_| masked).subjects;
-        assert_eq!(
-            subject(false),
-            vec![StatementSubject {
-                kind: StatementKind::Delete,
-                objects: vec![SubjectObject {
-                    kind: ObjectKind::Table,
-                    name: "DB.ORDERS".to_string(),
-                }],
-                defined: false,
-                runs: Vec::new(),
-                span: statement,
-            }]
-        );
-        // Each part is masked.
-        assert_eq!(
-            subject(true)[0].objects[0].name,
-            format!("{0}.{0}", crate::facts::MASKED_VALUE)
-        );
     }
 
     #[test]
@@ -1430,13 +1597,33 @@ mod tests {
             vec![SubjectObject {
                 kind: ObjectKind::View,
                 name: "DB.V".to_string(),
+                parts: vec!["DB".to_string(), "V".to_string()],
             }]
         );
     }
 
     #[test]
-    fn test_metrics_collector_single_db() {
-        // This test would require a real RenderContext
-        // Left as placeholder for integration tests
+    fn a_subject_keeps_two_names_computed_at_run_time_apart() {
+        let _folding = crate::ir::normalize::default_folding();
+        let statement = Span { start: 0, end: 60 };
+        let written = |text: &str, start: u32| {
+            TableRef::named_when_run(
+                text.to_string(),
+                Span {
+                    start,
+                    end: start + 16,
+                },
+            )
+        };
+        let ledger = ledger_of(
+            StatementKind::Insert,
+            statement,
+            vec![written("IDENTIFIER(:a)", 12), written("IDENTIFIER(:b)", 40)],
+            None,
+        );
+        let objects = &ledger.derive_metrics().subjects[0].objects;
+        assert_eq!(objects.len(), 2, "{objects:?}");
+        // Neither has a part a policy pattern could match.
+        assert!(objects.iter().all(|object| object.parts.is_empty()));
     }
 }

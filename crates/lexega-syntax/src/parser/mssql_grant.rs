@@ -14,9 +14,11 @@
 //! ```
 //!
 //! Three shape differences from Snowflake drive the dialect split:
-//! - **Optional `ON` clause** — server-tier permissions (`CONTROL SERVER`,
-//!   `ALTER ANY LOGIN`, `VIEW ANY DATABASE`, …) omit `ON` entirely. The
-//!   resulting [`AstPrivilegeGrantBody`] carries an empty `objects` vec.
+//! - **Optional `ON` clause** — a permission written with no `ON` carries
+//!   an empty `objects` vec, and the securable its names imply
+//!   (`implied_securable`): the server for a server permission
+//!   (`CONTROL SERVER`, `ALTER ANY LOGIN`, `VIEW ANY DATABASE`, …), else the
+//!   database the statement runs in (`CONTROL`, `ALTER ANY USER`).
 //! - **Class qualifier** — `LOGIN::sa`, `SCHEMA::dbo`, `OBJECT::dbo.t`,
 //!   `USER::etl_user`, `DATABASE::db1`. The class lexeme is preserved on
 //!   the produced `AstObjectKind` (typed for `SCHEMA` / `DATABASE`,
@@ -25,7 +27,7 @@
 //!   entry in `body.grantees`.
 //!
 //! The `AS <principal>` ownership-delegation clause is kept on
-//! `AstPrivilegeGrantBody` as [`AstDenyAs`].
+//! `AstPrivilegeGrantBody` as [`AstGrantor`].
 //!
 //! ## Failure semantics
 //!
@@ -35,16 +37,16 @@
 //! statement level due to a malformed GRANT.
 
 use crate::ast::{
-    AstDenyAs, AstGrant, AstGrantObject, AstGrantShape, AstGrantee, AstObjectKind,
-    AstPrivilegeGrantBody, AstStmt,
+    AstGrant, AstGrantObject, AstGrantShape, AstGrantee, AstGrantor, AstImpliedSecurable,
+    AstObjectKind, AstPrivilegeGrantBody, AstPrivilegeKind, AstPrivilegeList, AstStmt,
 };
 use crate::error::{ExpectInvariant, ParseResult, ParseResultExt};
 use crate::lexer::token::{Span, TokenKind};
 use crate::lexer::{Keyword, Operator, Punctuation};
 use crate::parser::core::Parser;
 use crate::parser::grant::{
-    body_start_pos_after, consume_column_list, consume_to_terminator, consume_with_grant_option,
-    current_position, expect_keyword, parse_grantee, parse_privilege_list,
+    body_start_pos_after, consume_column_list, consume_with_grant_option, current_position,
+    expect_keyword, parse_grantee, parse_privilege_list,
 };
 
 /// Parse a T-SQL `GRANT ...` statement. Always succeeds: typed-parse
@@ -62,11 +64,15 @@ pub(crate) fn parse_grant_mssql(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
         Ok(body) => AstGrantShape::Privilege(body),
         Err(_) => {
             p.idx = body_start_idx;
-            let body_end = consume_to_terminator(p);
+            let body_end = p
+                .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                .end;
             AstGrantShape::Unparsed {
-                body_span: Span {
-                    start: body_start_pos,
-                    end: body_end,
+                body: crate::ast::UnreadText {
+                    span: Span {
+                        start: body_start_pos,
+                        end: body_end,
+                    },
                 },
             }
         }
@@ -91,15 +97,13 @@ pub(crate) fn parse_grant_mssql(p: &mut Parser<'_>) -> ParseResult<AstStmt> {
 fn try_parse_privilege_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeGrantBody> {
     let privileges = parse_privilege_list(p)?;
 
-    // Server/account-tier permissions (CONTROL SERVER, ALTER ANY LOGIN,
-    // VIEW ANY DATABASE, ...) omit the ON clause. Detect by peeking for
-    // TO immediately after the privilege list.
-    let objects: Vec<AstGrantObject> = if peek_token_kind(p, TokenKind::Keyword(Keyword::On)) {
+    // A permission written with no ON is on the securable its names imply.
+    let (objects, implied) = if peek_token_kind(p, TokenKind::Keyword(Keyword::On)) {
         let _on = p.advance().expect_invariant("ON token");
         let object = parse_mssql_grant_object(p)?;
-        vec![object]
+        (vec![object], None)
     } else {
-        Vec::new()
+        (Vec::new(), Some(implied_securable(&privileges)))
     };
 
     expect_keyword(p, Keyword::To, "TO")?;
@@ -114,12 +118,12 @@ fn try_parse_privilege_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeGrant
     let with_grant_option = consume_with_grant_option(p);
 
     // Optional trailing `AS <principal>`.
-    let as_principal = if peek_token_kind(p, TokenKind::Keyword(Keyword::As)) {
+    let grantor = if peek_token_kind(p, TokenKind::Keyword(Keyword::As)) {
         let as_tok = p
             .advance()
             .ok_or_eof(p.current_span(), vec!["AS".to_string()])?;
-        let principal_name_span = p.parse_qualified_name_span()?;
-        Some(AstDenyAs {
+        let principal_name_span = p.parse_principal_span()?;
+        Some(AstGrantor {
             keyword_span: as_tok.span,
             principal_name_span,
         })
@@ -130,10 +134,75 @@ fn try_parse_privilege_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeGrant
     Ok(AstPrivilegeGrantBody {
         privileges,
         objects,
+        implied_securable: implied,
         grantees,
         with_grant_option,
-        as_principal,
+        grantor,
+        for_operations: None,
     })
+}
+
+/// SQL Server's server permissions, as "GRANT Server Permissions" lists
+/// them, each word upper-cased and one space apart.
+const SERVER_PERMISSIONS: &[&str] = &[
+    "ADMINISTER BULK OPERATIONS",
+    "ALTER ANY AVAILABILITY GROUP",
+    "ALTER ANY CONNECTION",
+    "ALTER ANY CREDENTIAL",
+    "ALTER ANY DATABASE",
+    "ALTER ANY ENDPOINT",
+    "ALTER ANY EVENT NOTIFICATION",
+    "ALTER ANY EVENT SESSION",
+    "ALTER ANY LINKED SERVER",
+    "ALTER ANY LOGIN",
+    "ALTER ANY SERVER AUDIT",
+    "ALTER ANY SERVER ROLE",
+    "ALTER RESOURCES",
+    "ALTER SERVER STATE",
+    "ALTER SETTINGS",
+    "ALTER TRACE",
+    "AUTHENTICATE SERVER",
+    "CONNECT ANY DATABASE",
+    "CONNECT SQL",
+    "CONTROL SERVER",
+    "CREATE ANY DATABASE",
+    "CREATE AVAILABILITY GROUP",
+    "CREATE DDL EVENT NOTIFICATION",
+    "CREATE ENDPOINT",
+    "CREATE LOGIN",
+    "CREATE SERVER ROLE",
+    "CREATE TRACE EVENT NOTIFICATION",
+    "EXTERNAL ACCESS ASSEMBLY",
+    "IMPERSONATE ANY LOGIN",
+    "SELECT ALL USER SECURABLES",
+    "SHUTDOWN",
+    "UNSAFE ASSEMBLY",
+    "VIEW ANY DATABASE",
+    "VIEW ANY DEFINITION",
+    "VIEW ANY PERFORMANCE DEFINITION",
+    "VIEW ANY SECURITY DEFINITION",
+    "VIEW SERVER PERFORMANCE STATE",
+    "VIEW SERVER SECURITY STATE",
+    "VIEW SERVER STATE",
+];
+
+/// The securable the permissions `privileges`, written with no `ON`, are
+/// on: the server where one of them is a server permission (a statement
+/// grants permissions of one class), else the database the statement runs
+/// in. `ALL` with no `ON` is the database's.
+pub(crate) fn implied_securable(privileges: &AstPrivilegeList) -> AstImpliedSecurable {
+    let server = privileges.privileges.iter().any(|privilege| {
+        if let AstPrivilegeKind::Other { lexemes } = &privilege.kind {
+            SERVER_PERMISSIONS.contains(&lexemes.join(" ").as_str())
+        } else {
+            false
+        }
+    });
+    if server {
+        AstImpliedSecurable::Server
+    } else {
+        AstImpliedSecurable::CurrentDatabase
+    }
 }
 
 /// Parse the MSSQL `[ <class>:: ] <name>` shape into an `AstGrantObject`.
@@ -143,9 +212,10 @@ fn try_parse_privilege_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeGrant
 /// - `DATABASE::<name>` → [`AstObjectKind::Database`]
 /// - `USER::<name>` → [`AstObjectKind::User`]
 /// - `ROLE::<name>` → [`AstObjectKind::Role`]
+/// - `OBJECT::<name>` → [`AstObjectKind::SchemaObject`]
 /// - any other class → [`AstObjectKind::Other`] with the class lexeme
-///   preserved (e.g. `LOGIN::`, `OBJECT::`, `SERVER ROLE::`)
-/// - no class → [`AstObjectKind::Other`] with implicit `OBJECT`
+///   preserved (e.g. `LOGIN::`, `SERVER ROLE::`)
+/// - no class → [`AstObjectKind::SchemaObject`], T-SQL's default class
 pub(crate) fn parse_mssql_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGrantObject> {
     let (object_kind, kind_span) = if peek_two_lexemes_form_class_qualifier(p) {
         let class_tok = p.advance().expect_invariant("class lexeme");
@@ -153,22 +223,18 @@ pub(crate) fn parse_mssql_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGra
         let class_lex = class_tok.lexeme(p.source).to_uppercase();
         let _colon_colon = p.advance().expect_invariant("::");
         let kind = mssql_class_to_object_kind(&class_lex);
-        (kind, class_span)
+        (kind, Some(class_span))
     } else {
         // No class qualifier — MSSQL defaults to OBJECT class.
-        let here = current_position(p);
-        (
-            AstObjectKind::Other {
-                lexemes: vec!["OBJECT".to_string()],
-            },
-            Span {
-                start: here,
-                end: here,
-            },
-        )
+        (AstObjectKind::SchemaObject, None)
     };
 
-    let name_span = p.parse_qualified_name_span()?;
+    // `USER::u` and `ROLE::r` name principals.
+    let name_span = if object_kind.is_principal() {
+        p.parse_principal_span()?
+    } else {
+        p.parse_qualified_name_span()?
+    };
     // `ON dbo.t (a, b)`: the permission on those columns only.
     consume_column_list(p)?;
 
@@ -223,6 +289,7 @@ fn mssql_class_to_object_kind(class_lex: &str) -> AstObjectKind {
         "DATABASE" => AstObjectKind::Database,
         "USER" => AstObjectKind::User,
         "ROLE" => AstObjectKind::Role,
+        "OBJECT" => AstObjectKind::SchemaObject,
         other => AstObjectKind::Other {
             lexemes: vec![other.to_string()],
         },

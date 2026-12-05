@@ -190,9 +190,9 @@ fn update_catalog() -> lexega_core::catalog::CatalogIndex {
     let snapshot: lexega_core::catalog::CatalogSnapshot = serde_json::from_str(
         r#"{"schema_version": 2, "databases": [
             {"name": "ANALYTICS", "schemas": [{"name": "PUBLIC", "tables": [
-                {"name": "USERS", "kind": "Table", "columns": [{"name": "ID"}, {"name": "EMAIL"}, {"name": "NAME"}]},
-                {"name": "ORDERS", "kind": "Table", "columns": [{"name": "ID"}, {"name": "USER_ID"}, {"name": "QUARTER"}, {"name": "AMOUNT"}]},
-                {"name": "ARCHIVE", "kind": "Table", "columns": [{"name": "ID"}, {"name": "NAME"}]}
+                {"name": "USERS", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "EMAIL"}, {"name": "NAME"}]},
+                {"name": "ORDERS", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "USER_ID"}, {"name": "QUARTER"}, {"name": "AMOUNT"}]},
+                {"name": "ARCHIVE", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "NAME"}]}
             ]}]}
         ]}"#,
     )
@@ -304,6 +304,37 @@ fn a_multi_table_assignment_raises_what_a_read_of_its_name_raises() {
     assert!(rules.contains(&"CAT-COL-UNKNOWN".to_string()), "{rules:?}");
 }
 
+// With no catalog, a bare name two sources are known to have is ambiguous:
+// sources whose column lists name it. No presence is reported.
+#[test]
+fn a_bare_name_two_listing_sources_have_is_ambiguous_with_no_catalog() {
+    let rules = |sql: &str| -> Vec<String> {
+        lexega_core::api::analyze_query_facts(sql)
+            .expect("analyze")
+            .into_iter()
+            .map(|finding| finding.rule_id)
+            .collect()
+    };
+    for sql in [
+        "SELECT id FROM (VALUES (1, 2)) AS a (id, x) JOIN (VALUES (1, 3)) AS b (id, y) ON a.x = b.y",
+        "SELECT id FROM analytics.public.users AS u (id, n) JOIN analytics.public.orders AS o (id, m) \
+         ON u.n = o.m",
+        "WITH c1 AS (SELECT 1 AS id), c2 AS (SELECT 2 AS id) SELECT id FROM c1, c2",
+    ] {
+        let fired = rules(sql);
+        assert!(fired.contains(&"CAT-COL-AMBIGUOUS".to_string()), "{sql}: {fired:?}");
+        assert!(!fired.contains(&"CAT-COL-UNKNOWN".to_string()), "{sql}: {fired:?}");
+    }
+    for sql in [
+        "SELECT a.id FROM (VALUES (1, 2)) AS a (id, x) JOIN (VALUES (1, 3)) AS b (id, y) ON a.x = b.y",
+        "SELECT id FROM (VALUES (1, 2)) AS a (id, x) JOIN (VALUES (1, 3)) AS b (id, y) USING (id)",
+        "SELECT id FROM analytics.public.users JOIN analytics.public.orders ON users.k = orders.k",
+    ] {
+        let fired = rules(sql);
+        assert!(!fired.iter().any(|rule| rule.starts_with("CAT-COL")), "{sql}: {fired:?}");
+    }
+}
+
 #[test]
 fn a_derived_table_listed_first_is_no_target_and_no_table() {
     let (written, _, _, missing) = mysql_update(
@@ -333,4 +364,43 @@ fn the_tables_a_definition_reads_are_counted() {
         let report = lexega_core::api::analyze_risk(sql).expect("should analyze");
         assert_eq!(report.summary.tables_read, read, "{sql}");
     }
+}
+
+// A row access or masking policy reads the tables its body's subqueries
+// read: `reads_table` and `tables_used` list them, and the summary counts
+// them.
+#[test]
+fn a_policy_reads_the_tables_its_bodys_subqueries_read() {
+    let rules = r#"
+rules:
+  - id: TEST-BODY-USES
+    risk_level: low
+    message: "A policy's body uses the mapping table."
+    triggers:
+      query.tables_used:
+        exists:
+          table.name.normalized: { in: [MAP_T] }
+  - id: TEST-BODY-READS
+    risk_level: low
+    message: "A policy's body reads the mapping table."
+    triggers:
+      query.reads_table:
+        exists:
+          table.name.normalized: { in: [MAP_T] }
+"#;
+    for sql in [
+        "CREATE ROW ACCESS POLICY p AS (cid NUMBER) RETURNS BOOLEAN -> \
+         EXISTS (SELECT 1 FROM db.s.map_t m WHERE m.id = cid);",
+        "CREATE MASKING POLICY p AS (val STRING) RETURNS STRING -> \
+         CASE WHEN EXISTS (SELECT 1 FROM db.s.map_t m WHERE m.role_name = CURRENT_ROLE()) \
+         THEN val ELSE 'redacted' END;",
+    ] {
+        let mut found = rule_ids_from(sql, rules);
+        found.sort();
+        assert_eq!(found, ["TEST-BODY-READS", "TEST-BODY-USES"], "{sql}");
+        let report = lexega_core::api::analyze_risk(sql).expect("should analyze");
+        assert_eq!(report.summary.tables_read, 1, "{sql}");
+    }
+    let reads_none = "CREATE ROW ACCESS POLICY p AS (cid NUMBER) RETURNS BOOLEAN -> cid > 0;";
+    assert!(rule_ids_from(reads_none, rules).is_empty());
 }

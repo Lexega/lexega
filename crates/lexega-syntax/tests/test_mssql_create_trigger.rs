@@ -271,11 +271,13 @@ fn a_trigger_reads_its_with_options_and_execute_as_mode() {
             Some("WITH ENCRYPTION, EXECUTE AS CALLER"),
             Some(ExecuteAsMode::Caller),
         ),
-        // A named user names a principal no mode states.
+        // A named user: the literal naming it.
         (
             "CREATE TRIGGER dbo.zz_tr ON u WITH EXECUTE AS 'bob' AFTER INSERT AS UPDATE a SET name = 'x'",
             Some("WITH EXECUTE AS 'bob'"),
-            None,
+            Some(ExecuteAsMode::User {
+                name_span: lexega_syntax::Span { start: 46, end: 51 },
+            }),
         ),
         (
             "CREATE TRIGGER dbo.zz_tr ON u AFTER INSERT AS UPDATE a SET name = 'x'",

@@ -321,7 +321,7 @@ fn strict_does_not_flag_incomplete_analysis() {
 // ─── enforce_strict_mode: statements only partly parsed ─────────────────
 
 #[test]
-fn a_statement_only_partly_parsed_is_counted_and_passes_strict() {
+fn a_statement_only_partly_parsed_is_counted_and_fails_strict() {
     use lexega_core::analyzer::AnalysisConfig;
     use lexega_core::api::analyze_risk_with_policy_config;
     let analyze = |dialect: &str, sql: &str| {
@@ -353,19 +353,19 @@ fn a_statement_only_partly_parsed_is_counted_and_passes_strict() {
     ));
     for (dialect, sql) in cases {
         let report = analyze(dialect, sql);
-        // Counted Partial, not skipped; no strictness refuses it.
+        // Counted Partial, not skipped; strict and pedantic refuse it.
         assert_eq!(report.summary.statements_partial, 1, "{dialect}: {sql}");
         assert_eq!(report.summary.statements_skipped, 0, "{dialect}: {sql}");
-        for opts in [
-            AnalysisOptions::default(),
-            AnalysisOptions::strict(),
-            AnalysisOptions::pedantic(),
-        ] {
+        assert!(
+            enforce_strict_mode(&report, &AnalysisOptions::default()).is_empty(),
+            "{dialect}: {sql}"
+        );
+        for opts in [AnalysisOptions::strict(), AnalysisOptions::pedantic()] {
             let codes: Vec<_> = enforce_strict_mode(&report, &opts)
                 .iter()
                 .map(|x| x.code)
                 .collect();
-            assert!(codes.is_empty(), "{dialect}: {sql}: {codes:?}");
+            assert_eq!(codes, ["E_STRICT_PARTIAL"], "{dialect}: {sql}");
         }
     }
     // Valid statements whose action is kept as written, and statements
@@ -390,8 +390,66 @@ fn a_statement_only_partly_parsed_is_counted_and_passes_strict() {
         ("mssql", "ALTER TABLE dbo.orders REBUILD;"),
         ("mssql", "ALTER TABLE dbo.orders SWITCH TO dbo.archive;"),
         ("mysql", "ALTER TABLE orders ENGINE = InnoDB;"),
+        ("mysql", "GRANT analyst, auditor TO bob;"),
+        (
+            "mysql",
+            "GRANT 'analyst'@'%' TO 'bob'@'localhost' WITH ADMIN OPTION;",
+        ),
+        ("mysql", "REVOKE analyst FROM bob;"),
+        ("mysql", "REVOKE 'analyst'@'%' FROM 'bob'@'localhost';"),
+        ("mysql", "REVOKE SELECT ON db.* FROM 'bob'@'%';"),
+        ("mysql", "REVOKE ALL ON *.* FROM bob;"),
+        ("mysql", "REVOKE GRANT OPTION ON db.* FROM bob;"),
+        (
+            "mysql",
+            "REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'bob'@'%';",
+        ),
+        (
+            "mysql",
+            "REVOKE IF EXISTS SELECT ON db.t FROM bob IGNORE UNKNOWN USER;",
+        ),
+        ("mysql", "GRANT PROXY ON 'root'@'%' TO 'bob'@'%';"),
+        ("mysql", "REVOKE PROXY ON 'root'@'%' FROM 'bob'@'%';"),
+        ("mysql", "GRANT EXECUTE ON PROCEDURE db.p TO bob;"),
+        (
+            "postgresql",
+            "GRANT USAGE ON FOREIGN DATA WRAPPER w TO app;",
+        ),
+        ("postgresql", "GRANT USAGE ON TYPE ty TO app;"),
+        ("postgresql", "GRANT SET ON PARAMETER work_mem TO app;"),
+        ("postgresql", "GRANT SELECT ON type TO app;"),
+        ("snowflake", "GRANT APPLICATION ROLE app.r TO ROLE r;"),
+        ("snowflake", "REVOKE APPLICATION ROLE app.r FROM ROLE r;"),
+        ("redshift", "GRANT USAGE ON LANGUAGE plpythonu TO u;"),
+        ("redshift", "ALTER TABLE t APPEND FROM t2;"),
+        ("redshift", "ALTER TABLE t APPEND FROM t2 IGNOREEXTRA;"),
+        (
+            "mysql",
+            "GRANT SELECT ON db.* TO bob AS admin WITH ROLE analyst;",
+        ),
+        (
+            "mysql",
+            "GRANT SELECT ON db.* TO bob AS 'admin'@'%' WITH ROLE ALL EXCEPT r1, r2;",
+        ),
+        ("postgresql", "GRANT SELECT ON t TO app GRANTED BY admin;"),
+        (
+            "postgresql",
+            "REVOKE SELECT ON t FROM app GRANTED BY admin CASCADE;",
+        ),
+        ("postgresql", "ALTER TABLE t CLUSTER ON idx;"),
+        ("postgresql", "ALTER TABLE t OF typ;"),
+        ("postgresql", "ALTER TABLE t NOT OF;"),
+        (
+            "redshift",
+            "GRANT ASSUMEROLE ON 'arn:aws:iam::1:role/r' TO u FOR COPY, UNLOAD;",
+        ),
+        (
+            "redshift",
+            "REVOKE ASSUMEROLE ON default FROM u FOR EXTERNAL FUNCTION;",
+        ),
     ] {
         let report = analyze(dialect, sql);
+        assert_eq!(report.summary.statements_skipped, 0, "{dialect}: {sql}");
         assert!(
             enforce_strict_mode(&report, &AnalysisOptions::strict()).is_empty(),
             "{dialect}: {sql}"
@@ -562,6 +620,320 @@ fn a_tsql_server_command_is_a_statement() {
     }
 }
 
+// `CREATE SCHEMA name AUTHORIZATION owner` is read whole. In T-SQL the
+// schema elements after it are statements of their own; in PostgreSQL they
+// are left unread, so the statement is read in part. A rule can name the
+// owner.
+#[test]
+fn a_schema_created_with_an_owner_is_read_whole() {
+    use lexega_core::analyzer::{AnalysisConfig, RuleMatch};
+    use lexega_core::api::analyze_risk_with_policy_config;
+    use lexega_core::rules::{build_v1_rule_corpus, load_v1_rules};
+    let owned = load_v1_rules(
+        "rules:\n  - id: TEST-SCHEMA-OWNER\n    risk_level: high\n    message: owned\n    \
+         triggers:\n      all_of:\n        - kind: create_schema\n        - ddl.schema.owner.normalized:\n            in: [DBO, app_owner]\n",
+    )
+    .expect("rule loads");
+    let corpus: std::sync::Arc<[lexega_core::rules::Rule]> = build_v1_rule_corpus(owned, false)
+        .expect("corpus builds")
+        .into();
+    // dialect, SQL, statements analyzed, read in part, owned by the rule's owners
+    for (dialect, sql, statements, partial, owned_by) in [
+        ("mssql", "CREATE SCHEMA etl AUTHORIZATION dbo;", 1, 0, true),
+        ("mssql", "CREATE SCHEMA [Staging] AUTHORIZATION [dbo];\nGO\n", 1, 0, true),
+        ("mssql", "CREATE SCHEMA etl AUTHORIZATION etl_owner", 1, 0, false),
+        ("mssql", "CREATE SCHEMA etl;", 1, 0, false),
+        (
+            "mssql",
+            "CREATE SCHEMA sprockets AUTHORIZATION dbo\n    CREATE TABLE nine_prongs (source INT, cost INT)\n    GRANT SELECT ON SCHEMA::sprockets TO mandar\n    DENY SELECT ON SCHEMA::sprockets TO prasanna;",
+            4,
+            0,
+            true,
+        ),
+        ("postgres", "CREATE SCHEMA crm AUTHORIZATION app_owner;", 1, 0, true),
+        (
+            "postgres",
+            "CREATE SCHEMA crm AUTHORIZATION app_owner CREATE TABLE t (a int) CREATE VIEW v AS SELECT 1;",
+            1,
+            1,
+            true,
+        ),
+    ] {
+        let config = AnalysisConfig {
+            dialect: lexega_core::dialect::dialect_from_name(dialect),
+            custom_rules: Some(corpus.clone()),
+            ..Default::default()
+        };
+        let report = analyze_risk_with_policy_config(sql, &config).expect("analysis");
+        assert_eq!(report.summary.statements_analyzed, statements, "{sql}");
+        assert_eq!(report.summary.statements_skipped, 0, "{sql}");
+        assert_eq!(report.read_in_part().count(), partial, "{sql}: {:?}", report.incomplete);
+        let codes: Vec<&str> = enforce_strict_mode(&report, &AnalysisOptions::strict())
+            .iter()
+            .map(|x| x.code)
+            .collect();
+        assert_eq!(codes.is_empty(), partial == 0, "{sql}: {codes:?}");
+        let owned = report
+            .entries()
+            .any(|RuleMatch::Analysis(a)| a.matched_rule == "TEST-SCHEMA-OWNER");
+        assert_eq!(owned, owned_by, "{sql}");
+    }
+}
+
+// T-SQL `ALTER SCHEMA s TRANSFER [entity type ::] name` is read whole: a
+// rule can name the entity type, the securable, the schema it leaves and
+// the schema it enters, and `SCHEMA-PROPS-CHG` fires on it.
+#[test]
+fn a_tsql_schema_transfer_is_read_whole_and_its_facts_say_what_moves() {
+    use lexega_core::analyzer::{AnalysisConfig, RuleMatch};
+    use lexega_core::api::analyze_risk_with_policy_config;
+    use lexega_core::rules::{build_v1_rule_corpus, load_v1_rules};
+    let rule = |id: &str, entity: &str| {
+        format!(
+            "  - id: {id}\n    risk_level: high\n    message: moved\n    triggers:\n      \
+             all_of:\n        - kind: alter_schema\n        - ddl.target.name.name.normalized: ARCHIVE\n        \
+             - ddl.schema.actions:\n            exists:\n              kind: transfer\n        \
+             - ddl.schema.transferred.entity: {entity}\n        \
+             - ddl.schema.transferred.securable.schema.normalized: DBO\n        \
+             - ddl.schema.transferred.securable.name.normalized:\n            in: [ORDERS, CODE, PO]\n"
+        )
+    };
+    let rules = load_v1_rules(&format!(
+        "rules:\n{}{}{}",
+        rule("TEST-MOVE-OBJECT", "object"),
+        rule("TEST-MOVE-TYPE", "type"),
+        rule("TEST-MOVE-XML", "xml_schema_collection"),
+    ))
+    .expect("rules load");
+    let corpus: std::sync::Arc<[lexega_core::rules::Rule]> = build_v1_rule_corpus(rules, false)
+        .expect("corpus builds")
+        .into();
+    for (sql, expected) in [
+        (
+            "ALTER SCHEMA archive TRANSFER dbo.orders;",
+            Some("TEST-MOVE-OBJECT"),
+        ),
+        (
+            "ALTER SCHEMA archive TRANSFER OBJECT::dbo.orders\nGO\n",
+            Some("TEST-MOVE-OBJECT"),
+        ),
+        (
+            "ALTER SCHEMA [archive] TRANSFER [dbo].[orders]",
+            Some("TEST-MOVE-OBJECT"),
+        ),
+        (
+            "ALTER SCHEMA archive TRANSFER TYPE::dbo.code;",
+            Some("TEST-MOVE-TYPE"),
+        ),
+        (
+            "ALTER SCHEMA archive TRANSFER XML SCHEMA COLLECTION::dbo.po;",
+            Some("TEST-MOVE-XML"),
+        ),
+        // Another schema left, another entered, a name with no schema.
+        ("ALTER SCHEMA archive TRANSFER sales.orders;", None),
+        ("ALTER SCHEMA staging TRANSFER dbo.orders;", None),
+        ("ALTER SCHEMA archive TRANSFER orders;", None),
+    ] {
+        let config = AnalysisConfig {
+            dialect: lexega_core::dialect::dialect_from_name("mssql"),
+            custom_rules: Some(corpus.clone()),
+            ..Default::default()
+        };
+        let report = analyze_risk_with_policy_config(sql, &config).expect("analysis");
+        assert_eq!(report.summary.statements_analyzed, 1, "{sql}");
+        assert_eq!(report.summary.statements_skipped, 0, "{sql}");
+        assert_eq!(
+            report.read_in_part().count(),
+            0,
+            "{sql}: {:?}",
+            report.incomplete
+        );
+        let codes: Vec<&str> = enforce_strict_mode(&report, &AnalysisOptions::strict())
+            .iter()
+            .map(|x| x.code)
+            .collect();
+        assert!(codes.is_empty(), "{sql}: {codes:?}");
+        let moves: Vec<&str> = report
+            .entries()
+            .map(|RuleMatch::Analysis(a)| a.matched_rule.as_str())
+            .collect();
+        assert_eq!(moves, expected.into_iter().collect::<Vec<_>>(), "{sql}");
+        // The built-in rules: the schema's rule, and no rule of a table's.
+        let builtin = AnalysisConfig {
+            dialect: lexega_core::dialect::dialect_from_name("mssql"),
+            ..Default::default()
+        };
+        let report = analyze_risk_with_policy_config(sql, &builtin).expect("analysis");
+        let fired: Vec<&str> = report
+            .entries()
+            .map(|RuleMatch::Analysis(a)| a.matched_rule.as_str())
+            .collect();
+        assert_eq!(fired, ["SCHEMA-PROPS-CHG"], "{sql}");
+    }
+}
+
+// T-SQL `CREATE EVENT SESSION`, `ALTER EVENT SESSION` and `CREATE EVENT
+// NOTIFICATION` are statements of their own kinds, read whole; a rule can
+// name the session or notification. MySQL's `CREATE EVENT` stays MySQL's.
+#[test]
+fn a_tsql_event_session_or_notification_is_a_statement_of_its_own_kind() {
+    use lexega_core::analyzer::{AnalysisConfig, RuleMatch};
+    use lexega_core::api::analyze_risk_with_policy_config;
+    use lexega_core::rules::{build_v1_rule_corpus, load_v1_rules};
+    let rule = |kind: &str| {
+        format!(
+            "  - id: TEST-{}\n    risk_level: high\n    message: event\n    triggers:\n      \
+             all_of:\n        - kind: {kind}\n        - ddl.target.name.name.normalized: TRACK_LOGINS\n",
+            kind.to_uppercase()
+        )
+    };
+    let rules = load_v1_rules(&format!(
+        "rules:\n{}{}{}",
+        rule("mssql_create_event_session"),
+        rule("mssql_alter_event_session"),
+        rule("mssql_create_event_notification"),
+    ))
+    .expect("rules load");
+    let corpus: std::sync::Arc<[lexega_core::rules::Rule]> = build_v1_rule_corpus(rules, false)
+        .expect("corpus builds")
+        .into();
+    let fired = |dialect: &str, sql: &str, custom: bool| {
+        let config = AnalysisConfig {
+            dialect: lexega_core::dialect::dialect_from_name(dialect),
+            custom_rules: custom.then(|| corpus.clone()),
+            ..Default::default()
+        };
+        let report = analyze_risk_with_policy_config(sql, &config).expect("analysis");
+        assert_eq!(report.summary.statements_skipped, 0, "{sql}");
+        assert_eq!(
+            report.read_in_part().count(),
+            0,
+            "{sql}: {:?}",
+            report.incomplete
+        );
+        let codes: Vec<&str> = enforce_strict_mode(&report, &AnalysisOptions::strict())
+            .iter()
+            .map(|x| x.code)
+            .collect();
+        assert!(codes.is_empty(), "{sql}: {codes:?}");
+        let rules: Vec<String> = report
+            .entries()
+            .map(|RuleMatch::Analysis(a)| a.matched_rule.clone())
+            .collect();
+        (rules, report.summary.statements_analyzed)
+    };
+    for (sql, expected) in [
+        (
+            "CREATE EVENT SESSION [track_logins] ON SERVER\n\
+             ADD EVENT sqlserver.login (ACTION (sqlserver.client_hostname)),\n\
+             ADD TARGET package0.event_file (SET filename = N'logins.xel')\n\
+             WITH (STARTUP_STATE = ON)\nSELECT 1",
+            vec!["TEST-MSSQL_CREATE_EVENT_SESSION"],
+        ),
+        (
+            "ALTER EVENT SESSION track_logins ON SERVER STATE = STOP\nSELECT 1",
+            vec!["TEST-MSSQL_ALTER_EVENT_SESSION"],
+        ),
+        (
+            "CREATE EVENT NOTIFICATION track_logins ON SERVER FOR AUDIT_LOGIN \
+             TO SERVICE 'NotifyService', 'current database'\nSELECT 1",
+            vec!["TEST-MSSQL_CREATE_EVENT_NOTIFICATION"],
+        ),
+        ("CREATE EVENT SESSION other ON DATABASE\nSELECT 1", vec![]),
+    ] {
+        let (rules, analyzed) = fired("mssql", sql, true);
+        assert_eq!(rules, expected, "{sql}");
+        assert_eq!(analyzed, 2, "{sql}");
+        // No rule of MySQL's scheduled events reads them.
+        let (builtin, _) = fired("mssql", sql, false);
+        assert!(
+            !builtin.iter().any(|rule| rule.contains("MYSQL")),
+            "{sql}: {builtin:?}"
+        );
+    }
+    let (rules, _) = fired(
+        "mysql",
+        "CREATE EVENT session ON SCHEDULE EVERY 1 DAY DO DELETE FROM t WHERE a < 1;",
+        false,
+    );
+    assert!(rules.contains(&"INFO-MYSQL-EVENT".to_string()), "{rules:?}");
+}
+
+// A T-SQL alias type, `CREATE TYPE name FROM base_type [NULL | NOT NULL]`,
+// is one statement read whole.
+#[test]
+fn a_tsql_alias_type_is_one_statement_read_whole() {
+    for sql in [
+        "CREATE TYPE dbo.code FROM NVARCHAR(10) NOT NULL;",
+        "CREATE TYPE dbo.code FROM NVARCHAR(10) NOT NULL\nGO\n",
+        "CREATE TYPE dbo.amount FROM DECIMAL(19, 4) NULL",
+        "CREATE TYPE dbo.name FROM sysname",
+    ] {
+        let config = lexega_core::analyzer::AnalysisConfig {
+            dialect: lexega_core::dialect::dialect_from_name("mssql"),
+            ..Default::default()
+        };
+        let report =
+            lexega_core::api::analyze_risk_with_policy_config(sql, &config).expect("analysis");
+        assert_eq!(report.summary.statements_analyzed, 1, "{sql}");
+        assert_eq!(report.summary.statements_skipped, 0, "{sql}");
+        let rules: Vec<&str> = report
+            .entries()
+            .map(|lexega_core::analyzer::RuleMatch::Analysis(a)| a.matched_rule.as_str())
+            .collect();
+        assert_eq!(rules, ["INFO-PG-TYPE-NEW"], "{sql}");
+        let codes: Vec<&str> = enforce_strict_mode(&report, &AnalysisOptions::strict())
+            .iter()
+            .map(|x| x.code)
+            .collect();
+        assert!(codes.is_empty(), "{sql}: {codes:?}");
+    }
+}
+
+// `CREATE SCHEMA AUTHORIZATION owner` writes no schema name: the schema is
+// named after its owner, and a rule can name both.
+#[test]
+fn a_schema_created_with_an_owner_and_no_name_is_named_after_the_owner() {
+    use lexega_core::analyzer::{AnalysisConfig, RuleMatch};
+    use lexega_core::api::analyze_risk_with_policy_config;
+    use lexega_core::rules::{build_v1_rule_corpus, load_v1_rules};
+    let rules = load_v1_rules(
+        "rules:\n  - id: TEST-SCHEMA-NAMED-AFTER-OWNER\n    risk_level: high\n    message: owned\n    \
+         triggers:\n      all_of:\n        - kind: create_schema\n        \
+         - ddl.target.name.name.normalized: app_owner\n        \
+         - ddl.schema.owner.normalized: app_owner\n",
+    )
+    .expect("rule loads");
+    let corpus: std::sync::Arc<[lexega_core::rules::Rule]> = build_v1_rule_corpus(rules, false)
+        .expect("corpus builds")
+        .into();
+    for (sql, named) in [
+        ("CREATE SCHEMA AUTHORIZATION app_owner;", true),
+        ("CREATE SCHEMA IF NOT EXISTS AUTHORIZATION app_owner", true),
+        ("CREATE SCHEMA crm AUTHORIZATION app_owner;", false),
+        ("CREATE SCHEMA app_owner;", false),
+    ] {
+        let config = AnalysisConfig {
+            dialect: lexega_core::dialect::dialect_from_name("postgres"),
+            custom_rules: Some(corpus.clone()),
+            ..Default::default()
+        };
+        let report = analyze_risk_with_policy_config(sql, &config).expect("analysis");
+        assert_eq!(report.summary.statements_analyzed, 1, "{sql}");
+        assert_eq!(report.summary.statements_skipped, 0, "{sql}");
+        assert_eq!(
+            report.read_in_part().count(),
+            0,
+            "{sql}: {:?}",
+            report.incomplete
+        );
+        let fired = report
+            .entries()
+            .any(|RuleMatch::Analysis(a)| a.matched_rule == "TEST-SCHEMA-NAMED-AFTER-OWNER");
+        assert_eq!(fired, named, "{sql}");
+    }
+}
+
 // ─── enforce_strict_mode: T-SQL batch separators ────────────────────────
 
 #[test]
@@ -640,25 +1012,38 @@ fn a_sqlcmd_command_that_runs_what_was_not_read_fails_strict() {
         dialect: lexega_core::dialect::dialect_from_name("mssql"),
         ..Default::default()
     };
-    for (line, runs, quoted) in [
+    // (line, what it runs, how its quote starts, whether it holds a secret).
+    for (line, runs, quoted, secret) in [
         (
             ":r .\\Tables\\DropEverything.sql",
             SqlcmdUnread::IncludedFile,
             ":r .",
+            false,
         ),
         (
             ":connect srv\\inst -U sa -P Hunter2Secret",
             SqlcmdUnread::OtherServer,
             ":connect srv",
+            true,
         ),
-        ("!! del /q Hunter2Secret", SqlcmdUnread::OsCommand, "!!"),
-        (":!! dir Hunter2Secret", SqlcmdUnread::OsCommand, ":!!"),
-        (":ED", SqlcmdUnread::EditedBatch, ":ED"),
+        (
+            "!! del /q Hunter2Secret",
+            SqlcmdUnread::OsCommand,
+            "!! del /q Hunter2Secret",
+            false,
+        ),
+        (
+            ":!! dir Hunter2Secret",
+            SqlcmdUnread::OsCommand,
+            ":!! dir Hunter2Secret",
+            false,
+        ),
+        (":ED", SqlcmdUnread::EditedBatch, ":ED", false),
         (
             ":EXIT(SELECT COUNT(*) FROM dbo.t WHERE k = 'Hunter2Secret')",
             SqlcmdUnread::ExitQuery,
-            // The query is sent unread, so only the command is shown.
-            ":EXIT",
+            ":EXIT(SELECT COUNT(*)",
+            false,
         ),
     ] {
         let sql = format!("{line}\nGO\nSELECT a FROM dbo.t\nGO\n");
@@ -679,12 +1064,6 @@ fn a_sqlcmd_command_that_runs_what_was_not_read_fails_strict() {
             "{sql}: {}",
             skipped.statement_prefix
         );
-        // Nothing of an `:exit` query is quoted.
-        assert!(
-            !skipped.statement_prefix.contains("COUNT"),
-            "{sql}: {}",
-            skipped.statement_prefix
-        );
         let violations = enforce_strict_mode(&report, &AnalysisOptions::strict());
         let codes: Vec<_> = violations.iter().map(|v| v.code).collect();
         assert_eq!(codes, ["E_STRICT_NOT_READ"], "{sql}");
@@ -693,10 +1072,15 @@ fn a_sqlcmd_command_that_runs_what_was_not_read_fails_strict() {
             "{sql}: {}",
             violations[0].message
         );
+        // Only the password `-P` gives is masked; the rest prints as written.
         let json = serde_json::to_string(&report).expect("json");
-        assert!(!json.contains("Hunter2Secret"), "{sql}: {json}");
-        let messages: String = violations.iter().map(|v| v.message.as_str()).collect();
-        assert!(!messages.contains("Hunter2Secret"), "{sql}: {messages}");
+        if line.contains("Hunter2Secret") {
+            assert_eq!(json.contains("Hunter2Secret"), !secret, "{sql}: {json}");
+        }
+        if secret {
+            let messages: String = violations.iter().map(|v| v.message.as_str()).collect();
+            assert!(!messages.contains("Hunter2Secret"), "{sql}: {messages}");
+        }
     }
     for line in [
         ":setvar Db Prod",
@@ -727,4 +1111,286 @@ fn a_sqlcmd_command_that_runs_what_was_not_read_fails_strict() {
             "{sql}"
         );
     }
+}
+
+// ─── a statement read in part ───────────────────────────────────────────
+
+// A statement holding text the parser kept as written is read in part, in
+// every form that keeps it; the same statement read whole is not.
+#[test]
+fn text_kept_as_written_makes_a_statement_read_in_part() {
+    use lexega_core::analyzer::AnalysisConfig;
+    use lexega_core::api::analyze_risk_with_policy_config;
+    let read = |sql: &str, dialect: lexega_core::dialect::DialectRef| {
+        let config = AnalysisConfig {
+            dialect: Some(dialect),
+            ..Default::default()
+        };
+        analyze_risk_with_policy_config(sql, &config).expect("analyzes")
+    };
+    let snowflake = lexega_core::dialect::snowflake;
+    let postgres = lexega_core::dialect::postgres;
+    let redshift = lexega_core::dialect::redshift;
+    type Case = (
+        &'static str,
+        &'static str,
+        fn() -> lexega_core::dialect::DialectRef,
+    );
+    let cases: [Case; 4] = [
+        (
+            "CREATE STAGE s URL = 's3://b/' FROBNICATE = TRUE;",
+            "CREATE STAGE s URL = 's3://b/';",
+            snowflake,
+        ),
+        (
+            "CREATE ALERT a WAREHOUSE = w SCHEDULE = '1 minute' IF (EXISTS (SELECT FROM WHERE)) \
+             THEN INSERT INTO t SELECT 1;",
+            "CREATE ALERT a WAREHOUSE = w SCHEDULE = '1 minute' IF (EXISTS (SELECT 1 FROM u)) \
+             THEN INSERT INTO t SELECT 1;",
+            snowflake,
+        ),
+        (
+            "CREATE RULE r AS ON INSERT TO t DO ALSO FROB THE t;",
+            "CREATE RULE r AS ON INSERT TO t DO ALSO DELETE FROM a;",
+            postgres,
+        ),
+        (
+            "UNLOAD ('SELEKT * FROM t') TO 's3://b/p/' IAM_ROLE 'arn:aws:iam::1:role/r';",
+            "UNLOAD ('SELECT * FROM t') TO 's3://b/p/' IAM_ROLE 'arn:aws:iam::1:role/r';",
+            redshift,
+        ),
+    ];
+    for (partial, whole, dialect) in cases {
+        let report = read(partial, dialect());
+        assert_eq!(
+            report.read_in_part().count(),
+            1,
+            "{partial}: {:?}",
+            report.incomplete
+        );
+        let report = read(whole, dialect());
+        assert!(
+            report.incomplete.is_empty(),
+            "{whole}: {:?}",
+            report.incomplete
+        );
+    }
+}
+
+// Each documented form of a Databricks command is read whole; text after or
+// between the parts it reads is read in part.
+#[test]
+fn a_databricks_command_reads_its_documented_forms_whole() {
+    use lexega_core::analyzer::AnalysisConfig;
+    use lexega_core::api::analyze_risk_with_policy_config;
+    let config = AnalysisConfig {
+        dialect: Some(lexega_core::dialect::databricks()),
+        ..Default::default()
+    };
+    let read = |sql: &str| analyze_risk_with_policy_config(sql, &config).expect("analyzes");
+    for sql in [
+        "SET TAG ON TABLE t k = 'v';",
+        "UNSET TAG ON TABLE t k;",
+        "CREATE WIDGET TEXT w DEFAULT 'x';",
+        "CREATE WIDGET DROPDOWN w DEFAULT 'a' CHOICES SELECT a FROM t;",
+        "REMOVE WIDGET w;",
+        "CACHE SELECT * FROM t;",
+        "CLEAR CACHE;",
+        "INSERT OVERWRITE DIRECTORY '/tmp/d' USING parquet OPTIONS ('compression' 'snappy') \
+         SELECT * FROM t;",
+        "CONVERT TO DELTA parquet.`/data/events` NO STATISTICS PARTITIONED BY (d DATE, h INT);",
+        "REORG TABLE t WHERE d < '2024-01-01' APPLY (PURGE);",
+        "REORG TABLE t APPLY (UPGRADE UNIFORM (ICEBERG_COMPAT_VERSION = 2));",
+        "SYNC SCHEMA main.s AS EXTERNAL FROM hive_metastore.s SET OWNER `admins` DRY RUN;",
+        "ANALYZE TABLE t PARTITION (d = '2024-01-01') COMPUTE STATISTICS FOR COLUMNS a, b;",
+        "ANALYZE TABLE t COMPUTE DELTA STATISTICS;",
+        "ANALYZE TABLES IN s COMPUTE STATISTICS NOSCAN;",
+        "ANALYZE TABLE t COMPUTE STORAGE METRICS;",
+        "FSCK REPAIR TABLE t METADATA ONLY DRY RUN;",
+        "FSCK REPAIR TABLE t VERIFY FILES MODIFIED BETWEEN '2024-01-01' AND '2024-02-01';",
+        "MSCK REPAIR TABLE t PRIVILEGES;",
+        "LOAD DATA LOCAL INPATH '/tmp/f' OVERWRITE INTO TABLE t PARTITION (d = '2024-01-01');",
+        "ADD JAR '/tmp/a.jar';",
+        "CREATE RECIPIENT IF NOT EXISTS r USING ID 'aws:us-west-2:abc' COMMENT 'c' \
+         PROPERTIES ('k' = 'v');",
+        "ALTER RECIPIENT r RENAME TO r2;",
+        "ALTER RECIPIENT r SET OWNER TO `admins`;",
+        "ALTER RECIPIENT r SET PROPERTIES ('k' = 'v');",
+        "ALTER RECIPIENT r UNSET PROPERTIES ('k');",
+        "ALTER PROVIDER p RENAME TO p2;",
+        "ALTER PROVIDER p OWNER TO `admins`;",
+        "REFRESH MATERIALIZED VIEW mv FULL;",
+        "REFRESH STREAMING TABLE st ASYNC;",
+        "REFRESH FOREIGN CATALOG c RESOLVE DBFS LOCATION;",
+        "REFRESH TABLE t;",
+        "REFRESH '/tmp/path';",
+        "GENERATE symlink_format_manifest FOR TABLE t;",
+        "CREATE POLICY p ON SCHEMA s COMMENT 'c' ROW FILTER f TO `analysts` EXCEPT `admins` \
+         FOR TABLES WHEN has_tag('pii') MATCH COLUMNS has_tag('region') AS r USING COLUMNS (r);",
+        "CREATE OR REPLACE POLICY m ON CATALOG c COLUMN MASK mask_ssn TO `account users` \
+         FOR TABLES MATCH COLUMNS has_tag('ssn') AS ssn ON COLUMN ssn;",
+        "CREATE POLICY g ON SCHEMA s TO `analysts` GRANT EXECUTE FOR FUNCTIONS \
+         WHEN has_tag('approved');",
+        "DROP POLICY p ON SCHEMA s;",
+    ] {
+        let report = read(sql);
+        assert_eq!(
+            report.summary.statements_skipped, 0,
+            "{sql}: {:?}",
+            report.skipped_details
+        );
+        assert!(
+            report.incomplete.is_empty(),
+            "{sql}: {:?}",
+            report.incomplete
+        );
+    }
+    for sql in [
+        "ALTER RECIPIENT r FROBNICATE now;",
+        "ALTER PROVIDER p SET PROPERTIES ('k' = 'v');",
+        "CONVERT TO DELTA t PARTITIONED BY (d);",
+        "SYNC TABLE a FROM b EXTRA STUFF;",
+        "ANALYZE TABLE t COMPUTE NONSENSE;",
+        "CREATE RECIPIENT r COMMENT 'c' USING ID 'aws:us-west-2:abc';",
+    ] {
+        let report = read(sql);
+        assert_eq!(
+            report.read_in_part().count(),
+            1,
+            "{sql}: {:?}",
+            report.incomplete
+        );
+    }
+}
+
+// An MCP server whose specification is no YAML mapping has tools nothing
+// read: it is read in part, and the reports list it; one whose tools were
+// read is read whole.
+#[test]
+fn an_mcp_server_whose_tools_were_not_read_is_read_in_part() {
+    let unread = "CREATE MCP SERVER m FROM SPECIFICATION $$ : : [ $$;";
+    let report = lexega_core::api::analyze_risk(unread).expect("analyzes");
+    assert_eq!(report.read_in_part().count(), 1, "{:?}", report.incomplete);
+    assert_eq!(report.summary.statements_partial, 1);
+    assert_eq!(report.not_read().len(), 1);
+    let codes: Vec<_> = enforce_strict_mode(&report, &AnalysisOptions::strict())
+        .iter()
+        .map(|v| v.code)
+        .collect();
+    assert_eq!(codes, ["E_STRICT_PARTIAL"]);
+    let read = "CREATE MCP SERVER m FROM SPECIFICATION $$\n  tools:\n    - name: \"t\"\n      \
+                type: \"SYSTEM_EXECUTE_SQL\"\n      identifier: \"db.s.obj\"\n$$;";
+    let report = lexega_core::api::analyze_risk(read).expect("analyzes");
+    assert!(report.incomplete.is_empty(), "{:?}", report.incomplete);
+    assert!(report.not_read().is_empty());
+}
+
+// A statement whose kind is read and whose body or action is kept as
+// written has part of its text checked by no rule: strict mode refuses it,
+// and a statement read whole is not touched.
+#[test]
+fn strict_flags_a_statement_read_in_part() {
+    for sql in [
+        "ALTER TABLE t FROBNICATE x;",
+        "GRANT GIBBERISH NONSENSE FOO BAR;",
+    ] {
+        let report = lexega_core::api::analyze_risk(sql).expect("analyzes");
+        assert_eq!(report.read_in_part().count(), 1, "{sql}");
+        assert_eq!(
+            report
+                .read_in_part()
+                .next()
+                .expect("read in part")
+                .line_number,
+            1,
+            "{sql}"
+        );
+        let v = enforce_strict_mode(&report, &AnalysisOptions::strict());
+        let codes: Vec<_> = v.iter().map(|x| x.code).collect();
+        assert_eq!(codes, ["E_STRICT_PARTIAL"], "{sql}");
+        assert_eq!(v[0].line, Some(1), "{sql}");
+        assert!(enforce_strict_mode(&report, &AnalysisOptions::default()).is_empty());
+    }
+    for sql in [
+        "ALTER TABLE t ADD COLUMN c INT;",
+        "GRANT SELECT ON TABLE t TO ROLE analyst;",
+        "GRANT ROLE analyst TO USER bob;",
+    ] {
+        let report = lexega_core::api::analyze_risk(sql).expect("analyzes");
+        assert!(report.read_in_part().next().is_none(), "{sql}");
+        assert!(
+            enforce_strict_mode(&report, &AnalysisOptions::strict()).is_empty(),
+            "{sql}"
+        );
+    }
+    // The second statement of a script is named by its own line.
+    let report =
+        lexega_core::api::analyze_risk("SELECT 1;\nALTER TABLE t FROBNICATE x;").expect("analyzes");
+    let v = enforce_strict_mode(&report, &AnalysisOptions::strict());
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].line, Some(2));
+}
+
+// A statement that parsed and whose plan read nothing of it is listed as
+// not analyzed: confidence drops, strict refuses it, and its counts stay
+// those of a parsed statement.
+#[test]
+fn strict_flags_a_statement_parsed_but_not_analyzed() {
+    let report =
+        analyze_risk("SELECT a FROM t WHERE COUNT(*) > 1;\nSELECT a FROM t;").expect("analyzes");
+    let lines: Vec<usize> = report.not_analyzed().map(|x| x.line_number).collect();
+    assert_eq!(lines, [1]);
+    assert_eq!(report.summary.statements_skipped, 0);
+    assert_eq!(report.summary.statements_partial, 0);
+    assert_eq!(
+        report.summary.analysis_confidence,
+        lexega_core::analyzer::ConfidenceLevel::Medium
+    );
+    assert!(enforce_strict_mode(&report, &AnalysisOptions::default()).is_empty());
+    let v = enforce_strict_mode(&report, &AnalysisOptions::strict());
+    let codes: Vec<_> = v.iter().map(|x| x.code).collect();
+    assert_eq!(codes, ["E_STRICT_UNANALYZED"]);
+    assert_eq!(v[0].line, Some(1));
+    assert!(
+        v[0].message.contains("parsed but not analyzed"),
+        "{}",
+        v[0].message
+    );
+    // A clean query, and a statement the query path declines because it
+    // runs no query, are analyzed.
+    for sql in [
+        "SELECT a FROM t GROUP BY a ORDER BY COUNT(*) DESC;",
+        "USE ROLE analyst;",
+    ] {
+        let report = analyze_risk(sql).expect("analyzes");
+        assert!(report.not_analyzed().next().is_none(), "{sql}");
+        assert!(
+            enforce_strict_mode(&report, &AnalysisOptions::strict()).is_empty(),
+            "{sql}"
+        );
+    }
+}
+
+// A statement whose query the parser kept as written was read in part; a
+// view that leaves its query out by design was read whole.
+#[test]
+fn strict_flags_a_statement_whose_query_was_not_parsed() {
+    let report = analyze_risk("CREATE VIEW v AS SELECT a FROM t WHERE ((;").expect("analyzes");
+    assert_eq!(report.read_in_part().count(), 1);
+    let codes: Vec<_> = enforce_strict_mode(&report, &AnalysisOptions::strict())
+        .iter()
+        .map(|x| x.code)
+        .collect();
+    assert_eq!(codes, ["E_STRICT_PARTIAL"]);
+    let config = lexega_core::analyzer::AnalysisConfig {
+        dialect: lexega_core::dialect::dialect_from_name("databricks"),
+        ..Default::default()
+    };
+    let report = lexega_core::api::analyze_risk_with_policy_config(
+        "CREATE TEMPORARY VIEW diamonds USING CSV OPTIONS (path '/d/diamonds.csv');",
+        &config,
+    )
+    .expect("analyzes");
+    assert!(report.read_in_part().next().is_none());
+    assert!(enforce_strict_mode(&report, &AnalysisOptions::strict()).is_empty());
 }

@@ -41,6 +41,7 @@
 //! opaque pattern node directly.
 
 use crate::context::node_metadata::IdentKey;
+use crate::error::ExpectInvariant;
 use crate::lexer::Span;
 
 use super::plan::{PatternAnchor, PatternExpr, PatternQuantKind, SymbolTable};
@@ -196,7 +197,7 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(if arms.len() == 1 {
-            arms.pop().expect("len() == 1")
+            arms.pop().expect_invariant("len() == 1")
         } else {
             PatternExpr::Alternation(arms)
         })
@@ -219,7 +220,7 @@ impl<'a> Parser<'a> {
         }
         Ok(match factors.len() {
             0 => PatternExpr::Empty,
-            1 => factors.pop().expect("len() == 1"),
+            1 => factors.pop().expect_invariant("len() == 1"),
             _ => PatternExpr::Concat(factors),
         })
     }

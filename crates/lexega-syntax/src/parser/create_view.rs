@@ -26,6 +26,7 @@
 //! **PostgreSQL CREATE VIEW:**
 //! - WITH ( security_invoker / security_barrier / check_option [= value], ... )
 
+use crate::ast::AstOrWord;
 use crate::ast::{
     AstCreateView, AstCreateViewColumn, AstObjectProperty, AstObjectRef, AstStmt, AstTagRef,
     AstViewCheckOptionMode,
@@ -34,6 +35,7 @@ use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResultExt};
 use crate::lexer::{Keyword, Span, TokenKind};
 use crate::parser::core::Parser;
 use crate::parser::create_table::PolicyClause;
+use crate::parser::principal::next_non_trivia_idx;
 use crate::parser::tag::TagListShape;
 
 /// Result of parsing view-level options (policies, tags, change tracking, etc.)
@@ -53,6 +55,53 @@ struct CreateViewOptions {
     /// PostgreSQL `WITH ( option [= value], ... )` clause.
     with_options_span: Option<Span>,
     with_options: Vec<AstObjectProperty>,
+}
+
+/// The entries of a view's option list, `option [= value], …`, whose tokens
+/// run from `first` to the `)` at `close`: PostgreSQL's `WITH ( … )` and
+/// `ALTER VIEW … SET ( … )`. A value runs to the next comma outside
+/// parentheses.
+pub(crate) fn view_option_entries(
+    parser: &Parser<'_>,
+    first: usize,
+    close: usize,
+) -> Vec<AstObjectProperty> {
+    use crate::lexer::{Operator, Punctuation};
+    let mut entries = Vec::new();
+    let mut i = first;
+    while i < close {
+        if parser.tokens[i].kind == TokenKind::Punctuation(Punctuation::Comma) {
+            i += 1;
+            continue;
+        }
+        let name_span = parser.tokens[i].span;
+        i += 1;
+        let mut value_span = None;
+        if i < close && parser.tokens[i].kind == TokenKind::Operator(Operator::Eq) {
+            i += 1;
+            let value_start = i;
+            let mut depth: usize = 0;
+            while i < close {
+                let kind = &parser.tokens[i].kind;
+                if *kind == TokenKind::Punctuation(Punctuation::LParen) {
+                    depth += 1;
+                } else if *kind == TokenKind::Punctuation(Punctuation::RParen) {
+                    depth = depth.saturating_sub(1);
+                } else if depth == 0 && *kind == TokenKind::Punctuation(Punctuation::Comma) {
+                    break;
+                }
+                i += 1;
+            }
+            value_span = parser.tokens_span(value_start, i);
+        }
+        entries.push(AstObjectProperty {
+            name_span,
+            value_span,
+            properties: Vec::new(),
+            items: Vec::new(),
+        });
+    }
+    entries
 }
 
 /// Helper function to find the matching closing parenthesis starting from current index
@@ -129,68 +178,73 @@ fn is_view_options_boundary_join(lexeme: &str) -> bool {
         || lexeme.eq_ignore_ascii_case("AS")
 }
 
-/// Try to parse a CREATE VIEW statement
-pub(crate) fn try_parse_create_view_stmt_with_parser(
-    parser: &mut Parser,
-) -> crate::error::ParseResult<AstStmt> {
-    let create_tok = parser
-        .advance()
-        .ok_or_eof(parser.current_span(), vec!["CREATE".to_string()])?;
-    let keyword_span = create_tok.span;
-    let mut span = keyword_span;
-    let mut or_replace_span: Option<Span> = None;
-    let mut or_alter_span: Option<Span> = None;
-    let mut algorithm_span: Option<Span> = None;
-    let mut definer: Option<crate::ast::AstDefiner> = None;
-    let mut sql_security: Option<crate::ast::AstViewSqlSecurity> = None;
-    let mut secure_span: Option<Span> = None;
-    let mut temp_kind_span: Option<Span> = None;
-    let mut recursive_span: Option<Span> = None;
-    let mut materialized_span: Option<Span> = None;
-    let mut if_not_exists_span: Option<Span> = None;
-    let mut name: Option<crate::ast::AstObjectRef> = None;
-    let mut columns_span: Option<Span> = None;
-    let mut columns: Vec<AstCreateViewColumn> = Vec::new();
-
-    // Optional OR REPLACE / OR ALTER
-    if let Some(tok) = parser.peek() {
-        if tok.lexeme(parser.source).eq_ignore_ascii_case("OR") {
-            let or_tok = parser
-                .advance()
-                .expect_invariant("OR keyword should be available after peek");
-            if let Some(next_tok) = parser.peek() {
-                if next_tok
-                    .lexeme(parser.source)
-                    .eq_ignore_ascii_case("REPLACE")
-                {
-                    let rep = parser
-                        .advance()
-                        .expect_invariant("REPLACE keyword should be available after peek");
-                    or_replace_span = Some(Span {
-                        start: or_tok.span.start,
-                        end: rep.span.end,
-                    });
-                    span.end = rep.span.end;
-                } else if next_tok.lexeme(parser.source).eq_ignore_ascii_case("ALTER") {
-                    let alt = parser
-                        .advance()
-                        .expect_invariant("ALTER keyword should be available after peek");
-                    or_alter_span = Some(Span {
-                        start: or_tok.span.start,
-                        end: alt.span.end,
-                    });
-                    span.end = alt.span.end;
-                }
-            }
+/// Databricks `USING data_source [OPTIONS ( option_key [=] option_value
+/// [, …] )]` at the cursor: the data source a temporary view reads instead
+/// of a query. `None`, consuming nothing, where no `USING` is written.
+fn take_view_data_source(parser: &mut Parser<'_>) -> Option<crate::ast::AstViewSource> {
+    let using = parser
+        .peek()
+        .filter(|tok| tok.kind == TokenKind::Keyword(Keyword::Using))?
+        .span;
+    let from = parser.idx;
+    parser.advance(); // USING
+    let Some(name) = parser.take_name_span(crate::parser::core::NamePosition::Object) else {
+        parser.idx = from;
+        return None;
+    };
+    let mut end = name.end;
+    let mut options = Vec::new();
+    let open = parser.idx + 1;
+    if parser.words_end(parser.idx, &["OPTIONS"]).is_some()
+        && parser.tokens.get(open).map(|tok| &tok.kind)
+            == Some(&TokenKind::Punctuation(crate::lexer::Punctuation::LParen))
+    {
+        if let Some(past) = parser.parens_end(open) {
+            parser.record_property_list_secrets(open);
+            options = parser.property_list_entries(open);
+            end = parser.tokens[past - 1].span.end;
+            parser.idx = past;
         }
     }
+    Some(crate::ast::AstViewSource {
+        span: Span {
+            start: using.start,
+            end,
+        },
+        name,
+        options,
+    })
+}
 
-    // Optional MySQL view-prelude clauses, in their fixed grammar order:
-    //   [ALGORITHM = {UNDEFINED|MERGE|TEMPTABLE}] [DEFINER = user]
-    //   [SQL SECURITY {DEFINER|INVOKER}]
-    // All precede VIEW and are MySQL-specific, so they don't collide with the
-    // Snowflake/PG SECURE/temp/RECURSIVE modifiers below (which never co-occur).
+/// MySQL's options before a view's `VIEW`, in their fixed order:
+/// `[ALGORITHM = {UNDEFINED | MERGE | TEMPTABLE}] [DEFINER = user] [SQL
+/// SECURITY {DEFINER | INVOKER}]`.
+#[derive(Default)]
+pub(crate) struct ViewPrelude {
+    pub(crate) algorithm_span: Option<Span>,
+    pub(crate) definer: Option<crate::ast::AstDefiner>,
+    pub(crate) sql_security: Option<crate::ast::AstViewSqlSecurity>,
+}
 
+/// The index of the `VIEW` that MySQL's options written from `i` lead to;
+/// `None` where none is written or no `VIEW` follows them.
+pub(crate) fn view_after_prelude(parser: &mut Parser, i: usize) -> Option<usize> {
+    let resume = parser.idx;
+    parser.idx = i;
+    let prelude = take_view_prelude(parser).ok();
+    let written = prelude.is_some_and(|p| {
+        p.algorithm_span.is_some() || p.definer.is_some() || p.sql_security.is_some()
+    });
+    let view = next_non_trivia_idx(parser.tokens, parser.idx)
+        .filter(|&at| written && parser.word_at(at, "VIEW"));
+    parser.idx = resume;
+    view
+}
+
+/// Consumes MySQL's options before a view's `VIEW` ([`ViewPrelude`]); each
+/// is `None` where not written.
+pub(crate) fn take_view_prelude(parser: &mut Parser) -> crate::error::ParseResult<ViewPrelude> {
+    let mut prelude = ViewPrelude::default();
     // ALGORITHM = <kind> (recognition-only perf hint). ALGORITHM lexes as an
     // identifier; require the `=` to disambiguate from a view named ALGORITHM.
     if let Some(tok) = parser.peek_non_trivia() {
@@ -201,26 +255,22 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
             )
         {
             let algo_start = parser.current_span().start;
-            let _ = parser.advance(); // ALGORITHM
-            let _ = parser.advance(); // =
+            parser
+                .advance()
+                .expect_invariant("ALGORITHM consumed after peek");
+            parser.advance().expect_invariant("= consumed after peek");
             let kind_tok = parser
                 .advance()
                 .ok_or_eof(parser.current_span(), vec!["algorithm kind".to_string()])?;
-            algorithm_span = Some(Span {
+            prelude.algorithm_span = Some(Span {
                 start: algo_start,
                 end: kind_tok.span.end,
             });
-            span.end = kind_tok.span.end;
         }
     }
-
-    // DEFINER = user — reuse the shared typed parser (also handles CURRENT_USER
-    // and the quoted / unquoted `user@host` forms). No-op unless DEFINER leads.
-    if let Some(d) = parser.parse_definer_clause() {
-        span.end = d.span.end;
-        definer = Some(d);
-    }
-
+    // DEFINER = user — the shared typed parser (also handles CURRENT_USER and
+    // the quoted / unquoted `user@host` forms). No-op unless DEFINER leads.
+    prelude.definer = parser.parse_definer_clause();
     // SQL SECURITY { DEFINER | INVOKER }
     if let Some(tok) = parser.peek_non_trivia() {
         if tok.lexeme(parser.source).eq_ignore_ascii_case("SQL")
@@ -230,8 +280,10 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
                 .unwrap_or(false)
         {
             let sec_start = parser.current_span().start;
-            let _ = parser.advance(); // SQL
-            let _ = parser.advance(); // SECURITY
+            parser.advance().expect_invariant("SQL consumed after peek");
+            parser
+                .advance()
+                .expect_invariant("SECURITY consumed after peek");
             let mode_tok = parser.advance().ok_or_eof(
                 parser.current_span(),
                 vec!["DEFINER or INVOKER".to_string()],
@@ -244,16 +296,62 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
                 // token, which a permissive parser tolerates rather than failing.
                 crate::ast::ViewSqlSecurityMode::Definer
             };
-            let sql_security_span = Span {
-                start: sec_start,
-                end: mode_tok.span.end,
-            };
-            span.end = mode_tok.span.end;
-            sql_security = Some(crate::ast::AstViewSqlSecurity {
-                span: sql_security_span,
+            prelude.sql_security = Some(crate::ast::AstViewSqlSecurity {
+                span: Span {
+                    start: sec_start,
+                    end: mode_tok.span.end,
+                },
                 mode,
             });
         }
+    }
+    Ok(prelude)
+}
+
+/// Try to parse a CREATE VIEW statement
+pub(crate) fn try_parse_create_view_stmt_with_parser(
+    parser: &mut Parser,
+) -> crate::error::ParseResult<AstStmt> {
+    let create_tok = parser
+        .advance()
+        .ok_or_eof(parser.current_span(), vec!["CREATE".to_string()])?;
+    let keyword_span = create_tok.span;
+    let mut span = keyword_span;
+    let mut secure_span: Option<Span> = None;
+    let mut temp_kind_span: Option<Span> = None;
+    let mut recursive_span: Option<Span> = None;
+    let mut materialized_span: Option<Span> = None;
+    let mut if_not_exists_span: Option<Span> = None;
+    let mut name: Option<crate::ast::AstObjectRef> = None;
+    let mut columns_span: Option<Span> = None;
+    let mut columns: Vec<AstCreateViewColumn> = Vec::new();
+    let mut constraints: Vec<crate::ast::AstCreateTableConstraint> = Vec::new();
+
+    // Optional OR REPLACE / OR ALTER / OR REFRESH (Databricks pipeline
+    // materialized view)
+    let or_clause =
+        parser.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter, AstOrWord::Refresh])?;
+    if let Some(clause) = or_clause.span {
+        span.end = clause.end;
+    }
+
+    // MySQL's options before VIEW. They don't collide with the Snowflake/PG
+    // SECURE/temp/RECURSIVE modifiers below (which never co-occur).
+    let ViewPrelude {
+        algorithm_span,
+        definer,
+        sql_security,
+    } = take_view_prelude(parser)?;
+    if let Some(end) = [
+        algorithm_span.map(|s| s.end),
+        definer.as_ref().map(|d| d.span.end),
+        sql_security.as_ref().map(|s| s.span.end),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    {
+        span.end = end;
     }
 
     // Optional SECURE keyword
@@ -265,6 +363,15 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
             secure_span = Some(sec_tok.span);
             span.end = sec_tok.span.end;
         }
+    }
+
+    // Snowflake's INTERACTIVE, before MATERIALIZED VIEW.
+    let interactive_span = parser
+        .words_end(parser.idx, &["INTERACTIVE"])
+        .and_then(|_| parser.advance())
+        .map(|tok| tok.span);
+    if let Some(interactive) = interactive_span {
+        span.end = interactive.end;
     }
 
     // Optional temp/volatile modifiers
@@ -326,6 +433,17 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
             recursive_span = Some(rec_tok.span);
             span.end = rec_tok.span.end;
         }
+    }
+
+    // Databricks `PRIVATE` before `MATERIALIZED VIEW`: a pipeline's private
+    // materialized view.
+    let mut private_span: Option<Span> = None;
+    if parser.word_at(parser.idx, "PRIVATE") && parser.word_at(parser.idx + 1, "MATERIALIZED") {
+        let private = parser
+            .advance()
+            .expect_invariant("PRIVATE keyword should be available after peek");
+        span.end = private.span.end;
+        private_span = Some(private.span);
     }
 
     // Optional MATERIALIZED keyword (CREATE MATERIALIZED VIEW)
@@ -400,7 +518,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
     // Capture view name up to '(' or AS or clause keywords
     let name_start_idx = parser.idx;
     // `IDENTIFIER(<expression>)` names the view by its argument.
-    let identifier_call = parser.identifier_argument_at(name_start_idx);
+    let identifier_call = parser.identifier_arguments_at(name_start_idx);
     if let Some((end, _)) = &identifier_call {
         parser.idx = *end;
     }
@@ -408,44 +526,51 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
         if parser.should_stop_scan_at_statement_start(tok) {
             break;
         }
-        match tok.kind {
+        let lexeme = tok.lexeme(parser.source);
+        let ends_name = matches!(
+            tok.kind,
             TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-            | TokenKind::Keyword(Keyword::As)
-            | TokenKind::Keyword(Keyword::Partition)
-            | TokenKind::Keyword(Keyword::Cluster)
-            | TokenKind::Eof
-            | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-            | TokenKind::Operator(crate::lexer::Operator::Pipe) => break,
-            _ if is_view_option_starter_lexeme(tok.lexeme(parser.source)) => break,
+                | TokenKind::Keyword(Keyword::As)
+                | TokenKind::Keyword(Keyword::Partition)
+                | TokenKind::Keyword(Keyword::Cluster)
+                | TokenKind::Eof
+                | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
+                | TokenKind::Operator(crate::lexer::Operator::Pipe)
+        ) || is_view_option_starter_lexeme(lexeme)
             // BigQuery OPTIONS is an Identifier — break if materialized view
-            _ if materialized_span.is_some()
-                && tok.lexeme(parser.source).eq_ignore_ascii_case("OPTIONS") =>
-            {
-                break
-            }
+            || (materialized_span.is_some() && lexeme.eq_ignore_ascii_case("OPTIONS"))
             // `OPTIONS (…)` / `TBLPROPERTIES (…)` written straight after the
             // name; at a name part's place the word is the name.
-            _ if parser.idx > name_start_idx
+            || (parser.idx > name_start_idx
                 && !matches!(
                     parser.tokens[parser.idx - 1].kind,
                     TokenKind::Punctuation(crate::lexer::Punctuation::Dot)
                 )
                 && ["OPTIONS", "TBLPROPERTIES"]
                     .iter()
-                    .any(|w| tok.lexeme(parser.source).eq_ignore_ascii_case(w)) =>
-            {
-                break
-            }
-            _ => {
-                let _ = parser.advance();
-            }
+                    .any(|w| lexeme.eq_ignore_ascii_case(w)));
+        if ends_name {
+            break;
+        }
+        if matches!(
+            tok.kind,
+            TokenKind::Punctuation(crate::lexer::Punctuation::Dot)
+        ) {
+            let _ = parser.advance();
+            continue;
+        }
+        match parser.name_region_step(name_start_idx, parser.idx) {
+            Some(next) => parser.idx = next,
+            None => break,
         }
     }
     let name_end_idx = parser.idx;
     if name_end_idx > name_start_idx {
         let node_id = parser.id_gen.next();
         let mut read = parser.object_ref_of_range(name_start_idx, name_end_idx, node_id);
-        read.identifier_arg = identifier_call.map(|(_, argument)| Box::new(argument));
+        if let Some((_, arguments)) = identifier_call {
+            read.set_identifier_args(arguments);
+        }
         span.end = read.span.end;
         name = Some(read);
     }
@@ -462,6 +587,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
             columns = result.0;
             column_list_id = result.1;
             columns_span = result.2;
+            constraints = result.3;
             if let Some(cols_span) = columns_span {
                 span.end = cols_span.end;
             }
@@ -492,6 +618,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
             TokenKind::Keyword(Keyword::As)
             | TokenKind::Keyword(Keyword::Partition)
             | TokenKind::Keyword(Keyword::Cluster)
+            | TokenKind::Keyword(Keyword::Using)
             | TokenKind::Eof
             | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
             | TokenKind::Operator(crate::lexer::Operator::Pipe) => break,
@@ -528,6 +655,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
 
     // Parse the view options
     let options = parse_create_view_options(parser, options_start_idx, options_end_idx);
+    parser.record_tag_list_secrets(&options.tags);
     let row_access_policy_span = options.row_access_policy_span;
     let aggregation_policy_span = options.aggregation_policy_span;
     let join_policy_span = options.join_policy_span;
@@ -704,6 +832,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
         let trailing_end = parser.idx;
         if trailing_end > trailing_start {
             let trailing = parse_create_view_options(parser, trailing_start, trailing_end);
+            parser.record_tag_list_secrets(&trailing.tags);
             if comment_span.is_none() {
                 comment_span = trailing.comment_span;
             }
@@ -711,27 +840,33 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
         }
     }
 
-    // Expect AS keyword
-    let as_tok = parser.peek().ok_or_else(|| {
-        ParseError::new(
-            parser.current_span(),
-            ParseErrorKind::InvalidStatement {
-                message: "CREATE VIEW requires AS keyword before query definition".to_string(),
-            },
-        )
-    })?;
-    if !as_tok.lexeme(parser.source).eq_ignore_ascii_case("AS") {
-        return Err(ParseError::new(
-            as_tok.span,
-            ParseErrorKind::InvalidStatement {
-                message: format!(
-                    "Expected AS keyword in CREATE VIEW, found {}",
-                    Parser::token_description(as_tok, parser.source)
-                ),
-            },
-        ));
+    // A temporary view backed by a data source, with no query.
+    let source = take_view_data_source(parser);
+    if let Some(source) = &source {
+        span.end = source.span.end;
+    } else {
+        // Expect AS keyword
+        let as_tok = parser.peek().ok_or_else(|| {
+            ParseError::new(
+                parser.current_span(),
+                ParseErrorKind::InvalidStatement {
+                    message: "CREATE VIEW requires AS keyword before query definition".to_string(),
+                },
+            )
+        })?;
+        if !as_tok.lexeme(parser.source).eq_ignore_ascii_case("AS") {
+            return Err(ParseError::new(
+                as_tok.span,
+                ParseErrorKind::InvalidStatement {
+                    message: format!(
+                        "Expected AS keyword in CREATE VIEW, found {}",
+                        Parser::token_description(as_tok, parser.source)
+                    ),
+                },
+            ));
+        }
+        parser.advance(); // consume AS
     }
-    parser.advance(); // consume AS
 
     // Check for BigQuery AS REPLICA OF source_view variant
     // REPLICA tokenizes as Identifier — match via lexeme
@@ -760,59 +895,60 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
     }
 
     // Parse query or skip if REPLICA OF was found
-    let query_result: Result<Box<AstStmt>, Span> = if replica_of_span.is_some() {
-        // No query for REPLICA OF — use a dummy Err span
-        Err(Span { start: 0, end: 0 })
-    } else {
-        // The query, a parenthesised one with its parentheses
-        // (`AS (SELECT …) UNION (SELECT …)`).
-        let query_start_idx = parser.idx;
-        let query = parser.parse_statement();
-        match query {
-            Ok(stmt) => {
-                span.end = stmt.span().end;
-                Ok(Box::new(stmt))
-            }
-            Err(_) => {
-                // Fallback: capture unparsed query span
-                let mut query_end_idx = parser.idx;
-                while query_end_idx < parser.tokens.len() {
-                    let tok = &parser.tokens[query_end_idx];
-                    if parser.should_stop_scan_at_statement_start(tok) {
-                        break;
-                    }
-                    if matches!(
-                        tok.kind,
-                        TokenKind::Eof
-                            | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                            | TokenKind::Operator(crate::lexer::Operator::Pipe)
-                    ) {
-                        break;
-                    }
-                    query_end_idx += 1;
+    let query_result: Option<Result<Box<AstStmt>, crate::ast::UnreadText>> =
+        if replica_of_span.is_some() || source.is_some() {
+            // No query for REPLICA OF or a data source.
+            None
+        } else {
+            // The query, a parenthesised one with its parentheses
+            // (`AS (SELECT …) UNION (SELECT …)`).
+            let query_start_idx = parser.idx;
+            let query = parser.parse_statement();
+            match query {
+                Ok(stmt) => {
+                    span.end = stmt.span().end;
+                    Some(Ok(Box::new(stmt)))
                 }
-                if query_end_idx > query_start_idx {
-                    let first = &parser.tokens[query_start_idx];
-                    let last = &parser.tokens[query_end_idx - 1];
-                    let query_span = Span {
-                        start: first.span.start,
-                        end: last.span.end,
-                    };
-                    span.end = query_span.end;
-                    parser.idx = query_end_idx;
-                    Err(query_span)
-                } else {
-                    return Err(ParseError::new(
-                        parser.current_span(),
-                        ParseErrorKind::InvalidStatement {
-                            message: "CREATE VIEW AS clause requires a SELECT statement"
-                                .to_string(),
-                        },
-                    ));
+                Err(_) => {
+                    // Fallback: capture unparsed query span
+                    let mut query_end_idx = parser.idx;
+                    while query_end_idx < parser.tokens.len() {
+                        let tok = &parser.tokens[query_end_idx];
+                        if parser.should_stop_scan_at_statement_start(tok) {
+                            break;
+                        }
+                        if matches!(
+                            tok.kind,
+                            TokenKind::Eof
+                                | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
+                                | TokenKind::Operator(crate::lexer::Operator::Pipe)
+                        ) {
+                            break;
+                        }
+                        query_end_idx += 1;
+                    }
+                    if query_end_idx > query_start_idx {
+                        let first = &parser.tokens[query_start_idx];
+                        let last = &parser.tokens[query_end_idx - 1];
+                        let query_span = Span {
+                            start: first.span.start,
+                            end: last.span.end,
+                        };
+                        span.end = query_span.end;
+                        parser.idx = query_end_idx;
+                        Some(Err(crate::ast::UnreadText { span: query_span }))
+                    } else {
+                        return Err(ParseError::new(
+                            parser.current_span(),
+                            ParseErrorKind::InvalidStatement {
+                                message: "CREATE VIEW AS clause requires a SELECT statement"
+                                    .to_string(),
+                            },
+                        ));
+                    }
                 }
             }
-        }
-    };
+        };
 
     // Redshift late-binding view: trailing `WITH NO SCHEMA BINDING` after the query.
     // NO/SCHEMA/BINDING lex as identifiers, so match by lexeme. Use save/restore so a
@@ -864,42 +1000,9 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
     }
 
     // PostgreSQL materialized view: trailing `WITH [NO] DATA` after the query.
-    // DATA lexes as an identifier; match by lexeme with save/restore so a partial
-    // match (e.g. a following CTE-style WITH) does not consume tokens.
-    let mut with_data_clause_span: Option<Span> = None;
-    {
-        let save_idx = parser.idx;
-        let is_with = parser
-            .peek_non_trivia()
-            .map(|t| matches!(t.kind, TokenKind::Keyword(Keyword::With)))
-            .unwrap_or(false);
-        if is_with {
-            let with_start = parser
-                .advance()
-                .expect_invariant("WITH after peek")
-                .span
-                .start;
-            // Optional NO
-            if let Some(no_tok) = parser.peek_non_trivia() {
-                if no_tok.lexeme(parser.source).eq_ignore_ascii_case("NO") {
-                    parser.advance(); // NO
-                }
-            }
-            if let Some(data_tok) = parser.peek_non_trivia() {
-                if data_tok.lexeme(parser.source).eq_ignore_ascii_case("DATA") {
-                    let data_end = data_tok.span.end;
-                    parser.advance(); // DATA
-                    with_data_clause_span = Some(Span {
-                        start: with_start,
-                        end: data_end,
-                    });
-                    span.end = data_end;
-                }
-            }
-        }
-        if with_data_clause_span.is_none() {
-            parser.idx = save_idx;
-        }
+    let with_data_clause_span = parser.take_with_data();
+    if let Some(clause) = with_data_clause_span {
+        span.end = clause.end;
     }
 
     // MySQL / PostgreSQL updatable view: trailing `WITH [CASCADED|LOCAL] CHECK
@@ -979,9 +1082,9 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
         node_id: parser.id_gen.next(),
         span,
         keyword_span,
-        or_replace_span,
-        or_alter_span,
+        or_clause: or_clause.clause(),
         secure_span,
+        interactive_span,
         algorithm_span,
         definer,
         sql_security,
@@ -993,6 +1096,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
         columns_span,
         column_list_id,
         columns,
+        constraints,
         row_access_policy_span: final_row_access_policy_span,
         row_access_policy,
         row_access_policy_columns,
@@ -1012,11 +1116,13 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
         query: query_result,
         semicolon_token: None,
         // Materialized view extensions
+        private_span,
         materialized_span,
         partition_by_span,
         cluster_by_span,
         bq_options_span,
         replica_of_span,
+        source: source.map(Box::new),
         with_no_schema_binding_span,
         with_data_clause_span,
         with_check_option_span,
@@ -1026,16 +1132,21 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
     Ok(AstStmt::CreateView(Box::new(stmt)))
 }
 
-/// Parse view column list with forward parsing: (col1 [attrs], col2 [attrs], ...)
-///
-/// Returns: (ast_columns, syntax_id, full_span)
-fn try_parse_view_column_list(
-    parser: &mut Parser,
-) -> crate::error::ParseResult<(
+/// A view's column list as read: its columns, its syntax node, its span,
+/// and the constraints written among the columns.
+type ViewColumnList = (
     Vec<AstCreateViewColumn>,
     Option<crate::syntax::SyntaxViewColumnListId>,
     Option<Span>,
-)> {
+    Vec<crate::ast::AstCreateTableConstraint>,
+);
+
+/// Parse view column list with forward parsing: (col1 [attrs], col2 [attrs], ...)
+///
+/// Returns: (ast_columns, syntax_id, full_span)
+pub(crate) fn try_parse_view_column_list(
+    parser: &mut Parser,
+) -> crate::error::ParseResult<ViewColumnList> {
     use crate::syntax::SyntaxViewColumnList;
 
     // Expect opening paren
@@ -1055,6 +1166,7 @@ fn try_parse_view_column_list(
     }
 
     let mut ast_columns = Vec::new();
+    let mut constraints = Vec::new();
     let mut syntax_column_ids = Vec::new();
     let mut comma_token_ids = Vec::new();
 
@@ -1075,10 +1187,29 @@ fn try_parse_view_column_list(
             ));
         }
 
-        // Parse one column definition
-        let (ast_col, syntax_col_id) = try_parse_single_view_column(parser)?;
-        ast_columns.push(ast_col);
-        syntax_column_ids.push(syntax_col_id);
+        // A constraint, read as a table's is; else one column definition
+        let item = parser.idx;
+        let end = view_item_end(parser, item);
+        let constraint_span = parser
+            .tokens_span(item, end)
+            .filter(|_| parser.table_constraint_at(item, end));
+        if let Some(full_span) = constraint_span {
+            let details = parser.parse_constraint_details(item, end);
+            let expressions = parser.constraint_expressions(item, end);
+            let read = parser.table_item_end(item, end);
+            constraints.push(crate::ast::AstCreateTableConstraint {
+                node_id: parser.id_gen.next(),
+                full_span,
+                details,
+                expressions,
+                unread: parser.unread_item_rest(item, read, end),
+            });
+            parser.idx = end;
+        } else {
+            let (ast_col, syntax_col_id) = try_parse_single_view_column(parser)?;
+            ast_columns.push(ast_col);
+            syntax_column_ids.push(syntax_col_id);
+        }
 
         // Check for comma or closing paren
         if let Some(tok) = parser.peek() {
@@ -1124,7 +1255,7 @@ fn try_parse_view_column_list(
 
     let syntax_id = parser.syntax_arena.alloc_view_column_list(syntax_list);
 
-    Ok((ast_columns, Some(syntax_id), Some(full_span)))
+    Ok((ast_columns, Some(syntax_id), Some(full_span), constraints))
 }
 
 /// Parse a single view column definition with forward parsing
@@ -1142,13 +1273,58 @@ fn try_parse_single_view_column(
     };
 
     // Parse column name
+    let item_start = parser.idx;
     let name_token_id = parser.current_token_id();
     let name_tok = parser
         .advance()
         .ok_or_eof(parser.current_span(), vec!["column name".to_string()])?;
     let column_start = name_tok.span.start;
     let name_span = name_tok.span;
+    let mut unread: Option<crate::ast::UnreadText> = None;
     let mut column_end = name_tok.span.end;
+
+    // A data source view's column may declare its type: `a INT [NOT NULL]`.
+    let mut data_type: Option<Span> = None;
+    let mut not_null: Option<Span> = None;
+    let typed = parser.peek().is_some_and(|tok| {
+        !matches!(
+            tok.kind,
+            TokenKind::Punctuation(
+                crate::lexer::Punctuation::Comma | crate::lexer::Punctuation::RParen
+            )
+        ) && !["COMMENT", "WITH", "MASKING", "PROJECTION", "TAG"]
+            .iter()
+            .any(|word| tok.lexeme(parser.source).eq_ignore_ascii_case(word))
+    });
+    if typed {
+        let type_from = parser.idx;
+        let type_start = parser.current_span().start;
+        match (parser.parse_data_type(), parser.consumed_end()) {
+            (Some(Ok(_)), Some(end)) => {
+                data_type = Some(Span {
+                    start: type_start,
+                    end,
+                });
+                column_end = end;
+                if matches!(
+                    parser.peek().map(|t| &t.kind),
+                    Some(TokenKind::Keyword(crate::lexer::Keyword::Not))
+                ) && matches!(
+                    parser.peek_ahead(1).map(|t| &t.kind),
+                    Some(TokenKind::Literal(crate::lexer::LiteralKind::Null))
+                ) {
+                    let not = parser.advance().expect_invariant("NOT checked above");
+                    let null = parser.advance().expect_invariant("NULL checked above");
+                    not_null = Some(Span {
+                        start: not.span.start,
+                        end: null.span.end,
+                    });
+                    column_end = null.span.end;
+                }
+            }
+            (Some(Ok(_)) | Some(Err(_)) | None, _) => parser.idx = type_from,
+        }
+    }
 
     // Parse optional attributes
     let mut comment_span: Option<Span> = None;
@@ -1182,10 +1358,7 @@ fn try_parse_single_view_column(
                 .expect_invariant("COMMENT keyword: checked in if-let above");
 
             if let Some(str_tok) = parser.peek() {
-                if matches!(
-                    str_tok.kind,
-                    TokenKind::Literal(crate::lexer::LiteralKind::String)
-                ) {
+                if str_tok.kind.is_string_literal() {
                     let string_literal_id = parser.current_token_id();
                     let string_literal = parser
                         .advance()
@@ -1239,8 +1412,8 @@ fn try_parse_single_view_column(
                                 if parser.can_be_identifier_token(name_tok)
                                     || parser.object_name_end(parser.idx).is_some()
                                 {
-                                    let policy_name_id = parser.current_token_id();
                                     let policy = parser.parse_object_ref()?;
+                                    let policy_name = policy.span;
                                     let mut attr_end = policy.span.end;
                                     masking_policy = Some(policy);
 
@@ -1304,7 +1477,7 @@ fn try_parse_single_view_column(
                                         with_keyword: Some(with_keyword_id),
                                         masking_keyword: masking_keyword_id,
                                         policy_keyword: policy_keyword_id,
-                                        policy_name: policy_name_id,
+                                        policy_name,
                                         using_keyword,
                                         using_l_paren,
                                         using_r_paren,
@@ -1348,8 +1521,8 @@ fn try_parse_single_view_column(
                                 if parser.can_be_identifier_token(name_tok)
                                     || parser.object_name_end(parser.idx).is_some()
                                 {
-                                    let policy_name_id = parser.current_token_id();
                                     let policy = parser.parse_object_ref()?;
+                                    let policy_name = policy.span;
                                     column_end = policy.span.end;
                                     projection_policy = Some(policy);
 
@@ -1362,7 +1535,7 @@ fn try_parse_single_view_column(
                                         with_keyword: Some(with_keyword_id),
                                         projection_keyword: projection_keyword_id,
                                         policy_keyword: policy_keyword_id,
-                                        policy_name: policy_name_id,
+                                        policy_name,
                                         span,
                                     };
                                     projection_policy_id = Some(
@@ -1398,6 +1571,7 @@ fn try_parse_single_view_column(
                             if let Some((_, read)) = parser
                                 .parenthesised_tag_list_at(parser.idx, TagListShape::Assignments)
                             {
+                                parser.record_tag_list_secrets(&read);
                                 tags = read;
                             }
                             parser.advance();
@@ -1475,8 +1649,8 @@ fn try_parse_single_view_column(
                         if parser.can_be_identifier_token(name_tok)
                             || parser.object_name_end(parser.idx).is_some()
                         {
-                            let policy_name_id = parser.current_token_id();
                             let policy = parser.parse_object_ref()?;
+                            let policy_name = policy.span;
                             let mut attr_end = policy.span.end;
                             masking_policy = Some(policy);
 
@@ -1550,7 +1724,7 @@ fn try_parse_single_view_column(
                                 with_keyword: None,
                                 masking_keyword: masking_keyword_id,
                                 policy_keyword: policy_keyword_id,
-                                policy_name: policy_name_id,
+                                policy_name,
                                 using_keyword,
                                 using_l_paren,
                                 using_r_paren,
@@ -1591,8 +1765,8 @@ fn try_parse_single_view_column(
                         if parser.can_be_identifier_token(name_tok)
                             || parser.object_name_end(parser.idx).is_some()
                         {
-                            let policy_name_id = parser.current_token_id();
                             let policy = parser.parse_object_ref()?;
+                            let policy_name = policy.span;
                             column_end = policy.span.end;
                             projection_policy = Some(policy);
 
@@ -1605,7 +1779,7 @@ fn try_parse_single_view_column(
                                 with_keyword: None,
                                 projection_keyword: projection_keyword_id,
                                 policy_keyword: policy_keyword_id,
-                                policy_name: policy_name_id,
+                                policy_name,
                                 span,
                             };
                             projection_policy_id = Some(
@@ -1638,6 +1812,7 @@ fn try_parse_single_view_column(
                     if let Some((_, read)) =
                         parser.parenthesised_tag_list_at(parser.idx, TagListShape::Assignments)
                     {
+                        parser.record_tag_list_secrets(&read);
                         tags = read;
                     }
                     parser.advance();
@@ -1692,8 +1867,15 @@ fn try_parse_single_view_column(
             continue;
         }
 
-        // Skip unrecognized token
-        parser.advance();
+        // Text the column's syntax does not write: the rest of the item,
+        // kept as unread.
+        let end = view_item_end(parser, parser.idx);
+        unread = parser.unread_item_rest(item_start, parser.idx, end);
+        if let Some(last) = end.checked_sub(1).and_then(|at| parser.tokens.get(at)) {
+            column_end = column_end.max(last.span.end);
+        }
+        parser.idx = end;
+        break;
     }
 
     // Build syntax node
@@ -1704,6 +1886,10 @@ fn try_parse_single_view_column(
 
     let syntax_column = SyntaxViewColumn {
         name: name_token_id,
+        data_type: data_type.map(|span| Span {
+            start: span.start,
+            end: not_null.map_or(span.end, |not_null| not_null.end),
+        }),
         comment_id,
         masking_policy_id,
         projection_policy_id,
@@ -1717,6 +1903,8 @@ fn try_parse_single_view_column(
     let ast_column = AstCreateViewColumn {
         node_id: parser.id_gen.next(),
         name_span,
+        data_type,
+        not_null,
         comment_span,
         masking_policy_span,
         masking_policy,
@@ -1726,9 +1914,33 @@ fn try_parse_single_view_column(
         tag_span,
         tags,
         full_span: column_span,
+        unread,
     };
 
     Ok((ast_column, syntax_id))
+}
+
+/// The index of the `,` or `)` that ends the column-list item at `from`,
+/// outside the item's own parentheses; where neither comes before the
+/// statement ends, that end (a `;` or the end of the input).
+fn view_item_end(parser: &Parser, from: usize) -> usize {
+    use crate::lexer::Punctuation;
+    let mut depth = 0usize;
+    let mut at = from;
+    while let Some(tok) = parser.tokens.get(at) {
+        let is = |punctuation: Punctuation| tok.kind == TokenKind::Punctuation(punctuation);
+        let ends_statement = is(Punctuation::Semi) || tok.kind == TokenKind::Eof;
+        if ends_statement || (depth == 0 && (is(Punctuation::Comma) || is(Punctuation::RParen))) {
+            return at;
+        }
+        if is(Punctuation::LParen) {
+            depth += 1;
+        } else if is(Punctuation::RParen) {
+            depth -= 1;
+        }
+        at += 1;
+    }
+    at
 }
 
 /// Parse view-level options (policies, tags, change tracking, etc.)
@@ -1800,62 +2012,7 @@ fn parse_create_view_options(
                 )
             {
                 let close_idx = find_matching_paren(parser.tokens, idx + 2, end_idx);
-                let mut i = idx + 2;
-                while i < close_idx {
-                    if matches!(
-                        parser.tokens[i].kind,
-                        TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
-                    ) {
-                        i += 1;
-                        continue;
-                    }
-                    let name_span = parser.tokens[i].span;
-                    i += 1;
-                    // Optional `= value`; value runs to the next top-level comma.
-                    let mut value_span: Option<Span> = None;
-                    if i < close_idx
-                        && matches!(
-                            parser.tokens[i].kind,
-                            TokenKind::Operator(crate::lexer::Operator::Eq)
-                        )
-                    {
-                        i += 1;
-                        let value_start = i;
-                        let mut depth: usize = 0;
-                        while i < close_idx {
-                            let vk = &parser.tokens[i].kind;
-                            if matches!(
-                                vk,
-                                TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                            ) {
-                                depth += 1;
-                            } else if matches!(
-                                vk,
-                                TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-                            ) {
-                                depth = depth.saturating_sub(1);
-                            } else if depth == 0
-                                && matches!(
-                                    vk,
-                                    TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
-                                )
-                            {
-                                break;
-                            }
-                            i += 1;
-                        }
-                        if i > value_start {
-                            value_span = Some(Span {
-                                start: parser.tokens[value_start].span.start,
-                                end: parser.tokens[i - 1].span.end,
-                            });
-                        }
-                    }
-                    with_options.push(AstObjectProperty {
-                        name_span,
-                        value_span,
-                    });
-                }
+                with_options.extend(view_option_entries(parser, idx + 2, close_idx));
                 let end_tok_idx = close_idx.min(end_idx.saturating_sub(1));
                 with_options_span = Some(Span {
                     start,
@@ -2001,10 +2158,7 @@ fn parse_create_view_options(
             // COMMENT = 'string'
             while idx < end_idx {
                 let t = &parser.tokens[idx];
-                if matches!(
-                    t.kind,
-                    TokenKind::Literal(crate::lexer::LiteralKind::String)
-                ) {
+                if t.kind.is_string_literal() {
                     idx += 1;
                     break;
                 }

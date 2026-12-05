@@ -37,6 +37,10 @@ pub struct LexResult {
     /// opener and closer paired as the lexer pairs them, in source order of
     /// their openers: a string nested in another follows it.
     pub dollar_quotes: Vec<DollarQuote>,
+    /// Each `{# … #}` the lexer read as a Jinja comment, as trivia or as a
+    /// token of a string it interrupts, in source order: none where it
+    /// reads `{#` as text.
+    pub jinja_comments: Vec<Span>,
 }
 
 /// A dollar-quoted string of the source ([`LexResult::dollar_quotes`]).
@@ -74,6 +78,28 @@ pub fn tokenize(source: &str) -> LexResult {
     tokenize_with_dialect(source, &crate::dialect::SnowflakeDialect)
 }
 
+/// How a lexer reads `{{`, `{%` and `{#`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum JinjaDelimiters {
+    /// As Jinja does: each opens a block, inside a SQL string too.
+    #[default]
+    Blocks,
+    /// As text: the source is not a template.
+    Text,
+}
+
+/// Tokenize in `dialect`, reading `{{`, `{%` and `{#` as `jinja` says.
+pub fn tokenize_with_jinja(
+    source: &str,
+    dialect: &dyn crate::dialect::Dialect,
+    jinja: JinjaDelimiters,
+) -> LexResult {
+    let lexer = Lexer::with_dialect(source, dialect).reading_jinja(jinja);
+    let result = lexer.lex_all();
+    verify_lexer_completeness(source, &result.tokens);
+    result
+}
+
 /// Tokenize with an explicit SQL dialect.
 ///
 /// This allows lexing SQL from different dialects (PostgreSQL, MySQL, etc.)
@@ -84,15 +110,9 @@ pub fn tokenize(source: &str) -> LexResult {
 /// * `source` - The SQL source code to tokenize
 /// * `dialect` - The SQL dialect to use for keyword recognition
 pub fn tokenize_with_dialect(source: &str, dialect: &dyn crate::dialect::Dialect) -> LexResult {
-    let lexer = Lexer::with_dialect(source, dialect);
-    let result = lexer.lex_all();
-
-    // SAFETY: Verify lexer consumed entire source
-    // This catches unclosed delimiters (strings, comments, Jinja) that could
-    // silently consume rest of file into single token, causing data loss
-    verify_lexer_completeness(source, &result.tokens);
-
-    result
+    // The lexer's completeness check catches unclosed delimiters (strings,
+    // comments, Jinja) that could consume the rest of the file as one token.
+    tokenize_with_jinja(source, dialect, JinjaDelimiters::Blocks)
 }
 
 /// The spans of the comments the lexer attached to `tokens` as trivia, in
@@ -227,15 +247,16 @@ pub struct DecodedString {
 ///   (`_utf8mb4'…'`) as a plain string, `R` (raw) or PostgreSQL's `U&` with
 ///   no backslash escape decoded. The literal is the whole text, closed
 ///   where the text ends with its quote; within it a doubled quote is one
-///   quote, and a quote alone is itself. A backslash
+///   quote. A backslash
 ///   escape is decoded in an `E` string, and in a plain one where the
 ///   dialect reads them: `\b`, `\f`, `\n`, `\r`, `\t`, octal `\o`–`\ooo`,
 ///   `\xh`–`\xhh`, `\uXXXX`, `\UXXXXXXXX`; any other is the character after
 ///   the backslash.
 ///
 /// Returns `None` for text that is not one string literal: a binary
-/// literal (`X'…'`, `B'…'`, `RB'…'`), a word that is no prefix, or text
-/// after a dollar-quoted string's closer.
+/// literal (`X'…'`, `B'…'`, `RB'…'`), a word that is no prefix, text
+/// after a dollar-quoted string's closer, or a quote alone inside the
+/// literal, which ends it before the text does (`'a' || 'b'`).
 pub fn decode_string_literal(
     text: &str,
     dialect: &dyn crate::dialect::Dialect,
@@ -301,10 +322,11 @@ pub fn decode_string_literal(
     while let Some((at, c)) = rest.next() {
         let mut end = at + c.len_utf8();
         let decoded = if c == quote {
-            if rest.peek().is_some_and(|&(_, n)| n == quote) {
-                rest.next();
-                end += quote.len_utf8();
+            if !rest.peek().is_some_and(|&(_, n)| n == quote) {
+                return None;
             }
+            rest.next();
+            end += quote.len_utf8();
             quote
         } else if c == '\\' && escapes {
             match rest.next() {

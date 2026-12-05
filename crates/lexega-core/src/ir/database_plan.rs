@@ -24,6 +24,7 @@
 //! structural surface from different angles instead of each demanding
 //! a new boolean.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     AstAlterDatabase, AstAlterDatabaseActionKind, AstCreateDatabase, AstCreateDatabaseVariant,
     AstDropDatabase, NodeId,
@@ -32,6 +33,8 @@ use crate::lexer::token::Span;
 
 #[derive(Debug, Clone)]
 pub struct DatabasePlan {
+    /// What a `CLONE` copies and when; `None` for anything else.
+    pub clone_origin: Option<super::CloneOrigin>,
     pub action: DatabaseAction,
     pub target: Option<DatabaseTarget>,
     pub options: DatabaseOptions,
@@ -41,6 +44,9 @@ pub struct DatabasePlan {
     /// CREATE / DROP. Length 1 for every ALTER (one action per
     /// statement).
     pub(crate) actions: Vec<IrDatabaseAlterActionDetail>,
+    /// The properties a `CREATE DATABASE` sets. `None` for ALTER / DROP
+    /// and for a CREATE that sets none.
+    pub(crate) properties: Option<IrDatabaseProperties>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -62,8 +68,8 @@ pub struct DatabaseTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct DatabaseOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
     pub transient: bool,
 }
@@ -89,6 +95,14 @@ pub(crate) enum IrDatabaseCreateOrigin {
     AsReplica,
     /// `CREATE DATABASE name FROM BACKUP SET ...`.
     FromBackup,
+    /// Redshift `CREATE DATABASE name [WITH PERMISSIONS] FROM DATASHARE ...`.
+    FromDatashare,
+    /// T-SQL `CREATE DATABASE name ON ... FOR ATTACH[_REBUILD_LOG]`.
+    Attach,
+    /// T-SQL `CREATE DATABASE name ON ... AS SNAPSHOT OF source`.
+    Snapshot,
+    /// Azure SQL `CREATE DATABASE name AS COPY OF source`.
+    Copy,
 }
 
 /// IR-internal mirror of [`AstAlterDatabaseActionKind`]. The public
@@ -118,26 +132,27 @@ pub(crate) enum IrDatabaseAlterAction {
 }
 
 /// One `ALTER DATABASE` action with kind discriminator and per-kind
-/// sub-facts. Today only `SetProperties` carries a `properties`
-/// payload; other variants have no rule-relevant sub-fact today, so
-/// the field is `None`. New per-kind structural data is additive on
-/// this carrier.
+/// sub-facts: only `SetProperties` carries `properties`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct IrDatabaseAlterActionDetail {
     pub kind: IrDatabaseAlterAction,
-    /// `SET <properties…>`-specific structural facts. `Some` iff
-    /// `kind == SetProperties` (the AST captures the properties clause
-    /// span only on that variant).
-    pub properties: Option<Vec<IrDatabaseProperty>>,
-    /// T-SQL `SET <KEY> { ON | OFF }` switch options recognized in the
-    /// same clause (`TRUSTWORTHY ON`, `ENCRYPTION OFF`, …). Empty for
-    /// `KEY = value` (Snowflake-shaped) clauses.
+    /// The properties of a `SET <properties…>` clause. `Some` iff
+    /// `kind == SetProperties`.
+    pub properties: Option<IrDatabaseProperties>,
+}
+
+/// The properties a database clause sets: `ALTER DATABASE … SET …` or
+/// the property list of `CREATE DATABASE`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct IrDatabaseProperties {
+    pub keys: Vec<IrDatabaseProperty>,
+    /// T-SQL `{ ON | OFF }` switch options recognized in the same clause
+    /// (`TRUSTWORTHY ON`, `ENCRYPTION OFF`, …). Empty for `KEY = value`
+    /// (Snowflake-shaped) clauses.
     pub switches: Vec<IrDatabasePropertySwitch>,
-    /// `DATA_RETENTION_TIME_IN_DAYS = <n>` value resolved from the
-    /// `SET <properties>` clause. `None` when the parameter is absent or
-    /// its value is not a plain integer. `Some(0)` disables Time Travel
-    /// for every object in the database that uses the database default.
-    /// Whether a value is dangerous is YAML policy, not recognition.
+    /// `DATA_RETENTION_TIME_IN_DAYS = <n>`. `None` when the parameter is
+    /// absent or its value is not a plain integer. Whether a value is
+    /// dangerous is YAML policy, not recognition.
     pub data_retention_days: Option<i64>,
 }
 
@@ -148,7 +163,7 @@ pub(crate) struct IrDatabaseAlterActionDetail {
 pub(crate) enum IrDatabaseProperty {
     /// `DATA_RETENTION_TIME_IN_DAYS = <n>` key presence. Drives
     /// SNW-DB-RETENTION-CHG; the value (see
-    /// [`IrDatabaseAlterActionDetail::data_retention_days`]) drives
+    /// [`IrDatabaseProperties::data_retention_days`]) drives
     /// SNW-DB-RETENTION-ZERO.
     DataRetentionTimeInDays,
     /// T-SQL `TRUSTWORTHY { ON | OFF }`.
@@ -185,16 +200,48 @@ pub(crate) enum IrDatabaseSwitchValue {
 /// enumerated explicitly.
 pub fn lower_create_database_to_database_plan(s: &AstCreateDatabase, source: &str) -> DatabasePlan {
     DatabasePlan {
+        clone_origin: if let crate::ast::AstCreateDatabaseVariant::Clone {
+            source_span,
+            time_travel,
+            ..
+        } = &s.variant
+        {
+            Some(super::CloneOrigin::of(
+                *source_span,
+                time_travel.as_deref(),
+                source,
+            ))
+        } else {
+            None
+        },
         action: DatabaseAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: DatabaseOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
             transient: s.transient_span.is_some(),
         },
         create_origin: Some(classify_create_variant(&s.variant)),
         actions: Vec::new(),
+        properties: (!s.properties.is_empty()).then(|| {
+            let mut properties = IrDatabaseProperties::default();
+            for &span in &s.properties {
+                let one = classify_properties(source, span);
+                for key in one.keys {
+                    if !properties.keys.contains(&key) {
+                        properties.keys.push(key);
+                    }
+                }
+                for switch in one.switches {
+                    if !properties.switches.contains(&switch) {
+                        properties.switches.push(switch);
+                    }
+                }
+                properties.data_retention_days =
+                    properties.data_retention_days.or(one.data_retention_days);
+            }
+            properties
+        }),
         node_id: s.node_id,
         span: s.span,
     }
@@ -209,16 +256,17 @@ pub fn lower_alter_database_to_database_plan(s: &AstAlterDatabase, source: &str)
     let detail = classify_alter_action(&s.action.kind, source);
 
     DatabasePlan {
+        clone_origin: None,
         action: DatabaseAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: DatabaseOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
             transient: false,
         },
         create_origin: None,
         actions: vec![detail],
+        properties: None,
         node_id: s.node_id,
         span: s.span,
     }
@@ -227,16 +275,17 @@ pub fn lower_alter_database_to_database_plan(s: &AstAlterDatabase, source: &str)
 /// Lower a typed [`AstDropDatabase`] into a [`DatabasePlan`].
 pub fn lower_drop_database_to_database_plan(s: &AstDropDatabase, source: &str) -> DatabasePlan {
     DatabasePlan {
+        clone_origin: None,
         action: DatabaseAction::Drop,
         target: Some(target_from_span(source, s.name_span)),
         options: DatabaseOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
             transient: false,
         },
         create_origin: None,
         actions: Vec::new(),
+        properties: None,
         node_id: s.node_id,
         span: s.span,
     }
@@ -252,6 +301,10 @@ fn classify_create_variant(variant: &AstCreateDatabaseVariant) -> IrDatabaseCrea
         V::FromListing { .. } => O::FromListing,
         V::AsReplica { .. } => O::AsReplica,
         V::FromBackup { .. } => O::FromBackup,
+        V::FromDatashare { .. } => O::FromDatashare,
+        V::Attach { .. } => O::Attach,
+        V::Snapshot { .. } => O::Snapshot,
+        V::Copy { .. } => O::Copy,
     }
 }
 
@@ -262,22 +315,14 @@ fn classify_alter_action(
     use AstAlterDatabaseActionKind as K;
     use IrDatabaseAlterAction as A;
     match kind {
-        K::RenameTo { .. } => detail_simple(A::RenameTo),
+        K::RenameTo { .. } | K::ModifyName { .. } => detail_simple(A::RenameTo),
         K::SwapWith { .. } => detail_simple(A::SwapWith),
         K::SetProperties {
             properties_span, ..
-        } => {
-            let (keys, switches) = extract_property_keys(source, *properties_span);
-            IrDatabaseAlterActionDetail {
-                kind: A::SetProperties,
-                properties: Some(keys),
-                switches,
-                data_retention_days: super::table_plan::resolve_data_retention_days(
-                    source,
-                    *properties_span,
-                ),
-            }
-        }
+        } => IrDatabaseAlterActionDetail {
+            kind: A::SetProperties,
+            properties: Some(classify_properties(source, *properties_span)),
+        },
         K::UnsetProperties { .. } => detail_simple(A::UnsetProperties),
         K::SetTag { .. } => detail_simple(A::SetTag),
         K::UnsetTag { .. } => detail_simple(A::UnsetTag),
@@ -297,8 +342,16 @@ fn detail_simple(kind: IrDatabaseAlterAction) -> IrDatabaseAlterActionDetail {
     IrDatabaseAlterActionDetail {
         kind,
         properties: None,
-        switches: Vec::new(),
-        data_retention_days: None,
+    }
+}
+
+/// The properties the clause at `span` sets.
+fn classify_properties(source: &str, span: Span) -> IrDatabaseProperties {
+    let (keys, switches) = extract_property_keys(source, span);
+    IrDatabaseProperties {
+        keys,
+        switches,
+        data_retention_days: super::table_plan::resolve_data_retention_days(source, span),
     }
 }
 

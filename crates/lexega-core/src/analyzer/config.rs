@@ -29,16 +29,36 @@ pub struct AnalysisConfig {
     /// script sets another; `None` leaves it to the script and the catalog.
     pub session_schema: Option<String>,
 
+    /// The parts of the namespace the run starts in that hold a value the
+    /// run does not know (each `None` above): until a `USE` of the script
+    /// sets it, a name leaving such a part out names no table the run
+    /// knows ([`crate::ir::SessionContext::unknown`]).
+    pub session_unknown: Vec<crate::ir::SessionPart>,
+
     /// SQL dialect for tokenization and parsing (defaults to Snowflake)
     pub dialect: Option<crate::dialect::DialectRef>,
+
+    /// The values the caller sends with the text for its parameter markers
+    /// (`:name`), as a client sends them to the database: a statement reads
+    /// `:name` as its value, and `IDENTIFIER(:name)` as the name a string
+    /// value writes. Empty where none are sent.
+    pub parameters: Vec<BoundParameter>,
 
     /// The dialects' function catalogs the analysis reads, each built
     /// once and shared by every clone of this configuration: a run that
     /// builds each file's configuration from one value builds each
     /// catalog once.
     pub function_catalogs: crate::ir::DialectCatalogs,
+}
 
-    /// The organization's masking policy, from its rule file's `masking:`
-    /// ([`crate::rules::LoadedRuleset::masking`]); empty by default.
-    pub masking: std::sync::Arc<crate::rules::MaskingPolicy>,
+/// A value bound to the parameter marker `:name` of the text analysed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundParameter {
+    /// The marker's name, without its `:`.
+    pub name: String,
+    /// The value as text; `None` binds NULL.
+    pub value: Option<String>,
+    /// The SQL type the value is bound as (`STRING`, `INT`, `BOOLEAN`,
+    /// `DATE`, …); `None` binds it as a string.
+    pub type_name: Option<String>,
 }

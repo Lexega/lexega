@@ -20,11 +20,14 @@
 //! SNW-TASK-* rules predicate against the structural carrier; no fact
 //! field is a renamed rule verdict.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{AstAlterTask, AstAlterTaskActionKind, AstCreateTask, AstDropTask, NodeId};
 use crate::lexer::token::Span;
 
 #[derive(Debug, Clone)]
 pub struct TaskPlan {
+    /// What a `CLONE` copies and when; `None` for anything else.
+    pub clone_origin: Option<super::CloneOrigin>,
     pub action: TaskAction,
     pub target: Option<TaskTarget>,
     pub options: TaskOptions,
@@ -55,9 +58,8 @@ pub struct TaskTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct TaskOptions {
-    pub or_replace: bool,
-    pub or_alter: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -141,12 +143,14 @@ pub fn lower_create_task_to_task_plan(s: &AstCreateTask, source: &str) -> TaskPl
     };
 
     TaskPlan {
+        clone_origin: s
+            .clone_source
+            .as_ref()
+            .map(|clone| super::CloneOrigin::of(clone.span, None, source)),
         action: TaskAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: TaskOptions {
-            or_replace: s.or_replace_span.is_some(),
-            or_alter: s.or_alter_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         create_options: Some(create_options),
@@ -161,19 +165,19 @@ pub fn lower_create_task_to_task_plan(s: &AstCreateTask, source: &str) -> TaskPl
 /// Closed-enum exhaustive `match` over [`AstAlterTaskActionKind`] — no
 /// `_ =>` arm.
 pub fn lower_alter_task_to_task_plan(s: &AstAlterTask, source: &str) -> TaskPlan {
+    // An action the parser did not read is no action of the plan.
     let action_shape = project_alter_action(&s.action.kind);
 
     TaskPlan {
+        clone_origin: None,
         action: TaskAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: TaskOptions {
-            or_replace: false,
-            or_alter: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         create_options: None,
-        alter_actions: vec![action_shape],
+        alter_actions: action_shape.into_iter().collect(),
         node_id: s.node_id,
         span: s.span,
     }
@@ -182,12 +186,11 @@ pub fn lower_alter_task_to_task_plan(s: &AstAlterTask, source: &str) -> TaskPlan
 /// Lower a typed [`AstDropTask`] into a [`TaskPlan`].
 pub fn lower_drop_task_to_task_plan(s: &AstDropTask, source: &str) -> TaskPlan {
     TaskPlan {
+        clone_origin: None,
         action: TaskAction::Drop,
         target: Some(target_from_span(source, s.name_span)),
         options: TaskOptions {
-            or_replace: false,
-            or_alter: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         create_options: None,
@@ -203,12 +206,11 @@ pub(crate) fn lower_execute_task_to_task_plan(
     source: &str,
 ) -> TaskPlan {
     TaskPlan {
+        clone_origin: None,
         action: TaskAction::Execute,
         target: Some(target_from_span(source, s.name)),
         options: TaskOptions {
-            or_replace: false,
-            or_alter: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: false,
         },
         create_options: None,
@@ -218,9 +220,10 @@ pub(crate) fn lower_execute_task_to_task_plan(
     }
 }
 
-fn project_alter_action(kind: &AstAlterTaskActionKind) -> TaskAlterActionShape {
+fn project_alter_action(kind: &AstAlterTaskActionKind) -> Option<TaskAlterActionShape> {
     use AstAlterTaskActionKind as K;
     let kind_ir = match kind {
+        K::Unknown { .. } => return None,
         K::Resume { .. } => TaskAlterActionKindIr::Resume,
         K::Suspend { .. } => TaskAlterActionKindIr::Suspend,
         K::AddAfter { .. } => TaskAlterActionKindIr::AddAfter,
@@ -235,7 +238,7 @@ fn project_alter_action(kind: &AstAlterTaskActionKind) -> TaskAlterActionShape {
         K::ModifyWhen { .. } => TaskAlterActionKindIr::ModifyWhen,
         K::RemoveWhen { .. } => TaskAlterActionKindIr::RemoveWhen,
     };
-    TaskAlterActionShape { kind: kind_ir }
+    Some(TaskAlterActionShape { kind: kind_ir })
 }
 
 /// Decode `OVERLAP_POLICY = NO_OVERLAP | ALLOW_CHILD_OVERLAP |

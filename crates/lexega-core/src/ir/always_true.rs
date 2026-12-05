@@ -16,8 +16,8 @@
 //! [`RowsCounted::ExceptNullCompared`], the last two hold without a proof:
 //! the rows they spare are those in which the column they compare is NULL.
 
-use super::column::{BindingTable, ColumnId, ColumnOrigin};
-use super::plan::{FilterKind, ProjectItem, RelPlan};
+use super::column::{BindingTable, ColumnId, ColumnKey, ColumnOrigin};
+use super::plan::{FilterKind, OverwriteScope, ProjectItem, RelPlan};
 use super::queries::for_each_immediate;
 use super::scalar::{
     BinOpKind, ComparisonOp, FieldPath, FieldStep, IsPredicate, Lit, QuantifiedRhs, ScalarExpr,
@@ -27,7 +27,6 @@ use crate::ast::{AstExpr, NodeId};
 use crate::context::node_metadata::{IdentKey, TableRef};
 use crate::facts::catalog::Nullability;
 use crate::facts::reasoning::{QueryReasoning, ReadAt, ReadSite};
-use crate::ir::normalize::NameKind;
 use crate::lexer::Span;
 
 /// Proof that a column holds no NULLs where one predicate reads it.
@@ -104,7 +103,12 @@ impl Nulls<'_> {
 ///   other query-bearing shape**: any `Filter { kind: Where }`
 ///   present in the immediate scope (walked via
 ///   [`for_each_immediate`]; subqueries, CTE bodies, and
-///   derived-table bodies are excluded).
+///   derived-table bodies are excluded). A set operation's branches
+///   are all walked, so it holds when the WHERE of some branch does:
+///   that branch reads its tables whole, as one with no WHERE does.
+///   Where the block's rows also pass the WHERE of a CTE or derived
+///   table ([`RelPlan::feeding_filters`]), it holds only when each of
+///   those and the block's own does.
 ///
 /// `Explain` and `WithScope` wrappers transparently delegate to
 /// their inner body.
@@ -120,11 +124,78 @@ pub fn has_tautology_where(
     reasoning: Option<&dyn QueryReasoning>,
     counted: RowsCounted,
 ) -> bool {
-    let judged = |pred: &ScalarExpr, target: Option<&TableRef>, node: &RelPlan| {
+    some_bounding_predicate(plan, &mut |pred, target, node| {
         let proof = reasoning.map(|reasoning| DeclaredAt { reasoning, node });
         let proof = proof.as_ref().map(|proof| proof as &dyn NonNullProof);
         constant_truth(pred, source, target, bindings, Nulls { proof, counted }) == Some(true)
+    })
+}
+
+/// Whether the statement is an insert whose `REPLACE WHERE` condition
+/// holds for every row of its target by its shape alone, NULLs included,
+/// so that it replaces every row. Through a `WITH` and an `EXPLAIN`.
+pub fn replaces_every_row(plan: &RelPlan, source: &str, bindings: &BindingTable) -> bool {
+    let mut statement = plan;
+    while let RelPlan::WithScope { body, .. } | RelPlan::Explain { body, .. } = statement {
+        statement = body;
+    }
+    let RelPlan::Insert {
+        target,
+        overwrite: Some(OverwriteScope::Matching { condition }),
+        ..
+    } = statement
+    else {
+        return false;
     };
+    let nulls = Nulls {
+        proof: None,
+        counted: RowsCounted::All,
+    };
+    constant_truth(condition, source, Some(target), bindings, nulls) == Some(true)
+}
+
+/// Whether the predicate that bounds the statement, the one
+/// [`has_tautology_where`] judges, holds text the parser did not read.
+pub fn has_unparsed_where(plan: &RelPlan) -> bool {
+    some_bounding_predicate(plan, &mut |pred, _, _| holds_unparsed(pred))
+}
+
+/// Whether `expr` holds text the parser did not read, at any depth, the
+/// queries it holds included.
+pub fn holds_unparsed(expr: &ScalarExpr) -> bool {
+    struct Unparsed {
+        found: bool,
+    }
+    impl<'a> super::visitor::RelPlanVisitor<'a> for Unparsed {
+        fn visit_rel_plan(&mut self, plan: &'a RelPlan) {
+            if let RelPlan::ParseRecovery { .. } = plan {
+                self.found = true;
+            }
+            if !self.found {
+                super::visitor::walk_rel_plan(self, plan);
+            }
+        }
+        fn visit_scalar_expr(&mut self, expr: &'a ScalarExpr) {
+            if let ScalarExpr::Opaque { reason, .. } = expr {
+                self.found |= reason.is_unparsed();
+            }
+            if !self.found {
+                super::visitor::walk_scalar_expr(self, expr);
+            }
+        }
+    }
+    let mut unparsed = Unparsed { found: false };
+    super::visitor::RelPlanVisitor::visit_scalar_expr(&mut unparsed, expr);
+    unparsed.found
+}
+
+/// Whether `judged` holds of some predicate that bounds the statement
+/// (see [`has_tautology_where`]), given the predicate, the table an
+/// `UPDATE` / `DELETE` writes, and the node the predicate is read at.
+fn some_bounding_predicate(
+    plan: &RelPlan,
+    judged: &mut dyn FnMut(&ScalarExpr, Option<&TableRef>, &RelPlan) -> bool,
+) -> bool {
     match plan {
         RelPlan::Update {
             target,
@@ -144,9 +215,46 @@ pub fn has_tautology_where(
         // need no target. Reflexive `t.col = t.col` over an aliased
         // MERGE target is an obscure shape left as a sound under-call.
         RelPlan::Merge { on, .. } => judged(on, None, plan),
-        RelPlan::Explain { body, .. } | RelPlan::WithScope { body, .. } => {
-            has_tautology_where(body, source, bindings, reasoning, counted)
-        }
+        RelPlan::Explain { body, .. } => some_bounding_predicate(body, judged),
+        // A query's rows may pass the WHERE of the CTEs it binds: read
+        // with them in scope.
+        RelPlan::WithScope { body, .. } => match body.as_ref() {
+            RelPlan::Update { .. }
+            | RelPlan::Delete { .. }
+            | RelPlan::Merge { .. }
+            | RelPlan::Explain { .. }
+            | RelPlan::WithScope { .. }
+            | RelPlan::ParseRecovery { .. }
+            | RelPlan::Opaque { .. }
+            | RelPlan::InvalidInput { .. } => some_bounding_predicate(body, judged),
+            RelPlan::Scan { .. }
+            | RelPlan::Values { .. }
+            | RelPlan::CteRef { .. }
+            | RelPlan::ModelRef { .. }
+            | RelPlan::Project { .. }
+            | RelPlan::Filter { .. }
+            | RelPlan::Aggregate { .. }
+            | RelPlan::Window { .. }
+            | RelPlan::Sort { .. }
+            | RelPlan::Limit { .. }
+            | RelPlan::Join { .. }
+            | RelPlan::SetOp { .. }
+            | RelPlan::DerivedTable { .. }
+            | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
+            | RelPlan::TableSample { .. }
+            | RelPlan::Pivot { .. }
+            | RelPlan::Unpivot { .. }
+            | RelPlan::MatchRecognize { .. }
+            | RelPlan::ConnectBy { .. }
+            | RelPlan::Unnest { .. }
+            | RelPlan::Insert { .. }
+            | RelPlan::MultiInsert { .. }
+            | RelPlan::CreateAsQuery { .. }
+            | RelPlan::CreateTableForm { .. } => {
+                block_bounding(body, plan.feeding_filters(), judged)
+            }
+        },
 
         RelPlan::Update {
             predicate: None, ..
@@ -158,7 +266,7 @@ pub fn has_tautology_where(
         // Query-bearing shapes: walk the immediate scope for a
         // WHERE Filter whose predicate is always-true. INSERT…SELECT
         // and CTAS reach through `for_each_immediate` to their
-        // source SELECT's Filter the same way `has_where()` does.
+        // source SELECT's Filter the same way `some_branch_has_where()` does.
         RelPlan::Scan { .. }
         | RelPlan::Values { .. }
         | RelPlan::CteRef { .. }
@@ -173,6 +281,7 @@ pub fn has_tautology_where(
         | RelPlan::SetOp { .. }
         | RelPlan::DerivedTable { .. }
         | RelPlan::TableFunction { .. }
+        | RelPlan::Lockstep { .. }
         | RelPlan::TableSample { .. }
         | RelPlan::Pivot { .. }
         | RelPlan::Unpivot { .. }
@@ -182,23 +291,7 @@ pub fn has_tautology_where(
         | RelPlan::Insert { .. }
         | RelPlan::MultiInsert { .. }
         | RelPlan::CreateAsQuery { .. }
-        | RelPlan::CreateTableForm { .. } => {
-            let mut found = false;
-            for_each_immediate(plan, |p| {
-                if found {
-                    return;
-                }
-                if let RelPlan::Filter {
-                    kind: FilterKind::Where,
-                    predicate,
-                    ..
-                } = p
-                {
-                    found = judged(predicate, None, p);
-                }
-            });
-            found
-        }
+        | RelPlan::CreateTableForm { .. } => block_bounding(plan, plan.feeding_filters(), judged),
 
         RelPlan::ParseRecovery { .. } | RelPlan::Opaque { .. } | RelPlan::InvalidInput { .. } => {
             false
@@ -429,10 +522,10 @@ fn constant_truth(
     let truth = |operand: &ScalarExpr| constant_truth(operand, source, target, bindings, nulls);
     match predicate {
         ScalarExpr::Lit { value, span } => match value {
-            Lit::Bool(true) => span_text(source, *span)
+            Lit::Bool(true) => literal_text(source, *span)
                 .eq_ignore_ascii_case("TRUE")
                 .then_some(true),
-            Lit::Bool(false) => span_text(source, *span)
+            Lit::Bool(false) => literal_text(source, *span)
                 .eq_ignore_ascii_case("FALSE")
                 .then_some(false),
             Lit::Null
@@ -725,17 +818,17 @@ fn fold(expr: &ScalarExpr, source: &str) -> Option<Const> {
         ScalarExpr::Lit { value, span } => match value {
             Lit::Null => Some(Const::Null),
             Lit::Bool(b) => {
-                let text = span_text(source, *span);
+                let text = literal_text(source, *span);
                 let written = if *b { "TRUE" } else { "FALSE" };
                 text.eq_ignore_ascii_case(written)
                     .then_some(Const::Bool(*b))
             }
-            Lit::Integer(_) => span_text(source, *span)
+            Lit::Integer(_) => literal_text(source, *span)
                 .trim()
                 .parse::<f64>()
                 .ok()
                 .map(|value| Const::Num { value, whole: true }),
-            Lit::Float(_) => span_text(source, *span)
+            Lit::Float(_) => literal_text(source, *span)
                 .trim()
                 .parse::<f64>()
                 .ok()
@@ -1083,10 +1176,32 @@ fn cast(value: Const, target: &SqlType) -> Option<Const> {
         "INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "INT2", "INT4", "INT8", "BYTEINT",
     ];
     const FRACTIONAL: &[&str] = &[
-        "NUMBER", "NUMERIC", "DECIMAL", "FLOAT", "FLOAT4", "FLOAT8", "DOUBLE", "REAL",
+        "NUMBER",
+        "NUMERIC",
+        "DECIMAL",
+        "FLOAT",
+        "FLOAT4",
+        "FLOAT8",
+        "DOUBLE",
+        "DOUBLE PRECISION",
+        "REAL",
     ];
-    const TEXT: &[&str] = &["VARCHAR", "CHAR", "TEXT", "STRING", "NVARCHAR", "NCHAR"];
-    let name = target.repr.split(['(', ' ']).next().unwrap_or_default();
+    const TEXT: &[&str] = &[
+        "VARCHAR",
+        "CHAR",
+        "TEXT",
+        "STRING",
+        "NVARCHAR",
+        "NCHAR",
+        "CHARACTER VARYING",
+        "CHAR VARYING",
+        "NCHAR VARYING",
+        "NATIONAL CHARACTER VARYING",
+        "NATIONAL CHAR VARYING",
+    ];
+    // All of the name: `INT[]` is no number, and the words after `CHAR`
+    // make it another type.
+    let name = target.repr.as_str();
     let whole_target = WHOLE.contains(&name);
     match value {
         Const::Null => Some(Const::Null),
@@ -1274,11 +1389,11 @@ fn is_null_lit(expr: &ScalarExpr) -> bool {
 }
 
 fn literals_equal(l: &Lit, l_span: Span, r: &Lit, r_span: Span, source: &str) -> bool {
-    let same_text = || span_text(source, l_span) == span_text(source, r_span);
+    let same_text = || literal_text(source, l_span) == literal_text(source, r_span);
     match l {
         Lit::Bool(_) => {
             matches!(r, Lit::Bool(_))
-                && span_text(source, l_span).eq_ignore_ascii_case(span_text(source, r_span))
+                && literal_text(source, l_span).eq_ignore_ascii_case(&literal_text(source, r_span))
         }
         Lit::Integer(_) => matches!(r, Lit::Integer(_)) && same_text(),
         Lit::Float(_) => matches!(r, Lit::Float(_)) && same_text(),
@@ -1458,7 +1573,7 @@ fn numeric_ordering(
 
 fn numeric_lit_f64(v: &Lit, span: Span, source: &str) -> Option<f64> {
     match v {
-        Lit::Integer(_) | Lit::Float(_) => span_text(source, span).trim().parse::<f64>().ok(),
+        Lit::Integer(_) | Lit::Float(_) => literal_text(source, span).trim().parse::<f64>().ok(),
         Lit::Null
         | Lit::Bool(_)
         | Lit::Str(_)
@@ -1487,6 +1602,7 @@ fn exists_subquery_is_always_true(plan: &RelPlan) -> bool {
             | RelPlan::CteRef { .. }
             | RelPlan::ModelRef { .. }
             | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
             | RelPlan::TableSample { .. }
             | RelPlan::Pivot { .. }
             | RelPlan::Unpivot { .. }
@@ -1514,14 +1630,12 @@ fn exists_subquery_is_always_true(plan: &RelPlan) -> bool {
 /// column's name, and an unattributed column's qualifier, segment by
 /// segment, and name, so one written through a qualifier equals no bare
 /// column. `None` for any other column.
-fn compared_name(origin: &ColumnOrigin) -> Option<(Vec<IdentKey>, IdentKey)> {
+fn compared_name(origin: &ColumnOrigin) -> Option<(Vec<IdentKey>, ColumnKey)> {
     match origin {
-        ColumnOrigin::Table { column_name, .. } => {
-            Some((Vec::new(), IdentKey::new_as(column_name, NameKind::Column)))
-        }
+        ColumnOrigin::Table { column, .. } => Some((Vec::new(), column.key())),
         ColumnOrigin::Unattributed {
-            qualifier, name, ..
-        } => Some(super::lower::unattributed_key(qualifier.as_deref(), name)),
+            qualifier, column, ..
+        } => Some(super::lower::unattributed_key(qualifier.as_deref(), column)),
         ColumnOrigin::Computed { .. }
         | ColumnOrigin::Merged { .. }
         | ColumnOrigin::SetOp { .. }
@@ -1534,7 +1648,7 @@ fn compared_name(origin: &ColumnOrigin) -> Option<(Vec<IdentKey>, IdentKey)> {
 #[derive(PartialEq)]
 pub(crate) struct ComparedOperand {
     /// The column's [`compared_name`].
-    name: (Vec<IdentKey>, IdentKey),
+    name: (Vec<IdentKey>, ColumnKey),
     /// The field path a field access reads below the column; empty for
     /// the column itself.
     path: FieldPath,
@@ -1648,6 +1762,7 @@ fn in_subquery_is_self_referential(
             | RelPlan::ModelRef { .. }
             | RelPlan::Values { .. }
             | RelPlan::TableFunction { .. }
+            | RelPlan::Lockstep { .. }
             | RelPlan::TableSample { .. }
             | RelPlan::Pivot { .. }
             | RelPlan::Unpivot { .. }
@@ -1669,6 +1784,18 @@ fn in_subquery_is_self_referential(
     }
 }
 
+/// The text the literal lowered at `span` writes: the source's, or, at a
+/// parameter marker the caller binds, the bound value's as a literal
+/// writes it. A literal the text does not write (one lowering makes) has
+/// no such text, so it is never read as a constant.
+fn literal_text(source: &str, span: Span) -> std::borrow::Cow<'_, str> {
+    let written = span_text(source, span);
+    match crate::ir::statement_values::bound_literal_text(written) {
+        Some(bound) => std::borrow::Cow::Owned(bound),
+        None => std::borrow::Cow::Borrowed(written),
+    }
+}
+
 #[inline]
 fn span_text(source: &str, span: Span) -> &str {
     let start = span.start as usize;
@@ -1678,6 +1805,41 @@ fn span_text(source: &str, span: Span) -> &str {
     } else {
         ""
     }
+}
+
+/// Whether `judged` holds of the WHERE that bounds the block `plan`, whose
+/// rows also pass `feeding` ([`RelPlan::feeding_filters`]): with none, of
+/// some WHERE of the block (of some branch of a set operation); with some,
+/// of every one of them and the block's own.
+fn block_bounding(
+    plan: &RelPlan,
+    feeding: Vec<(&ScalarExpr, &RelPlan)>,
+    judged: &mut dyn FnMut(&ScalarExpr, Option<&TableRef>, &RelPlan) -> bool,
+) -> bool {
+    // The verdict on each WHERE of the block (of each branch of a set
+    // operation).
+    let mut verdicts = Vec::new();
+    for_each_immediate(plan, |p| {
+        if let RelPlan::Filter {
+            kind, predicate, ..
+        } = p
+        {
+            match kind {
+                FilterKind::Where => verdicts.push(judged(predicate, None, p)),
+                FilterKind::Qualify | FilterKind::Having => {}
+            }
+        }
+    });
+    if feeding.is_empty() {
+        return verdicts.contains(&true);
+    }
+    // The rows pass the block's WHERE and those of the CTEs and derived
+    // tables they come through: every row passes only where each of them
+    // holds on every row.
+    !verdicts.contains(&false)
+        && feeding
+            .into_iter()
+            .all(|(predicate, node)| judged(predicate, None, node))
 }
 
 #[cfg(test)]

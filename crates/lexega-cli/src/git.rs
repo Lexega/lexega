@@ -7,19 +7,25 @@
 //! - get_git_repo_root
 //! - repository_root_of
 //! - make_absolute_path
-//! - get_changed_sql_files
-//! - sql_files_at_commit_under
+//! - get_changed_files
+//! - files_at_commit_under
 //! - get_file_at_commit
 //! - read_file_at_commit
 //! - repo_slug_from_remote
 
 use std::path::{Path, PathBuf};
 
+use lexega_core::analyzer::coverage::{At, Coverage, CoverageEntry, Unread};
 use lexega_core::template::{
-    macro_path_owner, macro_path_owners, MacroPathOwner, ProjectPaths, ProjectTree, PROJECT_FILE,
+    dbt_config_project, macro_path_owner, macro_path_owners, MacroPathOwner, ProjectPaths,
+    ProjectTree, PROJECT_FILE,
 };
 
-use super::io::{has_embedded_extension, has_sql_extension, SkipReason, SkippedFile};
+use super::io::{
+    has_embedded_extension, has_sql_extension, macro_file_owner, slash_separated, SkipReason,
+    SkippedFile, SqlNames,
+};
+use crate::extension::{DocumentedKind, DocumentedPart, DocumentedResource};
 
 /// Repository slug (`owner/repo`) derived from the `origin` remote.
 /// Handles `git@host:owner/repo.git` and `http(s)://host/owner/repo[.git]`.
@@ -72,16 +78,92 @@ mod git_tests {
         changed_files_among(listing, &projects)
     }
 
+    /// `listing`, as `git diff --name-status -z` prints it, as `git diff
+    /// --raw -z` does: each entry headed by its modes, objects and status.
+    fn raw(listing: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut fields = listing.split(|byte| *byte == 0).filter(|f| !f.is_empty());
+        while let Some(status) = fields.next() {
+            out.extend_from_slice(b":100644 100644 0000000 0000000 ");
+            out.extend_from_slice(status);
+            out.push(0);
+            let paths = if matches!(status.first(), Some(b'R' | b'C')) {
+                2
+            } else {
+                1
+            };
+            for path in fields.by_ref().take(paths) {
+                out.extend_from_slice(path);
+                out.push(0);
+            }
+        }
+        out
+    }
+
     /// The files a listing changes, sorted, among `projects`.
     fn changed_files_among(
         listing: &[u8],
         projects: &super::ProjectsAtCommit,
     ) -> Result<super::ChangedFiles, String> {
-        let macro_owner =
-            |path: &std::path::Path| lexega_core::template::macro_path_owner(projects, path);
-        super::listed(listing)
-            .and_then(|entries| super::sort_changed(entries, &macro_owner))
+        let names = super::SqlNames::default();
+        let sorting = super::Sorting {
+            names: &names,
+            macro_owner: |path: &std::path::Path| {
+                lexega_core::template::macro_path_owner(projects, path)
+            },
+            config_project: |path: &std::path::Path| {
+                lexega_core::template::dbt_config_project(projects, path)
+            },
+            listing: super::Listing::Every,
+        };
+        let listing = raw(listing);
+        super::listed(&listing)
+            .and_then(|entries| super::sort_changed(entries, &sorting))
             .map_err(|e| e.to_string())
+    }
+
+    fn other_paths(changed: &super::ChangedFiles) -> Vec<String> {
+        changed
+            .others
+            .iter()
+            .map(|entry| format!("{}: {}", entry.path, entry.reasons().join("; ")))
+            .collect()
+    }
+
+    // Every path a listing changes is sorted: a path not read as SQL, a
+    // submodule entry and a dbt project's YAML configuration are listed
+    // apart from the files read.
+    #[test]
+    fn every_changed_path_is_listed_with_what_a_run_makes_of_it() {
+        let names = "M\0README.md\0M\0models/schema.yml\0A\0seeds/s.csv\0\
+                     M\0packages.yml\0M\0etc/conf.yml\0M\0f.pgsql\0M\0g.sql.j2\0";
+        let changed = changed_files(names.as_bytes()).expect("names are UTF-8");
+        assert_eq!(changed.sql.files, ["f.pgsql", "g.sql.j2"]);
+        assert_eq!(
+            other_paths(&changed),
+            [
+                "README.md: ",
+                "models/schema.yml: dbt configuration (project file dbt_project.yml): compared only through the SQL, hooks and grants of the models it configures",
+                "seeds/s.csv: ",
+                "packages.yml: dbt configuration (project file dbt_project.yml): compared only through the SQL, hooks and grants of the models it configures",
+                "etc/conf.yml: ",
+            ]
+        );
+        let listing = b":160000 160000 0000000 0000000 M\0vendor/lib\0";
+        let names = super::SqlNames::default();
+        let sorting = super::Sorting {
+            names: &names,
+            macro_owner: |_: &std::path::Path| None,
+            config_project: |_: &std::path::Path| None,
+            listing: super::Listing::Every,
+        };
+        let changed = super::listed(listing)
+            .and_then(|entries| super::sort_changed(entries, &sorting))
+            .expect("listing reads");
+        assert_eq!(
+            other_paths(&changed),
+            ["vendor/lib: submodule: its files are not in this repository"]
+        );
     }
 
     #[test]
@@ -230,6 +312,22 @@ mod git_tests {
         );
     }
 
+    // dbt reads only `.sql` files of a macro path: a file of another SQL
+    // name there is SQL.
+    #[test]
+    fn only_a_sql_file_of_a_macro_path_is_a_macro_file() {
+        let changed =
+            changed_files(b"M\0macros/m.sql\0M\0macros/grant.pgsql\0").expect("names are UTF-8");
+        assert_eq!(changed.sql.files, ["macros/grant.pgsql"]);
+        let skipped: Vec<_> = changed
+            .sql
+            .skipped
+            .iter()
+            .map(|s| s.path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(skipped, ["macros/m.sql"]);
+    }
+
     #[test]
     fn a_changed_name_that_is_not_utf8_is_an_error() {
         let error = changed_files(b"M\0models/\xff.sql\0").expect_err("not UTF-8");
@@ -239,12 +337,16 @@ mod git_tests {
     }
 
     #[test]
-    fn a_name_that_is_not_utf8_of_a_file_no_run_reads_is_passed_over() {
+    fn a_name_that_is_not_utf8_of_a_file_no_run_reads_is_listed_as_written() {
         let changed = changed_files(b"M\0assets/caf\xe9.png\0A\0x.sq\xff\0M\0models/a.sql\0")
             .expect("only names of files read must be UTF-8");
         assert_eq!(changed.sql.files, ["models/a.sql"]);
         assert!(changed.sql.skipped.is_empty());
         assert!(changed.embedded.is_empty());
+        assert_eq!(
+            other_paths(&changed),
+            ["assets/caf\u{fffd}.png: ", "x.sq\u{fffd}: "]
+        );
     }
 
     #[test]
@@ -535,9 +637,9 @@ fn merge_base(base: &str, head: &str) -> Result<String, RangeError> {
 
 /// The SQL files a commit range changes, as paths from the repository root:
 /// those to read, and the macro files of the dbt projects the commits hold
-/// ([`macro_path_owner`]), which are listed as skipped. Every changed SQL file is in one of the two. A file of `files`
-/// the range moves from another SQL file's path has that path at the base
-/// in `renamed_from`.
+/// ([`macro_path_owner`]), which are listed as skipped. Every changed SQL
+/// file is in one of the two. A file of `files` the range moves from another
+/// SQL file's path has that path at the base in `renamed_from`.
 #[derive(Debug, Default)]
 pub struct ChangedSqlFiles {
     pub files: Vec<String>,
@@ -552,20 +654,10 @@ impl ChangedSqlFiles {
     }
 }
 
-/// The SQL files changed between two commits.
-pub fn get_changed_sql_files(
-    base: &str,
-    head: &str,
-    paths: &[String],
-    _recursive: bool,
-) -> Result<ChangedSqlFiles, RangeError> {
-    get_changed_files(base, head, paths).map(|changed| changed.sql)
-}
-
 /// Whether the range changes a SQL file under `paths`, a macro file among
 /// them, read from the listing alone.
 pub fn changes_sql_files(base: &str, head: &str, paths: &[String]) -> Result<bool, RangeError> {
-    let listing = name_status(base, head, paths, None)?;
+    let listing = raw_listing(base, head, paths, None)?;
     Ok(listed(&listing)?.iter().any(|entry| {
         std::iter::once(entry.name)
             .chain(entry.from)
@@ -573,22 +665,64 @@ pub fn changes_sql_files(base: &str, head: &str, paths: &[String]) -> Result<boo
     }))
 }
 
-/// The files a commit range changes that a review reads: its SQL files, and
-/// the Python and notebook files `--scan-embedded` extracts SQL from.
+/// Every path a commit range changes, as git lists it: the SQL files a run
+/// reads ([`SqlNames`]) and the macro files beside them; the Python and
+/// notebook files `--scan-embedded` extracts SQL from; and every other path,
+/// each with what a run makes of it.
 #[derive(Debug, Default)]
-pub(crate) struct ChangedFiles {
-    pub(crate) sql: ChangedSqlFiles,
-    pub(crate) embedded: Vec<String>,
+pub struct ChangedFiles {
+    pub sql: ChangedSqlFiles,
+    pub embedded: Vec<String>,
+    /// Each other path: not read as SQL, a submodule entry, or a dbt
+    /// project's configuration, which is not compared.
+    pub others: Vec<CoverageEntry>,
+    /// The path at the base of each path the range moves without changing
+    /// its kind, by its path at the head.
+    pub moved_from: std::collections::BTreeMap<String, String>,
 }
 
-/// The files changed between two commits, as [`ChangedFiles`] sorts them.
-pub(crate) fn get_changed_files(
+/// For each of the resources, of the dbt project at a root (from the
+/// repository root) as a commit holds it, whether dbt writes that
+/// documentation into the warehouse as comments; `None` where it cannot be
+/// told ([`Extension::persists_docs`](crate::extension::Extension::persists_docs)).
+pub type PersistsDocs<'a> = &'a dyn Fn(&str, &Path, &[DocumentedResource]) -> Vec<Option<bool>>;
+
+/// The files changed between two commits under `paths`, as
+/// [`ChangedFiles`] sorts them, `names` saying which are SQL; `persists`
+/// tells whether a description a properties file changes is written into
+/// the warehouse.
+pub fn get_changed_files(
     base: &str,
     head: &str,
     paths: &[String],
+    names: &SqlNames,
+    persists: PersistsDocs<'_>,
 ) -> Result<ChangedFiles, RangeError> {
-    let listing = name_status(base, head, paths, None)?;
-    let mut entries = listed(&listing)?;
+    changed_between(base, head, paths, names, Listing::Every, persists)
+}
+
+/// What a listing of paths keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listing {
+    /// Every path, each with what a run makes of it.
+    Every,
+    /// The SQL, macro and embedded files alone: no dbt project is read for
+    /// a path of any other kind.
+    Read,
+}
+
+/// The paths changed between two commits under `paths`, as [`ChangedFiles`]
+/// sorts them, keeping what `listing` says.
+fn changed_between(
+    base: &str,
+    head: &str,
+    paths: &[String],
+    names: &SqlNames,
+    listing: Listing,
+    persists: PersistsDocs<'_>,
+) -> Result<ChangedFiles, RangeError> {
+    let listing_text = raw_listing(base, head, paths, None)?;
+    let mut entries = listed(&listing_text)?;
     // A file moved into the paths from outside them is listed there as
     // added; the moves of the whole tree give the path it had at the base.
     // A listing of the whole tree holds every move already.
@@ -597,7 +731,7 @@ pub(crate) fn get_changed_files(
         .any(|entry| entry.status == ListedStatus::Added)
         && !names_whole_tree(paths)?
     {
-        name_status(base, head, &[], Some("--diff-filter=R"))?
+        raw_listing(base, head, &[], Some("--diff-filter=R"))?
     } else {
         Vec::new()
     };
@@ -611,18 +745,263 @@ pub(crate) fn get_changed_files(
     {
         entry.from = moved_from.get(entry.name).copied();
     }
-    // A file is a macro file where it is one at either commit.
-    let sql: Vec<PathBuf> = entries
+    // A file is a macro file, or a project's configuration, where it is one
+    // at either commit. A macro path may point anywhere, so a `.sql` file
+    // reads every project of the tree; a path no run reads as SQL reads only
+    // the projects above it.
+    let named: Vec<PathBuf> = entries
         .iter()
         .flat_map(|entry| std::iter::once(entry.name).chain(entry.from))
         .map(|name| PathBuf::from(String::from_utf8_lossy(name).as_ref()))
-        .filter(|path| has_sql_extension(path))
         .collect();
-    let at_base = ProjectsAtCommit::read(base, &sql)?;
-    let at_head = ProjectsAtCommit::read(head, &sql)?;
-    let macro_owner =
-        |path: &Path| macro_path_owner(&at_base, path).or_else(|| macro_path_owner(&at_head, path));
-    sort_changed(entries, &macro_owner)
+    let sql: Vec<PathBuf> = named
+        .iter()
+        .filter(|path| has_sql_extension(path))
+        .cloned()
+        .collect();
+    let others: Vec<PathBuf> = match listing {
+        Listing::Every => named
+            .into_iter()
+            .filter(|path| !names.is_sql(path) && !has_embedded_extension(path))
+            .collect(),
+        Listing::Read => Vec::new(),
+    };
+    let projects_at = |commit: &str| match sql.is_empty() {
+        false => ProjectsAtCommit::read(commit, &sql),
+        true => ProjectsAtCommit::read_above(commit, &others),
+    };
+    let (at_base, at_head) = (projects_at(base)?, projects_at(head)?);
+    let sorting = Sorting {
+        names,
+        macro_owner: |path: &Path| {
+            macro_path_owner(&at_base, path).or_else(|| macro_path_owner(&at_head, path))
+        },
+        // A change to a project's YAML that only rewords its documentation
+        // changes nothing a run compares.
+        config_project: |path: &Path| {
+            dbt_config_project(&at_base, path)
+                .or_else(|| dbt_config_project(&at_head, path))
+                .filter(|root| !documentation_only(base, head, path, root, persists))
+        },
+        listing,
+    };
+    sort_changed(entries, &sorting)
+}
+
+/// Whether the YAML file `path`, of the dbt project at `root`, differs
+/// between `base` and `head` only in the documentation it gives
+/// ([`without_documentation`]), none of which dbt writes into the warehouse
+/// at either commit (`persists`). A file either commit does not hold, or
+/// that is not YAML, differs in more.
+fn documentation_only(
+    base: &str,
+    head: &str,
+    path: &Path,
+    root: &Path,
+    persists: PersistsDocs<'_>,
+) -> bool {
+    let Some(name) = path.to_str() else {
+        return false;
+    };
+    let read = |commit: &str| {
+        let text = read_file_at_commit(commit, name).ok()?;
+        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text).ok()
+    };
+    let (Some(at_base), Some(at_head)) = (read(base), read(head)) else {
+        return false;
+    };
+    let file = DbtYaml::of(path, root);
+    if without_documentation(file, at_base.clone()) != without_documentation(file, at_head.clone())
+    {
+        return false;
+    }
+    let described = match file {
+        DbtYaml::Properties => described_changes(&at_base, &at_head),
+        DbtYaml::Project | DbtYaml::Other => Vec::new(),
+    };
+    described.is_empty()
+        || [base, head].into_iter().all(|commit| {
+            persists(commit, root, &described)
+                .into_iter()
+                .all(|persisted| persisted == Some(false))
+        })
+}
+
+/// What a YAML file of a dbt project is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DbtYaml {
+    /// `dbt_project.yml`.
+    Project,
+    /// A properties file.
+    Properties,
+    /// `packages.yml` or `dependencies.yml`.
+    Other,
+}
+
+impl DbtYaml {
+    fn of(path: &Path, root: &Path) -> Self {
+        let at_root = path.parent() == Some(root);
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some(PROJECT_FILE) if at_root => DbtYaml::Project,
+            Some("packages.yml" | "dependencies.yml") if at_root => DbtYaml::Other,
+            Some(_) | None => DbtYaml::Properties,
+        }
+    }
+}
+
+/// The lists of a properties file whose entries are resources dbt reads
+/// documentation of (dbt-core's `schema_file_keys_to_resource_types`, and
+/// `groups` and `unit_tests`).
+const DOCUMENTED_LISTS: [&str; 13] = [
+    "models",
+    "seeds",
+    "snapshots",
+    "sources",
+    "macros",
+    "analyses",
+    "exposures",
+    "metrics",
+    "semantic_models",
+    "saved_queries",
+    "functions",
+    "groups",
+    "unit_tests",
+];
+
+/// The lists inside a properties entry whose entries carry documentation
+/// of their own: columns, model versions, a source's tables, a semantic
+/// model's dimensions, entities and measures, a macro's arguments.
+const DOCUMENTED_CHILDREN: [&str; 7] = [
+    "columns",
+    "versions",
+    "tables",
+    "dimensions",
+    "entities",
+    "measures",
+    "arguments",
+];
+
+/// `value`, a YAML file of a dbt project, with the documentation it gives
+/// left out: in a properties file, each `description` and `docs` of an
+/// entry and of the entries it lists, and the `docs` of their `config`; in
+/// `dbt_project.yml`, each `+docs` config of its `models`, `seeds` and
+/// `snapshots` blocks.
+fn without_documentation(file: DbtYaml, value: serde_yaml_ng::Value) -> serde_yaml_ng::Value {
+    use serde_yaml_ng::Value;
+    let Value::Mapping(mut top) = value else {
+        return value;
+    };
+    match file {
+        DbtYaml::Properties => {
+            for list in DOCUMENTED_LISTS {
+                if let Some(Value::Sequence(entries)) = top.get_mut(list) {
+                    entries.iter_mut().for_each(without_entry_documentation);
+                }
+            }
+        }
+        DbtYaml::Project => {
+            for block in ["models", "seeds", "snapshots"] {
+                if let Some(block) = top.get_mut(block) {
+                    without_docs_config(block);
+                }
+            }
+        }
+        DbtYaml::Other => {}
+    }
+    Value::Mapping(top)
+}
+
+/// `entry`, an entry of a properties file, without its documentation.
+fn without_entry_documentation(entry: &mut serde_yaml_ng::Value) {
+    use serde_yaml_ng::Value;
+    let Value::Mapping(entry) = entry else {
+        return;
+    };
+    entry.remove("description");
+    entry.remove("docs");
+    if let Some(Value::Mapping(config)) = entry.get_mut("config") {
+        config.remove("docs");
+    }
+    for list in DOCUMENTED_CHILDREN {
+        if let Some(Value::Sequence(children)) = entry.get_mut(list) {
+            children.iter_mut().for_each(without_entry_documentation);
+        }
+    }
+}
+
+/// `level`, a level of a `dbt_project.yml` block, without its `+docs`
+/// configs, at every level under it.
+fn without_docs_config(level: &mut serde_yaml_ng::Value) {
+    use serde_yaml_ng::Value;
+    let Value::Mapping(level) = level else {
+        return;
+    };
+    level.retain(|key, _| key.as_str().map(str::trim) != Some("+docs"));
+    for (_, value) in level.iter_mut() {
+        without_docs_config(value);
+    }
+}
+
+/// The models, seeds and snapshots whose description, or whose columns'
+/// descriptions, `head` changes from `base`, two versions of a properties
+/// file whose entries are the same apart from their documentation.
+fn described_changes(
+    base: &serde_yaml_ng::Value,
+    head: &serde_yaml_ng::Value,
+) -> Vec<DocumentedResource> {
+    use serde_yaml_ng::Value;
+    let entries = |file: &'_ Value, list: &str| -> Vec<Value> {
+        match file.get(list) {
+            Some(Value::Sequence(entries)) => entries.clone(),
+            Some(_) | None => Vec::new(),
+        }
+    };
+    let mut changed = Vec::new();
+    for (list, kind) in [
+        ("models", DocumentedKind::Model),
+        ("seeds", DocumentedKind::Seed),
+        ("snapshots", DocumentedKind::Snapshot),
+    ] {
+        for (at_base, at_head) in entries(base, list).iter().zip(&entries(head, list)) {
+            let Some(name) = at_head.get("name").and_then(|name| name.as_str()) else {
+                continue;
+            };
+            let versions = |entry: &Value| match entry.get("versions") {
+                Some(Value::Sequence(versions)) => versions.clone(),
+                Some(_) | None => Vec::new(),
+            };
+            let mut relation = at_base.get("description") != at_head.get("description");
+            let mut columns = column_descriptions(at_base) != column_descriptions(at_head);
+            for (version_base, version_head) in versions(at_base).iter().zip(&versions(at_head)) {
+                relation |= version_base.get("description") != version_head.get("description");
+                columns |= column_descriptions(version_base) != column_descriptions(version_head);
+            }
+            for (differs, part) in [
+                (relation, DocumentedPart::Relation),
+                (columns, DocumentedPart::Columns),
+            ] {
+                if differs {
+                    changed.push(DocumentedResource {
+                        kind,
+                        name: name.to_string(),
+                        part,
+                    });
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// The description of each column `entry` lists, in order.
+fn column_descriptions(entry: &serde_yaml_ng::Value) -> Vec<Option<serde_yaml_ng::Value>> {
+    match entry.get("columns") {
+        Some(serde_yaml_ng::Value::Sequence(columns)) => columns
+            .iter()
+            .map(|column| column.get("description").cloned())
+            .collect(),
+        Some(_) | None => Vec::new(),
+    }
 }
 
 /// The roots of the dbt projects `commit` holds whose paths make one of the
@@ -694,6 +1073,53 @@ impl ProjectsAtCommit {
         Ok(ProjectsAtCommit { projects })
     }
 
+    /// The projects `commit` holds whose `dbt_project.yml` is in a directory
+    /// above one of `files`, each a path from the repository root: one git
+    /// listing of those files alone, none where `files` is empty.
+    fn read_above(commit: &str, files: &[PathBuf]) -> Result<Self, RangeError> {
+        use std::process::Command;
+
+        let mut projects = std::collections::BTreeMap::new();
+        let candidates: std::collections::BTreeSet<String> = files
+            .iter()
+            .flat_map(|file| file.ancestors().skip(1))
+            .map(|dir| slash_separated(&dir.join(PROJECT_FILE)))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(ProjectsAtCommit { projects });
+        }
+        let output = Command::new("git")
+            .args([
+                "--literal-pathspecs",
+                "ls-tree",
+                "--full-tree",
+                "-z",
+                commit,
+                "--",
+            ])
+            .args(&candidates)
+            .output()
+            .map_err(git_not_run)?;
+        if !output.status.success() {
+            return Err(git_failed("ls-tree", &output.stderr));
+        }
+        for name in output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| std::str::from_utf8(entry).ok())
+            .filter_map(|entry| entry.split_once('\t'))
+            .filter(|(object, _)| object.split(' ').nth(1) == Some("blob"))
+            .map(|(_, name)| name)
+        {
+            let Some(dir) = Path::new(name).parent() else {
+                continue;
+            };
+            let text = read_file_at_commit(commit, name).ok();
+            projects.insert(dir.to_path_buf(), ProjectPaths::read(text.as_deref()));
+        }
+        Ok(ProjectsAtCommit { projects })
+    }
+
     /// The projects of `files`, each a path from the repository root and
     /// its text.
     #[cfg(test)]
@@ -722,9 +1148,9 @@ impl ProjectTree for ProjectsAtCommit {
     }
 }
 
-/// What `git diff --name-status -z` prints for the range under `paths`,
-/// with `filter` its `--diff-filter` option where one is given.
-fn name_status(
+/// What `git diff --raw -z` prints for the range under `paths`, with
+/// `filter` its `--diff-filter` option where one is given.
+fn raw_listing(
     base: &str,
     head: &str,
     paths: &[String],
@@ -735,9 +1161,16 @@ fn name_status(
     // `-z` makes git print each name as it is, NUL-terminated. Without it a
     // name with a non-ASCII byte, a quote or a backslash comes back quoted
     // and escaped, which is not the name of the file. A moved file is listed
-    // with the path it had at the base, whatever the user's git config.
+    // with the path it had at the base, and a submodule whose commit changes
+    // is listed, whatever the user's git config.
     let mut cmd = Command::new("git");
-    cmd.args(["diff", "--name-status", "--find-renames", "-z"]);
+    cmd.args([
+        "diff",
+        "--raw",
+        "--find-renames",
+        "--ignore-submodules=none",
+        "-z",
+    ]);
     cmd.args(filter);
     cmd.args([&format!("{}..{}", base, head), "--"]);
     cmd.args(paths);
@@ -749,17 +1182,11 @@ fn name_status(
     Ok(output.stdout)
 }
 
-/// Whether `paths` name the whole tree: none, or `.` alone run from the
-/// repository's top directory.
-fn names_whole_tree(paths: &[String]) -> Result<bool, RangeError> {
+/// The directory the working directory is, from the repository's top
+/// directory, as git names it: empty at the top, else ending in `/`.
+pub(crate) fn working_prefix() -> Result<String, RangeError> {
     use std::process::Command;
 
-    if paths.iter().any(|path| path != ".") {
-        return Ok(false);
-    }
-    if paths.is_empty() {
-        return Ok(true);
-    }
     let output = Command::new("git")
         .args(["rev-parse", "--show-prefix"])
         .output()
@@ -767,20 +1194,39 @@ fn names_whole_tree(paths: &[String]) -> Result<bool, RangeError> {
     if !output.status.success() {
         return Err(git_failed("rev-parse", &output.stderr));
     }
-    Ok(output.stdout.trim_ascii().is_empty())
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// The SQL files `commit` holds under `paths`, as paths from the
-/// repository root. Path arguments are read as `git diff` reads them, and
-/// a macro file of a dbt project is left out, as a commit range's listing
-/// leaves it unread. An error where git cannot list the commit, or
-/// where a SQL file's name is not UTF-8.
-pub fn sql_files_at_commit_under(
+/// Whether `paths` name the whole tree: none, or `.` alone run from the
+/// repository's top directory.
+fn names_whole_tree(paths: &[String]) -> Result<bool, RangeError> {
+    if paths.iter().any(|path| path != ".") {
+        return Ok(false);
+    }
+    if paths.is_empty() {
+        return Ok(true);
+    }
+    Ok(working_prefix()?.is_empty())
+}
+
+/// The files `commit` holds under `paths` that `listing` keeps, by kind,
+/// as paths from the repository root, `names` saying which are SQL: its SQL
+/// files (`sql.files`, a macro file of a dbt project left among
+/// `sql.skipped`, as a commit range's listing leaves it unread), its
+/// embedded files and, listing every path, each other file. Path arguments
+/// are read as `git diff` reads them. An error where git cannot list the
+/// commit, or where a SQL file's name is not UTF-8.
+pub fn files_at_commit_under(
     commit: &str,
     paths: &[String],
-) -> Result<std::collections::BTreeSet<String>, RangeError> {
-    get_changed_files(&empty_tree()?, commit, paths)
-        .map(|listed| listed.sql.files.into_iter().collect())
+    names: &SqlNames,
+    listing: Listing,
+) -> Result<ChangedFiles, RangeError> {
+    // The listing keeps no project configuration, so whether a description
+    // is written into the warehouse is never asked.
+    let persists =
+        |_: &str, _: &Path, resources: &[DocumentedResource]| vec![None; resources.len()];
+    changed_between(&empty_tree()?, commit, paths, names, listing, &persists)
 }
 
 /// The tree that holds no file: every file a commit holds is a change from
@@ -817,7 +1263,7 @@ fn holds_under(empty: &str, commit: &str, path: &str) -> Result<bool, RangeError
     }
 }
 
-/// What a review makes of a changed file, by its name.
+/// What a review makes of a changed path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ChangedKind {
     /// A SQL file to read.
@@ -827,38 +1273,78 @@ enum ChangedKind {
     Macro(MacroPathOwner),
     /// A Python or notebook file `--scan-embedded` reads.
     Embedded,
-    /// Any other file, passed over.
+    /// A submodule entry: its files are not in this repository.
+    Submodule,
+    /// A configuration file of the dbt project at this root.
+    DbtConfig(PathBuf),
+    /// Any other path, not read as SQL.
     Other,
 }
 
+/// What sorts the paths of a listing: which names are SQL, the projects
+/// that make a path a macro file or a project's configuration, and what the
+/// listing keeps.
+struct Sorting<'a, M, C> {
+    names: &'a SqlNames,
+    macro_owner: M,
+    config_project: C,
+    listing: Listing,
+}
+
 impl ChangedKind {
-    /// The kind of the file `name`, a macro file where `macro_owner` names
-    /// the project whose path makes it one.
-    fn of(name: &[u8], macro_owner: &dyn Fn(&Path) -> Option<MacroPathOwner>) -> Self {
+    /// The kind of the path `name`, a submodule entry where `submodule`.
+    fn of<M, C>(name: &[u8], submodule: bool, sorting: &Sorting<'_, M, C>) -> Self
+    where
+        M: Fn(&Path) -> Option<MacroPathOwner>,
+        C: Fn(&Path) -> Option<PathBuf>,
+    {
+        if submodule {
+            return ChangedKind::Submodule;
+        }
         // An extension that is not UTF-8 is none of these, so the lossy form
         // tells the files read from the rest.
         let lossy = String::from_utf8_lossy(name);
         let path = Path::new(lossy.as_ref());
         if has_embedded_extension(path) {
             ChangedKind::Embedded
-        } else if !has_sql_extension(path) {
-            ChangedKind::Other
+        } else if sorting.names.is_sql(path) {
+            macro_file_owner(path, &sorting.macro_owner)
+                .map_or(ChangedKind::Sql, ChangedKind::Macro)
+        } else if let Some(root) = (sorting.config_project)(path) {
+            ChangedKind::DbtConfig(root)
         } else {
-            macro_owner(path).map_or(ChangedKind::Sql, ChangedKind::Macro)
+            ChangedKind::Other
         }
     }
 
     /// Whether `self` and `other` are the same kind, whichever project
-    /// owns a macro file.
+    /// owns a macro file or a configuration file.
     fn is_kind_of(&self, other: &Self) -> bool {
         std::mem::discriminant(self) == std::mem::discriminant(other)
     }
 }
 
 impl ChangedFiles {
-    /// List `name`, a file of `kind`, where its kind belongs. A file listed
-    /// whose name is not UTF-8 is an error.
-    fn push(&mut self, name: &[u8], kind: ChangedKind) -> Result<(), RangeError> {
+    /// List `name`, a path of `kind`, where its kind belongs, a path no run
+    /// reads only where the listing keeps every path. A file read whose name
+    /// is not UTF-8 is an error; any other path is listed by its name with
+    /// each byte that is not UTF-8 replaced.
+    fn push(&mut self, name: &[u8], kind: ChangedKind, listing: Listing) -> Result<(), RangeError> {
+        let lossy = || String::from_utf8_lossy(name).into_owned();
+        match (&kind, listing) {
+            (
+                ChangedKind::Submodule | ChangedKind::DbtConfig(_) | ChangedKind::Other,
+                Listing::Read,
+            ) => return Ok(()),
+            (
+                ChangedKind::Sql | ChangedKind::Macro(_) | ChangedKind::Embedded,
+                Listing::Every | Listing::Read,
+            )
+            | (
+                ChangedKind::Submodule | ChangedKind::DbtConfig(_) | ChangedKind::Other,
+                Listing::Every,
+            ) => {}
+        }
         match kind {
             ChangedKind::Sql => self.sql.files.push(utf8_name(name)?.to_string()),
             ChangedKind::Macro(owner) => self.sql.skipped.push(SkippedFile {
@@ -866,7 +1352,23 @@ impl ChangedFiles {
                 reason: SkipReason::MacroDirectory(owner),
             }),
             ChangedKind::Embedded => self.embedded.push(utf8_name(name)?.to_string()),
-            ChangedKind::Other => {}
+            ChangedKind::Submodule => self.others.push(CoverageEntry::new(
+                lossy(),
+                Coverage::NotCovered {
+                    reason: Unread::Submodule,
+                },
+            )),
+            ChangedKind::DbtConfig(root) => self.others.push(CoverageEntry::new(
+                lossy(),
+                Coverage::NotCovered {
+                    reason: Unread::DbtConfig {
+                        project_file: slash_separated(&root.join(PROJECT_FILE)),
+                    },
+                },
+            )),
+            ChangedKind::Other => self
+                .others
+                .push(CoverageEntry::new(lossy(), Coverage::NotSql)),
         }
         Ok(())
     }
@@ -877,8 +1379,7 @@ fn utf8_name(name: &[u8]) -> Result<&str, RangeError> {
         .map_err(|_| RangeError::NameNotUtf8(String::from_utf8_lossy(name).into_owned()))
 }
 
-/// How `git diff --name-status` says an entry changed, as far as a run
-/// reads it.
+/// How `git diff --raw` says an entry changed, as far as a run reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListedStatus {
     /// `A`: the head adds the file.
@@ -902,19 +1403,34 @@ impl ListedStatus {
     }
 }
 
-/// One entry `git diff --name-status -z` prints: its status, its path, and
-/// for a moved file the path it had at the base.
+/// One entry `git diff --raw -z` prints: its status, whether a side of it
+/// is a submodule, its path, and for a moved file the path it had at the
+/// base.
 struct Listed<'a> {
     status: ListedStatus,
+    submodule: bool,
     from: Option<&'a [u8]>,
     name: &'a [u8],
 }
 
-/// The entries of a `git diff --name-status -z` listing.
+/// The mode git gives a submodule entry.
+const SUBMODULE_MODE: &[u8] = b"160000";
+
+/// The entries of a `git diff --raw -z` listing: each a header
+/// `:<mode> <mode> <object> <object> <status>`, then its path, or for a move
+/// or a copy its two paths.
 fn listed(listing: &[u8]) -> Result<Vec<Listed<'_>>, RangeError> {
+    let unreadable =
+        || RangeError::Git("git diff listing holds an entry it cannot read".to_string());
     let mut entries = Vec::new();
     let mut fields = listing.split(|byte| *byte == 0).filter(|f| !f.is_empty());
-    while let Some(status) = fields.next() {
+    while let Some(header) = fields.next() {
+        let header = header.strip_prefix(b":").ok_or_else(unreadable)?;
+        let parts: Vec<&[u8]> = header.split(|byte| *byte == b' ').collect();
+        let [base_mode, head_mode, _, _, status] = parts.as_slice() else {
+            return Err(unreadable());
+        };
+        let submodule = *base_mode == SUBMODULE_MODE || *head_mode == SUBMODULE_MODE;
         let mut path = || {
             fields
                 .next()
@@ -931,29 +1447,44 @@ fn listed(listing: &[u8]) -> Result<Vec<Listed<'_>>, RangeError> {
             }
             ListedStatus::Added | ListedStatus::Changed => (None, path()?),
         };
-        entries.push(Listed { status, from, name });
+        entries.push(Listed {
+            status,
+            submodule,
+            from,
+            name,
+        });
     }
     Ok(entries)
 }
 
-/// Sort `entries` into the SQL files to read, the ones to list as skipped
-/// (the macro files `macro_owner` names a project for), and the Python and
-/// notebook files. Any other file is passed over, whatever its name; a SQL,
-/// Python or notebook file whose name is not UTF-8 is an error. A SQL file
-/// moved from another SQL file's path is read at the base under that path;
-/// a file moved to a name of another kind leaves its former path removed.
-fn sort_changed(
+/// Sort `entries` as `sorting` says: the SQL files to read, the macro files
+/// to list as skipped, the Python and notebook files, and every other path.
+/// A SQL, Python or notebook file whose name is not UTF-8 is an error. A SQL
+/// file moved from another SQL file's path is read at the base under that
+/// path; a file moved to a name of another kind leaves its former path
+/// removed.
+fn sort_changed<M, C>(
     entries: Vec<Listed<'_>>,
-    macro_owner: &dyn Fn(&Path) -> Option<MacroPathOwner>,
-) -> Result<ChangedFiles, RangeError> {
+    sorting: &Sorting<'_, M, C>,
+) -> Result<ChangedFiles, RangeError>
+where
+    M: Fn(&Path) -> Option<MacroPathOwner>,
+    C: Fn(&Path) -> Option<PathBuf>,
+{
     let mut changed = ChangedFiles::default();
-    for Listed { from, name, .. } in entries {
-        let kind = ChangedKind::of(name, macro_owner);
+    for Listed {
+        from,
+        name,
+        submodule,
+        ..
+    } in entries
+    {
+        let kind = ChangedKind::of(name, submodule, sorting);
         let Some(from) = from else {
-            changed.push(name, kind)?;
+            changed.push(name, kind, sorting.listing)?;
             continue;
         };
-        let from_kind = ChangedKind::of(from, macro_owner);
+        let from_kind = ChangedKind::of(from, submodule, sorting);
         if kind == ChangedKind::Sql && from_kind == ChangedKind::Sql {
             changed
                 .sql
@@ -961,9 +1492,15 @@ fn sort_changed(
                 .insert(utf8_name(name)?.to_string(), utf8_name(from)?.to_string());
         }
         let moved_across_kinds = !kind.is_kind_of(&from_kind);
-        changed.push(name, kind)?;
+        if !moved_across_kinds {
+            changed.moved_from.insert(
+                String::from_utf8_lossy(name).into_owned(),
+                String::from_utf8_lossy(from).into_owned(),
+            );
+        }
+        changed.push(name, kind, sorting.listing)?;
         if moved_across_kinds {
-            changed.push(from, from_kind)?;
+            changed.push(from, from_kind, sorting.listing)?;
         }
     }
     Ok(changed)
@@ -975,22 +1512,63 @@ pub fn get_file_at_commit(commit: &str, file_path: &str) -> Result<String, Strin
 }
 
 /// Why a file could not be read at a commit.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum FileAtCommitError {
     /// The commit does not hold the file.
     Absent(String),
     /// The commit holds something at the path and it could not be read as
-    /// a file: not UTF-8, a symbolic link (not followed) or a submodule
-    /// (whose files are not in the repository), or git failed.
-    Unreadable(String),
+    /// a file.
+    Unreadable(UnreadAtCommit),
+}
+
+/// What a commit holds at a path that cannot be read as a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnreadAtCommit {
+    /// A symbolic link, which is not followed.
+    SymbolicLink,
+    /// A submodule, whose files are not in this repository.
+    Submodule,
+    /// A file whose bytes are not text, as the message says.
+    NotText(String),
+    /// Git failed, as the message says.
+    Git(String),
+}
+
+impl UnreadAtCommit {
+    /// Why the file's SQL was not read, as a coverage ledger records it;
+    /// `at` the side of the change, for the base side.
+    pub fn unread(self, at: Option<At>) -> Unread {
+        match self {
+            UnreadAtCommit::SymbolicLink => Unread::SymbolicLink {
+                at,
+                detail: UnreadAtCommit::SymbolicLink.to_string(),
+            },
+            UnreadAtCommit::Submodule => Unread::Submodule,
+            UnreadAtCommit::NotText(detail) => Unread::NotText { at, detail },
+            UnreadAtCommit::Git(detail) => Unread::Unreadable { at, detail },
+        }
+    }
+}
+
+impl std::fmt::Display for UnreadAtCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UnreadAtCommit::SymbolicLink => {
+                f.write_str("symbolic link: a committed link is not followed")
+            }
+            UnreadAtCommit::Submodule => {
+                f.write_str("submodule: its files are not in this repository")
+            }
+            UnreadAtCommit::NotText(message) | UnreadAtCommit::Git(message) => f.write_str(message),
+        }
+    }
 }
 
 impl std::fmt::Display for FileAtCommitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FileAtCommitError::Absent(reason) | FileAtCommitError::Unreadable(reason) => {
-                f.write_str(reason)
-            }
+            FileAtCommitError::Absent(reason) => f.write_str(reason),
+            FileAtCommitError::Unreadable(reason) => reason.fmt(f),
         }
     }
 }
@@ -1026,12 +1604,17 @@ pub(crate) fn read_source_at_commit(
             file_path,
         ])
         .output()
-        .map_err(|e| FileAtCommitError::Unreadable(format!("Failed to run git ls-tree: {}", e)))?;
+        .map_err(|e| {
+            FileAtCommitError::Unreadable(UnreadAtCommit::Git(format!(
+                "Failed to run git ls-tree: {}",
+                e
+            )))
+        })?;
     if !listed.status.success() {
-        return Err(FileAtCommitError::Unreadable(format!(
+        return Err(FileAtCommitError::Unreadable(UnreadAtCommit::Git(format!(
             "git ls-tree failed: {}",
             String::from_utf8_lossy(&listed.stderr)
-        )));
+        ))));
     }
     let entry = String::from_utf8_lossy(&listed.stdout);
     match entry.split(' ').next().filter(|mode| !mode.is_empty()) {
@@ -1048,16 +1631,8 @@ pub(crate) fn read_source_at_commit(
                 commit, file_path
             )))
         }
-        Some("120000") => {
-            return Err(FileAtCommitError::Unreadable(
-                "symbolic link: a committed link is not followed".to_string(),
-            ))
-        }
-        Some("160000") => {
-            return Err(FileAtCommitError::Unreadable(
-                "submodule: its files are not in this repository".to_string(),
-            ))
-        }
+        Some("120000") => return Err(FileAtCommitError::Unreadable(UnreadAtCommit::SymbolicLink)),
+        Some("160000") => return Err(FileAtCommitError::Unreadable(UnreadAtCommit::Submodule)),
         Some(_) => {}
     }
 
@@ -1065,15 +1640,21 @@ pub(crate) fn read_source_at_commit(
     let output = Command::new("git")
         .args(["show", &object])
         .output()
-        .map_err(|e| FileAtCommitError::Unreadable(format!("Failed to run git show: {}", e)))?;
+        .map_err(|e| {
+            FileAtCommitError::Unreadable(UnreadAtCommit::Git(format!(
+                "Failed to run git show: {}",
+                e
+            )))
+        })?;
 
     if !output.status.success() {
-        return Err(FileAtCommitError::Unreadable(format!(
+        return Err(FileAtCommitError::Unreadable(UnreadAtCommit::Git(format!(
             "git show failed: {}",
             String::from_utf8_lossy(&output.stderr)
-        )));
+        ))));
     }
 
-    lexega_core::extract::decode_source(&output.stdout)
-        .map_err(|e| FileAtCommitError::Unreadable(format!("The file is {}", e)))
+    lexega_core::extract::decode_source(&output.stdout).map_err(|e| {
+        FileAtCommitError::Unreadable(UnreadAtCommit::NotText(super::io::not_text_reason(&e)))
+    })
 }

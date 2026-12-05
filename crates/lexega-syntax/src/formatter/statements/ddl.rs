@@ -3,6 +3,7 @@
 
 //! DDL statement formatters (DROP, TRUNCATE, CREATE TABLE, CREATE VIEW, etc.)
 
+use crate::ast::AstOrWord;
 use crate::ast::{
     AstAlterTable, AstAlterTableAction, AstAlterTableActionKind, AstCreateTable,
     AstCreateTableColumn, AstCreateTableConstraint, AstCreateTableVariant, AstCreateView, AstDrop,
@@ -187,6 +188,7 @@ fn format_alter_table_action(
             new_name_span,
             definition_span,
             null_written: _,
+            placement: _,
         } => {
             printer.push_keyword_span(*change_span);
             emit_opt_keyword(printer, *column_span, false);
@@ -278,6 +280,7 @@ fn format_alter_table_action(
             nullability: _,
             altered_type: _,
             default_span: _,
+            placement: _,
         } => {
             emit_column_lead(printer, *alter_span, *column_span, *column_name_span);
             if operation_span.start < operation_span.end {
@@ -305,11 +308,16 @@ fn format_alter_table_action(
             details: _,
             expressions: _,
             default_span: _,
+            unread: _,
         } => {
+            // A later item of an `ADD` list starts at `CONSTRAINT` or at
+            // what it constrains.
             emit_words_before(printer, action.span.start, add_span.map(|s| s.start));
             emit_opt_keyword(printer, *add_span, true);
-            emit_opt_keyword(printer, *constraint_span, false);
-            printer.space();
+            emit_opt_keyword(printer, *constraint_span, add_span.is_none());
+            if add_span.is_some() || constraint_span.is_some() {
+                printer.space();
+            }
             printer.push_span(*details_span);
         }
         DropConstraint {
@@ -556,6 +564,19 @@ fn format_alter_table_action(
                 printer.space();
                 printer.push_span(*using);
             }
+        }
+        AddColumnMasked {
+            alter_span,
+            column_span,
+            column_name_span,
+            add_span,
+            mask,
+        } => {
+            emit_column_lead(printer, *alter_span, *column_span, *column_name_span);
+            emit_after_column_lead(printer, Some(*add_span));
+            emit_opt_keyword(printer, Some(mask.masked_span), false);
+            printer.space();
+            printer.push_span(mask.with_span);
         }
         DropColumnMask {
             alter_span,
@@ -805,6 +826,7 @@ fn format_alter_table_action(
             primary_span,
             key_span,
             if_exists_span,
+            behavior_span,
         } => {
             emit_opt_keyword(printer, *drop_span, true);
             emit_opt_keyword(printer, *primary_span, false);
@@ -813,6 +835,7 @@ fn format_alter_table_action(
                 printer.space();
                 printer.push_span(*ie);
             }
+            emit_opt_keyword(printer, *behavior_span, false);
         }
         AlterColumnSetOptions {
             alter_span,
@@ -891,6 +914,7 @@ fn format_alter_table_action(
             set_span,
             tblproperties_span,
             properties_span,
+            ..
         } => {
             emit_opt_keyword(printer, *set_span, true);
             emit_opt_keyword(printer, *tblproperties_span, false);
@@ -902,6 +926,7 @@ fn format_alter_table_action(
             tblproperties_span,
             if_exists_span,
             keys_span,
+            ..
         } => {
             emit_opt_keyword(printer, *unset_span, true);
             emit_opt_keyword(printer, *tblproperties_span, false);
@@ -940,7 +965,13 @@ fn format_alter_table_action(
             let text = action_text(printer, action);
             printer.push_span(text);
         }
-        GovernanceSpan { span } | Unknown { span } | NamedAction { span, .. } => {
+        GovernanceSpan {
+            text: crate::ast::UnreadText { span },
+        }
+        | Unknown {
+            text: crate::ast::UnreadText { span },
+        }
+        | NamedAction { span, .. } => {
             emit_words_before(printer, action.span.start, Some(span.start));
             printer.push_span(*span);
         }
@@ -1021,20 +1052,23 @@ fn emit_opt_keyword(printer: &mut Printer, span: Option<Span>, first: bool) {
     }
 }
 
-/// Emit table options (CLUSTER BY, COPY GRANTS, TAG, etc.)
-/// Returns true if any options were emitted
+/// Emit table options (CLUSTER BY, COPY GRANTS, TAG, etc.) as one span,
+/// from the first option to the last, so the trivia between them is
+/// written once. Returns true if any options were emitted.
 fn emit_table_options(
     printer: &mut Printer,
     table: &AstCreateTable,
 ) -> Result<bool, FormatterError> {
-    // Collect ALL table-level option spans first
-    let mut all_table_option_spans: Vec<Span> = [
+    let cover = |a: Span, b: Span| Span {
+        start: a.start.min(b.start),
+        end: a.end.max(b.end),
+    };
+    let individual = [
         table.cluster_by_span,
         table.partition_by_span,
         table.copy_grants_span,
         table.copy_tags_span,
-        table.table_comment_span,
-        table.retention_span,
+        table.comment.map(|comment| comment.span),
         table.change_tracking_span,
         table.data_retention_time_in_days_span,
         table.max_data_extension_time_in_days_span,
@@ -1048,41 +1082,33 @@ fn emit_table_options(
         table.with_row_access_policy_span,
         table.with_contact_span,
     ]
-    .iter()
-    .filter_map(|s| *s)
-    .collect();
+    .into_iter()
+    .flatten()
+    .reduce(cover);
 
-    // Check if we have any individual options
-    let has_individual_options = !all_table_option_spans.is_empty();
+    // The whole options region, which holds clauses no option span holds
+    // (`LOCATION '…'`, `USING …`, `COPY source`). Under LIKE and CLONE it
+    // also covers the source the variant writes, so there it is written only
+    // where no option has its own span.
+    let region = match table.variant {
+        AstCreateTableVariant::Like | AstCreateTableVariant::Clone => match individual {
+            Some(_) => None,
+            None => table.table_options_span,
+        },
+        AstCreateTableVariant::Plain
+        | AstCreateTableVariant::Copy
+        | AstCreateTableVariant::Ctas
+        | AstCreateTableVariant::UsingTemplate
+        | AstCreateTableVariant::FromArchive
+        | AstCreateTableVariant::FromSnapshotSet => table.table_options_span,
+    };
 
-    // Add table_options_span as fallback if no individual options; a copied
-    // table's `COPY source` is held by no option span, so it is written
-    // from the whole options region.
-    if !has_individual_options || table.variant == AstCreateTableVariant::Copy {
-        if let Some(span) = table.table_options_span {
-            all_table_option_spans.push(span);
-        }
-    }
-
-    // Emit all table options as one combined span to avoid trivia duplication
-    if !all_table_option_spans.is_empty() {
-        let first_start = all_table_option_spans
-            .iter()
-            .map(|s| s.start)
-            .min()
-            .unwrap();
-        let last_end = all_table_option_spans.iter().map(|s| s.end).max().unwrap();
-        let combined_span = Span {
-            start: first_start,
-            end: last_end,
-        };
-
-        printer.end_line();
-        printer.push_span(combined_span);
-        return Ok(true);
-    }
-
-    Ok(false)
+    let Some(combined_span) = [individual, region].into_iter().flatten().reduce(cover) else {
+        return Ok(false);
+    };
+    printer.end_line();
+    printer.push_span(combined_span);
+    Ok(true)
 }
 
 /// Format CREATE TABLE statement
@@ -1095,16 +1121,23 @@ pub fn format_create_table(
 
     // OR REPLACE (if present) - use push_span for proper trivia emission;
     // `REPLACE TABLE`'s replace is the keyword already written.
-    if let Some(or_replace_span) = table.or_replace_span.filter(|s| *s != table.keyword_span) {
+    if let Some(or_clause) = table
+        .or_clause
+        .filter(|clause| clause.span != table.keyword_span)
+    {
         printer.space();
-        printer.push_span(or_replace_span);
+        match or_clause.word {
+            AstOrWord::Replace => printer.push_span(or_clause.span),
+            AstOrWord::Alter | AstOrWord::Refresh => printer.push_keywords_span(or_clause.span),
+        }
     }
 
-    // Words no field carries before the first modifier (Snowflake `OR
-    // ALTER`, Databricks `OR REFRESH`), as written.
-    let leading_end = table.or_replace_span.map_or(table.keyword_span.end, |s| {
-        s.end.max(table.keyword_span.end)
-    });
+    // Words no field carries before the first modifier, as written.
+    let leading_end = [table.or_clause.map(|clause| clause.span)]
+        .into_iter()
+        .flatten()
+        .map(|s| s.end)
+        .fold(table.keyword_span.end, u32::max);
     let first_modifier = [
         table.scoped_span,
         table.temp_kind_span,
@@ -1143,7 +1176,7 @@ pub fn format_create_table(
     // A modifier no field carries (PostgreSQL UNLOGGED), as written.
     let modifiers_end = [
         Some(table.keyword_span),
-        table.or_replace_span,
+        table.or_clause.map(|clause| clause.span),
         leading,
         table.scoped_span,
         table.temp_kind_span,
@@ -1300,13 +1333,29 @@ pub fn format_create_table(
                 }
             }
 
+            // BigQuery's `LIKE source`, before the options and the query.
+            if let Some(like_span) = table.like_source_span {
+                printer.emit_comments_before(like_span.start);
+                printer.newline();
+                printer.push_span(like_span);
+            }
+
             // Emit table options BEFORE the AS keyword for CTAS
             // (e.g., CLUSTER BY, COPY GRANTS, etc.)
             emit_table_options(printer, table)?;
 
-            // Always emit AS for CTAS (even if query is incomplete/missing for Jinja fragments)
-            printer.newline();
-            printer.push_keyword("AS");
+            // The `AS` the statement writes, also where the query is missing.
+            if let Some(as_span) = table.as_span {
+                printer.newline();
+                printer.push_keyword_span(as_span);
+            }
+
+            // Databricks: an insert flow's head, before its query.
+            if let Some(flow) = &table.flow {
+                printer.emit_comments_before(flow.span.start);
+                printer.newline();
+                printer.push_span(flow.span);
+            }
 
             // Then emit the query if present
             if let Some(ctas_result) = &table.ctas_query {
@@ -1318,12 +1367,16 @@ pub fn format_create_table(
                         printer.emit_comments_before(parsed_select.span().start);
                         super::format_select(printer, parsed_select.as_ref())?;
                     }
-                    Err(query_span) => {
+                    Err(crate::ast::UnreadText { span: query_span }) => {
                         // Fallback: extract unparsed span as-is
                         printer.emit_comments_before(query_span.start);
                         printer.push_span(*query_span);
                     }
                 }
+            }
+            if let Some(data_span) = table.with_data_clause_span {
+                printer.newline();
+                printer.push_keywords_span(data_span);
             }
 
             // Skip the table options emission at the end (already done above)
@@ -1361,6 +1414,13 @@ pub fn format_create_table(
     // (CTAS variant handles this separately and returns early)
     emit_table_options(printer, table)?;
 
+    // Databricks: a streaming table's change flow, as written.
+    if let Some(flow) = &table.flow {
+        printer.emit_comments_before(flow.span.start);
+        printer.newline();
+        printer.push_span(flow.span);
+    }
+
     // Emit semicolon if present (scripting context)
     if let Some(semi_id) = table.semicolon_token {
         printer.push_token_id(semi_id);
@@ -1383,6 +1443,16 @@ fn format_table_column(
     }
 
     printer.emit_comments_before(col.full_span.start);
+
+    // What the item writes before its name (a template block), or the whole
+    // item where it has none, as written.
+    let name_start = col.name_span.map_or(col.full_span.end, |name| name.start);
+    if let Some(before) = printer.tokens_span_within(col.full_span.start, name_start) {
+        printer.push_span(before);
+        if col.name_span.is_some() {
+            printer.space();
+        }
+    }
 
     // Column name - use push_identifier_span_v2 for identifier casing
     if let Some(name_span) = col.name_span {
@@ -1579,15 +1649,12 @@ pub fn format_create_view(
     printer.push_keyword_span(view.keyword_span);
 
     // OR REPLACE (if present) - use push_span for trivia preservation
-    if let Some(or_replace_span) = view.or_replace_span {
+    if let Some(or_clause) = view.or_clause {
         printer.space();
-        printer.push_span(or_replace_span);
-    }
-
-    // OR ALTER (if present, MSSQL) - use push_span for trivia preservation
-    if let Some(or_alter_span) = view.or_alter_span {
-        printer.space();
-        printer.push_span(or_alter_span);
+        match or_clause.word {
+            AstOrWord::Replace => printer.push_span(or_clause.span),
+            AstOrWord::Alter | AstOrWord::Refresh => printer.push_keywords_span(or_clause.span),
+        }
     }
 
     // MySQL view prelude (ALGORITHM / DEFINER / SQL SECURITY), in grammar order,
@@ -1612,6 +1679,11 @@ pub fn format_create_view(
         printer.push_span(secure_span);
     }
 
+    if let Some(interactive_span) = view.interactive_span {
+        printer.space();
+        printer.push_keyword_span(interactive_span);
+    }
+
     // TEMP/TEMPORARY (if present) - use push_span for trivia preservation
     if let Some(temp_span) = view.temp_kind_span {
         printer.space();
@@ -1622,6 +1694,12 @@ pub fn format_create_view(
     if let Some(recursive_span) = view.recursive_span {
         printer.space();
         printer.push_span(recursive_span);
+    }
+
+    // Databricks PRIVATE (if present)
+    if let Some(private_span) = view.private_span {
+        printer.space();
+        printer.push_keyword_span(private_span);
     }
 
     // MATERIALIZED (if present) - materialized view
@@ -1644,8 +1722,17 @@ pub fn format_create_view(
     printer.space();
     printer.push_identifier_span_v2(view.name.span);
 
+    // A column list holding a constraint, or text a column does not write,
+    // is copied as written.
+    let copied = view.columns_span.filter(|_| {
+        !view.constraints.is_empty() || view.columns.iter().any(|c| c.unread.is_some())
+    });
+    if let Some(list) = copied {
+        printer.space();
+        printer.push_span(list);
+    }
     // Column list (if present) - use CST syntax nodes for trivia preservation
-    if let Some(column_list_id) = view.column_list_id {
+    else if let Some(column_list_id) = view.column_list_id {
         // Retrieve column list data from syntax arena
         let column_list_data = if let Some(syntax_arena) = printer.syntax_arena() {
             let col_list = syntax_arena.get_view_column_list(column_list_id);
@@ -1697,7 +1784,7 @@ pub fn format_create_view(
                     });
 
                     (
-                        col.name,
+                        (col.name, col.data_type),
                         col.span.start,
                         comment_data,
                         masking_data,
@@ -1718,14 +1805,27 @@ pub fn format_create_view(
             printer.newline();
             printer.indent_up();
 
-            for (i, (name_id, col_start, comment_data, masking_data, projection_data, tag_data)) in
-                columns_data.iter().enumerate()
+            for (
+                i,
+                (
+                    (name_id, data_type),
+                    col_start,
+                    comment_data,
+                    masking_data,
+                    projection_data,
+                    tag_data,
+                ),
+            ) in columns_data.iter().enumerate()
             {
                 // Emit comments before this column
                 printer.emit_comments_before(*col_start);
 
-                // Column name
+                // Column name, and its data type as written
                 printer.push_token_id(*name_id);
+                if let Some(data_type) = data_type {
+                    printer.space();
+                    printer.push_span(*data_type);
+                }
 
                 // Emit column attributes using extracted TokenId data
                 // COMMENT attribute
@@ -1756,7 +1856,7 @@ pub fn format_create_view(
                     printer.space();
                     printer.push_token_id(*policy_kw);
                     printer.space();
-                    printer.push_token_id(*policy_name);
+                    printer.push_span(*policy_name);
                     if let Some(using_kw) = using_kw {
                         printer.space();
                         printer.push_token_id(*using_kw);
@@ -1764,7 +1864,15 @@ pub fn format_create_view(
                             printer.space();
                             printer.push_token_id(*lparen);
                             // Emit all tokens between parens
-                            let rparen_start = printer.get_token_by_id(*rparen).unwrap().span.start;
+                            let rparen_start = printer
+                                .get_token_by_id(*rparen)
+                                .ok_or_else(|| {
+                                    FormatterError::MissingSyntaxNode(
+                                        "closing paren token".to_string(),
+                                    )
+                                })?
+                                .span
+                                .start;
                             printer.emit_all_tokens_until(rparen_start);
                             printer.push_token_id(*rparen);
                         }
@@ -1782,7 +1890,7 @@ pub fn format_create_view(
                     printer.space();
                     printer.push_token_id(*policy_kw);
                     printer.space();
-                    printer.push_token_id(*policy_name);
+                    printer.push_span(*policy_name);
                 }
 
                 // TAG attribute
@@ -1796,7 +1904,13 @@ pub fn format_create_view(
                     printer.space();
                     printer.push_token_id(*lparen);
                     // Emit all tokens between parens
-                    let rparen_start = printer.get_token_by_id(*rparen).unwrap().span.start;
+                    let rparen_start = printer
+                        .get_token_by_id(*rparen)
+                        .ok_or_else(|| {
+                            FormatterError::MissingSyntaxNode("closing paren token".to_string())
+                        })?
+                        .span
+                        .start;
                     printer.emit_all_tokens_until(rparen_start);
                     printer.push_token_id(*rparen);
                 }
@@ -1824,15 +1938,10 @@ pub fn format_create_view(
         printer.push_span(columns_span);
     }
 
-    // View-level options - use push_span for trivia preservation
-    // For materialized views, COMMENT may appear after CLUSTER BY, so handle it separately
-    let mat_clauses_start = view
-        .partition_by_span
-        .or(view.cluster_by_span)
-        .or(view.bq_options_span)
-        .map(|s| s.start);
-
-    let option_spans = [
+    // The clauses between the name (or column list) and AS, in the order
+    // written. Text between them that no field reads (`TBLPROPERTIES (…)`,
+    // T-SQL's `WITH SCHEMABINDING`) is printed as written.
+    let mut clauses: Vec<Span> = [
         view.row_access_policy_span,
         view.aggregation_policy_span,
         view.join_policy_span,
@@ -1840,46 +1949,47 @@ pub fn format_create_view(
         view.with_contact_span,
         view.change_tracking_span,
         view.copy_grants_span,
-        // PostgreSQL WITH ( option [= value], ... ) — emitted byte-exact
         view.with_options_span,
-        // Only emit comment here if it's before materialized clauses (or no materialized clauses)
-        view.comment_span
-            .filter(|cs| mat_clauses_start.is_none_or(|ms| cs.start < ms)),
-    ];
-    // Options none of the above reads (T-SQL's `WITH SCHEMABINDING`) are
-    // emitted as written.
-    let unread_options = view
-        .options_span
-        .filter(|_| option_spans.iter().all(Option::is_none));
-    for option_span in option_spans
-        .iter()
-        .chain([&unread_options])
-        .filter_map(|s| *s)
-    {
-        printer.newline();
-        printer.push_span(option_span);
-    }
-
-    // Materialized view clauses: PARTITION BY, CLUSTER BY, OPTIONS
-    if let Some(part_span) = view.partition_by_span {
-        printer.newline();
-        printer.push_span(part_span);
-    }
-    if let Some(cluster_span) = view.cluster_by_span {
-        printer.newline();
-        printer.push_span(cluster_span);
-    }
-    if let Some(bq_opts_span) = view.bq_options_span {
-        printer.newline();
-        printer.push_span(bq_opts_span);
-    }
-
-    // Emit COMMENT after materialized clauses if it appears after them in source
-    if let Some(cs) = view.comment_span {
-        if mat_clauses_start.is_some_and(|ms| cs.start >= ms) {
+        view.comment_span,
+        view.partition_by_span,
+        view.cluster_by_span,
+        view.bq_options_span,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    clauses.sort_by_key(|span| span.start);
+    let mut unread_from = view.options_span.map(|options| options.start);
+    let print_unread_until = |printer: &mut Printer, from: Option<u32>, until: u32| {
+        let Some(from) = from else {
+            return;
+        };
+        let holds_text = printer
+            .token_span_from(from)
+            .is_some_and(|token| token.start < until);
+        if holds_text {
             printer.newline();
-            printer.push_span(cs);
+            printer.push_words_span(Span {
+                start: from,
+                end: until,
+            });
         }
+    };
+    for clause in &clauses {
+        print_unread_until(printer, unread_from, clause.start);
+        printer.newline();
+        printer.push_span(*clause);
+        unread_from = unread_from.map(|from| from.max(clause.end));
+    }
+    if let Some(options) = view.options_span {
+        print_unread_until(printer, unread_from, options.end);
+    }
+
+    // A data source in place of the query: `USING CSV OPTIONS (…)`.
+    if let Some(source) = view.source.as_deref() {
+        printer.newline();
+        printer.push_span(source.span);
+        return Ok(());
     }
 
     // AS keyword and SELECT query (or REPLICA OF)
@@ -1894,18 +2004,17 @@ pub fn format_create_view(
         printer.newline();
 
         match &view.query {
-            Ok(parsed_select) => {
+            Some(Ok(parsed_select)) => {
                 // Format the parsed SELECT/SetSelect statement
                 use crate::formatter::statements::select::format_select;
                 format_select(printer, parsed_select.as_ref())?;
             }
-            Err(query_span) => {
+            Some(Err(crate::ast::UnreadText { span: query_span })) => {
                 // Query couldn't be parsed, extract span as-is
-                if query_span.start != 0 || query_span.end != 0 {
-                    printer.emit_comments_before(query_span.start);
-                    printer.push_span(*query_span);
-                }
+                printer.emit_comments_before(query_span.start);
+                printer.push_span(*query_span);
             }
+            None => {}
         }
     }
 

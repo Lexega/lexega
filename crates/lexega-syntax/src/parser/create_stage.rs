@@ -27,6 +27,7 @@
 //!   [ [ WITH ] TAG ( <tag_name> = '<tag_value>' [ , ... ] ) ]
 //! ```
 
+use crate::ast::AstOrWord;
 use crate::ast::{
     AstCreateStage, AstObjectRef, AstStageCredentialOption, AstStageCredentialOptionValue,
     AstStageCredentialsClause, AstStageCredentialsKind, AstStageFileFormatClause,
@@ -62,26 +63,10 @@ pub(crate) fn try_parse_create_stage_stmt_with_parser(p: &mut Parser<'_>) -> Par
     let create_span = create_tok.span;
     let mut span = create_span;
 
-    // Optional OR REPLACE
-    let mut or_replace_span: Option<Span> = None;
-    if let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::Or)) {
-            let or_tok = p
-                .advance()
-                .expect_invariant("OR keyword should be available after peek");
-            if let Some(replace_tok) = p.peek_non_trivia() {
-                if matches!(replace_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
-                    let replace = p
-                        .advance()
-                        .expect_invariant("REPLACE keyword should be available after peek");
-                    or_replace_span = Some(Span {
-                        start: or_tok.span.start,
-                        end: replace.span.end,
-                    });
-                    span.end = replace.span.end;
-                }
-            }
-        }
+    // Optional OR REPLACE or OR ALTER
+    let or_clause = p.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
+    if let Some(clause) = or_clause.span {
+        span.end = clause.end;
     }
 
     // Optional TEMPORARY / TEMP
@@ -279,7 +264,7 @@ pub(crate) fn try_parse_create_stage_stmt_with_parser(p: &mut Parser<'_>) -> Par
 
             extras.push(AstUnknownClause {
                 introducer: Some(introducer_span),
-                span: unknown_span,
+                text: crate::ast::UnreadText { span: unknown_span },
                 kind: UnknownKind::Property,
                 node_id: p.id_gen.next(),
             });
@@ -297,7 +282,7 @@ pub(crate) fn try_parse_create_stage_stmt_with_parser(p: &mut Parser<'_>) -> Par
         node_id: p.id_gen.next(),
         span,
         create_span,
-        or_replace_span,
+        or_clause: or_clause.clause(),
         temporary_span,
         stage_keyword_span,
         if_not_exists_span,
@@ -344,10 +329,7 @@ fn parse_url_clause(p: &mut Parser<'_>) -> ParseResult<AstStageUrlClause> {
     let url_val = p
         .peek_non_trivia()
         .ok_or_eof(span, vec!["string_literal".to_string()])?;
-    if !matches!(
-        url_val.kind,
-        TokenKind::Literal(crate::lexer::LiteralKind::String)
-    ) {
+    if !url_val.kind.is_string_literal() {
         return Err(ParseError::new(
             url_val.span,
             ParseErrorKind::InvalidStatement {
@@ -538,8 +520,9 @@ pub(crate) fn try_parse_credential_option(p: &mut Parser<'_>) -> Option<AstStage
             let value_span = v.span;
             span.end = value_span.end;
             // Every value inside CREDENTIALS=(...) is a credential — mask it
-            // out of output surfaces.
-            p.redaction_spans.push(value_span);
+            // out of output surfaces, its quotes printed.
+            let secret = p.credential_property_secret(value_span);
+            p.redaction_spans.extend(secret);
             // A rendered placeholder is not a statically-known value — the
             // real credential is injected later. Capture as non-literal so
             // consumers do not mistake it for a hard-coded value (still
@@ -660,10 +643,7 @@ fn parse_endpoint_clause(p: &mut Parser<'_>) -> ParseResult<Span> {
     let val_tok = p
         .peek_non_trivia()
         .ok_or_eof(span, vec!["string_literal".to_string()])?;
-    if !matches!(
-        val_tok.kind,
-        TokenKind::Literal(crate::lexer::LiteralKind::String)
-    ) {
+    if !val_tok.kind.is_string_literal() {
         return Err(ParseError::new(
             val_tok.span,
             ParseErrorKind::InvalidStatement {
@@ -729,7 +709,9 @@ fn parse_directory_clause(p: &mut Parser<'_>) -> ParseResult<Span> {
     Ok(span)
 }
 
-/// Parse FILE_FORMAT clause: FILE_FORMAT = ( FORMAT_NAME = '...' | TYPE = ... )
+/// Parse FILE_FORMAT clause: FILE_FORMAT = ( FORMAT_NAME = '...' | TYPE = ... ),
+/// or `FILE_FORMAT = <name>`, the named format written bare.,
+/// or `FILE_FORMAT = <name>`, the named format written bare.
 fn parse_file_format_clause(p: &mut Parser<'_>) -> ParseResult<AstStageFileFormatClause> {
     let file_kw = p
         .advance()
@@ -779,6 +761,29 @@ fn parse_file_format_clause(p: &mut Parser<'_>) -> ParseResult<AstStageFileForma
         ));
     }
     let _ = p.advance();
+
+    // A bare name: the format `FORMAT_NAME = <name>` names.
+    let bare = p
+        .tokens
+        .get(p.idx)
+        .filter(|t| {
+            !matches!(
+                t.kind,
+                TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+            )
+        })
+        .and_then(|_| p.object_ref_at(p.idx, p.id_gen.next()));
+    if let Some((next, name)) = bare {
+        p.idx = next;
+        span.end = name.span.end;
+        return Ok(AstStageFileFormatClause {
+            node_id: p.id_gen.next(),
+            span,
+            keyword_span,
+            format_spec: AstStageFileFormatSpec::FormatName,
+            file_format_name: Some(name),
+        });
+    }
 
     // Expect (
     let lparen_tok = p.peek_non_trivia().ok_or_eof(span, vec!["(".to_string()])?;
@@ -852,10 +857,7 @@ fn parse_comment_clause(p: &mut Parser<'_>) -> ParseResult<Span> {
     let val_tok = p
         .peek_non_trivia()
         .ok_or_eof(span, vec!["string_literal".to_string()])?;
-    if !matches!(
-        val_tok.kind,
-        TokenKind::Literal(crate::lexer::LiteralKind::String)
-    ) {
+    if !val_tok.kind.is_string_literal() {
         return Err(ParseError::new(
             val_tok.span,
             ParseErrorKind::InvalidStatement {

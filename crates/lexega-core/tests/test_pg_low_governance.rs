@@ -16,8 +16,8 @@
 //!   PG-TYPE-DROP  – Type Dropped               (Low)
 //!   PG-TYPE-CASCADE-DROP  – Type Dropped CASCADE       (Medium)
 //!   INFO-COMMENT-CHG  – Comment Changed            (Info)
-//!   INFO-PG-MAINT-VACUUM  – Maintenance (VACUUM)       (Info)
-//!   INFO-PG-MAINT-ANALYZE  – Maintenance (ANALYZE)      (Info)
+//!   INFO-MAINT-VACUUM  – Maintenance (VACUUM)       (Info)
+//!   INFO-MAINT-ANALYZE  – Maintenance (ANALYZE)      (Info)
 //!   INFO-PG-MAINT-CLUSTER  – Maintenance (CLUSTER)      (Info)
 //!   INFO-PG-NOTIFY-SUB  – Notification LISTEN        (Info)
 //!   INFO-PG-NOTIFY-SEND  – Notification NOTIFY        (Info)
@@ -369,7 +369,7 @@ fn test_comment_on_null_removes() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-//  VACUUM — INFO-PG-MAINT-VACUUM
+//  VACUUM — INFO-MAINT-VACUUM
 // ═══════════════════════════════════════════════════════════════════════
 
 #[test]
@@ -384,7 +384,7 @@ fn test_vacuum_finding() {
     let sql = "VACUUM users;";
     let r = pg_analyze(sql);
     assert!(
-        has_rule(&r, "INFO-PG-MAINT-VACUUM"),
+        has_rule(&r, "INFO-MAINT-VACUUM"),
         "rules: {:?}",
         rule_ids(&r)
     );
@@ -396,7 +396,7 @@ fn test_vacuum_full() {
     let sql = "VACUUM FULL users;";
     let r = pg_analyze(sql);
     assert!(
-        has_rule(&r, "INFO-PG-MAINT-VACUUM"),
+        has_rule(&r, "INFO-MAINT-VACUUM"),
         "rules: {:?}",
         rule_ids(&r)
     );
@@ -407,14 +407,14 @@ fn test_vacuum_analyze() {
     let sql = "VACUUM ANALYZE users;";
     let r = pg_analyze(sql);
     assert!(
-        has_rule(&r, "INFO-PG-MAINT-VACUUM"),
+        has_rule(&r, "INFO-MAINT-VACUUM"),
         "rules: {:?}",
         rule_ids(&r)
     );
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-//  ANALYZE — INFO-PG-MAINT-ANALYZE
+//  ANALYZE — INFO-MAINT-ANALYZE
 // ═══════════════════════════════════════════════════════════════════════
 
 #[test]
@@ -429,7 +429,7 @@ fn test_analyze_finding() {
     let sql = "ANALYZE users;";
     let r = pg_analyze(sql);
     assert!(
-        has_rule(&r, "INFO-PG-MAINT-ANALYZE"),
+        has_rule(&r, "INFO-MAINT-ANALYZE"),
         "rules: {:?}",
         rule_ids(&r)
     );
@@ -441,7 +441,7 @@ fn test_analyze_verbose() {
     let sql = "ANALYZE VERBOSE users;";
     let r = pg_analyze(sql);
     assert!(
-        has_rule(&r, "INFO-PG-MAINT-ANALYZE"),
+        has_rule(&r, "INFO-MAINT-ANALYZE"),
         "rules: {:?}",
         rule_ids(&r)
     );
@@ -704,8 +704,8 @@ fn test_multi_statement_low_tier() {
     assert!(has_rule(&r, "INFO-PG-TYPE-CHG"), "ALTER TYPE");
     assert!(has_rule(&r, "PG-TYPE-DROP"), "DROP TYPE");
     assert!(has_rule(&r, "INFO-COMMENT-CHG"), "COMMENT ON");
-    assert!(has_rule(&r, "INFO-PG-MAINT-VACUUM"), "VACUUM");
-    assert!(has_rule(&r, "INFO-PG-MAINT-ANALYZE"), "ANALYZE");
+    assert!(has_rule(&r, "INFO-MAINT-VACUUM"), "VACUUM");
+    assert!(has_rule(&r, "INFO-MAINT-ANALYZE"), "ANALYZE");
     assert!(has_rule(&r, "INFO-PG-MAINT-CLUSTER"), "CLUSTER");
     assert!(has_rule(&r, "INFO-PG-NOTIFY-SUB"), "LISTEN");
     assert!(has_rule(&r, "INFO-PG-NOTIFY-SEND"), "NOTIFY");

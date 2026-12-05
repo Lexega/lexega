@@ -521,3 +521,29 @@ func TestNoticesCoverEveryLinkedModule(t *testing.T) {
 		t.Errorf("Go's own license is missing from THIRD_PARTY_LICENSES.txt")
 	}
 }
+
+// Columns come in the order their table declares them, and only a list
+// whose every column has its position is said to be in order.
+func TestInDeclaredOrder(t *testing.T) {
+	col := func(name string, position int) orderedColumn {
+		return orderedColumn{position: position, column: CatalogColumn{Name: CatalogIdent{Name: name}}}
+	}
+	names := func(columns []CatalogColumn) []string {
+		out := make([]string, 0, len(columns))
+		for _, c := range columns {
+			out = append(out, c.Name.Name)
+		}
+		return out
+	}
+	got, inOrder := inDeclaredOrder([]orderedColumn{col("B", 2), col("A", 3), col("C", 1)})
+	if !inOrder || strings.Join(names(got), ",") != "C,B,A" {
+		t.Fatalf("got %v in order %v", names(got), inOrder)
+	}
+	got, inOrder = inDeclaredOrder([]orderedColumn{col("B", 0), col("A", 1)})
+	if inOrder || strings.Join(names(got), ",") != "A,B" {
+		t.Fatalf("got %v in order %v", names(got), inOrder)
+	}
+	if _, inOrder = inDeclaredOrder(nil); inOrder {
+		t.Fatalf("an empty list is in no order")
+	}
+}

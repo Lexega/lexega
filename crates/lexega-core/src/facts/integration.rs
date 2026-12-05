@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! Integration DDL facts: CREATE / ALTER / DROP `[<KIND>] INTEGRATION`
-//! statements. Covers the API, Storage, ExternalAccess, and Notification kinds.
+//! statements. Covers the API, Storage, ExternalAccess, Notification,
+//! Security and Catalog kinds.
 //!
 //! Top-level `IntegrationFacts` carries the kind discriminator, action,
 //! target, and lifecycle changes (tags, comment); per-kind variants carry
@@ -14,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use schemars::JsonSchema;
 
 use super::catalog::CatalogTag;
-use super::ddl::DdlAction;
-use super::identity::{IdentName, ObjectRef};
+use super::ddl::{DdlAction, SettingFacts};
+use super::identity::{IdentName, ObjectRef, WrittenText};
 use super::policy::PolicyCommentChange;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -55,6 +56,7 @@ pub enum IntegrationKind {
     ExternalAccess,
     Notification,
     Security,
+    Catalog,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,6 +68,19 @@ pub enum IntegrationVariantFacts {
     ExternalAccess(ExternalAccessIntegrationVariantFacts),
     Notification(NotificationIntegrationVariantFacts),
     Security(SecurityIntegrationVariantFacts),
+    Catalog(CatalogIntegrationVariantFacts),
+}
+
+impl IntegrationVariantFacts {
+    /// The properties the statement writes, for the kinds that list them.
+    pub(crate) fn properties_mut(&mut self) -> Option<&mut Vec<SettingFacts>> {
+        match self {
+            Self::Security(security) => Some(&mut security.set_properties),
+            Self::Catalog(catalog) => Some(&mut catalog.set_properties),
+            Self::Api(api) => Some(&mut api.user_authentication),
+            Self::Storage(_) | Self::ExternalAccess(_) | Self::Notification(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -104,6 +119,10 @@ pub struct ApiIntegrationVariantFacts {
     pub had_set_allowed_prefixes: bool,
     #[serde(default)]
     pub had_set_blocked_prefixes: bool,
+    /// The properties of CREATE's `API_USER_AUTHENTICATION = ( … )`, the
+    /// OAuth flow users connect with: `TYPE`, `OAUTH_CLIENT_ID`, …
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_authentication: Vec<SettingFacts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -129,6 +148,10 @@ pub struct StorageIntegrationVariantFacts {
     pub had_set_allowed_locations: bool,
     #[serde(default)]
     pub had_set_blocked_locations: bool,
+    /// `ALTER … SET ACTIVE = '<location>'`: the storage location a
+    /// multi-location integration switches to, as in a failover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_active_location: Option<WrittenText>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -202,11 +225,11 @@ pub struct SecurityIntegrationVariantFacts {
     #[serde(default)]
     pub had_unset_enabled: bool,
 
-    /// Property name/value pairs written by the statement (CREATE body
-    /// or `ALTER … SET`), in declaration order. Names are upper-cased;
-    /// TYPE / ENABLED / COMMENT appear in their dedicated fields instead.
+    /// Properties written by the statement (CREATE body or `ALTER … SET`),
+    /// in declaration order. Keys are upper-cased; TYPE / ENABLED / COMMENT
+    /// appear in their dedicated fields instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub set_properties: Vec<SecurityIntegrationProperty>,
+    pub set_properties: Vec<SettingFacts>,
     /// Property names removed by `ALTER … UNSET` (upper-cased).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unset_properties: Vec<IdentName>,
@@ -216,28 +239,28 @@ pub struct SecurityIntegrationVariantFacts {
     pub had_rename: bool,
 }
 
-/// One `<name> = <value>` property written by a security-integration
-/// statement.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Catalog-integration structured payload: the external Apache Iceberg
+/// catalog an integration connects to and how.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
-pub struct SecurityIntegrationProperty {
-    /// Upper-cased property name as written, e.g. `SAML2_FORCE_AUTHN`.
-    pub name: IdentName,
-    /// Raw value text as written (trimmed); absent for value-less
-    /// keywords. Credential-bearing properties' values
-    /// (`OAUTH_CLIENT_SECRET`, …) are masked in the facts copies
-    /// attached to reports.
+pub struct CatalogIntegrationVariantFacts {
+    /// `CATALOG_SOURCE = <value>` (upper-cased), e.g. `GLUE`,
+    /// `ICEBERG_REST`, `OBJECT_STORE`, `POLARIS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
-    /// The value with any surrounding quotes stripped and upper-cased,
-    /// for case- and quote-insensitive matching (`'Enable'`, `enable`,
-    /// and `ENABLE` all normalize to `ENABLE`). Absent for value-less
-    /// keywords. Match rule predicates against this; `value` keeps the
-    /// verbatim spelling. Masked for credential-bearing properties, like
-    /// `value`.
+    pub catalog_source: Option<String>,
+    /// `TABLE_FORMAT = <value>` (upper-cased): `ICEBERG` or `DELTA`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value_normalized: Option<String>,
+    pub table_format: Option<String>,
+    /// CREATE-time `ENABLED = TRUE | FALSE`. Omitted when the clause is
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_on_create: Option<bool>,
+    /// The other properties the statement writes (CREATE body or `ALTER …
+    /// SET`), in declaration order. A list such as `REST_AUTHENTICATION =
+    /// ( TYPE = SIGV4 … )` keeps its own `settings`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_properties: Vec<SettingFacts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

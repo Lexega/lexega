@@ -30,6 +30,7 @@ use crate::ast::types::{
     AstPrincipalMembership, AstPrincipalMembershipKind, AstRoleAttribute, AstRoleAttributeKind,
     AstSecondaryRolesMode, AstSnowflakeUserOptions, AstStmt, CreatePrincipalOptions, PrincipalKind,
 };
+use crate::ast::AstOrWord;
 use crate::error::{ParseError, ParseResult, ParseResultExt};
 use crate::formatter::config::dollar_quoted_token_ranges;
 use crate::lexer::{
@@ -63,9 +64,9 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let start = create_tok.span.start;
 
-        // Optional `OR REPLACE` (Snowflake `CREATE OR REPLACE DATABASE
-        // ROLE`) — sits between CREATE and the principal-kind keywords.
-        let or_replace = self.consume_or_replace();
+        // Optional `OR REPLACE` or `OR ALTER` (Snowflake), between CREATE
+        // and the principal-kind keywords.
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
 
         // USER | ROLE | LOGIN | [SERVER|APPLICATION] ROLE | DATABASE ROLE —
         // lexed as Identifier (or Keyword for SERVER/APPLICATION) in every
@@ -117,7 +118,7 @@ impl<'a> Parser<'a> {
             server_scope,
             name_span,
             if_not_exists,
-            or_replace,
+            or_clause: or_clause.clause(),
             options: CreatePrincipalOptions {
                 password_literal,
                 password_set,
@@ -327,35 +328,8 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.advance(); // MEMBER
-        let member_tok = self
-            .advance()
-            .ok_or_eof(self.current_span(), vec!["member principal".to_string()])?;
-        Ok(Some(AstPrincipalMembership {
-            kind,
-            member_span: member_tok.span,
-        }))
-    }
-
-    /// Consume an optional `OR REPLACE`; restore cursor on mismatch.
-    fn consume_or_replace(&mut self) -> bool {
-        let saved = self.idx;
-        let Some(t1) = self.peek_non_trivia() else {
-            return false;
-        };
-        if !t1.lexeme(self.source).eq_ignore_ascii_case("OR") {
-            return false;
-        }
-        self.advance(); // OR
-        let Some(t2) = self.peek_non_trivia() else {
-            self.idx = saved;
-            return false;
-        };
-        if !t2.lexeme(self.source).eq_ignore_ascii_case("REPLACE") {
-            self.idx = saved;
-            return false;
-        }
-        self.advance(); // REPLACE
-        true
+        let member_span = self.parse_principal_span()?;
+        Ok(Some(AstPrincipalMembership { kind, member_span }))
     }
 
     /// Consume an optional `IF NOT EXISTS`; restore cursor on mismatch.
@@ -416,11 +390,12 @@ impl<'a> Parser<'a> {
     /// host span is `None` for non-MySQL forms and points at the host
     /// without its quotes when present.
     pub(crate) fn consume_principal_name(&mut self) -> ParseResult<(Span, Option<Span>)> {
-        // Canonical name parser handles single, dotted (`db.role` for a
-        // Snowflake DATABASE ROLE), and string-literal (MySQL `'bob'`)
-        // forms, stopping at the first non-dot token so the `@host` and
-        // options-body parsing below stay intact.
-        let name_span = self.parse_qualified_name_span()?;
+        // The principal reader handles single, dotted (`db.role` for a
+        // Snowflake DATABASE ROLE), and, where the dialect names principals
+        // with strings, string-literal (MySQL `'bob'`) forms, stopping at
+        // the first non-dot token so the `@host` and options-body parsing
+        // below stay intact.
+        let name_span = self.parse_principal_span()?;
 
         let mut mysql_host = None;
         if let Some((end, host)) = self.mysql_account_host_at(self.idx) {
@@ -522,6 +497,11 @@ impl<'a> Parser<'a> {
 
             password_set |= self.password_clause_at(self.idx);
 
+            // `[WITH] TAG (name = value, …)`.
+            if self.word_at(self.idx, "TAG") {
+                self.record_tag_list_secrets_at(self.idx + 1);
+            }
+
             if password_literal.is_none() {
                 let lex = tok.lexeme(self.source);
                 if lex.eq_ignore_ascii_case("PASSWORD") {
@@ -594,14 +574,7 @@ impl<'a> Parser<'a> {
     /// `PASSWORD POLICY`, `IDENTIFIED WITH plugin` alone and `IDENTIFIED
     /// WITH plugin AS 'hash'` are not.
     fn password_clause_at(&self, i: usize) -> bool {
-        let is_string = |k: Option<usize>| {
-            k.is_some_and(|k| {
-                matches!(
-                    self.tokens[k].kind,
-                    TokenKind::Literal(LiteralKind::String | LiteralKind::StringFragment)
-                )
-            })
-        };
+        let is_string = |k: Option<usize>| k.is_some_and(|k| self.tokens[k].kind.is_string_text());
         let after = |k: usize| next_non_trivia_idx(self.tokens, k + 1);
         if self.word_at(i, "PASSWORD") {
             let next = after(i);
@@ -926,11 +899,10 @@ fn peek_secondary_roles_after(
 /// `NO…` negated form). Pure recognition; no judgement here.
 fn role_attribute_from_lexeme(lex: &str) -> Option<(AstRoleAttributeKind, bool)> {
     use AstRoleAttributeKind as K;
-    let (negated, base) = if lex.len() > 2 && lex[..2].eq_ignore_ascii_case("NO") {
-        (true, &lex[2..])
-    } else {
-        (false, lex)
-    };
+    let negated = lex
+        .split_at_checked(2)
+        .filter(|(no, base)| no.eq_ignore_ascii_case("NO") && !base.is_empty());
+    let (negated, base) = negated.map_or((false, lex), |(_, base)| (true, base));
     let kind = if base.eq_ignore_ascii_case("SUPERUSER") {
         K::Superuser
     } else if base.eq_ignore_ascii_case("CREATEDB") {
@@ -974,10 +946,7 @@ pub(crate) fn is_skippable(t: &Token) -> bool {
 
 /// Whether `t` is a quoted string literal.
 fn quoted(t: &Token) -> bool {
-    matches!(
-        t.kind,
-        TokenKind::Literal(LiteralKind::String | LiteralKind::StringFragment)
-    )
+    t.kind.is_string_text()
 }
 
 pub(crate) fn next_non_trivia_idx(tokens: &[Token], from: usize) -> Option<usize> {
@@ -1130,6 +1099,42 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Runs `consume` and records the secrets of the tokens it consumed, as
+    /// text no reader parsed ([`Self::record_unparsed_secrets`]).
+    pub(crate) fn record_unparsed_secrets_of<T>(
+        &mut self,
+        consume: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let from = self.idx;
+        let consumed = consume(self);
+        self.record_unparsed_secrets(from, self.idx);
+        consumed
+    }
+
+    /// Runs `consume` and records the secrets inside each `(…)` written
+    /// outside parentheses in the tokens it consumed, through its `)`, one
+    /// group after another, as text no reader parsed
+    /// ([`Self::record_unparsed_secrets`]).
+    pub(crate) fn record_paren_group_secrets_of<T>(
+        &mut self,
+        consume: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let from = self.idx;
+        let consumed = consume(self);
+        let to = self.idx;
+        let mut at = from;
+        while at < to {
+            match self.parens_end(at).filter(|&past| past <= to) {
+                Some(past) => {
+                    self.record_unparsed_secrets(at + 1, past);
+                    at = past;
+                }
+                None => at += 1,
+            }
+        }
+        consumed
+    }
+
     /// [`Self::record_unparsed_secrets`] of the tokens `from..to`, none read
     /// before.
     fn record_unparsed_run_secrets(&mut self, from: usize, to: usize) {
@@ -1137,6 +1142,17 @@ impl<'a> Parser<'a> {
         self.record_keyed_secrets(from, to, KeyDepth::Any);
         self.record_setting_clause_secrets(from, to);
         let tokens = self.tokens;
+        // A sqlcmd command sqlcmd knows, written where a statement is not
+        // read, writes its credentials as its line does.
+        if self.dialect.supports_go_batch_separator() {
+            for i in from..to.min(tokens.len()) {
+                let line = crate::parser::core::sqlcmd_command_at(self.source, tokens, i)
+                    .filter(|line| line.known);
+                if let Some(line) = line {
+                    self.redaction_spans.extend(line.credentials);
+                }
+            }
+        }
         for i in from..to.min(tokens.len()) {
             if !matches!(
                 tokens[i].kind,
@@ -1157,11 +1173,15 @@ impl<'a> Parser<'a> {
     }
 
     /// Records, to be masked out of every output, the literal value
-    /// ([`Self::secret_value_at`]) of each `key [=] value` in the tokens
+    /// ([`Self::secret_value_at`]) of each `key [=] value` (or a named
+    /// argument's `key => value`, `key := value`) in the tokens
     /// `from..to` whose key, written as a name or as a string in any
     /// spelling ([`Self::one_literal_at`]), names a password or a secret
     /// ([`crate::secrets::is_secret_name`]); a key is
-    /// read where `depth` says.
+    /// read where `depth` says. With no `=`, a key is a name written before
+    /// a literal, neither a part of a dotted name nor the routine a call
+    /// statement names: a routine's name and the variable a call passes are
+    /// no pair.
     fn record_keyed_secrets(&mut self, from: usize, to: usize, depth: KeyDepth) {
         let mut spans = Vec::new();
         let mut nesting = 0u32;
@@ -1211,12 +1231,73 @@ impl<'a> Parser<'a> {
             let Some(mut value) = next_non_trivia_idx(self.tokens, past_key) else {
                 continue;
             };
-            if matches!(self.tokens[value].kind, TokenKind::Operator(Operator::Eq)) {
+            // `=`, or a named argument's `=>` / `:=`.
+            if matches!(
+                self.tokens[value].kind,
+                TokenKind::Operator(Operator::Eq | Operator::EqGt | Operator::ColonEq)
+            ) {
                 value += 1;
+            } else if self.names_routine_or_part(i) || self.literal_at(value).is_none() {
+                continue;
             }
             spans.extend(self.secret_value_at(value));
         }
         self.redaction_spans.extend(spans);
+    }
+
+    /// Records, to be masked out of every output, the value
+    /// ([`Self::secret_value_at`]) of each tag of `tags` whose name's last
+    /// part names a password or a secret ([`crate::secrets::is_secret_name`]).
+    pub(crate) fn record_tag_list_secrets(&mut self, tags: &[crate::ast::AstTagRef]) {
+        let mut spans = Vec::new();
+        for tag in tags {
+            let Some(value) = tag.value else {
+                continue;
+            };
+            let last = tag
+                .name
+                .parts
+                .as_ref()
+                .and_then(|parts| parts.last())
+                .and_then(Option::as_ref)
+                .map(crate::ast::AstNamePart::span);
+            let secret = last
+                .and_then(|last| self.source.get(last.start as usize..last.end as usize))
+                .is_some_and(crate::secrets::is_secret_name);
+            if secret {
+                let at = self.tokens.partition_point(|t| t.span.start < value.start);
+                spans.extend(self.secret_value_at(at));
+            }
+        }
+        self.redaction_spans.extend(spans);
+    }
+
+    /// Records the secrets of the parenthesised tag list whose `(` is the
+    /// first token from `i` that is not a comment
+    /// ([`Self::record_tag_list_secrets`]).
+    pub(crate) fn record_tag_list_secrets_at(&mut self, i: usize) {
+        let tags = next_non_trivia_idx(self.tokens, i)
+            .and_then(|open| {
+                self.parenthesised_tag_list_at(open, crate::parser::tag::TagListShape::Assignments)
+            })
+            .map(|(_, tags)| tags);
+        if let Some(tags) = tags {
+            self.record_tag_list_secrets(&tags);
+        }
+    }
+
+    /// Whether the name at token `i` is a part of a dotted name after its
+    /// first, or the routine a call statement (`EXEC`, `EXECUTE`, `CALL`)
+    /// names.
+    fn names_routine_or_part(&self, i: usize) -> bool {
+        let before = (0..i).rev().find(|&k| !is_skippable(&self.tokens[k]));
+        before.is_some_and(|k| {
+            let token = &self.tokens[k];
+            matches!(token.kind, TokenKind::Punctuation(Punctuation::Dot))
+                || ["EXEC", "EXECUTE", "CALL"]
+                    .iter()
+                    .any(|word| token.lexeme(self.source).eq_ignore_ascii_case(word))
+        })
     }
 
     /// [`Self::record_option_secrets`] over the parenthesised option or
@@ -1278,6 +1359,9 @@ impl<'a> Parser<'a> {
                     .map(|(arg, name)| crate::dialect::WrittenArgument {
                         name: *name,
                         value: crate::dialect::WrittenValue::of(&arg.value),
+                        // A credential or a connection string is no use
+                        // another argument's text chooses.
+                        text: None,
                     })
                     .collect();
                 routine.argument_uses(&written)
@@ -1376,7 +1460,7 @@ impl<'a> Parser<'a> {
         let Some(tok) = self.tokens.get(idx) else {
             return;
         };
-        if !matches!(tok.kind, TokenKind::Literal(LiteralKind::String)) {
+        if !tok.kind.is_string_literal() {
             return;
         }
         let content = inner_literal_span(tok.span, self.source, self.dialect);
@@ -1398,9 +1482,64 @@ impl<'a> Parser<'a> {
 
     /// Records, to be masked out of every output, the secrets every string
     /// literal of the tokens writes in its text, whatever statement or
-    /// position holds it ([`Self::record_literal_secrets_in`]).
+    /// position holds it ([`Self::record_literal_secrets_in`]), and the
+    /// default each template code's `var(name, default)` or `env_var(name,
+    /// default)` gives a variable whose name says secret.
     pub(crate) fn record_string_literal_secrets(&mut self) {
         self.record_literal_secrets_in(self.tokens);
+        self.record_template_var_secrets();
+    }
+
+    /// Records, to be masked out of every output, each literal of the
+    /// default a template's `var('name', default)` or `env_var('name',
+    /// default)` call, written in template code, gives a variable whose
+    /// name names a password or a secret ([`Self::record_value_literals`]).
+    fn record_template_var_secrets(&mut self) {
+        let tokens = self.tokens;
+        let mut in_template = false;
+        for i in 0..tokens.len() {
+            let kind = &tokens[i].kind;
+            if matches!(kind, TokenKind::JinjaExprOpen | TokenKind::JinjaStmtOpen) {
+                in_template = true;
+            } else if matches!(kind, TokenKind::JinjaExprClose | TokenKind::JinjaStmtClose) {
+                in_template = false;
+            }
+            let names_var = ["var", "env_var"]
+                .iter()
+                .any(|name| tokens[i].lexeme(self.source).eq_ignore_ascii_case(name));
+            if !in_template || !names_var {
+                continue;
+            }
+            let Some(open) = next_non_trivia_idx(tokens, i + 1).filter(|&open| {
+                matches!(
+                    tokens[open].kind,
+                    TokenKind::Punctuation(Punctuation::LParen)
+                )
+            }) else {
+                continue;
+            };
+            let Some(name) = self.one_literal_at(open + 1).filter(|name| {
+                matches!(
+                    name.spelling,
+                    LiteralSpelling::Quoted | LiteralSpelling::DollarQuoted
+                )
+            }) else {
+                continue;
+            };
+            let secret = self
+                .literal_value_chars(open + 1)
+                .map(|chars| chars.into_iter().map(|(c, _)| c).collect::<String>())
+                .is_some_and(|name| crate::secrets::is_secret_name(&name));
+            let comma = next_non_trivia_idx(tokens, name.past).filter(|&comma| {
+                matches!(
+                    tokens[comma].kind,
+                    TokenKind::Punctuation(Punctuation::Comma)
+                )
+            });
+            if let (true, Some(comma), Some(past)) = (secret, comma, self.parens_end(open)) {
+                self.record_value_literals(comma + 1, past - 1);
+            }
+        }
     }
 
     /// Records, to be masked out of every output, the secrets the string
@@ -1411,7 +1550,7 @@ impl<'a> Parser<'a> {
     pub(crate) fn record_string_body_secrets(&mut self, from: usize, to: usize) {
         let tokens = self.tokens;
         for tok in tokens.get(from..to).unwrap_or_default() {
-            if !matches!(tok.kind, TokenKind::Literal(LiteralKind::String)) {
+            if !tok.kind.is_string_literal() {
                 continue;
             }
             let body = self
@@ -1438,8 +1577,8 @@ impl<'a> Parser<'a> {
     fn record_literal_secrets_in(&mut self, tokens: &[Token]) {
         let mut run: Vec<Span> = Vec::new();
         for tok in tokens {
-            let is_string = matches!(tok.kind, TokenKind::Literal(LiteralKind::String));
-            if is_string || matches!(tok.kind, TokenKind::Literal(LiteralKind::StringFragment)) {
+            let is_string = tok.kind.is_string_literal();
+            if is_string || tok.kind.is_string_fragment() {
                 let content = inner_literal_span(tok.span, self.source, self.dialect);
                 self.record_literal_text_secrets(content);
             }
@@ -1552,11 +1691,7 @@ impl<'a> Parser<'a> {
         }
         let mut at = Some(first);
         while let Some((first, last, op)) = at.and_then(|k| self.setting_pair_at(k)) {
-            let name_span = Span {
-                start: tokens[first].span.start,
-                end: tokens[last].span.end,
-            };
-            let after = self.record_setting_value(Some(name_span), op + 1);
+            let (items, after) = self.setting_value_items(op + 1);
             // The pair is read by its grammar: text left unparsed around it
             // does not read it again.
             self.unparsed_secrets_read
@@ -1578,9 +1713,11 @@ impl<'a> Parser<'a> {
             {
                 // A setting the dialect documents as holding no secret is
                 // shown whatever its name's words.
-                if let Some(span) = self.secret_value_at(op + 1) {
-                    self.redaction_spans.push(span);
-                }
+                let spans: Vec<Span> = items
+                    .into_iter()
+                    .filter_map(|item| self.setting_value_at(item))
+                    .collect();
+                self.redaction_spans.extend(spans);
             }
             // The next pair, after a comma or none.
             at = after.and_then(|after| {
@@ -1635,24 +1772,21 @@ impl<'a> Parser<'a> {
         Some(last)
     }
 
-    /// Records the value a statement gives the setting written at `setting`
-    /// (`None` for a variable) ([`crate::ast::AstScript::setting_values`]),
-    /// written as a setting's value is from token `from`: words, numbers
-    /// and strings, each signed or not, written apart by commas, up to the
-    /// name of the next pair (`name =`). The index of the first token after
-    /// the value; `None` at the end of the text.
-    pub(crate) fn record_setting_value(
-        &mut self,
-        setting: Option<Span>,
-        from: usize,
-    ) -> Option<usize> {
+    /// The value a statement gives a setting, written as a setting's value
+    /// is from token `from`: words, numbers and strings, each signed or not,
+    /// written apart by commas, up to the name of the next pair (`name =`).
+    /// Returns the index of the first token of each of its items, a sign
+    /// left out, and the index of the first token after it, `None` at the
+    /// end of the text.
+    fn setting_value_items(&self, from: usize) -> (Vec<usize>, Option<usize>) {
         let tokens = self.tokens;
-        let mut parts = Vec::new();
+        let mut items = Vec::new();
+        let mut read_any = false;
         let mut at = next_non_trivia_idx(tokens, from);
         let mut rest = None;
         while let Some(mut item) = at {
             // The name of the next pair is not a value.
-            let names_a_pair = !parts.is_empty()
+            let names_a_pair = read_any
                 && self
                     .setting_name_end(item)
                     .and_then(|last| next_non_trivia_idx(tokens, last + 1))
@@ -1698,19 +1832,17 @@ impl<'a> Parser<'a> {
                 rest = Some(item);
                 break;
             }
-            if quoted(token) {
-                parts.push(crate::secrets::string_literal_content(
-                    token.span,
-                    self.source,
-                    self.dialect,
-                ));
-            } else if matches!(
-                token.kind,
-                TokenKind::Literal(_) | TokenKind::Identifier { .. } | TokenKind::Keyword(_)
-            ) {
+            if quoted(token)
+                || matches!(
+                    token.kind,
+                    TokenKind::Literal(_) | TokenKind::Identifier { .. } | TokenKind::Keyword(_)
+                )
+            {
                 // `DEFAULT` gives the setting no value of its own.
-                if !matches!(token.kind, TokenKind::Keyword(Keyword::Default)) {
-                    parts.push(token.span);
+                let default = matches!(token.kind, TokenKind::Keyword(Keyword::Default));
+                read_any |= !default;
+                if !default {
+                    items.push(item);
                 }
             } else {
                 rest = Some(item);
@@ -1727,43 +1859,75 @@ impl<'a> Parser<'a> {
                 })
                 .and_then(|comma| next_non_trivia_idx(tokens, comma + 1));
         }
-        if !parts.is_empty() {
-            self.setting_values
-                .push(crate::ast::SettingValue { setting, parts });
-        }
-        rest
+        (items, rest)
     }
 
-    /// Records the value a statement gives a setting or a variable
-    /// ([`crate::ast::AstScript::setting_values`]) as an expression, written
-    /// at `value`: each literal of it, a string by its text between its
-    /// quotes; a value of one token, that token.
-    pub(crate) fn record_setting_expression(&mut self, setting: Option<Span>, value: Span) {
-        let tokens = self.tokens;
-        let first = tokens.partition_point(|t| t.span.end <= value.start);
-        let last = tokens.partition_point(|t| t.span.start < value.end);
-        let written: Vec<&crate::lexer::Token> = tokens[first..last]
-            .iter()
-            .filter(|t| !matches!(t.kind, TokenKind::LineComment | TokenKind::BlockComment))
-            .collect();
-        let parts: Vec<Span> = match written.as_slice() {
-            [one] if !matches!(one.kind, TokenKind::Literal(_)) => vec![one.span],
-            written => written
-                .iter()
-                .filter(|t| matches!(t.kind, TokenKind::Literal(_)))
-                .map(|t| {
-                    if quoted(t) {
-                        crate::secrets::string_literal_content(t.span, self.source, self.dialect)
-                    } else {
-                        t.span
-                    }
-                })
-                .collect(),
-        };
-        if !parts.is_empty() {
-            self.setting_values
-                .push(crate::ast::SettingValue { setting, parts });
-        }
+    /// The span to mask of the setting value's item at token `item`
+    /// ([`Self::setting_value_items`]): a literal's content, a placeholder
+    /// or a variable ([`Self::secret_value_at`]), else the word or number
+    /// written there, inside its quotes.
+    fn setting_value_at(&self, item: usize) -> Option<Span> {
+        self.secret_value_at(item).or_else(|| {
+            let token = self.tokens.get(item)?;
+            match token.kind {
+                TokenKind::Identifier {
+                    kind: IdentifierKind::Quoted,
+                    ..
+                } => {
+                    let inner = Span {
+                        start: token.span.start + 1,
+                        end: token.span.end.saturating_sub(1),
+                    };
+                    (inner.start < inner.end).then_some(inner)
+                }
+                // A session variable's name is a name.
+                TokenKind::Identifier { .. }
+                | TokenKind::Keyword(_)
+                | TokenKind::Literal(LiteralKind::Number) => {
+                    (!is_session_variable(token, self.source)).then_some(token.span)
+                }
+                TokenKind::Literal(_)
+                | TokenKind::Operator(_)
+                | TokenKind::Punctuation(_)
+                | TokenKind::LineComment
+                | TokenKind::BlockComment
+                | TokenKind::Placeholder
+                | TokenKind::Unknown
+                | TokenKind::Eof
+                | TokenKind::JinjaComment
+                | TokenKind::JinjaExprOpen
+                | TokenKind::JinjaExprClose
+                | TokenKind::JinjaStmtOpen
+                | TokenKind::JinjaStmtClose
+                | TokenKind::JinjaPipe
+                | TokenKind::JinjaTilde
+                | TokenKind::JinjaDoubleStar
+                | TokenKind::JinjaDoubleSlash
+                | TokenKind::JinjaDoubleEq
+                | TokenKind::JinjaAnd
+                | TokenKind::JinjaOr
+                | TokenKind::JinjaNot
+                | TokenKind::JinjaIn
+                | TokenKind::JinjaIs
+                | TokenKind::JinjaTrue
+                | TokenKind::JinjaFalse
+                | TokenKind::JinjaNull
+                | TokenKind::JinjaIf
+                | TokenKind::JinjaElif
+                | TokenKind::JinjaElse
+                | TokenKind::JinjaEndIf
+                | TokenKind::JinjaFor
+                | TokenKind::JinjaEndFor
+                | TokenKind::JinjaSet
+                | TokenKind::JinjaEndSet
+                | TokenKind::JinjaDocs
+                | TokenKind::JinjaEndDocs
+                | TokenKind::JinjaFilter
+                | TokenKind::JinjaEndFilter
+                | TokenKind::JinjaCall
+                | TokenKind::JinjaEndCall => None,
+            }
+        })
     }
 
     /// Records, to be masked out of every output, every literal the value a
@@ -1787,15 +1951,124 @@ impl<'a> Parser<'a> {
         self.record_value_literals(value.start, value.end);
     }
 
+    /// Records, to be masked out of every output, the value of each `column
+    /// = value` assignment written in the tokens `from..to`, written apart
+    /// by commas outside parentheses, whose column, its last name part,
+    /// names a password or a secret ([`Self::record_assigned_value`]).
+    pub(crate) fn record_column_assignment_secrets(&mut self, from: usize, to: usize) {
+        let to = to.min(self.tokens.len());
+        let mut item = from;
+        while item < to {
+            let mut depth = 0u32;
+            let mut end = to;
+            let mut eq = None;
+            for (k, token) in self.tokens.iter().enumerate().take(to).skip(item) {
+                let kind = &token.kind;
+                if matches!(kind, TokenKind::Punctuation(Punctuation::LParen)) {
+                    depth += 1;
+                } else if matches!(kind, TokenKind::Punctuation(Punctuation::RParen)) {
+                    depth = depth.saturating_sub(1);
+                } else if depth == 0 && matches!(kind, TokenKind::Punctuation(Punctuation::Comma)) {
+                    end = k;
+                    break;
+                } else if depth == 0
+                    && eq.is_none()
+                    && matches!(kind, TokenKind::Operator(Operator::Eq))
+                {
+                    eq = Some(k);
+                }
+            }
+            let column = eq.and_then(|eq| {
+                (item..eq)
+                    .rev()
+                    .find(|&k| !is_skippable(&self.tokens[k]))
+                    .filter(|&k| {
+                        matches!(
+                            self.tokens[k].kind,
+                            TokenKind::Identifier { .. } | TokenKind::Keyword(_)
+                        )
+                    })
+            });
+            if let (Some(column), Some(eq)) = (column, eq) {
+                let value = (eq + 1..end)
+                    .filter(|&k| !is_skippable(&self.tokens[k]))
+                    .map(|k| self.tokens[k].span)
+                    .reduce(|first, last| Span {
+                        start: first.start,
+                        end: last.end,
+                    });
+                if let Some(value) = value {
+                    self.record_assigned_value(self.tokens[column].span, value);
+                }
+            }
+            item = end + 1;
+        }
+    }
+
+    /// Records, to be masked out of every output, the literal `value` is,
+    /// in parentheses or converted or not, where the name written at `name`
+    /// names a password or a secret: the default a column or a parameter is
+    /// given is a value written into it. A value a call computes holds no
+    /// literal written into it.
+    pub(crate) fn record_written_literal(&mut self, name: Span, value: &crate::ast::AstExpr) {
+        use crate::ast::AstExpr;
+        if !self.names_a_secret(name) {
+            return;
+        }
+        let mut value = value;
+        while let AstExpr::Parenthesized { expr, .. }
+        | AstExpr::Cast { expr, .. }
+        | AstExpr::TypeCast { expr, .. }
+        | AstExpr::TryCast { expr, .. }
+        | AstExpr::SafeCast { expr, .. } = value
+        {
+            value = expr;
+        }
+        if let AstExpr::Literal { .. } | AstExpr::TypedStringLiteral { .. } = value {
+            let range = self.token_range(value.span());
+            self.record_value_literals(range.start, range.end);
+        }
+    }
+
+    /// Records, to be masked out of every output, the first number written
+    /// at `span`, an identity's seed (`IDENTITY(seed, step)`, `START WITH
+    /// seed`): the first value the column whose name, written at `name`,
+    /// names a password or a secret is given.
+    pub(crate) fn record_assigned_seed(&mut self, name: Span, span: Span) {
+        if !self.names_a_secret(name) {
+            return;
+        }
+        let range = self.token_range(span);
+        if let Some(seed) = self.numbers_in(range).first() {
+            self.redaction_spans.push(*seed);
+        }
+    }
+
     /// Records, to be masked out of every output, every literal written in
-    /// the tokens `from..to` ([`Self::literals_in`]): the value a variable
-    /// naming a password or a secret is assigned.
+    /// the tokens `from..to` ([`Self::literals_in`]) and every number: the
+    /// value a variable naming a password or a secret is assigned.
     fn record_value_literals(&mut self, from: usize, to: usize) {
-        let spans: Vec<Span> = self
-            .literals_in(from..to)
-            .map(|literal| literal.content)
-            .collect();
+        let mut spans: Vec<Span> = Vec::new();
+        let mut read_to = from;
+        for literal in self.literals_in(from..to) {
+            spans.extend(self.numbers_in(read_to..literal.first));
+            spans.push(literal.content);
+            read_to = literal.past;
+        }
+        spans.extend(self.numbers_in(read_to..to));
         self.redaction_spans.extend(spans);
+    }
+
+    /// The span of each number token among the tokens `tokens`.
+    fn numbers_in(&self, tokens: std::ops::Range<usize>) -> Vec<Span> {
+        let to = tokens.end.min(self.tokens.len());
+        self.tokens
+            .get(tokens.start.min(to)..to)
+            .unwrap_or_default()
+            .iter()
+            .filter(|token| matches!(token.kind, TokenKind::Literal(LiteralKind::Number)))
+            .map(|token| token.span)
+            .collect()
     }
 
     /// The tokens written inside `span`.
@@ -1928,10 +2201,9 @@ impl<'a> Parser<'a> {
     /// parenthesis opens at `open`, gives a setting, as `SET name = value`
     /// does ([`Self::record_setting_secrets`]): where the name is one string
     /// literal whose value names a secret
-    /// ([`crate::secrets::is_secret_name`]), or is not one
-    /// literal (a concatenation, a variable: the setting is not known). The
-    /// function called is the name part written last before `open`, folded
-    /// as the dialect folds a name, quoted or not.
+    /// ([`crate::secrets::is_secret_name`]). The function called is the name
+    /// part written last before `open`, folded as the dialect folds a name,
+    /// quoted or not.
     pub(crate) fn record_set_config_secrets(&mut self, open: usize) {
         let Some(called) = (0..open)
             .rev()
@@ -1964,22 +2236,41 @@ impl<'a> Parser<'a> {
             return;
         };
         let value_end = commas.get(1).copied().unwrap_or(past - 1);
-        let names_a_secret = match self.one_literal_at(open + 1) {
-            Some(name)
-                if matches!(
-                    name.spelling,
-                    LiteralSpelling::Quoted | LiteralSpelling::DollarQuoted
-                ) && next_non_trivia_idx(self.tokens, name.past) == Some(name_end) =>
-            {
-                let setting: Option<String> = self
-                    .literal_value_chars(open + 1)
-                    .map(|chars| chars.into_iter().map(|(c, _)| c).collect());
-                setting.is_none_or(|setting| crate::secrets::is_secret_name(&setting))
-            }
-            Some(_) | None => true,
-        };
+        let names_a_secret = self
+            .joined_literals_text(open + 1, name_end)
+            .is_some_and(|setting| crate::secrets::is_secret_name(&setting));
         if names_a_secret {
             self.record_value_literals(name_end + 1, value_end);
+        }
+    }
+
+    /// The text the tokens `from..to` write where they are string literals
+    /// (quoted or dollar-quoted, [`Self::one_literal_at`]) joined by `||`
+    /// and nothing else: the strings' values, joined.
+    fn joined_literals_text(&self, from: usize, to: usize) -> Option<String> {
+        let mut text = String::new();
+        let mut at = from;
+        loop {
+            let literal = self.one_literal_at(at).filter(|literal| {
+                matches!(
+                    literal.spelling,
+                    LiteralSpelling::Quoted | LiteralSpelling::DollarQuoted
+                ) && literal.past <= to
+            })?;
+            text.extend(self.literal_value_chars(at)?.into_iter().map(|(c, _)| c));
+            match next_non_trivia_idx(self.tokens, literal.past) {
+                Some(end) if end == to => return Some(text),
+                Some(concat)
+                    if concat < to
+                        && matches!(
+                            self.tokens[concat].kind,
+                            TokenKind::Operator(Operator::PipePipe)
+                        ) =>
+                {
+                    at = concat + 1;
+                }
+                Some(_) | None => return None,
+            }
         }
     }
 
@@ -2088,7 +2379,8 @@ impl<'a> Parser<'a> {
     /// word`, `PASSWORD 1234`): the word is the secret. A word that leads a
     /// password option of MySQL's `CREATE | ALTER USER` (`PASSWORD EXPIRE`,
     /// `HISTORY`, `REUSE`, `REQUIRE`: "CREATE USER Statement", "Password
-    /// Management Options") is grammar, not a value.
+    /// Management Options") is grammar, not a value. A session variable
+    /// written there (`$name`) is a name.
     pub(crate) fn secret_value_or_word_at(&self, i: usize) -> Option<Span> {
         self.secret_value_at(i).or_else(|| {
             let at = next_non_trivia_idx(self.tokens, i)?;
@@ -2099,39 +2391,56 @@ impl<'a> Parser<'a> {
             (matches!(
                 token.kind,
                 TokenKind::Identifier { .. } | TokenKind::Literal(LiteralKind::Number)
-            ) && !option)
-                .then_some(token.span)
+            ) && !option
+                && !is_session_variable(token, self.source))
+            .then_some(token.span)
         })
+    }
+
+    /// The span to mask of a credential property's value written at
+    /// `value`: the content of the quoted string it is (its quotes print),
+    /// none where it is a session variable's name ([`is_session_variable`]),
+    /// else the whole value.
+    pub(crate) fn credential_property_secret(&self, value: Span) -> Option<Span> {
+        let at = self.tokens.partition_point(|t| t.span.start < value.start);
+        if let Some(literal) = self.literal_at(at) {
+            let starts = self
+                .tokens
+                .get(literal.first)
+                .is_some_and(|first| first.span.start == value.start);
+            let ends = literal
+                .past
+                .checked_sub(1)
+                .and_then(|last| self.tokens.get(last))
+                .is_some_and(|last| last.span.end == value.end);
+            if starts && ends && matches!(literal.spelling, LiteralSpelling::Quoted) {
+                return Some(literal.content);
+            }
+        }
+        let variable = self
+            .tokens
+            .get(at)
+            .is_some_and(|token| token.span == value && is_session_variable(token, self.source));
+        (!variable).then_some(value)
     }
 
     /// The span to mask of a literal written at the first token from `i`
     /// that is not a comment ([`Self::literal_at`]), or of a placeholder or
-    /// a variable written there (`?`, `@p`), whose value takes the secret's
-    /// place.
+    /// a variable written there (`?`, `$1`, `@p`), whose value takes the
+    /// secret's place.
     pub(crate) fn secret_value_at(&self, i: usize) -> Option<Span> {
         self.literal_at(i)
             .map(|literal| literal.content)
             .or_else(|| {
                 let at = next_non_trivia_idx(self.tokens, i)?;
                 let token = self.tokens.get(at)?;
-                if matches!(
-                    token.kind,
-                    TokenKind::Placeholder
-                        | TokenKind::Identifier {
-                            kind: crate::lexer::IdentifierKind::AtVariable,
-                            ..
-                        }
-                ) {
+                if is_placeholder_token(token) {
                     return Some(token.span);
                 }
-                // A bind reference: `:` against the variable's name (`:pw`).
+                // A bind reference: `:` against the variable's name or
+                // number (`:pw`, `:1`).
                 let name = self.tokens.get(at + 1)?;
-                (matches!(
-                    token.kind,
-                    TokenKind::Punctuation(crate::lexer::Punctuation::Colon)
-                ) && name.span.start == token.span.end
-                    && matches!(name.kind, TokenKind::Identifier { .. }))
-                .then_some(Span {
+                is_bind_reference(token, name).then_some(Span {
                     start: token.span.start,
                     end: name.span.end,
                 })
@@ -2155,13 +2464,14 @@ impl<'a> Parser<'a> {
         }
         while let Some(next) = next_non_trivia_idx(self.tokens, literal.past) {
             let tok = &self.tokens[next];
-            if matches!(tok.kind, TokenKind::Literal(LiteralKind::String)) {
+            if tok.kind.is_string_literal() {
                 literal.content.end = inner_literal_span(tok.span, self.source, self.dialect).end;
                 literal.past = next + 1;
-            } else if let Some((templated, after)) =
-                matches!(tok.kind, TokenKind::Literal(LiteralKind::StringFragment))
-                    .then(|| self.templated_string_at(next))
-                    .flatten()
+            } else if let Some((templated, after)) = tok
+                .kind
+                .is_string_fragment()
+                .then(|| self.templated_string_at(next))
+                .flatten()
             {
                 literal.content.end = templated.end;
                 literal.past = after;
@@ -2188,6 +2498,33 @@ impl<'a> Parser<'a> {
         self.read_literal(i, true)
     }
 
+    /// The index past the literal at `i` ([`Self::one_literal_at`]): `None`
+    /// where it has no end ([`Self::literal_ends`]).
+    pub(crate) fn literal_end(&self, i: usize) -> Option<usize> {
+        self.one_literal_at(i)
+            .filter(|literal| self.literal_ends(literal))
+            .map(|literal| literal.past)
+    }
+
+    /// Whether `literal` ends where its last token does. One with no closer
+    /// runs to the end of the script; where `$$` quotes nothing, statements
+    /// may be between two.
+    pub(crate) fn literal_ends(&self, literal: &ReadLiteral) -> bool {
+        match literal.spelling {
+            LiteralSpelling::Quoted | LiteralSpelling::Number => true,
+            // Its content ends before its closing quote.
+            LiteralSpelling::Templated => self
+                .tokens
+                .get(literal.past - 1)
+                .is_some_and(|last| literal.content.end < last.span.end),
+            LiteralSpelling::DollarQuoted => {
+                self.dialect.supports_dollar_quoted_strings()
+                    || self.dialect.dollar_strings_written_as_words()
+            }
+            LiteralSpelling::UnclosedDollarQuoted => false,
+        }
+    }
+
     /// [`Self::one_literal_at`], reading a charset introducer only where
     /// `introducer_allowed`.
     fn read_literal(&self, i: usize, introducer_allowed: bool) -> Option<ReadLiteral> {
@@ -2202,11 +2539,11 @@ impl<'a> Parser<'a> {
                 spelling,
             })
         };
-        if matches!(tok.kind, TokenKind::Literal(LiteralKind::String)) {
+        if tok.kind.is_string_literal() {
             let content = inner_literal_span(tok.span, self.source, self.dialect);
             return read(content, idx + 1, LiteralSpelling::Quoted);
         }
-        if matches!(tok.kind, TokenKind::Literal(LiteralKind::StringFragment)) {
+        if tok.kind.is_string_fragment() {
             let (content, past) = self.templated_string_at(idx)?;
             return read(content, past, LiteralSpelling::Templated);
         }
@@ -2263,11 +2600,7 @@ impl<'a> Parser<'a> {
             charset || LITERAL_PREFIXES.iter().any(|p| lex.eq_ignore_ascii_case(p))
         };
         let against = self.tokens.get(string).is_some_and(|t| {
-            t.span.start == self.tokens[string - 1].span.end
-                && matches!(
-                    t.kind,
-                    TokenKind::Literal(LiteralKind::String | LiteralKind::StringFragment)
-                )
+            t.span.start == self.tokens[string - 1].span.end && t.kind.is_string_text()
         });
         let literal = if prefix && against {
             self.read_literal(string, false)
@@ -2477,11 +2810,17 @@ pub(crate) struct UnparsedSecretsRead {
 }
 
 impl UnparsedSecretsRead {
+    /// Has an entry for each of `len` tokens and one past the last. A
+    /// reader may see only some of the tokens, so `len` can grow; a token
+    /// with no entry yet is not read.
+    fn cover(&mut self, len: usize) {
+        let from = self.next.len();
+        self.next.extend(from..=len);
+    }
+
     /// The first token at or after `at` not read, of `len` tokens.
     fn first_unread(&mut self, at: usize, len: usize) -> usize {
-        if self.next.is_empty() {
-            self.next = (0..=len).collect();
-        }
+        self.cover(len);
         let mut found = at.min(len);
         while self.next[found] != found {
             found = self.next[found];
@@ -2502,9 +2841,7 @@ impl UnparsedSecretsRead {
 
     /// Marks the tokens `from..to` read, of `len` tokens.
     fn read(&mut self, from: usize, to: usize, len: usize) {
-        if self.next.is_empty() {
-            self.next = (0..=len).collect();
-        }
+        self.cover(len);
         let to = to.min(len);
         for entry in &mut self.next[from.min(to)..to] {
             *entry = to;
@@ -2663,6 +3000,47 @@ fn percent_decoded(chars: &[(char, Span)]) -> String {
         k += 1;
     }
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Whether `token`, of `source`, is a session variable's name written as a
+/// value (Snowflake's `$name`): a name, which prints as written.
+pub(crate) fn is_session_variable(token: &Token, source: &str) -> bool {
+    matches!(
+        token.kind,
+        TokenKind::Identifier {
+            kind: IdentifierKind::Unquoted,
+            ..
+        }
+    ) && token
+        .lexeme(source)
+        .strip_prefix('$')
+        .is_some_and(|name| !name.is_empty())
+}
+
+/// Whether `token` is one token a value is bound to or held in where it is
+/// written: a placeholder (`?`, `@p` of T-SQL, PostgreSQL's `$1`) or a
+/// variable (`@v`).
+pub(crate) fn is_placeholder_token(token: &Token) -> bool {
+    matches!(
+        token.kind,
+        TokenKind::Placeholder
+            | TokenKind::Literal(LiteralKind::Parameter)
+            | TokenKind::Identifier {
+                kind: IdentifierKind::AtVariable,
+                ..
+            }
+    )
+}
+
+/// Whether `colon` and `name` are a bind reference: `:` written against a
+/// variable's name or a placeholder's number (`:pw`, `:1`).
+pub(crate) fn is_bind_reference(colon: &Token, name: &Token) -> bool {
+    matches!(colon.kind, TokenKind::Punctuation(Punctuation::Colon))
+        && name.span.start == colon.span.end
+        && matches!(
+            name.kind,
+            TokenKind::Identifier { .. } | TokenKind::Literal(LiteralKind::Number)
+        )
 }
 
 /// The span between the delimiters of the string literal

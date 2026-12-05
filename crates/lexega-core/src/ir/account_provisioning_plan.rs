@@ -11,6 +11,7 @@
 //! account types are acceptable is YAML. Admin credentials supplied to these
 //! statements are parsed but never carried into facts.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{AstCreateAccount, AstCreateManagedAccount, AstDrop, NodeId};
 use crate::ir::utils::slice_span;
 use crate::lexer::token::Span;
@@ -29,8 +30,8 @@ pub struct AccountProvisioningTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct AccountProvisioningOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -64,8 +65,7 @@ pub fn lower_create_managed_account_to_plan(
         action: AccountProvisioningAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: AccountProvisioningOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         account_type: upper_text(source, s.account_type_span),
@@ -82,8 +82,7 @@ pub fn lower_drop_managed_account_to_plan(s: &AstDrop, source: &str) -> ManagedA
             .as_ref()
             .map(|name| target_from_span(source, name.span)),
         options: AccountProvisioningOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         account_type: None,
@@ -97,8 +96,7 @@ pub fn lower_create_account_to_plan(s: &AstCreateAccount, source: &str) -> OrgAc
         action: AccountProvisioningAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: AccountProvisioningOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         node_id: s.node_id,
@@ -114,8 +112,7 @@ pub fn lower_drop_account_to_plan(s: &AstDrop, source: &str) -> OrgAccountPlan {
             .as_ref()
             .map(|name| target_from_span(source, name.span)),
         options: AccountProvisioningOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         node_id: s.node_id,

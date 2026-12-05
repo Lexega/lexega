@@ -8,9 +8,10 @@ use crate::ast::{
     AstCreateTable, AstCreateTableColumn, AstCreateTableConstraint, AstCreateTableVariant, AstExpr,
     AstObjectRef, AstStmt, AstTimeTravel,
 };
+use crate::ast::{AstOrClause, AstOrWord};
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Span, TokenKind};
-use crate::parser::core::Parser;
+use crate::parser::core::{ends_statement, Parser};
 use crate::parser::tag::TagListShape;
 
 /// Helper function to check if a token starts a table option
@@ -40,13 +41,10 @@ fn is_table_option_starter(lexeme: &str) -> bool {
         || lexeme.eq_ignore_ascii_case("BACKUP")
 }
 
-/// Helper to check if a lexeme is a time travel clause boundary keyword
-#[inline]
-fn is_time_travel_boundary(lexeme: &str) -> bool {
-    lexeme.eq_ignore_ascii_case("AT")
-        || lexeme.eq_ignore_ascii_case("BEFORE")
-        || lexeme.eq_ignore_ascii_case("USING")
-        || lexeme.eq_ignore_ascii_case("FROM")
+/// Whether `tok` ends a `CREATE TABLE`'s text: its `;`, the end of the input,
+/// or the operator that pipes one statement's result into the next.
+fn ends_table_text(tok: &crate::lexer::Token) -> bool {
+    ends_statement(tok) || matches!(tok.kind, TokenKind::Operator(crate::lexer::Operator::Pipe))
 }
 
 /// Helper to check if a lexeme is a column tail clause keyword
@@ -75,6 +73,17 @@ pub(crate) fn is_column_tail_clause_lexeme(lexeme: &str) -> bool {
         || lexeme.eq_ignore_ascii_case("IDENTITY")
         || lexeme.eq_ignore_ascii_case("AUTOINCREMENT")
         || lexeme.eq_ignore_ascii_case("AUTO_INCREMENT")
+}
+
+/// How the end of a column's default, or of what it is generated from, is
+/// found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColumnValue {
+    /// Its expression is parsed, where the column's reader parses it too.
+    Expression,
+    /// A literal, a name with or without arguments, or parentheses: by its
+    /// tokens.
+    Literal,
 }
 
 /// A policy clause as read: the policy's name and the columns of the list
@@ -116,6 +125,15 @@ impl TablePolicies {
     }
 }
 
+/// `held`, or `other` where `held` is empty.
+fn first_listed<T>(held: Vec<T>, other: Vec<T>) -> Vec<T> {
+    if held.is_empty() {
+        other
+    } else {
+        held
+    }
+}
+
 /// `span`, widened to cover `held` where one is held.
 fn joined(held: Option<Span>, span: Span) -> Span {
     held.map_or(span, |held| Span {
@@ -145,16 +163,225 @@ impl TableSources {
         Self {
             copy: self.copy.or(other.copy),
             partition_of: self.partition_of.or(other.partition_of),
-            inherits: if self.inherits.is_empty() {
-                other.inherits
+            inherits: first_listed(self.inherits, other.inherits),
+        }
+    }
+}
+
+/// The clauses of a `CREATE TABLE`'s options, each read once.
+///
+/// The span of a clause that an option word opens runs from that word to
+/// the next one written outside parentheses ([`is_table_option_starter`]),
+/// or to the end of the options.
+#[derive(Default)]
+struct TableOptionClauses {
+    cluster_by_span: Option<Span>,
+    cluster_by_exprs: Option<Vec<AstExpr>>,
+    copy_grants_span: Option<Span>,
+    copy_tags_span: Option<Span>,
+    data_retention_time_in_days_span: Option<Span>,
+    max_data_extension_time_in_days_span: Option<Span>,
+    default_ddl_collation_span: Option<Span>,
+    /// `ROW ACCESS POLICY` or `ROW FILTER` written without `WITH`.
+    row_access_policy_span: Option<Span>,
+    /// `WITH ROW ACCESS POLICY`, `WITH ROW FILTER`.
+    with_row_access_policy_span: Option<Span>,
+    aggregation_policy_span: Option<Span>,
+    join_policy_span: Option<Span>,
+    storage_lifecycle_policy_span: Option<Span>,
+    tag_span: Option<Span>,
+    tags: Vec<crate::ast::AstTagRef>,
+    enable_schema_evolution_span: Option<Span>,
+    comment: Option<crate::ast::AstTableComment>,
+    /// The `WITH <option>` clause no other field holds.
+    with_contact_span: Option<Span>,
+    change_tracking_span: Option<Span>,
+    /// `PARTITION BY …` and `PARTITION OF …`, joined where both are written.
+    partition_by_span: Option<Span>,
+    /// The keys of `PARTITIONED BY (…)` or `PARTITION BY …`.
+    partition_keys: Vec<Span>,
+    dist_style: Option<crate::ast::AstDistStyle>,
+    dist_key_present: bool,
+    sort_key: Option<crate::ast::AstSortKeySpec>,
+    backup: Option<crate::ast::AstBackupMode>,
+    /// The string of `LOCATION '…'`.
+    location: Option<Span>,
+    /// The credential `LOCATION '…' WITH (CREDENTIAL <name>)` names.
+    location_credential: Option<Span>,
+    /// The name `USING` gives.
+    data_source: Option<Span>,
+    tblproperties: Vec<crate::ast::AstTableProperty>,
+    /// A data source's `OPTIONS (…)`.
+    source_options: Vec<crate::ast::AstTableProperty>,
+    policies: TablePolicies,
+    sources: TableSources,
+}
+
+impl TableOptionClauses {
+    /// `self`, each clause it does not hold taken from `other`.
+    fn or(self, other: Self) -> Self {
+        Self {
+            cluster_by_span: self.cluster_by_span.or(other.cluster_by_span),
+            cluster_by_exprs: self.cluster_by_exprs.or(other.cluster_by_exprs),
+            copy_grants_span: self.copy_grants_span.or(other.copy_grants_span),
+            copy_tags_span: self.copy_tags_span.or(other.copy_tags_span),
+            data_retention_time_in_days_span: self
+                .data_retention_time_in_days_span
+                .or(other.data_retention_time_in_days_span),
+            max_data_extension_time_in_days_span: self
+                .max_data_extension_time_in_days_span
+                .or(other.max_data_extension_time_in_days_span),
+            default_ddl_collation_span: self
+                .default_ddl_collation_span
+                .or(other.default_ddl_collation_span),
+            row_access_policy_span: self.row_access_policy_span.or(other.row_access_policy_span),
+            with_row_access_policy_span: self
+                .with_row_access_policy_span
+                .or(other.with_row_access_policy_span),
+            aggregation_policy_span: self
+                .aggregation_policy_span
+                .or(other.aggregation_policy_span),
+            join_policy_span: self.join_policy_span.or(other.join_policy_span),
+            storage_lifecycle_policy_span: self
+                .storage_lifecycle_policy_span
+                .or(other.storage_lifecycle_policy_span),
+            // The tags are those of the clause `tag_span` holds.
+            tags: if self.tag_span.is_some() {
+                self.tags
             } else {
-                self.inherits
+                other.tags
             },
+            tag_span: self.tag_span.or(other.tag_span),
+            enable_schema_evolution_span: self
+                .enable_schema_evolution_span
+                .or(other.enable_schema_evolution_span),
+            comment: self.comment.or(other.comment),
+            with_contact_span: self.with_contact_span.or(other.with_contact_span),
+            change_tracking_span: self.change_tracking_span.or(other.change_tracking_span),
+            partition_by_span: self.partition_by_span.or(other.partition_by_span),
+            partition_keys: first_listed(self.partition_keys, other.partition_keys),
+            dist_style: self.dist_style.or(other.dist_style),
+            dist_key_present: self.dist_key_present || other.dist_key_present,
+            sort_key: self.sort_key.or(other.sort_key),
+            backup: self.backup.or(other.backup),
+            location_credential: match self.location {
+                Some(_) => self.location_credential,
+                None => other.location_credential,
+            },
+            location: self.location.or(other.location),
+            data_source: self.data_source.or(other.data_source),
+            tblproperties: first_listed(self.tblproperties, other.tblproperties),
+            source_options: first_listed(self.source_options, other.source_options),
+            policies: self.policies.or(other.policies),
+            sources: self.sources.or(other.sources),
         }
     }
 }
 
 impl Parser<'_> {
+    /// The keys of a `PARTITIONED BY (…)` or `PARTITION BY [RANGE | LIST |
+    /// HASH | KEY | LINEAR | COLUMNS …] {(…) | <expr>}` clause at `i`: of
+    /// `PARTITIONED BY`, each item's column name; else each item, or the one
+    /// expression written without parentheses.
+    fn partition_keys_at(&self, i: usize, to: usize) -> Vec<Span> {
+        let (columns_only, mut at) = match (
+            self.words_end(i, &["PARTITIONED", "BY"]),
+            self.words_end(i, &["PARTITION", "BY"]),
+        ) {
+            (Some(past), _) => (true, past),
+            (None, Some(past)) => (false, past),
+            (None, None) => return Vec::new(),
+        };
+        while ["RANGE", "LIST", "HASH", "KEY", "LINEAR", "COLUMNS"]
+            .iter()
+            .any(|word| self.word_at(at, word))
+        {
+            at += 1;
+        }
+        let span_of = |from: usize, last: usize| Span {
+            start: self.tokens[from].span.start,
+            end: self.tokens[last].span.end,
+        };
+        let Some(close_past) = self.parens_end(at).filter(|&past| past <= to) else {
+            // One expression: a word, with the parentheses of a call after it.
+            if at >= to || !self.is_word_at(at) {
+                return Vec::new();
+            }
+            let last = self
+                .parens_end(at + 1)
+                .filter(|&past| past <= to)
+                .map_or(at, |past| past - 1);
+            return vec![span_of(at, last)];
+        };
+        let mut keys = Vec::new();
+        let mut item_start = at + 1;
+        let mut depth = 0usize;
+        for (k, token) in self.tokens.iter().enumerate().take(close_past).skip(at + 1) {
+            let kind = &token.kind;
+            let ends_item = if matches!(
+                kind,
+                TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+            ) {
+                depth += 1;
+                false
+            } else if matches!(
+                kind,
+                TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
+            ) {
+                if depth > 0 {
+                    depth -= 1;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                matches!(
+                    kind,
+                    TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+                ) && depth == 0
+            };
+            if ends_item {
+                if k > item_start {
+                    let last = if columns_only { item_start } else { k - 1 };
+                    keys.push(span_of(item_start, last));
+                }
+                item_start = k + 1;
+            }
+        }
+        keys
+    }
+
+    /// How deep inside a type's angle brackets (`STRUCT<…>`, `ARRAY<…>`,
+    /// `MAP<…>`) the token at `i` leaves a scan that was `depth` deep before
+    /// it. A `<` opens only after one of those words or inside one already
+    /// open; `>>` closes two.
+    fn type_angle_depth_after(&self, i: usize, depth: u32) -> u32 {
+        use crate::lexer::Operator;
+        let kind = &self.tokens[i].kind;
+        if matches!(kind, TokenKind::Operator(Operator::Lt)) {
+            let opens_type = i
+                .checked_sub(1)
+                .and_then(|before| self.tokens.get(before))
+                .is_some_and(|t| {
+                    let word = t.lexeme(self.source);
+                    ["STRUCT", "ARRAY", "MAP"]
+                        .iter()
+                        .any(|w| word.eq_ignore_ascii_case(w))
+                });
+            if depth > 0 || opens_type {
+                depth + 1
+            } else {
+                depth
+            }
+        } else if matches!(kind, TokenKind::Operator(Operator::Gt)) {
+            depth.saturating_sub(1)
+        } else if matches!(kind, TokenKind::Operator(Operator::GtGt)) {
+            depth.saturating_sub(2)
+        } else {
+            depth
+        }
+    }
+
     /// Parse column definitions and constraints within CREATE TABLE, and
     /// the tables of its `LIKE table` items.
     pub(crate) fn parse_create_table_columns_and_constraints(
@@ -178,12 +405,17 @@ impl Parser<'_> {
         let mut items_ranges = Vec::new();
         let mut item_start = start_idx;
         let mut depth = 0;
+        // A comma between a STRUCT's fields separates no items.
+        let mut angle_depth = 0;
 
         for (i, t) in self.tokens.iter().enumerate().take(end_idx).skip(start_idx) {
+            angle_depth = self.type_angle_depth_after(i, angle_depth);
             match &t.kind {
                 TokenKind::Punctuation(crate::lexer::Punctuation::LParen) => depth += 1,
                 TokenKind::Punctuation(crate::lexer::Punctuation::RParen) => depth -= 1,
-                TokenKind::Punctuation(crate::lexer::Punctuation::Comma) if depth == 0 => {
+                TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+                    if depth == 0 && angle_depth == 0 =>
+                {
                     items_ranges.push((item_start, i));
                     item_start = i + 1;
                 }
@@ -211,6 +443,56 @@ impl Parser<'_> {
         (columns, constraints, like_elements)
     }
 
+    /// Whether the column-list item whose first token is `at` (the item
+    /// ends before `end`) is a constraint or an index definition rather than
+    /// a column. The word that leads one names no column where the dialect
+    /// reserves it; where it does not, the item is a column named by it
+    /// (`primary INT`) unless what follows the word continues a constraint
+    /// (`PRIMARY KEY`, `CHECK (`, `CONSTRAINT pk PRIMARY KEY`).
+    pub(crate) fn table_constraint_at(&self, at: usize, end: usize) -> bool {
+        if at >= end || !self.is_word_at(at) {
+            return false;
+        }
+        let lead = self.tokens[at].lexeme(self.source);
+        let is = |word: &str| lead.eq_ignore_ascii_case(word);
+        let reserved = self.dialect.is_reserved_keyword(lead);
+        let opens = |i: usize| {
+            i < end
+                && matches!(
+                    self.tokens[i].kind,
+                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+                )
+        };
+        let followed_by =
+            |words: &[&str]| at + 1 < end && words.iter().any(|word| self.word_at(at + 1, word));
+        if ["KEY", "INDEX", "FULLTEXT", "SPATIAL"]
+            .iter()
+            .any(|w| is(w))
+        {
+            // MySQL's `{KEY | INDEX} [name] (…)`, `{FULLTEXT | SPATIAL} …`,
+            // T-SQL's `INDEX name …`.
+            reserved
+        } else if is("EXCLUDE") {
+            // PostgreSQL's `EXCLUDE [USING method] (…)`.
+            followed_by(&["USING"]) || opens(at + 1)
+        } else if is("PRIMARY") || is("FOREIGN") {
+            reserved || followed_by(&["KEY"])
+        } else if is("CHECK") {
+            reserved || opens(at + 1)
+        } else if is("UNIQUE") {
+            reserved
+                || opens(at + 1)
+                || followed_by(&["KEY", "INDEX", "CLUSTERED", "NONCLUSTERED", "NULLS"])
+        } else if is("CONSTRAINT") {
+            reserved
+                || (self.is_word_at(at + 1)
+                    && at + 2 < end
+                    && (self.word_at(at + 2, "EXPECT") || self.table_constraint_at(at + 2, end)))
+        } else {
+            false
+        }
+    }
+
     /// The column-list item `LIKE table [INCLUDING …]` in tokens
     /// `start..end`; `None` for any other item.
     fn like_element_in(&self, start: usize, end: usize) -> Option<crate::ast::AstTableLikeItem> {
@@ -219,15 +501,23 @@ impl Parser<'_> {
             return None;
         }
         let last = self.tokens.get(end.checked_sub(1)?)?;
-        self.object_ref_at(start + 1, self.id_gen.next())
-            .filter(|(next, _)| *next <= end)
-            .map(|(_, table)| crate::ast::AstTableLikeItem {
-                table,
-                span: Span {
-                    start: like.span.start,
-                    end: last.span.end,
-                },
-            })
+        let (mut read, table) = self
+            .object_ref_at(start + 1, self.id_gen.next())
+            .filter(|(next, _)| *next <= end)?;
+        while let Some(option) = self
+            .any_words_end(read, &[&["INCLUDING"], &["EXCLUDING"]])
+            .filter(|&option| self.is_word_at(option))
+        {
+            read = option + 1;
+        }
+        Some(crate::ast::AstTableLikeItem {
+            table,
+            span: Span {
+                start: like.span.start,
+                end: last.span.end,
+            },
+            unread: self.unread_item_rest(start, read, end),
+        })
     }
 
     /// Parse table variant (LIKE, CLONE, AS SELECT, etc.) and associated spans
@@ -237,22 +527,20 @@ impl Parser<'_> {
         span: &mut Span,
     ) -> (
         AstCreateTableVariant,
-        Option<Span>,                       // like_source_span
-        Option<Span>,                       // clone_source_span
-        Option<Result<Box<AstStmt>, Span>>, // ctas_query - parsed AST or fallback span
-        Option<Span>,                       // time_travel_at_span
-        Option<Span>,                       // time_travel_before_span
-        Option<AstTimeTravel>,              // time_travel (structured)
-        Option<Span>,                       // using_template_span
-        Option<Span>,                       // from_archive_span
-        Option<Span>,                       // from_snapshot_set_span
-        Option<crate::ast::CloneKind>,      // clone_kind (Databricks DEEP/SHALLOW)
-        Option<Span>,                       // clone_kind_span (Databricks DEEP/SHALLOW keyword)
-        Option<Span>,                       // clone_tblproperties_span (Databricks)
-        Option<Span>,                       // clone_location_span (Databricks)
-        Option<Span>,         // clone_temporal_span (Databricks TIMESTAMP/VERSION AS OF)
-        Option<AstObjectRef>, // like_source
-        Option<AstObjectRef>, // clone_source
+        Option<Span>,                                         // like_source_span
+        Option<Span>,                                         // clone_source_span
+        Option<Result<Box<AstStmt>, crate::ast::UnreadText>>, // ctas_query - parsed AST or fallback span
+        Option<AstTimeTravel>,                                // time_travel (structured)
+        Option<Span>,                                         // using_template_span
+        Option<Span>,                                         // from_archive_span
+        Option<Span>,                                         // from_snapshot_set_span
+        Option<crate::ast::CloneKind>, // clone_kind (Databricks DEEP/SHALLOW)
+        Option<Span>,                  // clone_kind_span (Databricks DEEP/SHALLOW keyword)
+        Option<Span>,                  // clone_tblproperties_span (Databricks)
+        Option<Span>,                  // clone_location_span (Databricks)
+        Option<Span>,                  // clone_temporal_span (Databricks TIMESTAMP/VERSION AS OF)
+        Option<AstObjectRef>,          // like_source
+        Option<AstObjectRef>,          // clone_source
     ) {
         let mut variant = AstCreateTableVariant::Plain;
         let mut like_source_span = None;
@@ -260,8 +548,6 @@ impl Parser<'_> {
         let mut like_source = None;
         let mut clone_source = None;
         let mut ctas_query_span = None;
-        let mut time_travel_at_span = None;
-        let mut time_travel_before_span = None;
         let mut time_travel_obj = None;
         let mut using_template_span = None;
         let mut from_archive_span = None;
@@ -271,16 +557,6 @@ impl Parser<'_> {
         let mut clone_tblproperties_span = None;
         let mut clone_location_span = None;
         let mut clone_temporal_span = None;
-
-        let is_using_template_start = |parser: &Parser<'_>| {
-            parser.peek().is_some_and(|t| {
-                t.lexeme(parser.source).eq_ignore_ascii_case("USING")
-                    && parser
-                        .tokens
-                        .get(parser.idx + 1)
-                        .is_some_and(|n| n.lexeme(parser.source).eq_ignore_ascii_case("TEMPLATE"))
-            })
-        };
 
         // Databricks: Check for DEEP/SHALLOW prefix before CLONE
         if let Some(tok) = self.peek() {
@@ -305,362 +581,130 @@ impl Parser<'_> {
         if let Some(tok) = self.peek() {
             if tok.lexeme(self.source).eq_ignore_ascii_case("LIKE") {
                 let start = tok.span.start;
+                let like_idx = self.idx;
                 self.advance();
                 // The source's name is read whole: a part named like an
                 // option (`d1.copy.src`) does not end it.
                 self.skip_trivia();
                 like_source = self.parse_object_ref().ok();
-                let mut end = like_source.as_ref().map_or(start, |name| name.span.end);
-                while let Some(t) = self.peek() {
-                    match t.kind {
-                        TokenKind::Eof
-                        | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                        | TokenKind::Operator(crate::lexer::Operator::Pipe) => break,
-                        _ if is_table_option_starter(t.lexeme(self.source)) => break,
-                        _ => {
-                            let t2 = self.advance().expect_invariant(
-                                "LIKE source token should be available after peek",
-                            );
-                            end = t2.span.end;
-                        }
+                if like_source.is_none() {
+                    // What is no name is left to be parsed on its own.
+                    self.idx = like_idx + 1;
+                }
+                // The options up to the first an option word opens.
+                while self
+                    .peek()
+                    .is_some_and(|t| !is_table_option_starter(t.lexeme(self.source)))
+                {
+                    match self.created_option_end(self.idx) {
+                        Some(past) => self.idx = past,
+                        None => break,
                     }
                 }
+                let end = self.last_consumed_span().map_or(start, |last| last.end);
                 like_source_span = Some(Span { start, end });
                 variant = AstCreateTableVariant::Like;
                 span.end = end;
             } else if tok.lexeme(self.source).eq_ignore_ascii_case("CLONE") {
                 let start = tok.span.start;
+                let clone_idx = self.idx;
                 self.advance();
-                let source_start_idx = self.idx;
                 // The source's name is read whole: a part named like a
                 // clause (`d1.version.src`) does not end it.
                 self.skip_trivia();
                 clone_source = self.parse_object_ref().ok();
-
-                // Capture source until time-travel or major clauses
-                while let Some(t) = self.peek() {
-                    if t.lexeme(self.source).eq_ignore_ascii_case("AT")
-                        || t.lexeme(self.source).eq_ignore_ascii_case("BEFORE")
-                        || t.lexeme(self.source).eq_ignore_ascii_case("USING")
-                        || t.lexeme(self.source).eq_ignore_ascii_case("FROM")
-                        // Databricks temporal + options
-                        || t.lexeme(self.source).eq_ignore_ascii_case("TIMESTAMP")
-                        || t.lexeme(self.source).eq_ignore_ascii_case("VERSION")
-                        || t.lexeme(self.source).eq_ignore_ascii_case("TBLPROPERTIES")
-                        || t.lexeme(self.source).eq_ignore_ascii_case("LOCATION")
-                        // Table options (COPY GRANTS/TAGS, CLUSTER BY, etc.)
-                        || is_table_option_starter(t.lexeme(self.source))
-                    {
-                        break;
-                    }
-                    match t.kind {
-                        TokenKind::Eof
-                        | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                        | TokenKind::Operator(crate::lexer::Operator::Pipe) => break,
-                        _ => {
-                            self.advance();
-                        }
-                    }
+                if clone_source.is_none() {
+                    // What is no name is left to be parsed on its own.
+                    self.idx = clone_idx + 1;
                 }
-
-                let source_end_idx = self.idx;
-                let mut end = start;
-                if source_end_idx > source_start_idx {
-                    let last = &self.tokens[source_end_idx - 1];
-                    end = last.span.end;
-                    clone_source_span = Some(Span { start, end });
-                }
+                // BigQuery's `FOR SYSTEM_TIME AS OF <moment>` and
+                // Databricks' `@<version>` are kept with the source.
+                let at_sign = self.peek().is_some_and(|t| {
+                    matches!(t.kind, TokenKind::Operator(crate::lexer::Operator::At))
+                });
+                self.idx = self
+                    .words_end(self.idx, &["FOR", "SYSTEM_TIME", "AS", "OF"])
+                    .or(at_sign.then_some(self.idx + 1))
+                    .and_then(|moment| self.expr_end(moment))
+                    .unwrap_or(self.idx);
+                let end = self.last_consumed_span().map_or(start, |last| last.end);
+                clone_source_span = Some(Span { start, end });
                 variant = AstCreateTableVariant::Clone;
                 span.end = end;
 
-                // Parse optional time-travel clause using parse_time_travel()
-                // This will properly parse AT/BEFORE (TIMESTAMP => ...) etc
-                if let Some(t) = self.peek() {
-                    if t.lexeme(self.source).eq_ignore_ascii_case("AT")
-                        || t.lexeme(self.source).eq_ignore_ascii_case("BEFORE")
-                    {
-                        // Store the parsed time travel structure
-                        if let Some(tt) = self.parse_time_travel().ok().flatten() {
-                            time_travel_at_span = Some(tt.span);
-                            span.end = tt.span.end;
-                            time_travel_obj = Some(tt);
-                        }
-                    }
+                // Snowflake's `{AT | BEFORE} (…)`
+                let at_end = self
+                    .any_words_end(self.idx, &[&["AT"], &["BEFORE"]])
+                    .and_then(|open| self.parens_end(open));
+                if let Some(past) = at_end {
+                    time_travel_obj = self.parse_time_travel().ok().flatten();
+                    self.idx = past;
+                    span.end = self.tokens[past - 1].span.end;
                 }
 
-                // Legacy: Also check for time travel clauses via span search (fallback)
-                if time_travel_at_span.is_none() {
-                    let (at_span, before_span) = self.parse_time_travel_clauses(source_end_idx);
-                    time_travel_at_span = at_span;
-                    time_travel_before_span = before_span;
-                    if let Some(s) = &time_travel_at_span {
-                        span.end = span.end.max(s.end);
-                    }
-                    if let Some(s) = &time_travel_before_span {
-                        span.end = span.end.max(s.end);
-                    }
-
-                    // Advance parser position past the time travel clause
-                    if time_travel_at_span.is_some() || time_travel_before_span.is_some() {
-                        // Find the end position of the time travel clause
-                        let max_end = time_travel_at_span
-                            .as_ref()
-                            .map(|s| s.end)
-                            .max(time_travel_before_span.as_ref().map(|s| s.end))
-                            .unwrap_or(span.end);
-
-                        // Advance self.idx to the token after the time travel clause
-                        while self.idx < self.tokens.len() {
-                            let t = &self.tokens[self.idx];
-                            if t.span.start >= max_end {
-                                break;
-                            }
-                            self.idx += 1;
-                        }
-                    }
-                }
-
-                // Databricks temporal spec: TIMESTAMP AS OF / VERSION AS OF
-                if clone_temporal_span.is_none() && time_travel_obj.is_none() {
-                    if let Some(t) = self.peek() {
-                        if t.lexeme(self.source).eq_ignore_ascii_case("TIMESTAMP")
-                            || t.lexeme(self.source).eq_ignore_ascii_case("VERSION")
-                        {
-                            let temporal_start = t.span.start;
-                            self.advance(); // consume TIMESTAMP/VERSION
-
-                            // Expect AS OF <value>
-                            if let Some(as_tok) = self.peek() {
-                                if matches!(as_tok.kind, TokenKind::Keyword(Keyword::As)) {
-                                    self.advance(); // consume AS
-                                    if let Some(of_tok) = self.peek() {
-                                        if matches!(of_tok.kind, TokenKind::Keyword(Keyword::Of)) {
-                                            self.advance(); // consume OF
-                                                            // Consume value expression (string literal, number, or expression)
-                                            if let Some(val_tok) = self.advance() {
-                                                let temporal_end = val_tok.span.end;
-                                                clone_temporal_span = Some(Span {
-                                                    start: temporal_start,
-                                                    end: temporal_end,
-                                                });
-                                                span.end = temporal_end;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                // Databricks' `[FOR] {[SYSTEM_]TIMESTAMP |
+                // [SYSTEM_]VERSION} AS OF <moment>`
+                let kind = self.words_end(self.idx, &["FOR"]).unwrap_or(self.idx);
+                let moment_end = self
+                    .any_words_end(
+                        kind,
+                        &[
+                            &["SYSTEM_TIMESTAMP", "AS", "OF"],
+                            &["SYSTEM_VERSION", "AS", "OF"],
+                            &["TIMESTAMP", "AS", "OF"],
+                            &["VERSION", "AS", "OF"],
+                        ],
+                    )
+                    .and_then(|moment| self.expr_end(moment));
+                if let Some(past) = moment_end {
+                    clone_temporal_span = self.tokens_span(self.idx, past);
+                    self.idx = past;
+                    span.end = self.tokens[past - 1].span.end;
                 }
 
                 // Databricks TBLPROPERTIES (...)
-                if let Some(t) = self.peek() {
-                    if t.lexeme(self.source).eq_ignore_ascii_case("TBLPROPERTIES") {
-                        let tblprops_start = t.span.start;
-                        self.advance(); // consume TBLPROPERTIES
-                        self.record_option_list_secrets(self.idx);
-                        // Consume balanced parentheses
-                        if let Some(lp) = self.peek() {
-                            if matches!(
-                                lp.kind,
-                                TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                            ) {
-                                let mut depth: usize = 0;
-                                while let Some(t2) = self.advance() {
-                                    match t2.kind {
-                                        TokenKind::Punctuation(
-                                            crate::lexer::Punctuation::LParen,
-                                        ) => depth += 1,
-                                        TokenKind::Punctuation(
-                                            crate::lexer::Punctuation::RParen,
-                                        ) => {
-                                            depth -= 1;
-                                            if depth == 0 {
-                                                clone_tblproperties_span = Some(Span {
-                                                    start: tblprops_start,
-                                                    end: t2.span.end,
-                                                });
-                                                span.end = t2.span.end;
-                                                break;
-                                            }
-                                        }
-                                        TokenKind::Eof => break,
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
+                if let Some(open) = self.words_end(self.idx, &["TBLPROPERTIES"]) {
+                    self.record_option_list_secrets(open);
+                    if let Some(past) = self.parens_end(open) {
+                        clone_tblproperties_span = self.tokens_span(self.idx, past);
+                        self.idx = past;
+                        span.end = self.tokens[past - 1].span.end;
                     }
                 }
 
                 // Databricks LOCATION 'path'
-                if let Some(t) = self.peek() {
-                    if t.lexeme(self.source).eq_ignore_ascii_case("LOCATION") {
-                        let loc_start = t.span.start;
-                        self.advance(); // consume LOCATION
-                        if let Some(val) = self.advance() {
-                            clone_location_span = Some(Span {
-                                start: loc_start,
-                                end: val.span.end,
-                            });
-                            span.end = val.span.end;
-                        }
-                    }
+                let location_end = self
+                    .words_end(self.idx, &["LOCATION"])
+                    .and_then(|path| self.written_string_end(path));
+                if let Some(past) = location_end {
+                    clone_location_span = self.tokens_span(self.idx, past);
+                    self.idx = past;
+                    span.end = self.tokens[past - 1].span.end;
                 }
             } else if tok.lexeme(self.source).eq_ignore_ascii_case("AS")
-                || (matches!(tok.kind, TokenKind::Keyword(Keyword::Select))
-                    && !self.should_stop_scan_at_statement_start(tok))
+                || self.bare_query_at(self.idx)
             {
-                // CTAS: table options have already been parsed, now consume AS and the query
-                // According to Snowflake docs:
-                // CREATE TABLE name [(cols)] [CLUSTER BY ...] [COPY GRANTS] AS query
-                // MySQL writes the query without `AS` as well. Where a
-                // statement needs no terminator, a `SELECT` here is the next
-                // statement.
                 variant = AstCreateTableVariant::Ctas;
-                let as_start = tok.span.start;
-                if tok.lexeme(self.source).eq_ignore_ascii_case("AS") {
-                    self.advance(); // Consume AS
-                }
-
-                // Check if we're at a Jinja block boundary ({% endif %}, {% endfor %}, etc.)
-                // This allows incomplete CTAS fragments like: CREATE TABLE x AS {% endif %}
-                // which will be completed by a SELECT outside the Jinja block
-                let at_jinja_boundary = if let Some(next_tok) = self.peek() {
-                    matches!(
-                        next_tok.kind,
-                        TokenKind::JinjaStmtOpen | TokenKind::JinjaStmtClose
-                    )
-                } else {
-                    false
-                };
-
-                if at_jinja_boundary {
-                    // Incomplete CTAS fragment - this is valid in Jinja templates
-                    // The query will come after the Jinja block closes
-                    // Store as None to indicate incomplete fragment
-                    span.end = self.peek().map(|t| t.span.start).unwrap_or(as_start + 2);
-                    ctas_query_span = None;
-                } else {
-                    // Try to parse the query as a SELECT or SetSelect
-                    let query_start_idx = self.idx;
-                    let parse_result = self.parse_statement();
-
-                    match parse_result {
-                        Ok(stmt) => {
-                            // Successfully parsed - store the AST
-                            match &stmt {
-                                AstStmt::Select(_) | AstStmt::SetSelect(_) => {
-                                    span.end = stmt.span().end;
-                                    ctas_query_span = Some(Ok(Box::new(stmt)));
-                                }
-                                _ => {
-                                    // Unexpected statement type - fallback to span capture
-                                    let mut end = as_start;
-                                    while let Some(t) = self.peek() {
-                                        match t.kind {
-                                            TokenKind::Eof
-                                            | TokenKind::Punctuation(
-                                                crate::lexer::Punctuation::Semi,
-                                            )
-                                            | TokenKind::Operator(crate::lexer::Operator::Pipe) => {
-                                                break
-                                            }
-                                            _ => {
-                                                let t2 = self
-                                                    .advance()
-                                                    .expect_invariant("CTAS query fallback token should be available after peek");
-                                                end = t2.span.end;
-                                            }
-                                        }
-                                    }
-                                    ctas_query_span = Some(Err(Span {
-                                        start: as_start,
-                                        end,
-                                    }));
-                                    span.end = end;
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            // Parse failed - reset position and capture as span
-                            self.idx = query_start_idx;
-                            let mut end = as_start;
-                            while let Some(t) = self.peek() {
-                                match t.kind {
-                                    TokenKind::Eof
-                                    | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                                    | TokenKind::Operator(crate::lexer::Operator::Pipe) => break,
-                                    _ => {
-                                        let t2 = self.advance().expect_invariant(
-                                            "CTAS query span token should be available after peek",
-                                        );
-                                        end = t2.span.end;
-                                    }
-                                }
-                            }
-                            ctas_query_span = Some(Err(Span {
-                                start: as_start,
-                                end,
-                            }));
-                            span.end = end;
-                        }
-                    }
-                }
-            } else if is_using_template_start(self) {
-                let start = tok.span.start;
-                let mut end = start;
-                while let Some(t) = self.peek() {
-                    match t.kind {
-                        TokenKind::Eof
-                        | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                        | TokenKind::Operator(crate::lexer::Operator::Pipe) => break,
-                        _ => {
-                            let t2 = self.advance().expect_invariant(
-                                "USING template token should be available after peek",
-                            );
-                            end = t2.span.end;
-                        }
-                    }
-                }
-                using_template_span = Some(Span { start, end });
+                ctas_query_span = self.created_query(span);
+            } else if let Some(end) = self.using_template_end(self.idx) {
+                using_template_span = self.tokens_span(self.idx, end);
                 variant = AstCreateTableVariant::UsingTemplate;
-                span.end = end;
-            } else if tok.lexeme(self.source).eq_ignore_ascii_case("FROM") {
-                let start = tok.span.start;
-                let mut end = start;
-                let mut seen_archive = false;
-                let mut seen_snapshot_set = false;
-
-                while let Some(t) = self.peek() {
-                    if t.lexeme(self.source).eq_ignore_ascii_case("ARCHIVE") {
-                        seen_archive = true;
-                    }
-                    if t.lexeme(self.source).eq_ignore_ascii_case("SNAPSHOT") {
-                        seen_snapshot_set = true;
-                    }
-                    match t.kind {
-                        TokenKind::Eof
-                        | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                        | TokenKind::Operator(crate::lexer::Operator::Pipe) => break,
-                        _ => {
-                            let t2 = self.advance().expect_invariant(
-                                "FROM archive/snapshot token should be available after peek",
-                            );
-                            end = t2.span.end;
-                        }
-                    }
-                }
-
-                let span_src = Span { start, end };
-                if seen_snapshot_set {
-                    from_snapshot_set_span = Some(span_src);
-                    variant = AstCreateTableVariant::FromSnapshotSet;
-                } else if seen_archive {
-                    from_archive_span = Some(span_src);
-                    variant = AstCreateTableVariant::FromArchive;
-                }
-                span.end = end;
+            } else if let Some(end) = self.archive_clause_end(self.idx) {
+                from_archive_span = self.tokens_span(self.idx, end);
+                variant = AstCreateTableVariant::FromArchive;
+            } else if let Some(end) = self.backup_set_clause_end(self.idx) {
+                from_snapshot_set_span = self.tokens_span(self.idx, end);
+                variant = AstCreateTableVariant::FromSnapshotSet;
+            }
+        }
+        let whole = using_template_span
+            .or(from_archive_span)
+            .or(from_snapshot_set_span);
+        if let Some(clause) = whole {
+            span.end = clause.end;
+            while self.peek().is_some_and(|t| t.span.start < clause.end) {
+                self.advance()
+                    .expect_invariant("clause token should be available after peek");
             }
         }
 
@@ -669,8 +713,6 @@ impl Parser<'_> {
             like_source_span,
             clone_source_span,
             ctas_query_span,
-            time_travel_at_span,
-            time_travel_before_span,
             time_travel_obj,
             using_template_span,
             from_archive_span,
@@ -685,83 +727,383 @@ impl Parser<'_> {
         )
     }
 
-    /// Parse AT/BEFORE time-travel clauses for CLONE/CTAS
-    fn parse_time_travel_clauses(&self, start_idx: usize) -> (Option<Span>, Option<Span>) {
-        let mut time_travel_at_span = None;
-        let mut time_travel_before_span = None;
-        let mut i = start_idx;
+    /// The index past Snowflake's `USING TEMPLATE (query)` at `i` and the
+    /// options after it.
+    fn using_template_end(&mut self, i: usize) -> Option<usize> {
+        let past = self.parens_end(self.words_end(i, &["USING", "TEMPLATE"])?)?;
+        Some(self.created_options_end(past))
+    }
 
-        while i < self.tokens.len() {
-            let t = &self.tokens[i];
+    /// The index past Snowflake's `FROM ARCHIVE OF table [[AS] alias] WHERE
+    /// condition` at `i`.
+    fn archive_clause_end(&mut self, i: usize) -> Option<usize> {
+        let k = self.object_name_end(self.words_end(i, &["FROM", "ARCHIVE", "OF"])?)?;
+        let alias = self.words_end(k, &["AS"]).unwrap_or(k);
+        let k = match self.words_end(alias, &["WHERE"]) {
+            Some(_) => alias,
+            None => self.object_name_end(alias)?,
+        };
+        let condition = self.words_end(k, &["WHERE"])?;
+        self.expr_end(condition)
+    }
 
-            if matches!(
-                t.kind,
-                TokenKind::Eof
-                    | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                    | TokenKind::Operator(crate::lexer::Operator::Pipe)
-            ) || t.lexeme(self.source).eq_ignore_ascii_case("USING")
-                || t.lexeme(self.source).eq_ignore_ascii_case("FROM")
-            {
-                break;
-            }
+    /// The index past Snowflake's `FROM {BACKUP | SNAPSHOT} SET name
+    /// [IDENTIFIER 'id']` at `i`.
+    fn backup_set_clause_end(&self, i: usize) -> Option<usize> {
+        let name = self.any_words_end(
+            i,
+            &[&["FROM", "BACKUP", "SET"], &["FROM", "SNAPSHOT", "SET"]],
+        )?;
+        let past = self.object_name_end(name)?;
+        let id = self
+            .words_end(past, &["IDENTIFIER"])
+            .and_then(|id| self.written_string_end(id));
+        Some(id.unwrap_or(past))
+    }
 
-            if t.lexeme(self.source).eq_ignore_ascii_case("AT") {
-                let start = t.span.start;
-                let mut j = i + 1;
-                let mut end_at = t.span.end;
-
-                while j < self.tokens.len() {
-                    let t2 = &self.tokens[j];
-                    if matches!(
-                        t2.kind,
-                        TokenKind::Eof
-                            | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                            | TokenKind::Operator(crate::lexer::Operator::Pipe)
-                    ) || is_time_travel_boundary(t2.lexeme(self.source))
-                    {
-                        break;
-                    }
-                    end_at = t2.span.end;
-                    j += 1;
+    /// The index past the string at `i`, or past a template, a placeholder
+    /// or a bind variable in its place.
+    fn written_string_end(&self, i: usize) -> Option<usize> {
+        self.literal_end(i)
+            .or_else(|| self.template_word_end(i))
+            .or_else(|| {
+                let first = self.tokens.get(i)?;
+                let name = self.tokens.get(i + 1)?;
+                if crate::parser::principal::is_bind_reference(first, name) {
+                    Some(i + 2)
+                } else {
+                    matches!(first.kind, TokenKind::Placeholder).then_some(i + 1)
                 }
+            })
+    }
 
-                time_travel_at_span = Some(Span { start, end: end_at });
-                i = j;
-                continue;
-            }
+    /// Reads `WITH [NO] DATA` at the current token, which may follow the
+    /// query a table or a materialized view is made from, and returns its
+    /// span. `WITH data AS (…)` starts the next statement.
+    pub(crate) fn take_with_data(&mut self) -> Option<Span> {
+        let first = self.idx;
+        let past = self.words_end(first, &["WITH", "NO", "DATA"]).or_else(|| {
+            self.words_end(first, &["WITH", "DATA"])
+                .filter(|&past| !self.word_at(past, "AS") && self.parens_end(past).is_none())
+        })?;
+        self.idx = past;
+        self.tokens_span(first, past)
+    }
 
-            if t.lexeme(self.source).eq_ignore_ascii_case("BEFORE") {
-                let start = t.span.start;
-                let mut j = i + 1;
-                let mut end_before = t.span.end;
-
-                while j < self.tokens.len() {
-                    let t2 = &self.tokens[j];
-                    if matches!(
-                        t2.kind,
-                        TokenKind::Eof
-                            | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                            | TokenKind::Operator(crate::lexer::Operator::Pipe)
-                    ) || is_time_travel_boundary(t2.lexeme(self.source))
-                    {
-                        break;
-                    }
-                    end_before = t2.span.end;
-                    j += 1;
-                }
-
-                time_travel_before_span = Some(Span {
-                    start,
-                    end: end_before,
-                });
-                i = j;
-                continue;
-            }
-
-            i += 1;
+    /// Whether the query of a table starts at `i`, any parentheses around it
+    /// included, where the dialect takes one without an `AS` before it.
+    fn bare_query_at(&self, i: usize) -> bool {
+        let opens = |k: usize| {
+            self.tokens.get(k).is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+                )
+            })
+        };
+        let mut k = i;
+        while opens(k) {
+            k += 1;
         }
+        self.dialect.takes_table_query_without_as()
+            && self
+                .any_words_end(k, &[&["SELECT"], &["WITH"], &["VALUES", "ROW"], &["TABLE"]])
+                .is_some()
+    }
 
-        (time_travel_at_span, time_travel_before_span)
+    /// The query at the current token a table is made from, after its `AS`
+    /// where one is written; `span` is extended over it. `None` where a
+    /// template's tag follows the `AS` (`CREATE TABLE x AS {% endif %}`): the
+    /// query is written after the template.
+    fn created_query(
+        &mut self,
+        span: &mut Span,
+    ) -> Option<Result<Box<AstStmt>, crate::ast::UnreadText>> {
+        let mut query_start = self.current_span().start;
+        if let Some(query) = self.words_end(self.idx, &["AS"]) {
+            span.end = self.tokens[self.idx].span.end;
+            query_start = span.end;
+            self.idx = query;
+        }
+        if let Some(tok) = self.peek() {
+            query_start = tok.span.start;
+            if matches!(
+                tok.kind,
+                TokenKind::JinjaStmtOpen | TokenKind::JinjaStmtClose
+            ) {
+                span.end = query_start;
+                return None;
+            }
+        }
+        let (query, end) = self.table_query(query_start);
+        span.end = end;
+        Some(query)
+    }
+
+    /// Leaves the parser at `end`, where the options written from `from`
+    /// end, and returns them. All the text up to the current token is read
+    /// as options first: the secrets it holds are recorded.
+    fn read_created_options(&mut self, from: usize, end: usize) -> TableOptionClauses {
+        let clauses = self.parse_create_table_options(from, self.idx);
+        self.table_text_read_to = self.table_text_read_to.max(self.idx);
+        if self.idx <= end {
+            return clauses;
+        }
+        self.idx = end;
+        self.parse_create_table_options(from, end)
+    }
+
+    /// The index past the `CREATE TABLE` options at `i`, each read whole, in
+    /// any order, with or without a comma between them.
+    fn created_options_end(&mut self, i: usize) -> usize {
+        let mut end = i;
+        loop {
+            let next = end + usize::from(end > i && self.comma_at(end));
+            match self.created_option_end(next) {
+                Some(past) => end = past,
+                None => return end,
+            }
+        }
+    }
+
+    /// The index past the `CREATE TABLE` option at `i`, or past a template
+    /// block that holds only options.
+    fn created_option_end(&mut self, i: usize) -> Option<usize> {
+        self.written_option_end(i)
+            .or_else(|| self.option_block_end(i, |p, at| p.written_option_end(at)))
+    }
+
+    /// The index past the `CREATE TABLE` option at `i`: one a dialect
+    /// documents, any other written `name = value`, or a template's word.
+    fn written_option_end(&self, i: usize) -> Option<usize> {
+        // A whole option.
+        const WORDS: &[&[&str]] = &[
+            &["AS", "NODE"],
+            &["AS", "EDGE"],
+            &["AS", "FILETABLE"],
+            &["BACKUP", "NO"],
+            &["BACKUP", "YES"],
+            &["COPY", "GRANTS"],
+            &["COPY", "TAGS"],
+            &["DISTSTYLE", "ALL"],
+            &["DISTSTYLE", "AUTO"],
+            &["DISTSTYLE", "EVEN"],
+            &["DISTSTYLE", "KEY"],
+            &["ENCODE", "AUTO"],
+            &["ON", "COMMIT", "DELETE", "ROWS"],
+            &["ON", "COMMIT", "DROP"],
+            &["ON", "COMMIT", "PRESERVE", "ROWS"],
+            &["SORTKEY", "AUTO"],
+            &["STORAGE", "MEMORY"],
+            &["WITH", "OIDS"],
+            &["WITHOUT", "OIDS"],
+        ];
+        // Followed by a list in parentheses.
+        const LISTED: &[&[&str]] = &[
+            &["COMPOUND", "SORTKEY"],
+            &["DISTKEY"],
+            &["INHERITS"],
+            &["INTERLEAVED", "SORTKEY"],
+            &["OPTIONS"],
+            &["PARTITIONED", "BY"],
+            &["SORTKEY"],
+            &["TAG"],
+            &["TBLPROPERTIES"],
+            &["WITH", "CONTACT"],
+            &["WITH", "DATA", "METRIC", "FUNCTION"],
+            &["WITH", "TAG"],
+            &["WITH"],
+        ];
+        // Followed by a name.
+        const NAMED: &[&[&str]] = &[
+            &["DEFAULT", "COLLATION"],
+            &["FILESTREAM_ON"],
+            &["TEXTIMAGE_ON"],
+            &["WITH", "CONNECTION"],
+        ];
+        let name = |k: usize| self.object_name_end(k).or_else(|| self.option_value_end(k));
+        if let Some(clause) = self.partition_of_at(i) {
+            return Some(clause.next);
+        }
+        if let Some(past) = self.any_words_end(i, WORDS) {
+            return Some(past);
+        }
+        if let Some(past) = self
+            .any_words_end(i, LISTED)
+            .and_then(|open| self.parens_end(open))
+        {
+            return Some(past);
+        }
+        if let Some(named) = self.any_words_end(i, NAMED) {
+            return name(named);
+        }
+        if let Some(templated) = self
+            .any_words_end(i, &[&["BACKUP"], &["DISTSTYLE"]])
+            .and_then(|value| self.template_word_end(value))
+        {
+            return Some(templated);
+        }
+        if let Some(typed) = self.words_end(i, &["OF"]) {
+            let past = self.object_name_end(typed)?;
+            return Some(self.parens_end(past).unwrap_or(past));
+        }
+        if let Some(source) = self.words_end(i, &["USING"]) {
+            return self
+                .object_name_end(source)
+                .filter(|_| !self.word_at(source, "TEMPLATE"));
+        }
+        if let Some(path) = self.words_end(i, &["LOCATION"]) {
+            let past = self.written_string_end(path)?;
+            return Some(
+                self.location_credential_at(past)
+                    .map_or(past, |(credential, _)| credential),
+            );
+        }
+        if let Some(keys) = self.words_end(i, &["CLUSTER", "BY"]) {
+            return self.comma_list_end(keys, |k| self.layout_key_end(k));
+        }
+        if let Some(keys) = self.words_end(i, &["PARTITION", "BY"]) {
+            return self
+                .partition_by_end(keys)
+                .or_else(|| self.layout_key_end(keys));
+        }
+        if let Some(keys) = self.words_end(i, &["CLUSTERED", "BY"]) {
+            let past = self.parens_end(keys)?;
+            let past = self.clause_list_end(past, &["SORTED", "BY"])?;
+            let buckets = self.number_end(self.words_end(past, &["INTO"])?)?;
+            return self.words_end(buckets, &["BUCKETS"]);
+        }
+        // `ON COMMIT` names no filegroup: `COMMIT` is reserved where one is.
+        let on_commit = self.words_end(i, &["ON", "COMMIT"]).is_some();
+        self.hive_format_end(i)
+            .or_else(|| self.table_schedule_end(i))
+            .or_else(|| self.created_policy_end(i))
+            .or_else(|| self.filegroup_end(i).filter(|_| !on_commit))
+            .or_else(|| self.stored_table_option_end(i))
+            .or_else(|| self.query_conflict_end(i))
+            .or_else(|| self.assigned_option_end(i))
+            .or_else(|| self.templated_option_end(i))
+    }
+
+    /// The index past a key of `CLUSTER BY` or `PARTITION BY` at `i`: a
+    /// column or a call (BigQuery), or a list in parentheses.
+    fn layout_key_end(&self, i: usize) -> Option<usize> {
+        self.parens_end(i).or_else(|| {
+            let past = self.object_name_end(i)?;
+            Some(self.parens_end(past).unwrap_or(past))
+        })
+    }
+
+    /// The index past `words (…)` at `i`: `i` where `words` are not there,
+    /// `None` where no list follows them.
+    fn clause_list_end(&self, i: usize, words: &[&str]) -> Option<usize> {
+        match self.words_end(i, words) {
+            Some(open) => self.parens_end(open),
+            None => Some(i),
+        }
+    }
+
+    /// The index past the policy at `i` that a table is created with, and
+    /// its columns. A `WITH` may come first.
+    fn created_policy_end(&self, i: usize) -> Option<usize> {
+        const POLICIES: &[(&[&str], &[&str])] = &[
+            (&["ROW", "ACCESS", "POLICY"], &["ON"]),
+            (&["ROW", "FILTER"], &["ON"]),
+            (&["AGGREGATION", "POLICY"], &["ENTITY", "KEY"]),
+            (&["JOIN", "POLICY"], &["ALLOWED", "JOIN", "KEYS"]),
+            (&["STORAGE", "LIFECYCLE", "POLICY"], &["ON"]),
+        ];
+        let first = self.words_end(i, &["WITH"]).unwrap_or(i);
+        let (policy, columns) = POLICIES
+            .iter()
+            .find_map(|(words, columns)| Some((self.words_end(first, words)?, columns)))?;
+        self.clause_list_end(self.object_name_end(policy)?, columns)
+    }
+
+    /// The index past Hive's `ROW FORMAT …`, `STORED AS …` or `STORED BY …`
+    /// at `i`.
+    fn hive_format_end(&self, i: usize) -> Option<usize> {
+        const DELIMITED: &[&[&str]] = &[
+            &["FIELDS", "TERMINATED", "BY"],
+            &["ESCAPED", "BY"],
+            &["COLLECTION", "ITEMS", "TERMINATED", "BY"],
+            &["MAP", "KEYS", "TERMINATED", "BY"],
+            &["LINES", "TERMINATED", "BY"],
+            &["NULL", "DEFINED", "AS"],
+        ];
+        if let Some(input) = self.words_end(i, &["STORED", "AS", "INPUTFORMAT"]) {
+            let output = self.words_end(self.written_string_end(input)?, &["OUTPUTFORMAT"])?;
+            return self.written_string_end(output);
+        }
+        if let Some(format) = self.words_end(i, &["STORED", "AS"]) {
+            return self.object_name_end(format);
+        }
+        if let Some(class) =
+            self.any_words_end(i, &[&["ROW", "FORMAT", "SERDE"], &["STORED", "BY"]])
+        {
+            let past = self.written_string_end(class)?;
+            return self.clause_list_end(past, &["WITH", "SERDEPROPERTIES"]);
+        }
+        let mut past = self.words_end(i, &["ROW", "FORMAT", "DELIMITED"])?;
+        while let Some(value) = self.any_words_end(past, DELIMITED) {
+            past = self.written_string_end(value)?;
+        }
+        Some(past)
+    }
+
+    /// The index past MySQL's `IGNORE` or `REPLACE` at `i`, before the
+    /// table's query.
+    fn query_conflict_end(&self, i: usize) -> Option<usize> {
+        let query = self.any_words_end(i, &[&["IGNORE"], &["REPLACE"]])?;
+        let first = self.words_end(query, &["AS"]).unwrap_or(query);
+        self.bare_query_at(first).then_some(query)
+    }
+
+    /// The index past `[WITH] name = value` at `i`, part or all of the name
+    /// and the value possibly written by a template.
+    fn assigned_option_end(&self, i: usize) -> Option<usize> {
+        let word = self.words_end(i, &["WITH"]).unwrap_or(i);
+        let past = self
+            .template_word_end(word)
+            .or_else(|| self.is_word_at(word).then_some(word + 1))?;
+        let value = past + 1;
+        if !self.eq_at(past) {
+            return None;
+        }
+        self.written_string_end(value)
+            .or_else(|| self.option_value_end(value))
+            .or_else(|| self.object_name_end(value))
+    }
+
+    /// The index past the word at `i` a template writes some of, which may
+    /// be an option, and the list after it.
+    fn templated_option_end(&self, i: usize) -> Option<usize> {
+        let past = self.template_word_end(i)?;
+        Some(self.parens_end(past).unwrap_or(past))
+    }
+
+    /// The index past the block (`{% if %}`, `{% for %}`) at `i`, where it
+    /// and the blocks in it hold only options, each read by `option`.
+    fn option_block_end(
+        &mut self,
+        i: usize,
+        option: impl Fn(&mut Self, usize) -> Option<usize>,
+    ) -> Option<usize> {
+        let end = self.template_block_end(i)?;
+        let mut at = i;
+        while at < end {
+            at = if matches!(self.tokens[at].kind, TokenKind::JinjaStmtOpen) {
+                let close = self.tokens[at..end]
+                    .iter()
+                    .position(|t| matches!(t.kind, TokenKind::JinjaStmtClose))?;
+                at + close + 1
+            } else if self.comma_at(at) {
+                at + 1
+            } else {
+                option(self, at)?
+            };
+        }
+        (at == end).then_some(end)
     }
 
     /// The policy clause that `alternatives` open at `i`: the policy's name
@@ -807,6 +1149,36 @@ impl Parser<'_> {
         self.policy_clause_at(i, &[&["MASK"]], Some(&["USING", "COLUMNS"]))
     }
 
+    /// SQL Server's `MASKED WITH (FUNCTION = '…')` at `i`, and the index
+    /// past it.
+    pub(crate) fn dynamic_mask_at(&self, i: usize) -> Option<(crate::ast::AstDynamicMask, usize)> {
+        let open = self.words_end(i, &["MASKED", "WITH"])?;
+        let next = self.parens_end(open)?;
+        let function = self
+            .words_end(open + 1, &["FUNCTION"])
+            .filter(|&eq| {
+                eq + 1 < next
+                    && matches!(
+                        self.tokens[eq].kind,
+                        TokenKind::Operator(crate::lexer::Operator::Eq)
+                    )
+            })
+            .map(|eq| &self.tokens[eq + 1])
+            .filter(|value| value.kind.is_string_literal())
+            .map(|value| value.span);
+        Some((
+            crate::ast::AstDynamicMask {
+                masked_span: self.tokens[i].span,
+                with_span: Span {
+                    start: self.tokens[open - 1].span.start,
+                    end: self.tokens[next - 1].span.end,
+                },
+                function,
+            },
+            next,
+        ))
+    }
+
     /// `[WITH] PROJECTION POLICY name` at `i`.
     pub(crate) fn projection_policy_at(&self, i: usize) -> Option<PolicyClause> {
         self.policy_clause_at(
@@ -829,7 +1201,7 @@ impl Parser<'_> {
     }
 
     /// Databricks `[WITH] ROW FILTER function [ON (col, …)]` at `i`.
-    fn row_filter_at(&self, i: usize) -> Option<PolicyClause> {
+    pub(crate) fn row_filter_at(&self, i: usize) -> Option<PolicyClause> {
         self.policy_clause_at(
             i,
             &[&["WITH", "ROW", "FILTER"], &["ROW", "FILTER"]],
@@ -917,335 +1289,346 @@ impl Parser<'_> {
         Some(PartitionOfClause { next, parent })
     }
 
-    /// The tables of the `INHERITS (a, b)` clause written outside any
-    /// parentheses in tokens `start..end`.
-    fn inherits_in(&self, start: usize, end: usize) -> Vec<AstObjectRef> {
-        let mut i = start;
-        while i < end {
-            if let Some(after) = self.parens_end(i) {
-                i = after;
-            } else if self.word_at(i, "INHERITS") {
-                return self.object_ref_list_at(i + 1);
-            } else {
-                i += 1;
+    /// The query a table is made from, at the current token, which starts
+    /// at `query_start`: a `SELECT`, a `VALUES`, a set operation or a pipe
+    /// query, else the text to the statement's end, unread. Returned with
+    /// its end.
+    fn table_query(
+        &mut self,
+        query_start: u32,
+    ) -> (Result<Box<AstStmt>, crate::ast::UnreadText>, u32) {
+        let query_start_idx = self.idx;
+        match self.parse_statement() {
+            Ok(stmt)
+                if matches!(
+                    stmt,
+                    AstStmt::Select(_)
+                        | AstStmt::ValuesQuery(_)
+                        | AstStmt::SetSelect(_)
+                        | AstStmt::PipeQuery(_)
+                ) =>
+            {
+                let end = stmt.span().end;
+                return (Ok(Box::new(stmt)), end);
+            }
+            // Another statement: the text after it is read as unread.
+            Ok(_) => {}
+            Err(_) => self.idx = query_start_idx,
+        }
+        let mut end = query_start;
+        while let Some(t) = self.peek() {
+            match t.kind {
+                TokenKind::Eof
+                | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
+                | TokenKind::Operator(crate::lexer::Operator::Pipe) => break,
+                _ => {
+                    let t2 = self
+                        .advance()
+                        .expect_invariant("table query token should be available after peek");
+                    end = t2.span.end;
+                }
             }
         }
-        Vec::new()
+        (
+            Err(crate::ast::UnreadText {
+                span: Span {
+                    start: query_start,
+                    end,
+                },
+            }),
+            end,
+        )
     }
 
-    /// Parse table options (CLUSTER BY, COPY GRANTS, COPY TAGS, DATA_RETENTION, etc.)
-    #[allow(clippy::type_complexity)]
-    fn parse_create_table_options(
-        &mut self,
-        options_start_idx: usize,
-        options_end_idx: usize,
-    ) -> (
-        Option<Span>,                       // cluster_by_span
-        Option<Vec<AstExpr>>,               // cluster_by_exprs
-        Option<Span>,                       // copy_grants_span
-        Option<Span>,                       // copy_tags_span
-        Option<Span>,                       // data_retention_time_in_days_span
-        Option<Span>,                       // max_data_extension_time_in_days_span
-        Option<Span>,                       // default_ddl_collation_span
-        Option<Span>,                       // row_access_policy_span
-        Option<Span>,                       // aggregation_policy_span
-        Option<Span>,                       // join_policy_span
-        Option<Span>,                       // storage_lifecycle_policy_span
-        Option<Span>,                       // tag_span
-        Option<Span>,                       // enable_schema_evolution_span
-        Option<Span>,                       // table_comment_span
-        Option<Span>,                       // with_row_access_policy_span
-        Option<Span>,                       // with_contact_span
-        Option<Span>,                       // change_tracking_span
-        Option<Span>,                       // partition_by_span
-        Option<crate::ast::AstDistStyle>,   // dist_style (Redshift)
-        bool,                               // dist_key_present (Redshift)
-        Option<crate::ast::AstSortKeySpec>, // sort_key (Redshift)
-        Option<crate::ast::AstBackupMode>,  // backup (Redshift)
-        Vec<crate::ast::AstTagRef>,         // tags
-        TablePolicies,                      // the policies the options name
-        TableSources,                       // the tables the options name
-    ) {
-        let mut cluster_by_span = None;
-        let mut cluster_by_exprs = None;
-        let mut copy_grants_span = None;
-        let mut copy_tags_span = None;
-        let mut data_retention_time_in_days_span = None;
-        let mut max_data_extension_time_in_days_span = None;
-        let mut default_ddl_collation_span = None;
-        let mut row_access_policy_span = None;
-        let mut aggregation_policy_span = None;
-        let mut join_policy_span = None;
-        let mut storage_lifecycle_policy_span = None;
-        let mut tag_span = None;
-        let mut enable_schema_evolution_span = None;
-        let mut table_comment_span = None;
-        let mut with_row_access_policy_span = None;
-        let mut with_contact_span = None;
-        let mut change_tracking_span = None;
-        let mut partition_by_span = None;
-        let mut dist_style: Option<crate::ast::AstDistStyle> = None;
-        let mut dist_key_present = false;
-        let mut sort_key: Option<crate::ast::AstSortKeySpec> = None;
-        let mut backup: Option<crate::ast::AstBackupMode> = None;
-        let mut tags: Vec<crate::ast::AstTagRef> = Vec::new();
-        let mut policies = TablePolicies::default();
-        let mut sources = TableSources::default();
+    /// Whether a Databricks streaming table's `FLOW` clause starts at `i`:
+    /// `FLOW` followed by `INSERT`, `AUTO` or `REPLACE`.
+    fn table_flow_at(&self, i: usize) -> bool {
+        self.word_at(i, "FLOW")
+            && ["INSERT", "AUTO", "REPLACE"]
+                .iter()
+                .any(|word| self.word_at(i + 1, word))
+    }
 
-        if options_end_idx <= options_start_idx {
-            return (
-                cluster_by_span,
-                cluster_by_exprs,
-                copy_grants_span,
-                copy_tags_span,
-                data_retention_time_in_days_span,
-                max_data_extension_time_in_days_span,
-                default_ddl_collation_span,
-                row_access_policy_span,
-                aggregation_policy_span,
-                join_policy_span,
-                storage_lifecycle_policy_span,
-                tag_span,
-                enable_schema_evolution_span,
-                table_comment_span,
-                with_row_access_policy_span,
-                with_contact_span,
-                change_tracking_span,
-                partition_by_span,
-                dist_style,
-                dist_key_present,
-                sort_key,
-                backup,
-                tags,
-                policies,
-                sources,
-            );
+    /// The index past `WITH ( CREDENTIAL <name> )` at `i`, which names the
+    /// credential a Databricks table's `LOCATION` is read with, and the
+    /// name's span.
+    fn location_credential_at(&self, i: usize) -> Option<(usize, Span)> {
+        let open = self.words_end(i, &["WITH"])?;
+        let opens = self.tokens.get(open).is_some_and(|t| {
+            matches!(
+                t.kind,
+                TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+            )
+        });
+        if !opens || !self.word_at(open + 1, "CREDENTIAL") {
+            return None;
         }
-        sources.inherits = self.inherits_in(options_start_idx, options_end_idx);
+        let (past, name) =
+            self.name_span_at(open + 2, crate::parser::core::NamePosition::Object)?;
+        let closes = self.tokens.get(past).is_some_and(|t| {
+            matches!(
+                t.kind,
+                TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
+            )
+        });
+        closes.then_some((past + 1, name))
+    }
 
-        // Find option starter keywords
-        let mut i = options_start_idx;
-        let mut starter_indices = Vec::new();
-        while i < options_end_idx {
-            let tok = &self.tokens[i];
-            if is_table_option_starter(tok.lexeme(self.source)) {
-                starter_indices.push(i);
-                // The names a policy or tag option holds are read whole, so
-                // no part of them starts an option (`TAG (gov.comment.t = 'x')`);
-                // nor does the bound of a partition.
-                if let Some(next) = self
-                    .partition_of_at(i)
-                    .map(|clause| clause.next)
-                    .or_else(|| self.option_names_end(i))
-                    .filter(|&next| next <= options_end_idx)
-                {
-                    i = next;
-                    continue;
+    /// The string literal at `i`.
+    fn string_literal_at(&self, i: usize) -> Option<Span> {
+        self.tokens
+            .get(i)
+            .filter(|t| t.kind.is_string_literal())
+            .map(|t| t.span)
+    }
+
+    /// The clauses of the `CREATE TABLE` options written over the tokens
+    /// `from..to`, read in one walk of them. Outside parentheses, an option
+    /// word ([`is_table_option_starter`]) opens a clause read by
+    /// [`Self::read_opened_table_option`]; the clauses no option word
+    /// opens are read where they start ([`Self::read_unopened_table_option`]).
+    /// The names a policy or tag option holds are read whole, so no part of
+    /// them starts an option (`TAG (gov.comment.t = 'x')`); nor does the
+    /// bound of a partition.
+    fn parse_create_table_options(&mut self, from: usize, to: usize) -> TableOptionClauses {
+        use crate::lexer::Punctuation;
+        let mut clauses = TableOptionClauses::default();
+        let to = to.min(self.tokens.len());
+        let mut starters = Vec::new();
+        let mut depth = 0usize;
+        let mut i = from;
+        while i < to {
+            if depth == 0 {
+                self.read_unopened_table_option(i, to, &mut clauses);
+                if is_table_option_starter(self.tokens[i].lexeme(self.source)) {
+                    starters.push(i);
+                    if let Some(next) = self
+                        .partition_of_at(i)
+                        .map(|clause| clause.next)
+                        .or_else(|| self.option_names_end(i))
+                        .filter(|&next| next <= to)
+                    {
+                        i = next;
+                        continue;
+                    }
                 }
+            }
+            let kind = &self.tokens[i].kind;
+            if matches!(kind, TokenKind::Punctuation(Punctuation::LParen)) {
+                depth += 1;
+            } else if matches!(kind, TokenKind::Punctuation(Punctuation::RParen)) {
+                depth = depth.saturating_sub(1);
             }
             i += 1;
         }
+        for (pos, &start) in starters.iter().enumerate() {
+            let end = starters.get(pos + 1).copied().unwrap_or(to);
+            self.read_opened_table_option(start, end, to, &mut clauses);
+        }
+        clauses
+    }
 
-        // Process each option
-        for (pos, &start_idx) in starter_indices.iter().enumerate() {
-            let tok = &self.tokens[start_idx];
-            let lexeme = &tok.lexeme(self.source);
-            let end_idx = if pos + 1 < starter_indices.len() {
-                starter_indices[pos + 1]
-            } else {
-                options_end_idx
-            };
-
-            let start_span = tok.span.start;
-            let end_span = self.tokens[end_idx - 1].span.end;
-            let opt_span = Span {
-                start: start_span,
-                end: end_span,
-            };
-
-            // A policy whose name is read whole; the options below hold the
-            // clauses whose names are not.
-            let in_options =
-                |clause: PolicyClause| (clause.next <= options_end_idx).then_some(clause);
-            if let Some(clause) = self.row_access_policy_at(start_idx).and_then(in_options) {
-                if self.word_at(start_idx, "WITH") {
-                    with_row_access_policy_span = Some(opt_span);
-                } else {
-                    row_access_policy_span = Some(opt_span);
-                }
-                policies.row_access = Some(clause);
-            } else if let Some(clause) = self.row_filter_at(start_idx).and_then(in_options) {
-                // A row filter is the row access policy of Databricks: its
-                // clause takes the span of one.
-                if self.word_at(start_idx, "WITH") {
-                    with_row_access_policy_span = Some(opt_span);
-                } else {
-                    row_access_policy_span = Some(opt_span);
-                }
-                policies.row_filter = Some(clause);
-            } else if let Some(clause) = self.aggregation_policy_at(start_idx).and_then(in_options)
-            {
-                aggregation_policy_span = Some(opt_span);
-                policies.aggregation = Some(clause);
-            } else if let Some(clause) = self.join_policy_at(start_idx).and_then(in_options) {
-                join_policy_span = Some(opt_span);
-                policies.join = Some(clause);
-            } else if lexeme.eq_ignore_ascii_case("CLUSTER") {
-                cluster_by_span = Some(opt_span);
-                // Try to parse CLUSTER BY expressions using smart parsing
-                cluster_by_exprs = self.parse_cluster_by_expressions(start_idx, end_idx);
-            } else if let Some(clause) = self
-                .partition_of_at(start_idx)
-                .filter(|clause| clause.next <= options_end_idx)
-            {
-                partition_by_span = Some(joined(partition_by_span, opt_span));
-                sources.partition_of = Some(clause.parent);
-            } else if lexeme.eq_ignore_ascii_case("PARTITION") {
-                // A partition that is itself partitioned: both clauses.
-                partition_by_span = Some(joined(partition_by_span, opt_span));
-            } else if lexeme.eq_ignore_ascii_case("COPY") {
-                // COPY TAGS, COPY GRANTS, or BigQuery's COPY table
-                if start_idx + 1 < options_end_idx {
-                    let next_lexeme = self.tokens[start_idx + 1].lexeme(self.source);
-                    if next_lexeme.eq_ignore_ascii_case("TAGS") {
-                        copy_tags_span = Some(opt_span);
-                    } else if next_lexeme.eq_ignore_ascii_case("GRANTS") {
-                        copy_grants_span = Some(opt_span);
-                    } else if let Some((_, table)) = self
-                        .object_ref_at(start_idx + 1, self.id_gen.next())
-                        .filter(|(next, _)| *next <= options_end_idx)
-                    {
-                        sources.copy = Some(table);
-                    } else {
-                        copy_grants_span = Some(opt_span);
-                    }
-                } else {
-                    copy_grants_span = Some(opt_span);
-                }
-            } else if lexeme.eq_ignore_ascii_case("DATA_RETENTION_TIME_IN_DAYS") {
-                data_retention_time_in_days_span = Some(opt_span);
-            } else if lexeme.eq_ignore_ascii_case("MAX_DATA_EXTENSION_TIME_IN_DAYS") {
-                max_data_extension_time_in_days_span = Some(opt_span);
-            } else if lexeme.eq_ignore_ascii_case("DEFAULT_DDL_COLLATION") {
-                default_ddl_collation_span = Some(opt_span);
-            } else if lexeme.eq_ignore_ascii_case("ROW") {
-                // Check if this is ROW ACCESS POLICY
-                if start_idx + 1 < options_end_idx {
-                    let next_tok = &self.tokens[start_idx + 1];
-                    if next_tok.lexeme(self.source).eq_ignore_ascii_case("ACCESS") {
-                        row_access_policy_span = Some(opt_span);
-                    }
-                }
-            } else if lexeme.eq_ignore_ascii_case("AGGREGATION") {
-                aggregation_policy_span = Some(opt_span);
-            } else if lexeme.eq_ignore_ascii_case("JOIN") {
-                join_policy_span = Some(opt_span);
-            } else if lexeme.eq_ignore_ascii_case("STORAGE") {
-                storage_lifecycle_policy_span = Some(opt_span);
-            } else if let Some(open) = self.any_words_end(start_idx, &[&["WITH", "TAG"], &["TAG"]])
-            {
-                tag_span = Some(opt_span);
-                if let Some((_, read)) =
-                    self.parenthesised_tag_list_at(open, TagListShape::Assignments)
-                {
-                    tags = read;
-                }
-            } else if lexeme.eq_ignore_ascii_case("ENABLE_SCHEMA_EVOLUTION") {
-                enable_schema_evolution_span = Some(opt_span);
-            } else if lexeme.eq_ignore_ascii_case("COMMENT") {
-                table_comment_span = Some(opt_span);
-            } else if lexeme.eq_ignore_ascii_case("WITH") {
-                // Distinguish WITH ROW ACCESS POLICY vs WITH <other>
-                if start_idx + 1 < options_end_idx {
-                    let next_tok = &self.tokens[start_idx + 1];
-                    if next_tok.lexeme(self.source).eq_ignore_ascii_case("ROW") {
-                        with_row_access_policy_span = Some(opt_span);
-                    } else {
-                        with_contact_span = Some(opt_span);
-                    }
-                }
-            } else if lexeme.eq_ignore_ascii_case("CHANGE_TRACKING") {
-                change_tracking_span = Some(opt_span);
-            } else if lexeme.eq_ignore_ascii_case("DISTSTYLE") {
-                // DISTSTYLE { EVEN | KEY | ALL | AUTO } — value token follows.
-                if start_idx + 1 < options_end_idx {
-                    let v = self.tokens[start_idx + 1].lexeme(self.source);
-                    if v.eq_ignore_ascii_case("EVEN") {
-                        dist_style = Some(crate::ast::AstDistStyle::Even);
-                    } else if v.eq_ignore_ascii_case("KEY") {
-                        dist_style = Some(crate::ast::AstDistStyle::Key);
-                    } else if v.eq_ignore_ascii_case("ALL") {
-                        dist_style = Some(crate::ast::AstDistStyle::All);
-                    } else if v.eq_ignore_ascii_case("AUTO") {
-                        dist_style = Some(crate::ast::AstDistStyle::Auto);
-                    }
-                }
-            } else if lexeme.eq_ignore_ascii_case("DISTKEY") {
-                dist_key_present = true;
-            } else if lexeme.eq_ignore_ascii_case("COMPOUND") {
-                // COMPOUND SORTKEY (...)
-                if start_idx + 1 < options_end_idx
-                    && self.tokens[start_idx + 1]
-                        .lexeme(self.source)
-                        .eq_ignore_ascii_case("SORTKEY")
-                {
-                    sort_key = Some(crate::ast::AstSortKeySpec::Compound);
-                }
-            } else if lexeme.eq_ignore_ascii_case("INTERLEAVED") {
-                // INTERLEAVED SORTKEY (...)
-                if start_idx + 1 < options_end_idx
-                    && self.tokens[start_idx + 1]
-                        .lexeme(self.source)
-                        .eq_ignore_ascii_case("SORTKEY")
-                {
-                    sort_key = Some(crate::ast::AstSortKeySpec::Interleaved);
-                }
-            } else if lexeme.eq_ignore_ascii_case("SORTKEY") {
-                // Bare SORTKEY (...) is compound; do not overwrite an explicit
-                // COMPOUND/INTERLEAVED prefix already recorded.
-                if sort_key.is_none() {
-                    sort_key = Some(crate::ast::AstSortKeySpec::Compound);
-                }
-            } else if lexeme.eq_ignore_ascii_case("BACKUP") {
-                // BACKUP { YES | NO } — value token follows.
-                if start_idx + 1 < options_end_idx {
-                    let v = self.tokens[start_idx + 1].lexeme(self.source);
-                    if v.eq_ignore_ascii_case("NO") {
-                        backup = Some(crate::ast::AstBackupMode::No);
-                    } else if v.eq_ignore_ascii_case("YES") {
-                        backup = Some(crate::ast::AstBackupMode::Yes);
-                    }
+    /// Reads into `clauses` the table option at `i` that no option word
+    /// opens: `INHERITS (…)`, `LOCATION '…'`, the name `USING` gives
+    /// (`USING DELTA`, PostgreSQL's `USING heap`), `OPTIONS (…)`,
+    /// `TBLPROPERTIES (…)`, or the keys of a partition clause. The options
+    /// end at `to`.
+    fn read_unopened_table_option(
+        &mut self,
+        i: usize,
+        to: usize,
+        clauses: &mut TableOptionClauses,
+    ) {
+        if self.word_at(i, "INHERITS") {
+            if clauses.sources.inherits.is_empty() {
+                clauses.sources.inherits = self.object_ref_list_at(i + 1);
+            }
+        } else if self.word_at(i, "LOCATION") {
+            if clauses.location.is_none() && i + 1 < to {
+                clauses.location = self.string_literal_at(i + 1);
+                if clauses.location.is_some() {
+                    clauses.location_credential = self
+                        .location_credential_at(i + 2)
+                        .filter(|(past, _)| *past <= to)
+                        .map(|(_, name)| name);
                 }
             }
+        } else if self.word_at(i, "USING") && !self.word_at(i + 1, "TEMPLATE") {
+            if clauses.data_source.is_none() && i + 1 < to {
+                clauses.data_source = self
+                    .name_span_at(i + 1, crate::parser::core::NamePosition::Object)
+                    .filter(|(past, _)| *past <= to)
+                    .map(|(_, span)| span);
+            }
+        } else if self.word_at(i, "TBLPROPERTIES") {
+            clauses.tblproperties = self.property_list_entries(i + 1);
+        } else if self.word_at(i, "OPTIONS") {
+            // A data source's `OPTIONS (…)`.
+            clauses.source_options = self.property_list_entries(i + 1);
+        } else if clauses.partition_keys.is_empty() {
+            clauses.partition_keys = self.partition_keys_at(i, to);
         }
+    }
 
-        (
-            cluster_by_span,
-            cluster_by_exprs,
-            copy_grants_span,
-            copy_tags_span,
-            data_retention_time_in_days_span,
-            max_data_extension_time_in_days_span,
-            default_ddl_collation_span,
-            row_access_policy_span,
-            aggregation_policy_span,
-            join_policy_span,
-            storage_lifecycle_policy_span,
-            tag_span,
-            enable_schema_evolution_span,
-            table_comment_span,
-            with_row_access_policy_span,
-            with_contact_span,
-            change_tracking_span,
-            partition_by_span,
-            dist_style,
-            dist_key_present,
-            sort_key,
-            backup,
-            tags,
-            policies,
-            sources,
-        )
+    /// Reads into `clauses` the table option the option word at `start_idx`
+    /// opens, written over the tokens `start_idx..end_idx`. The options end
+    /// at `options_end_idx`.
+    fn read_opened_table_option(
+        &mut self,
+        start_idx: usize,
+        end_idx: usize,
+        options_end_idx: usize,
+        clauses: &mut TableOptionClauses,
+    ) {
+        let tok = &self.tokens[start_idx];
+        let lexeme = tok.lexeme(self.source);
+        let opt_span = Span {
+            start: tok.span.start,
+            end: self.tokens[end_idx - 1].span.end,
+        };
+        let next_word =
+            |word: &str| start_idx + 1 < options_end_idx && self.word_at(start_idx + 1, word);
+
+        // A policy whose name is read whole; the options below hold the
+        // clauses whose names are not.
+        let in_options = |clause: PolicyClause| (clause.next <= options_end_idx).then_some(clause);
+        let with = self.word_at(start_idx, "WITH");
+        if let Some(clause) = self.row_access_policy_at(start_idx).and_then(in_options) {
+            if with {
+                clauses.with_row_access_policy_span = Some(opt_span);
+            } else {
+                clauses.row_access_policy_span = Some(opt_span);
+            }
+            clauses.policies.row_access = Some(clause);
+        } else if let Some(clause) = self.row_filter_at(start_idx).and_then(in_options) {
+            // A row filter is the row access policy of Databricks: its
+            // clause takes the span of one.
+            if with {
+                clauses.with_row_access_policy_span = Some(opt_span);
+            } else {
+                clauses.row_access_policy_span = Some(opt_span);
+            }
+            clauses.policies.row_filter = Some(clause);
+        } else if let Some(clause) = self.aggregation_policy_at(start_idx).and_then(in_options) {
+            clauses.aggregation_policy_span = Some(opt_span);
+            clauses.policies.aggregation = Some(clause);
+        } else if let Some(clause) = self.join_policy_at(start_idx).and_then(in_options) {
+            clauses.join_policy_span = Some(opt_span);
+            clauses.policies.join = Some(clause);
+        } else if lexeme.eq_ignore_ascii_case("CLUSTER") {
+            clauses.cluster_by_span = Some(opt_span);
+            clauses.cluster_by_exprs = self.parse_cluster_by_expressions(start_idx, end_idx);
+        } else if let Some(clause) = self
+            .partition_of_at(start_idx)
+            .filter(|clause| clause.next <= options_end_idx)
+        {
+            clauses.partition_by_span = Some(joined(clauses.partition_by_span, opt_span));
+            clauses.sources.partition_of = Some(clause.parent);
+        } else if lexeme.eq_ignore_ascii_case("PARTITION") {
+            // A partition that is itself partitioned: both clauses.
+            clauses.partition_by_span = Some(joined(clauses.partition_by_span, opt_span));
+        } else if lexeme.eq_ignore_ascii_case("COPY") {
+            // COPY TAGS, COPY GRANTS, or BigQuery's COPY table
+            if next_word("TAGS") {
+                clauses.copy_tags_span = Some(opt_span);
+            } else if next_word("GRANTS") {
+                clauses.copy_grants_span = Some(opt_span);
+            } else if let Some((_, table)) = (start_idx + 1 < options_end_idx)
+                .then(|| self.object_ref_at(start_idx + 1, self.id_gen.next()))
+                .flatten()
+                .filter(|(next, _)| *next <= options_end_idx)
+            {
+                clauses.sources.copy = Some(table);
+            } else {
+                clauses.copy_grants_span = Some(opt_span);
+            }
+        } else if lexeme.eq_ignore_ascii_case("DATA_RETENTION_TIME_IN_DAYS") {
+            clauses.data_retention_time_in_days_span = Some(opt_span);
+        } else if lexeme.eq_ignore_ascii_case("MAX_DATA_EXTENSION_TIME_IN_DAYS") {
+            clauses.max_data_extension_time_in_days_span = Some(opt_span);
+        } else if lexeme.eq_ignore_ascii_case("DEFAULT_DDL_COLLATION") {
+            clauses.default_ddl_collation_span = Some(opt_span);
+        } else if lexeme.eq_ignore_ascii_case("ROW") {
+            if next_word("ACCESS") {
+                clauses.row_access_policy_span = Some(opt_span);
+            }
+        } else if lexeme.eq_ignore_ascii_case("AGGREGATION") {
+            clauses.aggregation_policy_span = Some(opt_span);
+        } else if lexeme.eq_ignore_ascii_case("JOIN") {
+            clauses.join_policy_span = Some(opt_span);
+        } else if lexeme.eq_ignore_ascii_case("STORAGE") {
+            clauses.storage_lifecycle_policy_span = Some(opt_span);
+        } else if let Some(open) = self.any_words_end(start_idx, &[&["WITH", "TAG"], &["TAG"]]) {
+            clauses.tag_span = Some(opt_span);
+            if let Some((_, read)) = self.parenthesised_tag_list_at(open, TagListShape::Assignments)
+            {
+                self.record_tag_list_secrets(&read);
+                clauses.tags = read;
+            }
+        } else if lexeme.eq_ignore_ascii_case("ENABLE_SCHEMA_EVOLUTION") {
+            clauses.enable_schema_evolution_span = Some(opt_span);
+        } else if lexeme.eq_ignore_ascii_case("COMMENT") {
+            let equals = self
+                .tokens
+                .get(start_idx + 1)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Operator(crate::lexer::Operator::Eq)));
+            let value = start_idx + 1 + usize::from(equals);
+            clauses.comment = Some(crate::ast::AstTableComment {
+                span: opt_span,
+                text: (value < options_end_idx)
+                    .then(|| self.string_literal_at(value))
+                    .flatten(),
+            });
+        } else if with {
+            // Distinguish WITH ROW ACCESS POLICY vs WITH <other>; a
+            // `LOCATION`'s `WITH (CREDENTIAL <name>)` is read with it.
+            let location_credential = start_idx > 1
+                && self.word_at(start_idx - 2, "LOCATION")
+                && self.location_credential_at(start_idx).is_some();
+            if next_word("ROW") {
+                clauses.with_row_access_policy_span = Some(opt_span);
+            } else if start_idx + 1 < options_end_idx && !location_credential {
+                clauses.with_contact_span = Some(opt_span);
+            }
+        } else if lexeme.eq_ignore_ascii_case("CHANGE_TRACKING") {
+            clauses.change_tracking_span = Some(opt_span);
+        } else if lexeme.eq_ignore_ascii_case("DISTSTYLE") {
+            // DISTSTYLE { EVEN | KEY | ALL | AUTO } — value token follows.
+            clauses.dist_style = if next_word("EVEN") {
+                Some(crate::ast::AstDistStyle::Even)
+            } else if next_word("KEY") {
+                Some(crate::ast::AstDistStyle::Key)
+            } else if next_word("ALL") {
+                Some(crate::ast::AstDistStyle::All)
+            } else if next_word("AUTO") {
+                Some(crate::ast::AstDistStyle::Auto)
+            } else {
+                clauses.dist_style
+            };
+        } else if lexeme.eq_ignore_ascii_case("DISTKEY") {
+            clauses.dist_key_present = true;
+        } else if lexeme.eq_ignore_ascii_case("COMPOUND") {
+            if next_word("SORTKEY") {
+                clauses.sort_key = Some(crate::ast::AstSortKeySpec::Compound);
+            }
+        } else if lexeme.eq_ignore_ascii_case("INTERLEAVED") {
+            if next_word("SORTKEY") {
+                clauses.sort_key = Some(crate::ast::AstSortKeySpec::Interleaved);
+            }
+        } else if lexeme.eq_ignore_ascii_case("SORTKEY") {
+            // Bare SORTKEY (...) is compound; do not overwrite an explicit
+            // COMPOUND/INTERLEAVED prefix already recorded.
+            if clauses.sort_key.is_none() {
+                clauses.sort_key = Some(crate::ast::AstSortKeySpec::Compound);
+            }
+        } else if lexeme.eq_ignore_ascii_case("BACKUP") {
+            // BACKUP { YES | NO } — value token follows.
+            if next_word("NO") {
+                clauses.backup = Some(crate::ast::AstBackupMode::No);
+            } else if next_word("YES") {
+                clauses.backup = Some(crate::ast::AstBackupMode::Yes);
+            }
+        }
     }
     pub(crate) fn try_parse_create_table_stmt(&mut self) -> crate::error::ParseResult<AstStmt> {
         use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResultExt};
@@ -1255,9 +1638,6 @@ impl Parser<'_> {
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?; // CREATE
         let keyword_span = create_tok.span;
         let mut span = keyword_span;
-        // Databricks `REPLACE TABLE`: the leading keyword is the replace.
-        let mut or_replace_span: Option<Span> =
-            matches!(create_tok.kind, TokenKind::Keyword(Keyword::Replace)).then_some(keyword_span);
         let mut temp_kind_span: Option<Span> = None;
         let mut persistence: Option<crate::ast::AstTablePersistence> = None;
         let mut table_kind: Option<crate::ast::AstTableKind> = None;
@@ -1267,41 +1647,25 @@ impl Parser<'_> {
         let mut lparen_span: Option<Span> = None;
         let mut rparen_span: Option<Span> = None;
 
-        let retention_span: Option<Span> = None;
-
         let mut columns: Vec<AstCreateTableColumn> = Vec::new();
         let mut like_elements: Vec<crate::ast::AstTableLikeItem> = Vec::new();
         let mut constraints: Vec<AstCreateTableConstraint> = Vec::new();
 
         // Optional OR REPLACE / OR ALTER (Snowflake) / OR REFRESH (Databricks
-        // DLT). `OR ALTER` alters a table that exists, and `OR REFRESH`
-        // declares a pipeline table that the pipeline updates, rather than
-        // replacing it: each is consumed, and is no `or_replace_span`.
-        if let Some(tok) = self.peek() {
-            if tok.lexeme(self.source).eq_ignore_ascii_case("OR") {
-                let or_tok = self
-                    .advance()
-                    .expect_invariant("OR keyword should be available after peek");
-                if let Some(rep_tok) = self.peek() {
-                    if rep_tok.lexeme(self.source).eq_ignore_ascii_case("REPLACE") {
-                        let rep = self
-                            .advance()
-                            .expect_invariant("REPLACE keyword should be available after peek");
-                        or_replace_span = Some(Span {
-                            start: or_tok.span.start,
-                            end: rep.span.end,
-                        });
-                        span.end = rep.span.end;
-                    } else if rep_tok.lexeme(self.source).eq_ignore_ascii_case("ALTER")
-                        || rep_tok.lexeme(self.source).eq_ignore_ascii_case("REFRESH")
-                    {
-                        let word = self.advance().expect_invariant(
-                            "ALTER/REFRESH keyword should be available after peek",
-                        );
-                        span.end = word.span.end;
-                    }
-                }
-            }
+        // pipeline table). Databricks `REPLACE TABLE`: the leading keyword is
+        // the replace.
+        let or_clause =
+            self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter, AstOrWord::Refresh])?;
+        let ast_or_clause = if matches!(create_tok.kind, TokenKind::Keyword(Keyword::Replace)) {
+            Some(AstOrClause {
+                word: AstOrWord::Replace,
+                span: keyword_span,
+            })
+        } else {
+            or_clause.clause()
+        };
+        if let Some(clause) = or_clause.span {
+            span.end = clause.end;
         }
 
         // Optional Snowflake procedure-scoped temp-table prefix:
@@ -1396,6 +1760,27 @@ impl Parser<'_> {
                 });
                 span.end = end.end;
             }
+        }
+
+        // Databricks `EXTERNAL` before `TABLE`: an external table must name
+        // its `LOCATION`, which makes the table external, so the word marks
+        // nothing.
+        if self.word_at(self.idx, "EXTERNAL") && self.word_at(self.idx + 1, "TABLE") {
+            let external = self
+                .advance()
+                .expect_invariant("EXTERNAL keyword should be available after peek");
+            span.end = external.span.end;
+        }
+
+        // Databricks `PRIVATE` before `STREAMING TABLE`: a pipeline's private
+        // streaming table.
+        let mut private_span: Option<Span> = None;
+        if self.word_at(self.idx, "PRIVATE") && self.word_at(self.idx + 1, "STREAMING") {
+            let private = self
+                .advance()
+                .expect_invariant("PRIVATE keyword should be available after peek");
+            span.end = private.span.end;
+            private_span = Some(private.span);
         }
 
         // Optional Databricks `STREAMING` modifier: a streaming table is a
@@ -1497,15 +1882,15 @@ impl Parser<'_> {
         let table_keyword_span: Option<Span> = Some(table_tok.span);
         span.end = table_tok.span.end;
 
-        // Capture table name up to '(', LIKE, CLONE, AS, USING, FROM, or table
-        // options. The name region is `[IF NOT EXISTS] part ('.' part)*`, where a
-        // part may be an identifier, a keyword usable as an identifier, or a Jinja
-        // expression (`{{ ... }}`) in a templated model. The scan stays permissive
-        // (Jinja tokens are absorbed), but at a *name-part position* — the first
-        // token, and each token right after a '.' — a clause/option keyword sitting
-        // there IS the name and must be consumed, not treated as the start of a
-        // CLONE/COPY/CLUSTER/... clause; an unquoted keyword name (e.g. `clone`,
-        // `copy`, `tag`) is the name, not the start of a clause.
+        // The name region is `[IF NOT EXISTS] part ('.' part)*`, where a part
+        // may be an identifier, a keyword usable as an identifier, or a Jinja
+        // expression (`{{ ... }}`) in a templated model. At a *name-part
+        // position* — the first token, and each token right after a '.' — a
+        // clause/option keyword sitting there IS the name (`clone`, `copy`,
+        // `tag`), not the start of a clause. A part goes on only through
+        // tokens written against it with nothing between (`${env}_db`,
+        // `{{ prefix }}_orders`): a word after whitespace starts what follows
+        // the name.
         // Consume an optional IF NOT EXISTS prefix so the scan lands on the name,
         // keeping the following part-position logic correct across dialects.
         let mut if_not_exists_span = None;
@@ -1536,7 +1921,7 @@ impl Parser<'_> {
         }
         let name_start_idx = self.idx;
         // `IDENTIFIER(<expression>)` names the table by its argument.
-        let identifier_call = self.identifier_argument_at(name_start_idx);
+        let identifier_call = self.identifier_arguments_at(name_start_idx);
         if let Some((end, _)) = &identifier_call {
             self.idx = *end;
         }
@@ -1546,10 +1931,15 @@ impl Parser<'_> {
             if identifier_call.is_some() {
                 break;
             }
-            if at_part_start
-                && (self.can_be_identifier_token(tok)
-                    || matches!(tok.kind, TokenKind::JinjaExprOpen))
-            {
+            let step = self.name_region_step(name_start_idx, self.idx);
+            if matches!(tok.kind, TokenKind::JinjaExprOpen) {
+                if let Some(next) = step {
+                    self.idx = next;
+                    at_part_start = false;
+                    continue;
+                }
+            }
+            if at_part_start && self.can_be_identifier_token(tok) {
                 let _ = self.advance();
                 at_part_start = false;
                 continue;
@@ -1559,41 +1949,41 @@ impl Parser<'_> {
             {
                 break;
             }
-            match tok.kind {
-                TokenKind::Punctuation(crate::lexer::Punctuation::Dot) => {
-                    let _ = self.advance();
-                    at_part_start = true;
-                }
+            let lexeme = tok.lexeme(self.source);
+            if matches!(
+                tok.kind,
+                TokenKind::Punctuation(crate::lexer::Punctuation::Dot)
+            ) {
+                let _ = self.advance();
+                at_part_start = true;
+                continue;
+            }
+            let ends_name = matches!(
+                tok.kind,
                 TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                | TokenKind::Keyword(Keyword::Like)
-                | TokenKind::Keyword(Keyword::As)
-                | TokenKind::Keyword(Keyword::Using)
-                | TokenKind::Keyword(Keyword::From)
-                | TokenKind::Eof
-                | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                | TokenKind::Operator(crate::lexer::Operator::Pipe) => break,
-                _ if tok.lexeme(self.source).eq_ignore_ascii_case("CLONE") => break,
+                    | TokenKind::Keyword(Keyword::Like)
+                    | TokenKind::Keyword(Keyword::As)
+                    | TokenKind::Keyword(Keyword::Using)
+                    | TokenKind::Keyword(Keyword::From)
+                    | TokenKind::Eof
+                    | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
+                    | TokenKind::Operator(crate::lexer::Operator::Pipe)
+            ) || lexeme.eq_ignore_ascii_case("CLONE")
                 // Databricks: DEEP/SHALLOW before CLONE
-                _ if (tok.lexeme(self.source).eq_ignore_ascii_case("DEEP")
-                    || tok.lexeme(self.source).eq_ignore_ascii_case("SHALLOW"))
-                    && self
-                        .tokens
-                        .get(self.idx + 1)
-                        .is_some_and(|t| t.lexeme(self.source).eq_ignore_ascii_case("CLONE")) =>
-                {
-                    break
-                }
-                _ if is_table_option_starter(tok.lexeme(self.source)) => break,
+                || ((lexeme.eq_ignore_ascii_case("DEEP")
+                    || lexeme.eq_ignore_ascii_case("SHALLOW"))
+                    && self.word_at(self.idx + 1, "CLONE"))
+                || is_table_option_starter(lexeme)
                 // `OPTIONS (…)` / `TBLPROPERTIES (…)` written straight after the name.
-                _ if ["OPTIONS", "TBLPROPERTIES"]
+                || ["OPTIONS", "TBLPROPERTIES"]
                     .iter()
-                    .any(|w| tok.lexeme(self.source).eq_ignore_ascii_case(w)) =>
-                {
-                    break
-                }
-                _ => {
-                    let _ = self.advance();
-                }
+                    .any(|w| lexeme.eq_ignore_ascii_case(w));
+            if ends_name {
+                break;
+            }
+            match step {
+                Some(next) => self.idx = next,
+                None => break,
             }
         }
         let name_end_idx = self.idx;
@@ -1602,7 +1992,7 @@ impl Parser<'_> {
             let node_id = self.id_gen.next();
             let mut read = self.object_ref_of_range(name_start_idx, name_end_idx, node_id);
             match identifier_call {
-                Some((_, argument)) => read.identifier_arg = Some(Box::new(argument)),
+                Some((_, arguments)) => read.set_identifier_args(arguments),
                 // `identifier` written before its column list is a one-part name.
                 None if read.parts.is_none()
                     && name_end_idx == name_start_idx + 1
@@ -1619,11 +2009,13 @@ impl Parser<'_> {
         }
 
         // Optional column list starting with '('. Capture balanced parentheses.
+        // MySQL's `t (SELECT …)` has a query there.
         if let Some(tok) = self.peek() {
             if matches!(
                 tok.kind,
                 TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-            ) {
+            ) && !self.bare_query_at(self.idx)
+            {
                 let start = tok.span.start;
                 // Capture the opening paren span
                 lparen_span = Some(tok.span);
@@ -1672,10 +2064,29 @@ impl Parser<'_> {
         // Parse table options BEFORE checking for variant keywords
         // This ensures CLUSTER BY, COPY GRANTS, etc. are consumed before we look for AS/LIKE/CLONE
         let options_start_idx = self.idx;
+        let mut options_end_idx = self.created_options_end(options_start_idx);
+        // BigQuery's `COPY source`, which follows the table's name: after a
+        // column list, a `COPY` is a statement.
+        if options_end_idx == options_start_idx && columns_span.is_none() {
+            let copied = self
+                .words_end(options_start_idx, &["COPY"])
+                .and_then(|source| self.object_name_end(source));
+            if let Some(past) = copied {
+                options_end_idx = self.created_options_end(past);
+            }
+        }
 
-        // Consume table options until we hit a variant keyword or end
+        // Past the options, on to a variant keyword or the end: the secrets
+        // of that text are recorded too, once. The parser is then left where
+        // the options end.
+        let text_read = options_end_idx < self.table_text_read_to;
         while let Some(tok) = self.peek() {
-            if self.should_stop_scan_at_statement_start(tok) {
+            if self.idx >= options_end_idx
+                && (text_read
+                    || self.should_stop_scan_at_statement_start(tok)
+                    // A streaming table's `FLOW` clause ends the options.
+                    || self.table_flow_at(self.idx))
+            {
                 break;
             }
             let using_template_start = tok.lexeme(self.source).eq_ignore_ascii_case("USING")
@@ -1688,102 +2099,95 @@ impl Parser<'_> {
                 self.idx = clause.next;
                 continue;
             }
-            match tok.kind {
-                TokenKind::Keyword(Keyword::Like)
-                | TokenKind::Keyword(Keyword::As)
-                | TokenKind::Keyword(Keyword::From)
-                // MySQL's query written without `AS`.
-                | TokenKind::Keyword(Keyword::Select)
-                | TokenKind::Eof
-                | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                | TokenKind::Operator(crate::lexer::Operator::Pipe) => break,
-                _ if using_template_start => break,
-                _ if tok.lexeme(self.source).eq_ignore_ascii_case("CLONE") => break,
-                // Databricks: DEEP/SHALLOW before CLONE
-                _ if (tok.lexeme(self.source).eq_ignore_ascii_case("DEEP")
-                    || tok.lexeme(self.source).eq_ignore_ascii_case("SHALLOW"))
-                    && self
-                        .tokens
-                        .get(self.idx + 1)
-                        .is_some_and(|t| t.lexeme(self.source).eq_ignore_ascii_case("CLONE")) =>
-                {
-                    break
-                }
-                _ => {
-                    // A data source's `OPTIONS (…)`, `TBLPROPERTIES (…)`.
-                    if ["OPTIONS", "TBLPROPERTIES"]
-                        .iter()
-                        .any(|w| tok.lexeme(self.source).eq_ignore_ascii_case(w))
-                    {
-                        self.record_property_list_secrets(self.idx + 1);
-                    }
-                    let _ = self.advance();
-                }
+            // Databricks / Hive `STORED AS <format>`: an option, its `AS`
+            // heads no query.
+            if let Some(past) = self.words_end(self.idx, &["STORED", "AS"]) {
+                self.idx = past;
+                continue;
             }
+            let starts_variant = using_template_start
+                || matches!(
+                    tok.kind,
+                    TokenKind::Keyword(
+                        Keyword::Like | Keyword::As | Keyword::From | Keyword::Select
+                    )
+                )
+                || self
+                    .any_words_end(
+                        self.idx,
+                        &[&["CLONE"], &["DEEP", "CLONE"], &["SHALLOW", "CLONE"]],
+                    )
+                    .is_some();
+            if self.idx >= options_end_idx && (ends_table_text(tok) || starts_variant) {
+                break;
+            }
+            // The secrets of a data source's `OPTIONS (…)` and of
+            // `TBLPROPERTIES (…)`, at any depth.
+            if ["OPTIONS", "TBLPROPERTIES"]
+                .iter()
+                .any(|w| tok.lexeme(self.source).eq_ignore_ascii_case(w))
+            {
+                self.record_property_list_secrets(self.idx + 1);
+            }
+            self.advance()
+                .expect_invariant("table option token should be available after peek");
         }
-        let options_end_idx = self.idx;
-
-        // Parse the table options we just consumed
-        let options_result = self.parse_create_table_options(options_start_idx, options_end_idx);
-        let mut cluster_by_span: Option<Span> = options_result.0;
-        let mut cluster_by_exprs: Option<Vec<AstExpr>> = options_result.1;
-        let mut copy_grants_span: Option<Span> = options_result.2;
-        let mut copy_tags_span: Option<Span> = options_result.3;
-        let mut data_retention_time_in_days_span: Option<Span> = options_result.4;
-        let mut max_data_extension_time_in_days_span: Option<Span> = options_result.5;
-        let mut default_ddl_collation_span: Option<Span> = options_result.6;
-        let mut row_access_policy_span: Option<Span> = options_result.7;
-        let mut aggregation_policy_span: Option<Span> = options_result.8;
-        let mut join_policy_span: Option<Span> = options_result.9;
-        let mut storage_lifecycle_policy_span: Option<Span> = options_result.10;
-        let mut tag_span: Option<Span> = options_result.11;
-        let mut enable_schema_evolution_span: Option<Span> = options_result.12;
-        let mut table_comment_span: Option<Span> = options_result.13;
-        let mut with_row_access_policy_span: Option<Span> = options_result.14;
-        let mut with_contact_span: Option<Span> = options_result.15;
-        let mut change_tracking_span: Option<Span> = options_result.16;
-        let mut partition_by_span: Option<Span> = options_result.17;
-        let mut dist_style: Option<crate::ast::AstDistStyle> = options_result.18;
-        let mut dist_key_present: bool = options_result.19;
-        let mut sort_key: Option<crate::ast::AstSortKeySpec> = options_result.20;
-        let mut backup: Option<crate::ast::AstBackupMode> = options_result.21;
-        let mut tags: Vec<crate::ast::AstTagRef> = options_result.22;
-        let mut policies: TablePolicies = options_result.23;
-        let mut sources: TableSources = options_result.24;
+        let mut options = self.read_created_options(options_start_idx, options_end_idx);
 
         // Set table_options_span from parsed options
-        let mut table_options_span = None;
-        if options_end_idx > options_start_idx {
-            let first = &self.tokens[options_start_idx];
-            let last = &self.tokens[options_end_idx - 1];
-            table_options_span = Some(Span {
-                start: first.span.start,
-                end: last.span.end,
-            });
-            span.end = last.span.end;
+        let mut table_options_span = self.tokens_span(options_start_idx, options_end_idx);
+        if let Some(options_span) = table_options_span {
+            span.end = options_span.end;
         }
+
+        // Databricks: a streaming table's `FLOW` clause. An insert flow's
+        // query is the table's, as `AS <query>`'s is.
+        let mut flow_query = None;
+        let flow = if self.table_flow_at(self.idx) {
+            let flow = self.table_flow()?;
+            span.end = flow.span.end;
+            if matches!(flow.kind, crate::ast::AstTableFlowKind::Insert { .. }) {
+                let query_start = self.current_span().start;
+                let (query, end) = self.table_query(query_start);
+                span.end = end;
+                flow_query = Some(query);
+            }
+            Some(flow)
+        } else {
+            None
+        };
 
         // NOW check for variant keywords (LIKE, CLONE, AS, etc.)
         // Since table options are already consumed, we're positioned right at the variant keyword
+        let as_span = self
+            .peek()
+            .filter(|t| matches!(t.kind, TokenKind::Keyword(Keyword::As)))
+            .map(|t| t.span);
         let variant_result = self.parse_create_table_variant(&mut span);
         let mut variant: AstCreateTableVariant = variant_result.0;
+        let mut as_span = as_span.filter(|_| variant == AstCreateTableVariant::Ctas);
         let like_source_span: Option<Span> = variant_result.1;
         let clone_source_span: Option<Span> = variant_result.2;
-        let ctas_query: Option<Result<Box<AstStmt>, Span>> = variant_result.3;
-        let _time_travel_at_span: Option<Span> = variant_result.4;
-        let _time_travel_before_span: Option<Span> = variant_result.5;
-        let time_travel: Option<AstTimeTravel> = variant_result.6;
-        let using_template_span: Option<Span> = variant_result.7;
-        let from_archive_span: Option<Span> = variant_result.8;
-        let from_snapshot_set_span: Option<Span> = variant_result.9;
-        let clone_kind: Option<crate::ast::CloneKind> = variant_result.10;
-        let clone_kind_span: Option<Span> = variant_result.11;
-        let clone_tblproperties_span: Option<Span> = variant_result.12;
-        let clone_location_span: Option<Span> = variant_result.13;
-        let clone_temporal_span: Option<Span> = variant_result.14;
-        let like_source: Option<AstObjectRef> = variant_result.15;
-        let clone_source: Option<AstObjectRef> = variant_result.16;
-        if variant == AstCreateTableVariant::Plain && sources.copy.is_some() {
+        let mut ctas_query: Option<Result<Box<AstStmt>, crate::ast::UnreadText>> = match flow_query
+        {
+            Some(query) => {
+                variant = AstCreateTableVariant::Ctas;
+                Some(query)
+            }
+            None => variant_result.3,
+        };
+        let time_travel: Option<AstTimeTravel> = variant_result.4;
+        let using_template_span: Option<Span> = variant_result.5;
+        let from_archive_span: Option<Span> = variant_result.6;
+        let from_snapshot_set_span: Option<Span> = variant_result.7;
+        let clone_kind: Option<crate::ast::CloneKind> = variant_result.8;
+        let clone_kind_span: Option<Span> = variant_result.9;
+        let clone_tblproperties_span: Option<Span> = variant_result.10;
+        let clone_location_span: Option<Span> = variant_result.11;
+        let clone_temporal_span: Option<Span> = variant_result.12;
+        let like_source: Option<AstObjectRef> = variant_result.13;
+        let clone_source: Option<AstObjectRef> = variant_result.14;
+        if variant == AstCreateTableVariant::Plain && options.sources.copy.is_some() {
             variant = AstCreateTableVariant::Copy;
         }
 
@@ -1794,68 +2198,34 @@ impl Parser<'_> {
             AstCreateTableVariant::Like | AstCreateTableVariant::Clone
         ) {
             let post_variant_start_idx = self.idx;
+            let post_variant_end_idx = self.created_options_end(post_variant_start_idx);
+            let text_read = post_variant_end_idx < self.table_text_read_to;
             while let Some(tok) = self.peek() {
-                if self.should_stop_scan_at_statement_start(tok) {
+                if self.idx >= post_variant_end_idx
+                    && (text_read
+                        || ends_table_text(tok)
+                        || self.should_stop_scan_at_statement_start(tok))
+                {
                     break;
                 }
-                match tok.kind {
-                    TokenKind::Eof
-                    | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                    | TokenKind::Operator(crate::lexer::Operator::Pipe) => break,
-                    _ => {
-                        let _ = self.advance();
-                    }
-                }
+                self.advance()
+                    .expect_invariant("table option token should be available after peek");
             }
-            let post_variant_end_idx = self.idx;
+            let post = self.read_created_options(post_variant_start_idx, post_variant_end_idx);
+            options = options.or(post);
 
-            if post_variant_end_idx > post_variant_start_idx {
-                let post =
-                    self.parse_create_table_options(post_variant_start_idx, post_variant_end_idx);
-                cluster_by_span = cluster_by_span.or(post.0);
-                cluster_by_exprs = cluster_by_exprs.or(post.1);
-                copy_grants_span = copy_grants_span.or(post.2);
-                copy_tags_span = copy_tags_span.or(post.3);
-                data_retention_time_in_days_span = data_retention_time_in_days_span.or(post.4);
-                max_data_extension_time_in_days_span =
-                    max_data_extension_time_in_days_span.or(post.5);
-                default_ddl_collation_span = default_ddl_collation_span.or(post.6);
-                row_access_policy_span = row_access_policy_span.or(post.7);
-                aggregation_policy_span = aggregation_policy_span.or(post.8);
-                join_policy_span = join_policy_span.or(post.9);
-                storage_lifecycle_policy_span = storage_lifecycle_policy_span.or(post.10);
-                if tag_span.is_none() {
-                    tags = post.22;
-                }
-                tag_span = tag_span.or(post.11);
-                enable_schema_evolution_span = enable_schema_evolution_span.or(post.12);
-                table_comment_span = table_comment_span.or(post.13);
-                with_row_access_policy_span = with_row_access_policy_span.or(post.14);
-                with_contact_span = with_contact_span.or(post.15);
-                change_tracking_span = change_tracking_span.or(post.16);
-                partition_by_span = partition_by_span.or(post.17);
-                dist_style = dist_style.or(post.18);
-                dist_key_present = dist_key_present || post.19;
-                sort_key = sort_key.or(post.20);
-                backup = backup.or(post.21);
-                policies = policies.or(post.23);
-                sources = sources.or(post.24);
-
-                // Update table_options_span to include post-variant options
-                let post_first = &self.tokens[post_variant_start_idx];
-                let post_last = &self.tokens[post_variant_end_idx - 1];
-                let post_span = Span {
-                    start: post_first.span.start,
-                    end: post_last.span.end,
-                };
-                table_options_span = Some(match table_options_span {
-                    Some(existing) => Span {
-                        start: existing.start.min(post_span.start),
-                        end: existing.end.max(post_span.end),
-                    },
-                    None => post_span,
-                });
+            // Update table_options_span to include post-variant options
+            if let Some(post_span) = self.tokens_span(post_variant_start_idx, post_variant_end_idx)
+            {
+                table_options_span = Some(joined(table_options_span, post_span));
                 span.end = span.end.max(post_span.end);
+            }
+
+            // BigQuery's `LIKE source … AS query`: the query fills the table.
+            if variant == AstCreateTableVariant::Like && self.word_at(self.idx, "AS") {
+                as_span = Some(self.tokens[self.idx].span);
+                ctas_query = self.created_query(&mut span);
+                variant = AstCreateTableVariant::Ctas;
             }
         }
 
@@ -1863,9 +2233,16 @@ impl Parser<'_> {
         if let Some(query_result) = &ctas_query {
             let query_end = match query_result {
                 Ok(stmt) => stmt.span().end,
-                Err(span) => span.end,
+                Err(text) => text.span.end,
             };
             span.end = query_end;
+        }
+        let with_data_clause_span = match &ctas_query {
+            Some(_) => self.take_with_data(),
+            None => None,
+        };
+        if let Some(clause) = with_data_clause_span {
+            span.end = clause.end;
         }
 
         // Shallow column/constraint splitter inside columns_span, if present.
@@ -1913,6 +2290,39 @@ impl Parser<'_> {
                 },
             )
         })?;
+        let TableOptionClauses {
+            cluster_by_span,
+            cluster_by_exprs,
+            copy_grants_span,
+            copy_tags_span,
+            data_retention_time_in_days_span,
+            max_data_extension_time_in_days_span,
+            default_ddl_collation_span,
+            row_access_policy_span,
+            with_row_access_policy_span,
+            aggregation_policy_span,
+            join_policy_span,
+            storage_lifecycle_policy_span,
+            tag_span,
+            tags,
+            enable_schema_evolution_span,
+            comment,
+            with_contact_span,
+            change_tracking_span,
+            partition_by_span,
+            partition_keys,
+            dist_style,
+            dist_key_present,
+            sort_key,
+            backup,
+            location,
+            location_credential,
+            data_source,
+            tblproperties,
+            source_options,
+            policies,
+            sources,
+        } = options;
         let (row_access_policy, row_access_policy_columns) =
             PolicyClause::parts(policies.row_access);
         let (aggregation_policy, _) = PolicyClause::parts(policies.aggregation);
@@ -1922,10 +2332,12 @@ impl Parser<'_> {
             node_id: self.id_gen.next(),
             span,
             keyword_span,
-            or_replace_span,
+            or_clause: ast_or_clause,
             scoped_span,
             temp_kind_span,
             persistence,
+            private_span,
+            flow,
             table_kind,
             table_kind_span,
             table_keyword_span,
@@ -1949,7 +2361,16 @@ impl Parser<'_> {
             clone_tblproperties_span,
             clone_location_span,
             clone_temporal_span,
+            as_span,
             ctas_query,
+            with_data_clause_span,
+            tblproperties,
+            source_options,
+            comment,
+            location,
+            location_credential,
+            data_source,
+            partition_keys,
             time_travel: time_travel
                 .map(|tt| Box::new(crate::ast::AstTimeTravelClause::SnowflakeAtBefore(tt))),
             table_options_span,
@@ -1962,7 +2383,6 @@ impl Parser<'_> {
             partition_by_span,
             copy_grants_span,
             copy_tags_span,
-            retention_span,
             change_tracking_span,
             data_retention_time_in_days_span,
             max_data_extension_time_in_days_span,
@@ -1980,7 +2400,6 @@ impl Parser<'_> {
             tag_span,
             tags,
             enable_schema_evolution_span,
-            table_comment_span,
             with_row_access_policy_span,
             with_contact_span,
             using_template_span,
@@ -2036,6 +2455,369 @@ impl Parser<'_> {
                     .eq_ignore_ascii_case("DEFAULT"))
     }
 
+    /// The index past the column definition at `i`, the column's name past:
+    /// its type, where one is written, and its options in any order, each
+    /// read whole.
+    pub(crate) fn column_definition_end(&mut self, i: usize, value: ColumnValue) -> usize {
+        // A column may have no type: `total AS price * quantity`.
+        let end = match self.column_option_end(i, value) {
+            Some(_) => i,
+            None => self.column_type_end(i).unwrap_or(i),
+        };
+        self.column_options_end(end, value)
+    }
+
+    /// The index past the column options from `i` on, and the words and
+    /// blocks of a template among them.
+    fn column_options_end(&mut self, i: usize, value: ColumnValue) -> usize {
+        let option = |p: &mut Self, at: usize| {
+            p.column_option_end(at, value)
+                .or_else(|| p.templated_option_end(at))
+        };
+        let mut end = i;
+        while let Some(next) = option(self, end).or_else(|| self.option_block_end(end, option)) {
+            end = next;
+        }
+        end
+    }
+
+    /// [`Self::column_definition_end`] in an `ALTER TABLE`, which may also
+    /// place the column: `FIRST` or `AFTER column`, more options after it.
+    pub(crate) fn altered_definition_end(&mut self, i: usize, value: ColumnValue) -> usize {
+        let end = self.column_definition_end(i, value);
+        self.placed_column_end(end, value)
+    }
+
+    /// The index past the place a column is given at `i`, and the options
+    /// after it; `i` where none is.
+    fn placed_column_end(&mut self, i: usize, value: ColumnValue) -> usize {
+        let placed = self.words_end(i, &["FIRST"]).or_else(|| {
+            self.words_end(i, &["AFTER"])
+                .and_then(|column| self.object_name_end(column))
+        });
+        placed.map_or(i, |end| self.column_options_end(end, value))
+    }
+
+    /// The index past the column whose name, a struct's field
+    /// (`address.city`) included, starts at `first`.
+    pub(crate) fn named_column_end(&mut self, first: usize) -> usize {
+        // A word the dialect reserves may name a column and no object.
+        let named = self.object_name_end(first).unwrap_or(first + 1);
+        self.column_definition_end(named, ColumnValue::Expression)
+    }
+
+    /// The index past the item of a table's definition at `first`, which
+    /// ends before `end`: a period, a constraint, an index or a column.
+    /// `first` where it starts as a constraint or an index and is not
+    /// written as one.
+    pub(crate) fn table_item_end(&mut self, first: usize, end: usize) -> usize {
+        if let Some(k) = self.words_end(first, &["PERIOD", "FOR", "SYSTEM_TIME"]) {
+            return self.parens_end(k).unwrap_or(k);
+        }
+        if !self.table_constraint_at(first, end) {
+            return self.named_column_end(first);
+        }
+        let index = self.any_words_end(first, &[&["KEY"], &["INDEX"], &["FULLTEXT"], &["SPATIAL"]]);
+        match index {
+            Some(k) => self.table_index_end(k, end),
+            None => self.table_constraint_end(first),
+        }
+        .unwrap_or(first)
+    }
+
+    /// The index past what follows the word an index in a table's
+    /// definition starts with, at `i`. A filter (`WHERE …`) runs to `end`.
+    fn table_index_end(&self, i: usize, end: usize) -> Option<usize> {
+        let k = self.added_index_end(i)?;
+        // A columnstore index may list its columns and its order.
+        let k = self.parens_end(k).unwrap_or(k);
+        let k = self
+            .any_words_end(k, &[&["INCLUDE"], &["ORDER"]])
+            .and_then(|at| self.parens_end(at))
+            .unwrap_or(k);
+        if self.word_at(k, "WHERE") {
+            return Some(end);
+        }
+        let k = self.with_parens_end(k).unwrap_or(k);
+        let k = self.filegroup_end(k).unwrap_or(k);
+        Some(
+            self.words_end(k, &["FILESTREAM_ON"])
+                .and_then(|at| self.object_name_end(at))
+                .unwrap_or(k),
+        )
+    }
+
+    /// [`Self::table_item_end`] of an item an `ALTER TABLE` adds, which ends
+    /// before `end` and may place its column.
+    pub(crate) fn added_item_end(&mut self, first: usize, end: usize) -> usize {
+        let read = self.table_item_end(first, end);
+        self.placed_column_end(read, ColumnValue::Expression)
+    }
+
+    /// The index past the column's type at `i`.
+    fn column_type_end(&mut self, i: usize) -> Option<usize> {
+        if !self.is_word_at(i) {
+            return self.data_type_end(i);
+        }
+        // `STRUCT<…>`, `ARRAY<…>`, `RANGE<…>`.
+        let angles = self
+            .tokens
+            .get(i + 1)
+            .filter(|t| matches!(t.kind, TokenKind::Operator(crate::lexer::Operator::Lt)));
+        if angles.is_some() {
+            let mut depth = 1;
+            for at in i + 2..self.tokens.len() {
+                if crate::parser::core::ends_statement(&self.tokens[at]) {
+                    return None;
+                }
+                depth = self.type_angle_depth_after(at, depth);
+                if depth == 0 {
+                    return Some(at + 1);
+                }
+            }
+            return None;
+        }
+        if let Some(end) = self.any_words_end(i, &[&["LONG", "VARCHAR"], &["LONG", "VARBINARY"]]) {
+            return Some(end);
+        }
+        // `SET('a', 'b')` and `xml(CONTENT s)` hold no length.
+        let listed = self
+            .name_span_at(i, crate::parser::core::NamePosition::DataType)
+            .map_or(i + 1, |(past, _)| past);
+        self.data_type_end(i).max(self.parens_end(listed))
+    }
+
+    /// The index past the column option at `i`, one that says more of its
+    /// type (`UNSIGNED`) included.
+    fn column_option_end(&mut self, i: usize, value: ColumnValue) -> Option<usize> {
+        const WORDS: &[&[&str]] = &[
+            &["NOT", "NULL", "NO", "INHERIT"],
+            &["NOT", "NULL"],
+            &["NULL"],
+            &["NOT", "FOR", "REPLICATION"],
+            &["VISIBLE"],
+            &["INVISIBLE"],
+            &["AUTO_INCREMENT"],
+            &["SERIAL", "DEFAULT", "VALUE"],
+            &["UNSIGNED"],
+            &["SIGNED"],
+            &["ZEROFILL"],
+            &["BINARY"],
+            &["ASCII"],
+            &["UNICODE"],
+            &["SPARSE"],
+            &["FILESTREAM"],
+            &["ROWGUIDCOL"],
+            &["HIDDEN"],
+            &["PERSISTED"],
+            &["VIRTUAL"],
+            &["STORED"],
+            &["COLUMN_SET", "FOR", "ALL_SPARSE_COLUMNS"],
+            &["DISTKEY"],
+            &["SORTKEY"],
+            &["ORDER"],
+            &["NOORDER"],
+            &["WITH", "OPTIONS"],
+            &["WITH", "VALUES"],
+            &["KEY"],
+        ];
+        const PERIODS: &[&str] = &["ROW", "TRANSACTION_ID", "SEQUENCE_NUMBER"];
+        if let Some(end) = self.any_words_end(i, WORDS) {
+            return Some(end);
+        }
+        let options = self.constraint_options_end(i);
+        if options > i {
+            return Some(options);
+        }
+        if let Some(k) = self.words_end(i, &["CONSTRAINT"]) {
+            let body = self.object_name_end(k)?;
+            return self.column_option_end(body, value);
+        }
+        if let Some(k) = self.any_words_end(i, &[&["PRIMARY", "KEY"], &["UNIQUE"]]) {
+            return Some(self.column_key_end(k));
+        }
+        if let Some(k) = self.words_end(i, &["CHECK"]) {
+            let k = self
+                .words_end(k, &["NOT", "FOR", "REPLICATION"])
+                .unwrap_or(k);
+            return self.condition_end(k);
+        }
+        if self.word_at(i, "REFERENCES") {
+            return self.foreign_key_end(i);
+        }
+        if let Some(k) = self.words_end(i, &["FOREIGN", "KEY"]) {
+            return self.foreign_key_end(k);
+        }
+        // MySQL's `ON UPDATE CURRENT_TIMESTAMP [(n)]`.
+        if let Some(k) = self.words_end(i, &["ON", "UPDATE"]) {
+            let k = self.any_words_end(
+                k,
+                &[
+                    &["CURRENT_TIMESTAMP"],
+                    &["NOW"],
+                    &["LOCALTIME"],
+                    &["LOCALTIMESTAMP"],
+                ],
+            )?;
+            return Some(self.parens_end(k).unwrap_or(k));
+        }
+        if let Some(k) = self.words_end(i, &["DEFAULT"]) {
+            return self.column_value_end(k, value);
+        }
+        let generated = self.any_words_end(
+            i,
+            &[&["GENERATED", "ALWAYS"], &["GENERATED", "BY", "DEFAULT"]],
+        );
+        if let Some(k) = self.words_end(generated.unwrap_or(i), &["AS"]) {
+            let period = PERIODS
+                .iter()
+                .find_map(|word| self.words_end(k, &[word]))
+                .and_then(|at| self.any_words_end(at, &[&["START"], &["END"]]));
+            if period.is_some() {
+                return period;
+            }
+            return match self.words_end(k, &["IDENTITY"]) {
+                Some(identity) => Some(self.parens_end(identity).unwrap_or(identity)),
+                None => self.column_value_end(k, value),
+            };
+        }
+        if let Some(k) = self.any_words_end(i, &[&["IDENTITY"], &["AUTOINCREMENT"]]) {
+            let counted = |at: usize, words: &[&[&str]]| {
+                self.any_words_end(at, words)
+                    .and_then(|number| self.number_end(number))
+                    .unwrap_or(at)
+            };
+            return Some(self.parens_end(k).unwrap_or_else(|| {
+                let start = counted(k, &[&["START", "WITH"], &["START"]]);
+                counted(start, &[&["INCREMENT", "BY"], &["INCREMENT"]])
+            }));
+        }
+        if let Some(k) = self.words_end(i, &["INDEX"]) {
+            let name = self.object_name_end(k)?;
+            let kind = self
+                .any_words_end(
+                    name,
+                    &[
+                        &["CLUSTERED"],
+                        &["NONCLUSTERED", "HASH"],
+                        &["NONCLUSTERED"],
+                        &["HASH"],
+                    ],
+                )
+                .unwrap_or(name);
+            let with = self.with_parens_end(kind).unwrap_or(kind);
+            let on = self.filegroup_end(with).unwrap_or(with);
+            return Some(
+                self.words_end(on, &["FILESTREAM_ON"])
+                    .and_then(|at| self.object_name_end(at))
+                    .unwrap_or(on),
+            );
+        }
+        // `COMMENT` and a string a comment option of a constraint does not
+        // read, then options that take one value.
+        let text = |at: usize| self.literal_end(at);
+        if let Some(k) = self.words_end(i, &["COLLATE"]) {
+            return text(k).or_else(|| self.object_name_end(k));
+        }
+        if let Some(k) = self.any_words_end(
+            i,
+            &[
+                &["CHARACTER", "SET"],
+                &["CHARSET"],
+                &["ENCODE"],
+                &["STORAGE"],
+                &["COMPRESSION"],
+                &["COLUMN_FORMAT"],
+                &["SRID"],
+                &["ENGINE_ATTRIBUTE"],
+                &["SECONDARY_ENGINE_ATTRIBUTE"],
+            ],
+        ) {
+            return self.eq_value_end(k).or_else(|| self.option_value_end(k));
+        }
+        if let Some(k) = self.any_words_end(
+            i,
+            &[
+                &["OPTIONS"],
+                &["ENCRYPTED", "WITH"],
+                &["WITH", "CONTACT"],
+                &["WITH", "TAG"],
+                &["TAG"],
+            ],
+        ) {
+            return self.parens_end(k);
+        }
+        self.masking_policy_at(i)
+            .or_else(|| self.projection_policy_at(i))
+            .or_else(|| self.mask_function_at(i))
+            .map(|clause| clause.next)
+            .or_else(|| self.dynamic_mask_at(i).map(|(_, next)| next))
+    }
+
+    /// The index past a column's default, or what it is generated from, at
+    /// `i`.
+    fn column_value_end(&mut self, i: usize, value: ColumnValue) -> Option<usize> {
+        match value {
+            ColumnValue::Expression => self.expr_end(i),
+            ColumnValue::Literal => {
+                let end = self.literal_end(i).or_else(|| self.option_value_end(i))?;
+                // `CURRENT_TIMESTAMP(3)`.
+                Some(if self.is_word_at(i) {
+                    self.parens_end(end).unwrap_or(end)
+                } else {
+                    end
+                })
+            }
+        }
+    }
+
+    /// The index past what follows a column's own `PRIMARY KEY` or `UNIQUE`
+    /// at `i`. MySQL's `ON UPDATE` there is the column's.
+    fn column_key_end(&self, i: usize) -> usize {
+        let mut k = i;
+        while let Some(next) = self.any_words_end(
+            k,
+            &[
+                &["KEY"],
+                &["NULLS", "NOT", "DISTINCT"],
+                &["NULLS", "DISTINCT"],
+                &["CLUSTERED"],
+                &["NONCLUSTERED", "HASH"],
+                &["NONCLUSTERED"],
+            ],
+        ) {
+            k = next;
+        }
+        let k = self.parens_end(k).unwrap_or(k);
+        let k = self.index_parameters_end(k);
+        if self.words_end(k, &["ON", "UPDATE"]).is_some() {
+            return k;
+        }
+        self.filegroup_end(k).unwrap_or(k)
+    }
+
+    /// What is left of the item of a table's definition over the tokens
+    /// `start..end`, past `read`, where its syntax ends. None where a
+    /// template is in the item: it may write any part of it.
+    pub(crate) fn unread_item_rest(
+        &self,
+        start: usize,
+        read: usize,
+        end: usize,
+    ) -> Option<crate::ast::UnreadText> {
+        if read >= end {
+            return None;
+        }
+        let written = self.tokens[start..end]
+            .iter()
+            .any(|t| matches!(t.kind, TokenKind::JinjaExprOpen | TokenKind::JinjaStmtOpen));
+        if written || self.span_overlaps_placeholder(self.tokens_span(start, end)?) {
+            return None;
+        }
+        self.tokens_span(read, end)
+            .map(|span| crate::ast::UnreadText { span })
+    }
+
     /// The column definition written over the tokens `start_idx..end_idx`,
     /// read as a `CREATE TABLE` column is; `None` where they are no column.
     pub(crate) fn column_as_created(
@@ -2075,45 +2857,17 @@ impl Parser<'_> {
                 j += 1;
                 continue;
             }
-            // PostgreSQL's `EXCLUDE [USING method] (…)` is a constraint, not a
-            // column named `exclude`.
-            let excludes = t0.lexeme(self.source).eq_ignore_ascii_case("EXCLUDE")
-                && self.tokens.get(j + 1).is_some_and(|next| {
-                    next.lexeme(self.source).eq_ignore_ascii_case("USING")
-                        || matches!(
-                            next.kind,
-                            TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                        )
-                });
-            // An index definition, MySQL's `{KEY | INDEX} [name] (…)` and
-            // `{FULLTEXT | SPATIAL} [KEY | INDEX] …`, T-SQL's `INDEX name …`,
-            // is an item of the table, not a column, where the dialect
-            // reserves the word that leads it (no column is named by it).
-            let lead = t0.lexeme(self.source);
-            let indexes = ["KEY", "INDEX", "FULLTEXT", "SPATIAL"]
-                .iter()
-                .any(|word| lead.eq_ignore_ascii_case(word))
-                && matches!(
-                    t0.kind,
-                    TokenKind::Keyword(_) | TokenKind::Identifier { .. }
-                )
-                && self.dialect.is_reserved_keyword(lead);
-            let is_constraint_keyword = indexes
-                || t0.lexeme(self.source).eq_ignore_ascii_case("CONSTRAINT")
-                || t0.lexeme(self.source).eq_ignore_ascii_case("PRIMARY")
-                || t0.lexeme(self.source).eq_ignore_ascii_case("UNIQUE")
-                || t0.lexeme(self.source).eq_ignore_ascii_case("FOREIGN")
-                || t0.lexeme(self.source).eq_ignore_ascii_case("CHECK")
-                || excludes;
-            if is_constraint_keyword {
+            if self.table_constraint_at(j, end_idx) {
                 // Try to parse constraint details with smart fallback
                 let details = self.parse_constraint_details(start_idx, end_idx);
                 let expressions = self.constraint_expressions(start_idx, end_idx);
+                let read = self.table_item_end(j, end_idx);
                 constraints.push(AstCreateTableConstraint {
                     node_id: self.id_gen.next(),
                     full_span,
                     details,
                     expressions,
+                    unread: self.unread_item_rest(start_idx, read, end_idx),
                 });
             } else {
                 // Column-level splitting for 3.3: name/type and key constraint spans.
@@ -2140,48 +2894,75 @@ impl Parser<'_> {
                 let mut masking_policy: Option<AstObjectRef> = None;
                 let mut masking_policy_using: Vec<Span> = Vec::new();
                 let mut projection_policy: Option<AstObjectRef> = None;
+                let mut dynamic_mask: Option<crate::ast::AstDynamicMask> = None;
                 let mut tag_span: Option<Span> = None;
                 let mut tags: Vec<crate::ast::AstTagRef> = Vec::new();
                 let mut comment_span: Option<Span> = None;
+                let mut comment: Option<Span> = None;
                 // The parenthesized condition of the column's own `CHECK`.
                 let mut inline_check_span: Option<Span> = None;
 
                 // Simple heuristic pass over the item tokens.
                 let mut i = start_idx;
-                // 1) First identifier â†’ name_span.
+                // 1) First word → name_span: a column's name, whatever the
+                // word, as no other item starts with it (`row INT`).
                 while i < end_idx {
                     let t = &self.tokens[i];
-                    if self.can_be_identifier_token(t) {
+                    if self.is_word_at(i) {
                         name_span = Some(t.span);
                         i += 1;
                         break;
                     }
                     i += 1;
                 }
+                let after_name = i;
 
                 // 2) Type tokens up to first constraint keyword. Generated-column
                 // clauses (`AS ( expr )`, `GENERATED ALWAYS ...`) end the type run;
                 // MSSQL typeless computed columns (`name AS expr`) leave it None.
                 let mut type_start: Option<u32> = None;
+                // The type's text ends before a policy clause in its run.
+                let mut data_type_span: Option<Span> = None;
+                let mut policy_seen = false;
+                // Inside `STRUCT<…>` / `ARRAY<…>` a field's own `COMMENT` or
+                // `NOT NULL` belongs to the type.
+                let mut angle_depth: u32 = 0;
                 while i < end_idx {
                     let t = &self.tokens[i];
-                    if is_column_tail_clause_lexeme(t.lexeme(self.source)) {
+                    let in_angles = angle_depth > 0;
+                    angle_depth = self.type_angle_depth_after(i, angle_depth);
+                    if !in_angles && is_column_tail_clause_lexeme(t.lexeme(self.source)) {
                         break;
                     }
-                    if matches!(t.kind, TokenKind::Keyword(Keyword::As))
-                        || self.is_generated_clause_at(i, end_idx)
+                    if !in_angles
+                        && (matches!(t.kind, TokenKind::Keyword(Keyword::As))
+                            || self.is_generated_clause_at(i, end_idx))
                     {
                         break;
                     }
                     // These clauses stay in the type run; their names are kept.
                     if projection_policy.is_none() {
                         projection_policy = self.projection_policy_at(i).map(|c| c.policy);
+                        policy_seen |= projection_policy.is_some();
                     }
                     if masking_policy.is_none() {
                         if let Some(clause) = self.mask_function_at(i) {
                             masking_policy = Some(clause.policy);
                             masking_policy_using = clause.columns;
+                            policy_seen = true;
                         }
+                    }
+                    if dynamic_mask.is_none() {
+                        if let Some((mask, _)) = self.dynamic_mask_at(i) {
+                            dynamic_mask = Some(mask);
+                            policy_seen = true;
+                        }
+                    }
+                    if !policy_seen {
+                        data_type_span = Some(Span {
+                            start: type_start.unwrap_or(t.span.start),
+                            end: t.span.end,
+                        });
                     }
                     if type_start.is_none() {
                         type_start = Some(t.span.start);
@@ -2332,10 +3113,7 @@ impl Parser<'_> {
                             end = t2.span.end;
                             j2 += 1;
                             // Stop after the string literal or first non-string token.
-                            if matches!(
-                                t2.kind,
-                                TokenKind::Literal(crate::lexer::LiteralKind::String)
-                            ) {
+                            if t2.kind.is_string_literal() {
                                 break;
                             }
                         }
@@ -2414,6 +3192,17 @@ impl Parser<'_> {
                             continue;
                         }
                     }
+                    // SQL Server dynamic data masking written after another
+                    // clause (`COLLATE`).
+                    if dynamic_mask.is_none() {
+                        if let Some((mask, next)) =
+                            self.dynamic_mask_at(i).filter(|(_, next)| *next <= end_idx)
+                        {
+                            dynamic_mask = Some(mask);
+                            i = next;
+                            continue;
+                        }
+                    }
                     // Column-level masking policy: [WITH] MASKING POLICY ...
                     // Triggers on MASKING, or on a leading WITH directly before it.
                     if masking_policy_span.is_none()
@@ -2469,6 +3258,7 @@ impl Parser<'_> {
                         if let Some((_, read)) =
                             self.parenthesised_tag_list_at(tag_at + 1, TagListShape::Assignments)
                         {
+                            self.record_tag_list_secrets(&read);
                             tags = read;
                         }
                         let start = t.span.start;
@@ -2518,10 +3308,8 @@ impl Parser<'_> {
                             let t2 = &self.tokens[j2];
                             end = t2.span.end;
                             j2 += 1;
-                            if matches!(
-                                t2.kind,
-                                TokenKind::Literal(crate::lexer::LiteralKind::String)
-                            ) {
+                            if t2.kind.is_string_literal() {
+                                comment = Some(t2.span);
                                 break;
                             }
                         }
@@ -2683,7 +3471,9 @@ impl Parser<'_> {
                             // Capture CHECK expression span (starts at first LParen after CHECK)
                             if check_expr_span.is_none()
                                 && constraint_type_keyword.is_some()
-                                && self.tokens[constraint_type_keyword.unwrap().0 as usize]
+                                && self.tokens[constraint_type_keyword
+                                    .expect_invariant("checked is_some above")
+                                    .0 as usize]
                                     .lexeme(self.source)
                                     .eq_ignore_ascii_case("CHECK")
                                 && matches!(
@@ -2859,11 +3649,28 @@ impl Parser<'_> {
                 let check_expr = inline_check_span
                     .and_then(|span| self.expr_written_at(span))
                     .map(Box::new);
+                // The values written into the column: its default, the
+                // expression it is generated from, its identity's seed.
+                if let Some(name) = name_span {
+                    for value in [default_expr.as_deref(), virtual_expr.as_deref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        self.record_written_literal(name, value);
+                    }
+                    if let Some(identity) = identity_or_autoincrement_span {
+                        self.record_assigned_seed(name, identity);
+                    }
+                }
+                let read = self.table_item_end(after_name.saturating_sub(1), end_idx);
+                let unread = self.unread_item_rest(start_idx, read, end_idx);
                 columns.push(AstCreateTableColumn {
                     node_id: self.id_gen.next(),
+                    unread,
                     full_span,
                     name_span,
                     type_span,
+                    data_type_span,
                     collate_span,
                     not_null_span,
                     default_expr_span,
@@ -2879,9 +3686,11 @@ impl Parser<'_> {
                     masking_policy,
                     masking_policy_using,
                     projection_policy,
+                    dynamic_mask,
                     tag_span,
                     tags,
                     comment_span,
+                    comment,
                     default_expr,
                     virtual_expr,
                     check_expr,
@@ -2966,7 +3775,7 @@ impl Parser<'_> {
             let mut from = open + 1;
             while from < close {
                 let to = outside(from, close, ",").unwrap_or(close);
-                read.push((from, outside(from, to, "WITH")?));
+                read.push((from, self.expr_end(from).filter(|&past| past <= to)?));
                 from = to + 1;
             }
             if let Some(at) = outside(close + 1, end_idx, "WHERE") {
@@ -3041,6 +3850,27 @@ impl Parser<'_> {
         })
     }
 
+    /// Records, to be masked out of every output, the value of the T-SQL
+    /// `[CONSTRAINT name] DEFAULT <value> FOR <column>` constraint written
+    /// from `start_idx` to `end_idx` ([`Self::constraint_default`]) where
+    /// the column's name names a secret: a default is a value written into
+    /// its column.
+    pub(crate) fn record_constraint_default_secrets(&mut self, start_idx: usize, end_idx: usize) {
+        use crate::parser::principal::next_non_trivia_idx;
+        let Some(value) = self.constraint_default(start_idx, end_idx) else {
+            return;
+        };
+        let past = self.tokens.partition_point(|t| t.span.start < value.end);
+        let column = next_non_trivia_idx(self.tokens, past)
+            .filter(|&at| at < end_idx && self.word_at(at, "FOR"))
+            .and_then(|at| next_non_trivia_idx(self.tokens, at + 1))
+            .filter(|&at| at < end_idx);
+        let written = self.expr_written_at(value);
+        if let (Some(column), Some(written)) = (column, written) {
+            self.record_written_literal(self.tokens[column].span, &written);
+        }
+    }
+
     /// Parse constraint details for PRIMARY KEY, UNIQUE, or FOREIGN KEY.
     /// Returns None if the constraint cannot be parsed (e.g., CHECK constraints,
     /// or complex property clauses that we don't handle yet).
@@ -3048,6 +3878,41 @@ impl Parser<'_> {
     /// This method uses safe token access through bounds checking since it operates
     /// on a pre-determined token range from build_create_table_item. The range
     /// represents a single table constraint item isolated by comma separation.
+    /// The pipeline expectation the tokens `start..end` write:
+    /// `CONSTRAINT <name> EXPECT (<condition>) [ON VIOLATION {FAIL UPDATE |
+    /// DROP ROW}]`.
+    fn expectation_in(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> Option<crate::ast::AstConstraintDetails> {
+        use crate::ast::AstExpectationAction;
+        let name_at = self.words_end(start, &["CONSTRAINT"])?;
+        if !(self.is_word_at(name_at) && self.word_at(name_at + 1, "EXPECT")) {
+            return None;
+        }
+        let open = name_at + 2;
+        let past = self.parens_end(open).filter(|past| *past <= end)?;
+        let condition = self.expr_of_tokens(open + 1, past - 1).map(Box::new);
+        let on_violation = match self.words_end(past, &["ON", "VIOLATION"]) {
+            Some(at) if self.words_end(at, &["DROP", "ROW"]).is_some() => {
+                AstExpectationAction::DropRow
+            }
+            Some(at) if self.words_end(at, &["FAIL", "UPDATE"]).is_some() => {
+                AstExpectationAction::FailUpdate
+            }
+            Some(_) | None => AstExpectationAction::Warn,
+        };
+        Some(crate::ast::AstConstraintDetails {
+            node_id: self.id_gen.next(),
+            name: Some(self.tokens[name_at].span),
+            kind: crate::ast::AstConstraintKind::Expect {
+                condition,
+                on_violation,
+            },
+        })
+    }
+
     pub(crate) fn parse_constraint_details(
         &mut self,
         start_idx: usize,
@@ -3055,6 +3920,9 @@ impl Parser<'_> {
     ) -> Option<crate::ast::AstConstraintDetails> {
         if end_idx <= start_idx {
             return None;
+        }
+        if let Some(expectation) = self.expectation_in(start_idx, end_idx) {
+            return Some(expectation);
         }
 
         let mut idx = start_idx;
@@ -3384,14 +4252,15 @@ impl Parser<'_> {
                 continue;
             }
 
-            if found_cluster
-                && found_by
-                && matches!(
+            if found_cluster && found_by {
+                // The keys follow `BY`: in parentheses, or as BigQuery's
+                // list written without them.
+                if matches!(
                     tok.kind,
                     TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                )
-            {
-                paren_idx = Some(idx);
+                ) {
+                    paren_idx = Some(idx);
+                }
                 break;
             }
 
@@ -3400,6 +4269,30 @@ impl Parser<'_> {
 
         let paren_idx = match paren_idx {
             Some(p) => p,
+            None if found_by && idx < end_idx => {
+                self.idx = idx;
+                let mut exprs = Vec::new();
+                while self.idx < end_idx {
+                    match self.parse_expr() {
+                        Ok(expr) => exprs.push(expr),
+                        Err(_) => {
+                            self.idx = saved_idx;
+                            return None;
+                        }
+                    }
+                    let comma = self.idx < end_idx
+                        && matches!(
+                            self.tokens[self.idx].kind,
+                            TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+                        );
+                    if !comma {
+                        break;
+                    }
+                    self.idx += 1;
+                }
+                self.idx = saved_idx;
+                return (!exprs.is_empty()).then_some(exprs);
+            }
             None => {
                 self.idx = saved_idx;
                 return None; // No opening paren found
@@ -3508,27 +4401,58 @@ impl Parser<'_> {
             .ok_or_eof(self.current_span(), vec!["UNDROP".to_string()])?;
         let undrop_span = undrop_tok.span;
 
-        // TABLE - this IS a keyword (unlike DATABASE/SCHEMA which are identifiers)
+        // `TABLE`, or Databricks' `MATERIALIZED VIEW` or `VOLUME`.
         let table_tok = self
             .advance()
             .ok_or_eof(self.current_span(), vec!["TABLE".to_string()])?;
-
-        if !matches!(table_tok.kind, TokenKind::Keyword(Keyword::Table)) {
+        let (table_span, object) = if matches!(table_tok.kind, TokenKind::Keyword(Keyword::Table)) {
+            (table_tok.span, crate::ast::AstUndropObject::Table)
+        } else if table_tok.lexeme(self.source).eq_ignore_ascii_case("VOLUME") {
+            (table_tok.span, crate::ast::AstUndropObject::Volume)
+        } else if table_tok
+            .lexeme(self.source)
+            .eq_ignore_ascii_case("MATERIALIZED")
+            && self.word_at(self.idx, "VIEW")
+        {
+            let view = self
+                .advance()
+                .ok_or_eof(self.current_span(), vec!["VIEW".to_string()])?;
+            (
+                Span {
+                    start: table_tok.span.start,
+                    end: view.span.end,
+                },
+                crate::ast::AstUndropObject::MaterializedView,
+            )
+        } else {
             return Err(ParseError::new(
                 table_tok.span,
                 ParseErrorKind::InvalidStatement {
                     message: format!("Expected TABLE, found '{}'", table_tok.lexeme(self.source)),
                 },
             ));
-        }
-        let table_span = table_tok.span;
+        };
 
-        // Table name (may be qualified: db.schema.table)
-        let name_span = self.parse_qualified_name_span()?;
+        // `WITH ID '<id>'` names the relation by its id; else its name
+        // (may be qualified: db.schema.table).
+        let id = self
+            .words_end(self.idx, &["WITH", "ID"])
+            .and_then(|i| self.tokens.get(i))
+            .filter(|t| t.kind.is_string_literal())
+            .map(|t| t.span);
+        let target = match id {
+            Some(id) => {
+                self.idx += 3;
+                crate::ast::AstUndropTarget::Id(id)
+            }
+            None => crate::ast::AstUndropTarget::Name(self.parse_qualified_name_span()?),
+        };
+        let (crate::ast::AstUndropTarget::Name(end) | crate::ast::AstUndropTarget::Id(end)) =
+            target;
 
         let span = Span {
             start: undrop_span.start,
-            end: name_span.end,
+            end: end.end,
         };
 
         Ok(AstStmt::UndropTable(Box::new(crate::ast::AstUndropTable {
@@ -3536,7 +4460,8 @@ impl Parser<'_> {
             span,
             undrop_span,
             table_span,
-            name_span,
+            object,
+            target,
         })))
     }
 }

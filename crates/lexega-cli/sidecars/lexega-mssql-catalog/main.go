@@ -70,6 +70,9 @@ type CatalogTable struct {
 	Name    CatalogIdent    `json:"name"`
 	Kind    string          `json:"kind,omitempty"`
 	Columns []CatalogColumn `json:"columns,omitempty"`
+	// ColumnsInOrder says Columns lists the table's columns in the order
+	// the table declares them.
+	ColumnsInOrder bool `json:"columns_in_order,omitempty"`
 
 	RowCountEstimate *uint64 `json:"row_count_estimate,omitempty"`
 	BytesEstimate    *uint64 `json:"bytes_estimate,omitempty"`
@@ -577,7 +580,9 @@ ORDER BY s.name, o.name, c.column_id`, dbq, dbq, dbq, dbq))
 		}
 		n := nullable
 		col.Nullable = &n
+		// The rows come in column_id order: the order the table declares.
 		t.Columns = append(t.Columns, col)
+		t.ColumnsInOrder = true
 	}
 
 	// 4) Primary key / unique constraints.

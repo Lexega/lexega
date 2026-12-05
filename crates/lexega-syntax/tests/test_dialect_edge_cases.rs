@@ -1088,7 +1088,7 @@ fn select_aliases(sql: &str, dialect: &dyn Dialect) -> Option<Vec<Option<String>
             .iter()
             .map(|item| match &item.kind {
                 ProjectionItemKind::SelectItem(item) => item.alias.as_ref().map(|alias| {
-                    let span = alias.ident.span;
+                    let span = alias.name().expect("a name").span;
                     sql[span.start as usize..span.end as usize].to_string()
                 }),
                 ProjectionItemKind::JinjaBlock(_) => None,

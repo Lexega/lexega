@@ -25,7 +25,6 @@ use crate::ast::{
 };
 use crate::dialect::Dialect;
 use crate::error::{ParseError, ParseResult, ParseResultExt};
-use crate::lexer::token::LiteralKind;
 use crate::lexer::{
     decode_string_literal, tokenize_with_dialect, DecodedString, Keyword, Operator, Punctuation,
     Span, Token, TokenKind, Trivia,
@@ -74,7 +73,9 @@ impl<'a> Parser<'a> {
         }
         let query_literal = self.unload_query_literal();
         let query_span = self.consume_balanced_parens()?;
-        let source = query_literal.and_then(|literal| self.unload_query(literal));
+        let source = query_literal
+            .and_then(|literal| self.unload_query(literal))
+            .ok_or(crate::ast::UnreadText { span: query_span });
 
         // TO 'location'
         let to_tok = self
@@ -93,16 +94,14 @@ impl<'a> Parser<'a> {
             self.current_span(),
             vec!["destination location string".to_string()],
         )?;
-        let (location_url, location_url_span) =
-            if matches!(loc_tok.kind, TokenKind::Literal(LiteralKind::String)) {
-                (
-                    decode_string_literal(loc_tok.lexeme(self.source), self.dialect)
-                        .map(|d| d.value),
-                    Some(loc_tok.span),
-                )
-            } else {
-                (None, None)
-            };
+        let (location_url, location_url_span) = if loc_tok.kind.is_string_literal() {
+            (
+                decode_string_literal(loc_tok.lexeme(self.source), self.dialect).map(|d| d.value),
+                Some(loc_tok.span),
+            )
+        } else {
+            (None, None)
+        };
         let to_span = Span {
             start: to_start,
             end: loc_tok.span.end,
@@ -131,16 +130,13 @@ impl<'a> Parser<'a> {
         let at = self.idx;
         self.advance();
         let first = self.peek_non_trivia();
-        let literal =
-            if first.is_some_and(|t| matches!(t.kind, TokenKind::Literal(LiteralKind::String))) {
-                self.advance().map(|t| t.span)
-            } else if first
-                .is_some_and(|t| matches!(t.kind, TokenKind::Literal(LiteralKind::StringFragment)))
-            {
-                self.parse_string_with_jinja().ok().map(|e| e.span())
-            } else {
-                None
-            };
+        let literal = if first.is_some_and(|t| t.kind.is_string_literal()) {
+            self.advance().map(|t| t.span)
+        } else if first.is_some_and(|t| t.kind.is_string_fragment()) {
+            self.parse_string_with_jinja().ok().map(|e| e.span())
+        } else {
+            None
+        };
         let closed = self
             .peek_non_trivia()
             .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::RParen)));
@@ -162,10 +158,12 @@ impl<'a> Parser<'a> {
             .get(literal.start as usize..literal.end as usize)
             .and_then(|raw| decode_string_literal(raw, self.dialect))
             .filter(|decoded| decoded.closed)?;
-        let (tokens, as_written) = tokens_at_source(self.source, literal, &decoded, self.dialect)?;
+        let (tokens, written) = tokens_at_source(self.source, literal, &decoded, self.dialect)?;
+        let as_written = written.iter().all(|&token| token);
         let mut reader = Parser::with_dialect(self.source, &tokens, self.dialect);
         reader.id_gen = Rc::clone(&self.id_gen);
         reader.placeholder_spans = self.placeholder_spans.clone();
+        reader.unknown_text = self.unknown_text.clone();
         let query = as_written.then(|| reader.read_whole_statement()).flatten();
         if query.is_none() {
             reader.record_unparsed_secrets(0, tokens.len());
@@ -221,7 +219,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 if let Some(blob) = self.peek_non_trivia() {
-                    if matches!(blob.kind, TokenKind::Literal(LiteralKind::String)) {
+                    if blob.kind.is_string_literal() {
                         let blob_span = blob.span;
                         self.advance();
                         end = blob_span.end;
@@ -251,7 +249,7 @@ impl<'a> Parser<'a> {
                     self.redaction_spans.extend(self.secret_value_at(self.idx));
                 }
                 if let Some(val) = self.peek_non_trivia() {
-                    if matches!(val.kind, TokenKind::Literal(LiteralKind::String)) {
+                    if val.kind.is_string_literal() {
                         let val_span = val.span;
                         let written = val.lexeme(self.source);
                         let text = decode_string_literal(written, self.dialect)
@@ -387,14 +385,13 @@ impl<'a> Parser<'a> {
 /// literal (`''NV''` is the token `'NV'`). A token whose text is written
 /// nowhere as it reads (a quote or escape inside it) spans the whole text
 /// that writes it, where a reader would read the escaped text: the second
-/// value says whether every token holds its own text, so the tokens can be
-/// read as SQL.
+/// value says, for each token, whether it holds its own text.
 pub(crate) fn tokens_at_source(
     source: &str,
     literal: Span,
     decoded: &DecodedString,
     dialect: &dyn Dialect,
-) -> Option<(Vec<Token>, bool)> {
+) -> Option<(Vec<Token>, Vec<bool>)> {
     // The source text writing the character of each byte of the value.
     let mut written: Vec<Span> = Vec::with_capacity(decoded.value.len());
     for (c, at) in decoded.value.chars().zip(&decoded.sources) {
@@ -442,16 +439,14 @@ pub(crate) fn tokens_at_source(
             })
             .collect::<Option<Vec<_>>>()
     };
-    let mut as_written = true;
+    let mut written = Vec::new();
     let mut tokens = Vec::new();
     for token in tokenize_with_dialect(&decoded.value, dialect).tokens {
-        let span = match token_at(token.span) {
-            Some(span) => span,
-            None => {
-                as_written = false;
-                cover(token.span)?
-            }
+        let (span, as_written) = match token_at(token.span) {
+            Some(span) => (span, true),
+            None => (cover(token.span)?, false),
         };
+        written.push(as_written);
         tokens.push(Token {
             span,
             leading_trivia: trivia_at(token.leading_trivia)?,
@@ -459,5 +454,5 @@ pub(crate) fn tokens_at_source(
             kind: token.kind,
         });
     }
-    Some((tokens, as_written))
+    Some((tokens, written))
 }

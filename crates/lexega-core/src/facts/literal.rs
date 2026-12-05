@@ -73,39 +73,70 @@ pub enum LiteralValue {
 }
 
 impl LiteralValue {
-    /// This literal as a report prints it where its source is masked: each
-    /// string it holds masked, and a number, a binary value, a date, a time
-    /// or an interval masked whole; a truth value and NULL as they are.
-    pub(crate) fn masked(&self) -> LiteralValue {
-        let masked = || LiteralValue::Other {
-            repr: super::MASKED_VALUE.to_string(),
+    /// This literal as a report prints it, where that differs, `print`
+    /// giving how a text of it prints ([`super::identity::TextOrigin::printed_text`]):
+    /// each string it holds as `print` gives it, and a number, a binary
+    /// value, a date, a time or an interval masked whole where `print`
+    /// masks its text; a truth value and NULL as they are.
+    pub(crate) fn printed(&self, print: &dyn Fn(&str) -> Option<String>) -> Option<LiteralValue> {
+        let whole = |text: String| {
+            print(&text).is_some().then(|| LiteralValue::Other {
+                repr: super::MASKED_VALUE.to_string(),
+            })
         };
         match self {
-            LiteralValue::Integer { .. }
-            | LiteralValue::Decimal { .. }
-            | LiteralValue::Float { .. }
-            | LiteralValue::Date { .. }
-            | LiteralValue::Time { .. }
-            | LiteralValue::Timestamp { .. }
-            | LiteralValue::Interval(_)
-            | LiteralValue::Bytes { .. } => masked(),
+            LiteralValue::Integer { value } => whole(value.to_string()),
+            LiteralValue::Decimal { repr, .. } => whole(repr.clone()),
+            LiteralValue::Float { value } => whole(value.to_string()),
+            LiteralValue::Date { value } => whole(value.to_string()),
+            LiteralValue::Time { value } => whole(value.to_string()),
+            LiteralValue::Timestamp { value } => whole(value.to_string()),
+            LiteralValue::Interval(_) | LiteralValue::Bytes { .. } => whole(String::new()),
             LiteralValue::String { .. } | LiteralValue::Other { .. } => {
                 let mut literal = self.clone();
+                let mut changed = false;
                 literal.for_each_written_text_mut(&mut |text| {
-                    *text = super::MASKED_VALUE.to_string();
+                    if let Some(printed) = print(text) {
+                        *text = printed;
+                        changed = true;
+                    }
                 });
-                literal
+                changed.then_some(literal)
             }
-            LiteralValue::Array { elements } => LiteralValue::Array {
-                elements: elements.iter().map(LiteralValue::masked).collect(),
-            },
-            LiteralValue::Object { fields } => LiteralValue::Object {
-                fields: fields
+            LiteralValue::Array { elements } => {
+                let printed: Vec<Option<LiteralValue>> = elements
                     .iter()
-                    .map(|(key, value)| (key.clone(), value.masked()))
-                    .collect(),
-            },
-            LiteralValue::Null | LiteralValue::Bool { .. } => self.clone(),
+                    .map(|element| element.printed(print))
+                    .collect();
+                printed
+                    .iter()
+                    .any(Option::is_some)
+                    .then(|| LiteralValue::Array {
+                        elements: printed
+                            .into_iter()
+                            .zip(elements)
+                            .map(|(printed, element)| printed.unwrap_or_else(|| element.clone()))
+                            .collect(),
+                    })
+            }
+            LiteralValue::Object { fields } => {
+                let printed: Vec<(&String, &LiteralValue, Option<LiteralValue>)> = fields
+                    .iter()
+                    .map(|(key, value)| (key, value, value.printed(print)))
+                    .collect();
+                printed
+                    .iter()
+                    .any(|(_, _, printed)| printed.is_some())
+                    .then(|| LiteralValue::Object {
+                        fields: printed
+                            .into_iter()
+                            .map(|(key, value, printed)| {
+                                (key.clone(), printed.unwrap_or_else(|| value.clone()))
+                            })
+                            .collect(),
+                    })
+            }
+            LiteralValue::Null | LiteralValue::Bool { .. } => None,
         }
     }
 

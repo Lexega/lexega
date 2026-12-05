@@ -20,9 +20,11 @@
 use crate::ast::types::{
     AstMysqlUnlockTables, AstPgAlterTableTriggerState, AstPgCluster, AstPgCreateRule,
     AstPgDropExtension, AstPgDropIndex, AstPgDropRule, AstPgDropSequence, AstPgDropType,
-    AstPgListen, AstPgLockTable, AstPgNotify, AstPgSet, AstPgSimpleUtility, AstPgUnlisten, AstStmt,
-    PgAlterTableTriggerStateAction, PgAlterTableTriggerStateTarget, PgCascadeRestrict, PgSetKind,
+    AstPgListen, AstPgLockTable, AstPgNotify, AstPgSet, AstPgSimpleUtility, AstPgUnlisten,
+    AstSettingValue, AstSettingValueKind, AstStmt, PgAlterTableTriggerStateAction,
+    PgAlterTableTriggerStateTarget, PgCascadeRestrict, PgSetKind,
 };
+use crate::ast::AstOrWord;
 use crate::error::{ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Operator, Punctuation, Span, TokenKind};
 use crate::parser::core::{NamePosition, Parser};
@@ -31,36 +33,6 @@ impl<'a> Parser<'a> {
     // =======================================================================
     // Helpers
     // =======================================================================
-
-    /// Consume all tokens until (but not including) a semicolon, a `)` it
-    /// did not open (the one closing a rule's command list) or EOF.
-    /// Returns the end of everything consumed, `start` where nothing is.
-    /// The text is not read: its secrets are recorded as unparsed text's are.
-    fn consume_until_semi(&mut self, start: u32) -> u32 {
-        let from = self.idx;
-        let mut end = start;
-        let mut open = 0usize;
-        while let Some(tok) = self.peek_non_trivia() {
-            let kind = &tok.kind;
-            if matches!(kind, TokenKind::Punctuation(Punctuation::Semi)) {
-                break;
-            }
-            if matches!(kind, TokenKind::Punctuation(Punctuation::LParen)) {
-                open += 1;
-            } else if matches!(kind, TokenKind::Punctuation(Punctuation::RParen)) {
-                match open.checked_sub(1) {
-                    Some(inner) => open = inner,
-                    None => break,
-                }
-            }
-            let Some(consumed) = self.advance() else {
-                break;
-            };
-            end = consumed.span.end;
-        }
-        self.record_unparsed_secrets(from, self.idx);
-        end
-    }
 
     /// Build a simple utility statement from a consumed span.
     fn make_pg_simple(
@@ -138,13 +110,13 @@ impl<'a> Parser<'a> {
             let comma = tokens.get(self.idx)?;
             let literal = tokens.get(self.idx + 1)?;
             (matches!(comma.kind, TokenKind::Punctuation(Punctuation::Comma))
-                && matches!(
-                    literal.kind,
-                    TokenKind::Literal(crate::lexer::LiteralKind::String)
-                ))
+                && literal.kind.is_string_literal())
             .then_some(literal.span)
         });
-        let end = self.consume_until_semi(channel.map_or(tok.span.end, |name| name.end));
+        let read_end = channel.map_or(tok.span.end, |name| name.end);
+        let end = self
+            .record_unparsed_secrets_of(|p| p.consume_nested_statement_rest())
+            .map_or(read_end, |rest| rest.end);
         Ok(AstStmt::PgNotify(Box::new(AstPgNotify {
             node_id: self.id_gen.next(),
             span: Span { start, end },
@@ -202,14 +174,103 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["LOCK".to_string()])?; // consume LOCK
         let start = tok.span.start;
+        self.skip_trivia();
         let from = self.idx;
-        let end = self.consume_until_semi(tok.span.end);
+        let past = self.lock_end(from);
+        self.record_unparsed_secrets_of(|p| p.idx = past);
+        let end = self
+            .tokens_span(from, past)
+            .map_or(tok.span.end, |read| read.end);
         let tables = self.lock_tables(from, self.idx);
         Ok(AstStmt::PgLockTable(Box::new(AstPgLockTable {
             node_id: self.id_gen.next(),
             span: Span { start, end },
             tables,
         })))
+    }
+
+    /// The index past what a `LOCK` whose next token is `from` writes:
+    /// MySQL's `INSTANCE FOR BACKUP`, or the tables, each `[ONLY] name [*]`
+    /// or MySQL's `name [[AS] alias] <lock type>`, and PostgreSQL's
+    /// `[IN <mode> MODE] [NOWAIT]` after them; `from` where none is written.
+    /// A name an alias could be is one only where a lock type follows it.
+    fn lock_end(&self, from: usize) -> usize {
+        const TYPES: &[&[&str]] = &[
+            &["READ", "LOCAL"],
+            &["READ"],
+            &["WRITE"],
+            &["LOW_PRIORITY", "WRITE"],
+        ];
+        const MODES: &[&[&str]] = &[
+            &["ACCESS", "SHARE"],
+            &["ACCESS", "EXCLUSIVE"],
+            &["ROW", "SHARE"],
+            &["ROW", "EXCLUSIVE"],
+            &["SHARE", "UPDATE", "EXCLUSIVE"],
+            &["SHARE", "ROW", "EXCLUSIVE"],
+            &["SHARE"],
+            &["EXCLUSIVE"],
+        ];
+        if let Some(end) = self.words_end(from, &["INSTANCE", "FOR", "BACKUP"]) {
+            return end;
+        }
+        // A name, any part of which may be a psql variable (`:sch.t`, `:"t"`).
+        let part = |at: usize| {
+            let first = self.tokens.get(at)?;
+            let variable = self
+                .tokens
+                .get(at + 1)
+                .is_some_and(|name| super::principal::is_bind_reference(first, name));
+            match variable {
+                true => Some(at + 2),
+                false => self
+                    .object_name_end(at)
+                    .or_else(|| self.can_be_identifier_token(first).then_some(at + 1)),
+            }
+        };
+        let name = |at: usize| {
+            let mut end = part(at)?;
+            while let Some(next) = self
+                .tokens
+                .get(end)
+                .filter(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::Dot)))
+                .and_then(|_| part(end + 1))
+            {
+                end = next;
+            }
+            Some(end)
+        };
+        let lock_type = |at: usize| self.any_words_end(at, TYPES);
+        let table = |at: usize| {
+            let only = self.words_end(at, &["ONLY"]).and_then(name);
+            let end = only.or_else(|| name(at))?;
+            let star = self
+                .tokens
+                .get(end)
+                .filter(|t| matches!(t.kind, TokenKind::Operator(Operator::Star)))
+                .map(|_| end + 1);
+            let alias = self.words_end(end, &["AS"]).unwrap_or(end);
+            let aliased = || self.object_name_end(alias).and_then(lock_type);
+            Some(
+                star.or_else(|| lock_type(end))
+                    .or_else(aliased)
+                    .unwrap_or(end),
+            )
+        };
+        let tables = |at: usize| self.comma_list_end(at, table);
+        let Some(end) = self
+            .any_words_end(from, &[&["TABLE"], &["TABLES"]])
+            .and_then(tables)
+            .or_else(|| tables(from))
+        else {
+            return from;
+        };
+        let mode = self.words_end(end, &["IN"]).and_then(|mode| {
+            let named = self.any_words_end(mode, MODES);
+            self.words_end(named.or_else(|| self.template_word_end(mode))?, &["MODE"])
+        });
+        let end = mode.unwrap_or(end);
+        self.words_end(end, &["NOWAIT"]).unwrap_or(end)
     }
 
     /// The tables of the `LOCK` statement whose tokens after `LOCK` are
@@ -244,7 +305,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Whether the token at `i` is a comma.
-    fn comma_at(&self, i: usize) -> bool {
+    pub(crate) fn comma_at(&self, i: usize) -> bool {
         self.tokens
             .get(i)
             .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::Comma)))
@@ -284,14 +345,7 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let start = create_tok.span.start;
-        let or_replace = matches!(
-            self.peek_non_trivia().map(|t| &t.kind),
-            Some(TokenKind::Keyword(Keyword::Or))
-        );
-        if or_replace {
-            self.advance(); // OR
-            self.expect_keyword(Keyword::Replace)?;
-        }
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
         self.advance()
             .ok_or_eof(self.current_span(), vec!["RULE".to_string()])?;
         let rule_name = self.parse_qualified_name_span()?;
@@ -339,20 +393,28 @@ impl<'a> Parser<'a> {
         let actions = match self.parse_pg_rule_actions() {
             Ok((actions, actions_end)) => {
                 end = actions_end;
-                actions
+                Ok(actions)
             }
             // Commands that do not parse to the statement's end are kept as
             // written, unread.
             Err(_) => {
                 self.idx = actions_from;
-                end = self.consume_until_semi(end);
-                Vec::new()
+                let from = self
+                    .tokens
+                    .get(actions_from)
+                    .map_or(end, |tok| tok.span.start);
+                end = self
+                    .record_unparsed_secrets_of(|p| p.consume_nested_statement_rest())
+                    .map_or(end, |rest| rest.end);
+                Err(crate::ast::UnreadText {
+                    span: Span { start: from, end },
+                })
             }
         };
         Ok(AstStmt::PgCreateRule(Box::new(AstPgCreateRule {
             node_id: self.id_gen.next(),
             span: Span { start, end },
-            or_replace,
+            or_clause: or_clause.clause(),
             rule_name,
             event,
             table_name,
@@ -414,7 +476,10 @@ impl<'a> Parser<'a> {
             self.current_span(),
             vec!["NOTHING or a command".to_string()],
         )?;
-        if matches!(tok.kind, TokenKind::Keyword(Keyword::Nothing)) {
+        // `NOTHING` is a keyword in some dialects and a word in others.
+        if matches!(tok.kind, TokenKind::Keyword(Keyword::Nothing))
+            || tok.lexeme(self.source).eq_ignore_ascii_case("NOTHING")
+        {
             let end = tok.span.end;
             self.advance();
             return Ok((Vec::new(), end));
@@ -467,7 +532,8 @@ impl<'a> Parser<'a> {
     }
 
     // =======================================================================
-    // CREATE AGGREGATE name (args) (options)
+    // CREATE [OR REPLACE] AGGREGATE name (args) (options)
+    // CREATE AGGREGATE name (parameters) RETURNS type EXTERNAL NAME name
     // =======================================================================
 
     pub(crate) fn try_parse_pg_create_aggregate_stmt(&mut self) -> ParseResult<AstStmt> {
@@ -476,9 +542,39 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?; // CREATE
         let start = create_tok.span.start;
-        self.advance(); // AGGREGATE identifier
-        let end = self.consume_until_semi(start);
+        self.skip_trivia();
+        let first = self.idx;
+        let past = self.aggregate_end(first);
+        self.record_unparsed_secrets_of(|p| p.idx = past);
+        let end = self
+            .tokens_span(first, past)
+            .map_or(create_tok.span.end, |read| read.end);
         Ok(self.make_pg_simple(start, end, AstStmt::PgCreateAggregate))
+    }
+
+    /// The index past what a `CREATE` writes at `i`: `[OR REPLACE] AGGREGATE
+    /// name (…)`, then PostgreSQL's definition `(…)` (its old syntax has only
+    /// that list) or T-SQL's `RETURNS type EXTERNAL NAME name`.
+    fn aggregate_end(&self, i: usize) -> usize {
+        let word = self.words_end(i, &["OR", "REPLACE"]).unwrap_or(i);
+        let Some(name) = self.words_end(word, &["AGGREGATE"]) else {
+            return word;
+        };
+        let Some(named) = self.object_name_end(name) else {
+            return name;
+        };
+        let Some(arguments) = self.parens_end(named) else {
+            return named;
+        };
+        let external = || {
+            let returns = self.words_end(arguments, &["RETURNS"])?;
+            let returned = self.option_value_end(returns)?;
+            let returned = self.parens_end(returned).unwrap_or(returned);
+            self.object_name_end(self.words_end(returned, &["EXTERNAL", "NAME"])?)
+        };
+        self.parens_end(arguments)
+            .or_else(external)
+            .unwrap_or(arguments)
     }
 
     // =======================================================================
@@ -492,7 +588,9 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?; // CREATE
         let start = create_tok.span.start;
         self.advance(); // OPERATOR identifier
-        let end = self.consume_until_semi(start);
+        let end = self
+            .record_unparsed_secrets_of(|p| p.consume_nested_statement_rest())
+            .map_or(start, |rest| rest.end);
         Ok(self.make_pg_simple(start, end, AstStmt::PgCreateOperator))
     }
 
@@ -509,7 +607,9 @@ impl<'a> Parser<'a> {
         let start = alter_tok.span.start;
         self.advance(); // SYSTEM (identifier)
         self.record_setting_secrets(self.idx);
-        let end = self.consume_until_semi(start);
+        let end = self
+            .record_unparsed_secrets_of(|p| p.consume_nested_statement_rest())
+            .map_or(start, |rest| rest.end);
         Ok(self.make_pg_simple(start, end, AstStmt::PgAlterSystem))
     }
 
@@ -524,7 +624,9 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["ALTER".to_string()])?; // ALTER
         let start = alter_tok.span.start;
         self.advance(); // TABLESPACE (identifier)
-        let end = self.consume_until_semi(start);
+        let end = self
+            .record_unparsed_secrets_of(|p| p.consume_nested_statement_rest())
+            .map_or(start, |rest| rest.end);
         Ok(self.make_pg_simple(start, end, AstStmt::PgAlterTablespace))
     }
 
@@ -539,7 +641,9 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["DROP".to_string()])?; // DROP
         let start = drop_tok.span.start;
         self.advance(); // OWNED (identifier)
-        let end = self.consume_until_semi(start);
+        let end = self
+            .record_unparsed_secrets_of(|p| p.consume_nested_statement_rest())
+            .map_or(start, |rest| rest.end);
         Ok(self.make_pg_simple(start, end, AstStmt::PgDropOwned))
     }
 
@@ -553,7 +657,9 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["REASSIGN".to_string()])?; // REASSIGN
         let start = reassign_tok.span.start;
-        let end = self.consume_until_semi(start);
+        let end = self
+            .record_unparsed_secrets_of(|p| p.consume_nested_statement_rest())
+            .map_or(start, |rest| rest.end);
         Ok(self.make_pg_simple(start, end, AstStmt::PgReassignOwned))
     }
 
@@ -594,7 +700,9 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["CLUSTER".to_string()])?; // CLUSTER
         let start = cluster_tok.span.start;
         let from = self.idx;
-        let end = self.consume_until_semi(cluster_tok.span.end);
+        let end = self
+            .record_unparsed_secrets_of(|p| p.consume_nested_statement_rest())
+            .map_or(cluster_tok.span.end, |rest| rest.end);
         let (table, index) = self.cluster_targets(from, self.idx);
         Ok(AstStmt::PgCluster(Box::new(AstPgCluster {
             node_id: self.id_gen.next(),
@@ -653,7 +761,9 @@ impl<'a> Parser<'a> {
         )?; // CREATE/ALTER/DROP
         let start = first_tok.span.start;
         self.advance(); // PUBLICATION (identifier)
-        let end = self.consume_until_semi(start);
+        let end = self
+            .record_unparsed_secrets_of(|p| p.consume_nested_statement_rest())
+            .map_or(start, |rest| rest.end);
         Ok(self.make_pg_simple(start, end, AstStmt::PgPublication))
     }
 
@@ -681,7 +791,9 @@ impl<'a> Parser<'a> {
         {
             self.record_libpq_connection_string_secrets(clause + 1);
         }
-        let end = self.consume_until_semi(start);
+        let end = self
+            .record_unparsed_secrets_of(|p| p.consume_nested_statement_rest())
+            .map_or(start, |rest| rest.end);
         Ok(self.make_pg_simple(start, end, AstStmt::PgSubscription))
     }
 
@@ -781,7 +893,9 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["ALTER".to_string()])?; // ALTER
         let start = alter_tok.span.start;
         self.advance(); // RULE (identifier)
-        let end = self.consume_until_semi(start);
+        let end = self
+            .record_unparsed_secrets_of(|p| p.consume_nested_statement_rest())
+            .map_or(start, |rest| rest.end);
         Ok(self.make_pg_simple(start, end, AstStmt::PgAlterRule))
     }
 
@@ -1132,6 +1246,41 @@ impl<'a> Parser<'a> {
                 TokenKind::Identifier { .. } | TokenKind::Keyword(_)
             )
         });
+        // What a `RESET` writes ends at its own grammar; a `SET` takes the
+        // statement's text.
+        let first = self.idx;
+        let written_end = match is_reset {
+            true => self.reset_end(first),
+            false => self.nested_statement_end(first),
+        };
+        // Databricks' `SET` and `SET -v` show every parameter; `RESET` alone
+        // resets every one, before a word that names none too.
+        let names_none = is_reset && named && written_end == first;
+        let ends = names_none
+            || self.peek_non_trivia().is_none_or(|tok| {
+                matches!(
+                    tok.kind,
+                    TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
+                )
+            });
+        let verbose = self
+            .peek_non_trivia()
+            .is_some_and(|tok| tok.lexeme(self.source) == "-")
+            && self.word_at(self.idx + 1, "V");
+        let kind = match kind {
+            PgSetKind::SetParameter if ends || verbose => PgSetKind::ShowParameter,
+            PgSetKind::ResetParameter if ends => PgSetKind::ResetAll,
+            PgSetKind::SetRole
+            | PgSetKind::SetSessionAuthorization
+            | PgSetKind::SetSearchPath
+            | PgSetKind::SetParameter
+            | PgSetKind::ResetRole
+            | PgSetKind::ResetSessionAuthorization
+            | PgSetKind::ResetSearchPath
+            | PgSetKind::ResetParameter
+            | PgSetKind::ResetAll
+            | PgSetKind::ShowParameter => kind,
+        };
         if matches!(kind, PgSetKind::SetParameter | PgSetKind::ResetParameter) && !named {
             return Err(ParseError::new(
                 leading_tok.span,
@@ -1141,9 +1290,34 @@ impl<'a> Parser<'a> {
             ));
         }
 
+        // Every form names its parameter but one that resets or shows every
+        // parameter; nothing is consumed.
+        let (parameter, value) = match kind {
+            PgSetKind::ResetAll | PgSetKind::ShowParameter => (None, None),
+            PgSetKind::SetRole
+            | PgSetKind::SetSessionAuthorization
+            | PgSetKind::SetSearchPath
+            | PgSetKind::SetParameter
+            | PgSetKind::ResetRole
+            | PgSetKind::ResetSessionAuthorization
+            | PgSetKind::ResetSearchPath
+            | PgSetKind::ResetParameter => self.setting_parameter_and_value(written_end),
+        };
+        // `SET <key>` alone shows the key's value.
+        let kind = if kind == PgSetKind::SetParameter && value.is_none() {
+            PgSetKind::ShowParameter
+        } else {
+            kind
+        };
+
         // The schemas of `SET search_path { TO | = } a, b`.
         let mut search_path = Vec::new();
-        let mut read_to = start;
+        // Text that follows a `RESET` alone starts past its keyword.
+        let mut read_to = if names_none {
+            leading_tok.span.end
+        } else {
+            start
+        };
         if kind == PgSetKind::SetSearchPath {
             let mut taken = self.advance().map(|tok| tok.span.end); // SEARCH_PATH
             if self.peek_non_trivia().is_some_and(|tok| {
@@ -1169,7 +1343,14 @@ impl<'a> Parser<'a> {
             read_to = taken.unwrap_or(start);
         }
 
-        let end = self.consume_until_semi(read_to);
+        let written = match is_reset {
+            true => {
+                self.record_unparsed_secrets_of(|p| p.idx = written_end);
+                self.tokens_span(first, written_end)
+            }
+            false => self.record_unparsed_secrets_of(|p| p.consume_nested_statement_rest()),
+        };
+        let end = written.map_or(read_to, |text| text.end);
 
         let span = Span { start, end };
         let ast = AstPgSet {
@@ -1177,8 +1358,119 @@ impl<'a> Parser<'a> {
             span,
             kind,
             search_path,
+            parameter,
+            value,
         };
         Ok(AstStmt::PgSet(Box::new(ast)))
+    }
+
+    /// The index past what a `RESET` whose next token is `first` writes:
+    /// `ALL`, `ROLE`, `[SESSION] AUTHORIZATION`, `TIME ZONE`, MySQL's
+    /// options (`MASTER`, `REPLICA`, `PERSIST` and others), else a
+    /// parameter's name; `first` where none is written.
+    fn reset_end(&self, first: usize) -> usize {
+        const WHOLE: &[&[&str]] = &[
+            &["ALL"],
+            &["ROLE"],
+            &["SESSION", "AUTHORIZATION"],
+            &["AUTHORIZATION"],
+            &["TIME", "ZONE"],
+        ];
+        let number = |at: usize| {
+            let number = self.tokens.get(at).filter(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Literal(crate::lexer::LiteralKind::Number)
+                )
+            });
+            number
+                .map(|_| at + 1)
+                .or_else(|| self.template_word_end(at))
+        };
+        let name = |at: usize| self.literal_end(at).or_else(|| self.object_name_end(at));
+        let option = |at: usize| {
+            let logs = self.any_words_end(at, &[&["BINARY", "LOGS", "AND", "GTIDS"], &["MASTER"]]);
+            if let Some(end) = logs {
+                let to = self.words_end(end, &["TO"]).and_then(number);
+                return Some(to.unwrap_or(end));
+            }
+            if let Some(end) = self.any_words_end(at, &[&["REPLICA"], &["SLAVE"]]) {
+                let end = self.words_end(end, &["ALL"]).unwrap_or(end);
+                let channel = self.words_end(end, &["FOR", "CHANNEL"]).and_then(name);
+                return Some(channel.unwrap_or(end));
+            }
+            self.words_end(at, &["QUERY", "CACHE"])
+        };
+        let persist = || {
+            let end = self.words_end(first, &["PERSIST"])?;
+            let variable = self.words_end(end, &["IF", "EXISTS"]).unwrap_or(end);
+            Some(self.optional_name_end(variable).unwrap_or(end))
+        };
+        // A name that one of these words starts (`role.setting`) is a name.
+        let dotted = |end: usize| {
+            self.tokens
+                .get(end)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::Dot)))
+        };
+        self.any_words_end(first, WHOLE)
+            .or_else(|| self.comma_list_end(first, option))
+            .or_else(persist)
+            .filter(|&end| !dotted(end))
+            .or_else(|| self.optional_name_end(first))
+            .unwrap_or(first)
+    }
+
+    /// The parameter a `SET` or `RESET` at the current token names and the
+    /// value it gives, in its text up to token `end`: `TIME ZONE` or
+    /// `SESSION AUTHORIZATION` and what follows; else the words up to `=` or
+    /// `TO` and what follows; with neither, the first name (dotted parts
+    /// included) and what follows it. Nothing is consumed.
+    fn setting_parameter_and_value(&self, end: usize) -> (Option<Span>, Option<AstSettingValue>) {
+        let first = self.idx;
+        let span_of = |from: usize, to: usize| {
+            (to > from).then(|| Span {
+                start: self.tokens[from].span.start,
+                end: self.tokens[to - 1].span.end,
+            })
+        };
+        // `TIME ZONE` and `SESSION AUTHORIZATION` take their value with no
+        // `=` or `TO` (`INTERVAL … HOUR TO MINUTE` holds one of its own).
+        let two_words = self
+            .words_end(first, &["TIME", "ZONE"])
+            .or_else(|| self.words_end(first, &["SESSION", "AUTHORIZATION"]))
+            .or_else(|| self.words_end(first, &["AUTHORIZATION"]));
+        let assigned = (first..end).find(|&i| {
+            let t = &self.tokens[i];
+            matches!(t.kind, TokenKind::Keyword(Keyword::To)) || t.lexeme(self.source) == "="
+        });
+        // A name written with no `=` or `TO` after it: a word, and each
+        // `.word` after it.
+        let dotted_end = || {
+            let mut past = (first + 1).min(end);
+            while past + 1 < end
+                && matches!(
+                    self.tokens[past].kind,
+                    TokenKind::Punctuation(Punctuation::Dot)
+                )
+                && self.is_word_at(past + 1)
+            {
+                past += 2;
+            }
+            past
+        };
+        let (name_end, value_from) = match (two_words, assigned) {
+            (Some(past), _) => (past.min(end), past.min(end)),
+            (None, Some(at)) => (at, at + 1),
+            (None, None) => (dotted_end(), dotted_end()),
+        };
+        let value = span_of(value_from, end).map(|span| AstSettingValue {
+            span,
+            kind: match end - value_from {
+                1 => super::alter_session::setting_value_kind(&self.tokens[value_from].kind),
+                _ => AstSettingValueKind::Other,
+            },
+        });
+        (span_of(first, name_end), value)
     }
 
     // =======================================================================
@@ -1430,7 +1722,9 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?; // CREATE
         let start = create_tok.span.start;
-        let end = self.consume_until_semi(start);
+        let end = self
+            .record_unparsed_secrets_of(|p| p.consume_nested_statement_rest())
+            .map_or(start, |rest| rest.end);
         Ok(self.make_pg_simple(start, end, AstStmt::PgCreateTablespace))
     }
 
@@ -1440,7 +1734,9 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["DROP".to_string()])?; // DROP
         let start = drop_tok.span.start;
-        let end = self.consume_until_semi(start);
+        let end = self
+            .record_unparsed_secrets_of(|p| p.consume_nested_statement_rest())
+            .map_or(start, |rest| rest.end);
         Ok(self.make_pg_simple(start, end, AstStmt::PgDropTablespace))
     }
 }

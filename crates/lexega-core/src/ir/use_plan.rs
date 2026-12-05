@@ -86,8 +86,16 @@ fn lower_use_kind(kind: AstUseKind) -> UseKind {
     }
 }
 
-fn first_component_target(source: &str, span: Span) -> Option<UseTarget> {
+/// The name a `USE` writes at `span`: a string's value (Databricks'
+/// `USE CATALOG 'hive_metastore'`), else the text.
+pub(crate) fn use_object_name(source: &str, span: Span) -> Option<String> {
     let raw = source.get(span.start as usize..span.end as usize)?.trim();
+    Some(crate::ir::span_extract::string_literal_value(raw).unwrap_or_else(|| raw.to_string()))
+}
+
+fn first_component_target(source: &str, span: Span) -> Option<UseTarget> {
+    let name = use_object_name(source, span)?;
+    let raw = name.as_str();
     if raw.is_empty() {
         return None;
     }

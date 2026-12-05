@@ -251,7 +251,8 @@ fn ast_select_projection_with_case_expression() {
             }
             // Alias is "flag"
             let alias = as_select_item(item).alias.as_ref().expect("alias");
-            let alias_text = &src[alias.ident.span.start as usize..alias.ident.span.end as usize];
+            let alias_text = &src[alias.name().expect("a name").span.start as usize
+                ..alias.name().expect("a name").span.end as usize];
             assert_eq!(alias_text, "flag");
         }
         _ => panic!("expected columns projection"),
@@ -331,7 +332,8 @@ fn ast_select_projection_with_parenthesized_expression() {
                 _ => panic!("expected binary op expression in projection"),
             }
             let alias = as_select_item(item).alias.as_ref().expect("alias");
-            let alias_text = &src[alias.ident.span.start as usize..alias.ident.span.end as usize];
+            let alias_text = &src[alias.name().expect("a name").span.start as usize
+                ..alias.name().expect("a name").span.end as usize];
             assert_eq!(alias_text, "x");
         }
         _ => panic!("expected columns projection"),
@@ -857,7 +859,7 @@ fn ast_select_uses_token_spans() {
     assert_eq!(ast.from.len(), 1);
     let table = &ast.from[0];
     // table ident "t" should be after the SELECT span
-    assert!(table.name.span.start > ast.select_span.end);
+    assert!(table.source.span().start > ast.select_span.end);
 }
 
 #[test]
@@ -896,7 +898,8 @@ fn ast_select_with_distinct_and_alias() {
                 panic!("expected identifier expr");
             }
             let alias = as_select_item(item).alias.as_ref().expect("alias");
-            let alias_text = &src[alias.ident.span.start as usize..alias.ident.span.end as usize];
+            let alias_text = &src[alias.name().expect("a name").span.start as usize
+                ..alias.name().expect("a name").span.end as usize];
             assert_eq!(alias_text, "c");
         }
         _ => panic!("expected columns projection"),
@@ -929,8 +932,8 @@ fn ast_select_literal_projection_with_aliases() {
                 .alias
                 .as_ref()
                 .expect("alias for 1");
-            let alias0_text =
-                &src[alias0.ident.span.start as usize..alias0.ident.span.end as usize];
+            let alias0_text = &src[alias0.name().expect("a name").span.start as usize
+                ..alias0.name().expect("a name").span.end as usize];
             assert_eq!(alias0_text, "n");
 
             // 'foo' s
@@ -948,8 +951,8 @@ fn ast_select_literal_projection_with_aliases() {
                 .alias
                 .as_ref()
                 .expect("alias for 'foo'");
-            let alias1_text =
-                &src[alias1.ident.span.start as usize..alias1.ident.span.end as usize];
+            let alias1_text = &src[alias1.name().expect("a name").span.start as usize
+                ..alias1.name().expect("a name").span.end as usize];
             assert_eq!(alias1_text, "s");
 
             // TRUE AS b
@@ -967,8 +970,8 @@ fn ast_select_literal_projection_with_aliases() {
                 .alias
                 .as_ref()
                 .expect("alias for TRUE");
-            let alias2_text =
-                &src[alias2.ident.span.start as usize..alias2.ident.span.end as usize];
+            let alias2_text = &src[alias2.name().expect("a name").span.start as usize
+                ..alias2.name().expect("a name").span.end as usize];
             assert_eq!(alias2_text, "b");
 
             // NULL x
@@ -986,8 +989,8 @@ fn ast_select_literal_projection_with_aliases() {
                 .alias
                 .as_ref()
                 .expect("alias for NULL");
-            let alias3_text =
-                &src[alias3.ident.span.start as usize..alias3.ident.span.end as usize];
+            let alias3_text = &src[alias3.name().expect("a name").span.start as usize
+                ..alias3.name().expect("a name").span.end as usize];
             assert_eq!(alias3_text, "x");
         }
         _ => panic!("expected columns projection"),
@@ -1042,8 +1045,8 @@ fn ast_select_simple_scalar_expressions_in_projection() {
                 .alias
                 .as_ref()
                 .expect("alias for col + 1");
-            let alias0_text =
-                &src[alias0.ident.span.start as usize..alias0.ident.span.end as usize];
+            let alias0_text = &src[alias0.name().expect("a name").span.start as usize
+                ..alias0.name().expect("a name").span.end as usize];
             assert_eq!(alias0_text, "c1");
 
             // -1 AS n
@@ -1058,8 +1061,8 @@ fn ast_select_simple_scalar_expressions_in_projection() {
                 .alias
                 .as_ref()
                 .expect("alias for -1");
-            let alias1_text =
-                &src[alias1.ident.span.start as usize..alias1.ident.span.end as usize];
+            let alias1_text = &src[alias1.name().expect("a name").span.start as usize
+                ..alias1.name().expect("a name").span.end as usize];
             assert_eq!(alias1_text, "n");
 
             // +2 AS p
@@ -1077,8 +1080,8 @@ fn ast_select_simple_scalar_expressions_in_projection() {
                 .alias
                 .as_ref()
                 .expect("alias for +2");
-            let alias2_text =
-                &src[alias2.ident.span.start as usize..alias2.ident.span.end as usize];
+            let alias2_text = &src[alias2.name().expect("a name").span.start as usize
+                ..alias2.name().expect("a name").span.end as usize];
             assert_eq!(alias2_text, "p");
 
             // 5 % 2 AS m
@@ -1113,8 +1116,8 @@ fn ast_select_simple_scalar_expressions_in_projection() {
                 .alias
                 .as_ref()
                 .expect("alias for 5 % 2");
-            let alias3_text =
-                &src[alias3.ident.span.start as usize..alias3.ident.span.end as usize];
+            let alias3_text = &src[alias3.name().expect("a name").span.start as usize
+                ..alias3.name().expect("a name").span.end as usize];
             assert_eq!(alias3_text, "m");
         }
         _ => panic!("expected columns projection"),
@@ -1142,8 +1145,8 @@ fn ast_select_from_simple_subquery() {
     assert_eq!(alias_text, "t");
 
     // Subquery should be attached and have projection `1 AS x`
-    let sub = tbl.subquery.as_ref().expect("expected subquery AST");
-    let sub_select = match &**sub {
+    let sub = tbl.source.subquery().expect("expected subquery AST");
+    let sub_select = match sub {
         AstStmt::Select(sel) => sel,
         _ => panic!("expected subquery to be a SELECT statement"),
     };
@@ -1164,8 +1167,8 @@ fn ast_select_from_simple_subquery() {
                 .alias
                 .as_ref()
                 .expect("subquery column alias");
-            let sub_alias_text =
-                &src[sub_alias.ident.span.start as usize..sub_alias.ident.span.end as usize];
+            let sub_alias_text = &src[sub_alias.name().expect("a name").span.start as usize
+                ..sub_alias.name().expect("a name").span.end as usize];
             assert_eq!(sub_alias_text, "x");
         }
         _ => panic!("expected columns projection in subquery"),
@@ -1274,7 +1277,8 @@ fn ast_select_qualified_column_and_table_alias() {
                 panic!("expected qualified identifier t.col");
             }
             let alias = as_select_item(item).alias.as_ref().expect("alias");
-            let alias_text = &src[alias.ident.span.start as usize..alias.ident.span.end as usize];
+            let alias_text = &src[alias.name().expect("a name").span.start as usize
+                ..alias.name().expect("a name").span.end as usize];
             assert_eq!(alias_text, "c");
         }
         _ => panic!("expected columns projection"),
@@ -1283,7 +1287,8 @@ fn ast_select_qualified_column_and_table_alias() {
     // FROM: table employee_table with alias t
     assert_eq!(ast.from.len(), 1);
     let tbl = &ast.from[0];
-    let tbl_name_text = &src[tbl.name.span.start as usize..tbl.name.span.end as usize];
+    let tbl_name = tbl.source.named().expect("a table");
+    let tbl_name_text = &src[tbl_name.span.start as usize..tbl_name.span.end as usize];
     assert_eq!(tbl_name_text, "employee_table");
     let tbl_alias = tbl.alias.as_ref().expect("table alias");
     let tbl_alias_text = &src[tbl_alias.span.start as usize..tbl_alias.span.end as usize];
@@ -1499,28 +1504,25 @@ fn ast_select_identifier_in_projection() {
             assert_eq!(items.len(), 1);
             let item = &items[0];
             match &as_select_item(item).expr {
-                AstExpr::ExplSnowIdent {
-                    node_id: _,
-                    ident_span,
-                    arg,
-                    span,
-                } => {
-                    let ident_text = &src[ident_span.start as usize..ident_span.end as usize];
-                    assert_eq!(ident_text.to_ascii_uppercase(), "IDENTIFIER");
+                AstExpr::IdentifierName { name, span, .. } => {
                     let full_text = &src[span.start as usize..span.end as usize];
                     assert_eq!(full_text, "IDENTIFIER('col_name')");
-                    match &**arg {
-                        AstExpr::Literal {
-                            literal: AstLiteral::String { span },
+                    match name.parts.as_slice() {
+                        [lexega_syntax::ast::AstWrittenPart::Identifier {
+                            argument:
+                                Some(AstExpr::Literal {
+                                    literal: AstLiteral::String { span },
+                                    ..
+                                }),
                             ..
-                        } => {
+                        }] => {
                             let text = &src[span.start as usize..span.end as usize];
                             assert_eq!(text, "'col_name'");
                         }
-                        _ => panic!("expected string literal arg"),
+                        _ => panic!("expected one IDENTIFIER part over a string"),
                     }
                 }
-                _ => panic!("expected ExplSnowIdent in projection"),
+                _ => panic!("expected IdentifierName in projection"),
             }
         }
         _ => panic!("expected columns projection"),
@@ -1538,17 +1540,17 @@ fn ast_select_identifier_in_order_by_with_positional_arg() {
     assert_eq!(ob.items.len(), 1);
     let item = &ob.items[0];
     match &item.expr {
-        AstExpr::ExplSnowIdent {
-            node_id: _,
-            ident_span,
-            arg,
-            span,
-        } => {
-            let ident_text = &src[ident_span.start as usize..ident_span.end as usize];
-            assert_eq!(ident_text.to_ascii_uppercase(), "IDENTIFIER");
+        AstExpr::IdentifierName { name, span, .. } => {
             let full_text = &src[span.start as usize..span.end as usize];
             assert_eq!(full_text, "IDENTIFIER($2)");
-            match &**arg {
+            let [lexega_syntax::ast::AstWrittenPart::Identifier {
+                argument: Some(argument),
+                ..
+            }] = name.parts.as_slice()
+            else {
+                panic!("expected one IDENTIFIER part with its argument");
+            };
+            match argument {
                 #[allow(unused_variables)]
                 AstExpr::PositionRef {
                     node_id: _,
@@ -1565,7 +1567,7 @@ fn ast_select_identifier_in_order_by_with_positional_arg() {
                 _ => panic!("expected positional arg"),
             }
         }
-        _ => panic!("expected ExplSnowIdent in ORDER BY"),
+        _ => panic!("expected IdentifierName in ORDER BY"),
     }
 }
 
@@ -2574,7 +2576,7 @@ fn a_stage_reference_keeps_its_alias() {
         assert_eq!(ast.from.len(), 1, "{src}");
         let table = &ast.from[0];
         let text = |span: lexega_syntax::lexer::Span| &src[span.start as usize..span.end as usize];
-        assert_eq!(text(table.name.span), name, "{src}");
+        assert_eq!(text(table.source.span()), name, "{src}");
         assert_eq!(table.alias.as_ref().map(|a| text(a.span)), alias, "{src}");
     }
 }
@@ -2661,7 +2663,7 @@ fn a_clause_after_a_stage_is_the_table_references() {
             panic!("{src}: expected one SELECT, got {:?}", script.stmts);
         };
         let table = &select.from[0];
-        let name = table.name.span;
+        let name = table.source.span();
         assert_eq!(
             &src[name.start as usize..name.end as usize],
             "@stage/path",
@@ -3122,17 +3124,20 @@ fn a_column_definition_list_ordinality_and_a_merge_using_list_are_read() {
 
     let defined = "SELECT * FROM dblink('h', 'q') AS t(a int, \"b\" varchar(10))";
     let table = first_from(defined);
-    let columns = table
-        .table_function_columns
-        .as_deref()
-        .expect("declared columns");
+    let tail = |table: &lexega_syntax::ast::FromItem| {
+        let lexega_syntax::ast::AstTableSource::TableFunction(function) = &table.source else {
+            panic!("a table function: {:?}", table.source);
+        };
+        function.tail.clone()
+    };
+    let columns = tail(&table).columns.expect("declared columns");
     let names: Vec<String> = columns.iter().map(|c| text(defined, c.name.span)).collect();
     assert_eq!(names, ["a", "\"b\""]);
     assert!(columns
         .iter()
         .all(|c| matches!(c.kind, AstTableFunctionColumnKind::Value { path: None, .. })));
     assert_eq!(
-        table
+        tail(&table)
             .column_definitions_span
             .map(|s| text(defined, s))
             .as_deref(),
@@ -3143,7 +3148,7 @@ fn a_column_definition_list_ordinality_and_a_merge_using_list_are_read() {
     let numbered = "SELECT * FROM unnest(ARRAY[1, 2]) WITH ORDINALITY AS u(v, n)";
     let table = first_from(numbered);
     assert_eq!(
-        table
+        tail(&table)
             .with_ordinality_span
             .map(|s| text(numbered, s))
             .as_deref(),
@@ -3285,7 +3290,8 @@ fn a_string_a_template_writes_into_is_one_literal() {
         );
         let alias = select_item.alias.as_ref().expect("alias");
         assert_eq!(
-            &src[alias.ident.span.start as usize..alias.ident.span.end as usize],
+            &src[alias.name().expect("a name").span.start as usize
+                ..alias.name().expect("a name").span.end as usize],
             "c",
             "{src}"
         );

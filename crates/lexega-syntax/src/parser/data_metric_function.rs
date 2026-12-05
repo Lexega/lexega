@@ -15,6 +15,7 @@
 //! DROP DATA METRIC FUNCTION routes through the generic `Drop` path.
 
 use crate::ast::types::AstCreateDataMetricFunction;
+use crate::ast::AstOrWord;
 use crate::ast::AstStmt;
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Punctuation, Span, TokenKind};
@@ -31,7 +32,7 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
 
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace, AstOrWord::Alter])?;
 
         // Optional SECURE
         let secure_span = match self.peek_non_trivia() {
@@ -113,19 +114,7 @@ impl<'a> Parser<'a> {
         let mut body_span: Option<Span> = None;
         if saw_as {
             let body_start = self.peek_non_trivia().map(|t| t.span.start);
-            let mut body_end = end;
-            while let Some(tok) = self.peek_non_trivia() {
-                if matches!(
-                    tok.kind,
-                    TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
-                ) {
-                    break;
-                }
-                let t = self
-                    .advance()
-                    .expect_invariant("body token consumed after peek");
-                body_end = t.span.end;
-            }
+            let body_end = self.consume_to_statement_end(end).end;
             if let Some(start) = body_start {
                 body_span = Some(Span {
                     start,
@@ -142,7 +131,7 @@ impl<'a> Parser<'a> {
                 end,
             },
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             secure_span,
             data_span,
             metric_span,

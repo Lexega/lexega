@@ -16,7 +16,7 @@ use crate::ast::types::{
     AstMssqlAuditAction, AstMssqlSecurityObjectDdl, AstMssqlSecurityObjectKind, AstStmt,
 };
 use crate::error::{ParseError, ParseResult, ParseResultExt};
-use crate::lexer::{LiteralKind, Operator, Punctuation, Span, TokenKind};
+use crate::lexer::{Operator, Punctuation, Span, TokenKind};
 use crate::parser::core::Parser;
 
 impl<'a> Parser<'a> {
@@ -145,9 +145,7 @@ impl<'a> Parser<'a> {
             let lex = t.lexeme(self.source);
             match pending {
                 Some(kind) if saw_eq => {
-                    if matches!(t.kind, TokenKind::Literal(LiteralKind::String))
-                        && !self.span_overlaps_placeholder(t.span)
-                    {
+                    if t.kind.is_string_literal() && !self.span_overlaps_placeholder(t.span) {
                         let inner = crate::parser::principal::inner_literal_span(
                             t.span,
                             self.source,

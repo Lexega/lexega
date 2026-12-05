@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
 
-use super::ddl::DdlAction;
+use super::ddl::{DdlAction, SettingFacts};
 use super::identity::{IdentName, ObjectRef};
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -52,6 +52,15 @@ pub struct ScriptContext {
     /// been established.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionContextFacts>,
+
+    /// For a statement that maintains a table (`VACUUM`, `OPTIMIZE`,
+    /// `RESTORE`, …): the table properties statements before it at the top
+    /// level of the script set on that table, the last value of each key.
+    /// A `CREATE TABLE` gives the table its own, `UNSET TBLPROPERTIES`
+    /// removes a key, a rename moves them to the new name and `DROP TABLE`
+    /// leaves none. Empty where no earlier statement sets one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_properties: Vec<SettingFacts>,
 }
 
 /// Session-level context in effect at a statement, carried forward from
@@ -82,6 +91,8 @@ pub enum EnclosingKind {
     Event { name: IdentName },
     /// The statement a task runs (Snowflake `CREATE TASK … AS`).
     Task { name: IdentName },
+    /// The statement a pipe loads with (Snowflake `CREATE PIPE … AS COPY`).
+    Pipe { name: IdentName },
     /// The commands of a rewrite rule (PostgreSQL `CREATE RULE … DO`).
     Rule { name: IdentName },
     /// A `BEGIN … END` block, a routine's or an anonymous one (a

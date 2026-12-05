@@ -7,13 +7,57 @@
 
 use std::process;
 
-use super::cmd_analyze::{run, Scope};
-use super::extension::Extension;
+use super::cmd_analyze::{
+    run, AnalyzeArg, Scope, FORMAT, MIN_SEVERITY, MIN_SEVERITY_HELP, RISK_LEVELS,
+};
+use super::extension::{Capability, Extension};
 use super::git::CommitRange;
+use super::options::{Declaration, Missing, Refusal, HELP};
 use super::usage::print_review_usage;
+use crate::option_table;
+
+option_table! {
+    /// The options `review` declares itself; it reads the options of
+    /// `analyze` too ([`super::cmd_analyze::ANALYZE_OPTIONS`]).
+    pub enum ReviewOption for AnalyzeArg in REVIEW_OPTIONS {
+        PrComment = Declaration::flag("--pr-comment")
+            .help(&["Post the review as a pull/merge-request comment (CI)"]),
+        Impact = Declaration::flag("--impact")
+            .help(&["Name the columns downstream that still derive from a column the change removes, read from the SQL files under the paths at HEAD. A dbt model's removal finding names the models still reading the column without it"]),
+        Format(text) = FORMAT
+            .help(&["Stdout format: markdown (default), text, json, yaml, sarif, gl-sast, both"]),
+        MinSeverity(text) = MIN_SEVERITY.help(&[MIN_SEVERITY_HELP]),
+        MinChangeSeverity(text) = Declaration::one_of(
+            "--min-change-severity",
+            "<LEVEL>",
+            &RISK_LEVELS,
+            Missing::Says("--min-change-severity requires a risk level (info|low|medium|high|critical)"),
+        )
+        .once()
+        .help_offered(
+            Capability::PolicyGate,
+            &[
+                "Lowest level of change findings shown and counted (info|low|medium|high|critical)",
+                "[default: the --min-severity level]",
+                "(a policy decides on every finding the change introduces)",
+            ],
+            &[
+                "Lowest level of change findings shown and counted (info|low|medium|high|critical)",
+                "[default: the --min-severity level]",
+            ],
+        ),
+        Help = HELP,
+    }
+    refused {
+        Refusal {
+            spellings: &["--stdin"],
+            why: "does not apply to review: it reads the files the range changes",
+        },
+    }
+}
 
 pub fn handle_review_command(args: &[String], ext: &dyn Extension) {
-    if args.iter().any(|a| a == "-h" || a == "--help") {
+    if REVIEW_OPTIONS.mentions(args, ReviewOption::Help) {
         print_review_usage(&args[0], ext);
         return;
     }

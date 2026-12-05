@@ -13,6 +13,7 @@
 //! Keywords. The body is parsed into an `AstExpr` so consumers can read
 //! `JOIN_CONSTRAINT(JOIN_REQUIRED => <bool>)`.
 
+use crate::ast::AstOrWord;
 use crate::ast::AstStmt;
 use crate::ast::{
     AstAlterJoinPolicy, AstAlterJoinPolicyAction, AstAlterJoinPolicyActionKind,
@@ -34,7 +35,7 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
         let create_span = create_tok.span;
 
-        let or_replace_span = self.parse_optional_or_replace()?;
+        let or_clause = self.parse_or_clause(&[AstOrWord::Replace])?;
         let join_span = self.expect_join_identifier()?;
         let policy_span = self.expect_policy_keyword()?;
         let if_not_exists_span = self.parse_optional_if_not_exists()?;
@@ -84,7 +85,7 @@ impl<'a> Parser<'a> {
                 end: comment_end,
             },
             create_span,
-            or_replace_span,
+            or_clause: or_clause.clause(),
             join_span,
             policy_span,
             if_not_exists_span,
@@ -295,6 +296,23 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec![label.to_string()])?;
         if !matches!(tok.kind, TokenKind::Punctuation(p) if p == punct) {
+            return Err(ParseError::new(
+                tok.span,
+                ParseErrorKind::InvalidStatement {
+                    message: format!("Expected '{}'", label),
+                },
+            ));
+        }
+        Ok(tok.span)
+    }
+
+    /// The operator `op` at the current token, consumed; an error naming
+    /// `label` where another token is there.
+    pub(crate) fn expect_operator(&mut self, op: Operator, label: &str) -> ParseResult<Span> {
+        let tok = self
+            .advance()
+            .ok_or_eof(self.current_span(), vec![label.to_string()])?;
+        if !matches!(tok.kind, TokenKind::Operator(found) if found == op) {
             return Err(ParseError::new(
                 tok.span,
                 ParseErrorKind::InvalidStatement {

@@ -13,10 +13,9 @@
 //! `AstAlterTable.actions`. Each flag corresponds 1:1 with a TBL-*
 //! rule condition so YAML rules predicate against
 //! the flag directly. The `Drop` variant projects from the generic
-//! `AstStmt::Drop` only when the `object_type_span` resolves to
-//! `TABLE` (case-insensitive), so non-table DROP statements are
-//! handled by other lowerings.
+//! `AstStmt::Drop` of a table.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     AstAlterTable, AstAlterTableActionKind, AstCreateTable, AstDrop, AstDropAllRowAccessPolicies,
     AstMysqlRenameTable, AstTruncate, NodeId,
@@ -25,7 +24,12 @@ use crate::lexer::token::Span;
 
 #[derive(Debug, Clone)]
 pub struct TablePlan {
+    /// What a `CLONE` copies and when; `None` for anything else.
+    pub clone_origin: Option<super::CloneOrigin>,
     pub action: TableAction,
+    /// The kind of table the statement acts on: an external table for an
+    /// `ALTER EXTERNAL TABLE`, a table for any other.
+    pub object_kind: crate::facts::ObjectKind,
     pub target: Option<TableTarget>,
     pub options: TableOptions,
     pub alter_flags: TableAlterFlags,
@@ -58,6 +62,17 @@ pub struct TablePlan {
     /// `RENAME TABLE` pairs, in statement order. Empty for every other
     /// table action.
     pub renames: Vec<TableRenamePairIr>,
+    /// The table properties the statement sets (`TBLPROPERTIES (…)`,
+    /// `SET TBLPROPERTIES (…)`) or removes (`UNSET TBLPROPERTIES (…)`),
+    /// in order.
+    pub(crate) properties: Vec<IrTableProperty>,
+    /// The pipeline expectations a `CREATE TABLE` declares, in order.
+    pub(crate) expectations: Vec<IrExpectation>,
+    /// The entries of a data source's `OPTIONS (…)` on `CREATE TABLE`.
+    pub(crate) source_options: Vec<IrTableProperty>,
+    /// What a `CREATE TABLE` declares, or an `ALTER TABLE` sets: comment,
+    /// location, clustering, partitioning, columns.
+    pub(crate) attrs: TableAttrs,
     /// Each table a `TRUNCATE` truncates, in order: of a list, each table
     /// listed; else its target. Empty for every other table action.
     pub(crate) truncated: Vec<TableTarget>,
@@ -74,6 +89,125 @@ impl TablePlan {
         } else {
             &self.truncated
         }
+    }
+}
+
+/// A pipeline expectation: `CONSTRAINT <name> EXPECT (…) [ON VIOLATION …]`.
+#[derive(Debug, Clone)]
+pub(crate) struct IrExpectation {
+    /// The name as written, without quotes.
+    pub name: String,
+    /// Where the name is written.
+    pub name_span: Span,
+    pub on_violation: crate::ast::AstExpectationAction,
+    /// The condition in its parentheses, where it is one expression.
+    pub condition: Option<crate::ast::AstExpr>,
+    /// The constraint as written.
+    pub span: Span,
+}
+
+/// The pipeline expectation `constraint` is, where it is one: a table's or
+/// a materialized view's `CONSTRAINT <name> EXPECT (…)`.
+pub(crate) fn expectation_of(
+    constraint: &crate::ast::AstCreateTableConstraint,
+    source: &str,
+) -> Option<IrExpectation> {
+    let details = constraint.details.as_ref()?;
+    match &details.kind {
+        crate::ast::AstConstraintKind::Expect {
+            on_violation,
+            condition,
+        } => {
+            let name = details.name?;
+            Some(IrExpectation {
+                name: source
+                    .get(name.start as usize..name.end as usize)?
+                    .trim_matches(|c| matches!(c, '`' | '"'))
+                    .to_string(),
+                name_span: name,
+                on_violation: *on_violation,
+                condition: condition.as_deref().cloned(),
+                span: constraint.full_span,
+            })
+        }
+        crate::ast::AstConstraintKind::PrimaryKey { .. }
+        | crate::ast::AstConstraintKind::Unique { .. }
+        | crate::ast::AstConstraintKind::ForeignKey { .. } => None,
+    }
+}
+
+/// A table property a statement sets or removes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct IrTableProperty {
+    /// The key without its quotes.
+    pub key: String,
+    /// Where the key is written.
+    pub key_span: Span,
+    /// The statement removes the property.
+    pub unset: bool,
+    /// The value set, where the entry writes one expression for it.
+    pub value: Option<IrPropertyValue>,
+}
+
+/// The value a table property is set to.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct IrPropertyValue {
+    pub kind: crate::facts::ddl::SettingValueKind,
+    /// The text of a string, a number or a bare `true` / `false`, as
+    /// written, without a string's quotes.
+    pub text: Option<String>,
+    /// Where the value is written.
+    pub span: Span,
+}
+
+/// The property `key_span` and `value` write.
+pub(crate) fn table_property(
+    source: &str,
+    key_span: Span,
+    value: Option<&crate::ast::AstExpr>,
+    unset: bool,
+) -> IrTableProperty {
+    use crate::facts::ddl::{SettingValueKind, ValueKind};
+    let written = source
+        .get(key_span.start as usize..key_span.end as usize)
+        .unwrap_or("");
+    let key = written
+        .trim_matches(|c| matches!(c, '\'' | '"' | '`'))
+        .to_string();
+    let value = value.map(|expr| {
+        let span = expr.span();
+        let raw = source
+            .get(span.start as usize..span.end as usize)
+            .unwrap_or("");
+        let (shape, _, number) = crate::facts::extract::value_shape(expr, source);
+        let boolean = matches!(
+            expr,
+            crate::ast::AstExpr::Literal {
+                literal: crate::ast::AstLiteral::Boolean { .. },
+                ..
+            }
+        );
+        let (kind, text) = match (boolean, shape) {
+            (true, _) => (SettingValueKind::Boolean, Some(raw.to_string())),
+            (false, ValueKind::StringLiteral) => (
+                SettingValueKind::String,
+                Some(super::span_extract::literal_value_or_text(raw)),
+            ),
+            (false, ValueKind::Number) => (
+                SettingValueKind::Number,
+                number.map(|_| raw.trim().to_string()),
+            ),
+            (false, ValueKind::Null) => (SettingValueKind::Null, None),
+            (false, ValueKind::Variable) => (SettingValueKind::Name, None),
+            (false, ValueKind::Other) => (SettingValueKind::Other, None),
+        };
+        IrPropertyValue { kind, text, span }
+    });
+    IrTableProperty {
+        key,
+        key_span,
+        unset,
+        value,
     }
 }
 
@@ -105,6 +239,12 @@ pub(crate) enum IrTableAlterAction {
     DropDataMetricFunction,
     /// PG `ALTER TABLE … [ENABLE|DISABLE|FORCE|NO FORCE] ROW LEVEL SECURITY`.
     RowLevelSecurity { mode: IrRowLevelSecurityMode },
+    /// An external table's `REFRESH`.
+    RefreshFiles,
+    /// An external table's `ADD FILES (…)`.
+    AddFiles,
+    /// An external table's `REMOVE FILES (…)`.
+    RemoveFiles,
     /// `ALTER TABLE … SWAP WITH <other>` — exchanges the two tables'
     /// contents and metadata.
     SwapWith,
@@ -187,8 +327,8 @@ pub enum TableAction {
     Create,
     /// `ALTER TABLE`
     Alter,
-    /// `DROP TABLE` — projected from the generic `AstStmt::Drop` when
-    /// `object_type_span` resolves to `TABLE`.
+    /// `DROP TABLE` — projected from the generic `AstStmt::Drop` of a
+    /// table.
     Drop,
     /// `TRUNCATE TABLE`
     Truncate,
@@ -210,6 +350,46 @@ pub struct TableRenamePairIr {
     pub to: TableTarget,
 }
 
+/// What a `CREATE TABLE` declares, or an `ALTER TABLE` sets, beyond its
+/// flags.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TableAttrs {
+    /// The string of `COMMENT '…'`.
+    pub(crate) comment: Option<Span>,
+    /// The string of `LOCATION '…'`.
+    pub(crate) location: Option<Span>,
+    /// The credential `LOCATION '…' WITH (CREDENTIAL <name>)` names.
+    pub(crate) location_credential: Option<Span>,
+    /// The name `USING` gives.
+    pub(crate) data_source: Option<Span>,
+    /// Each `CLUSTER BY` key.
+    pub(crate) cluster_by: Vec<Span>,
+    /// Each partition key.
+    pub(crate) partition_by: Vec<Span>,
+    /// Each named column the table declares, in order.
+    pub(crate) columns: Vec<TableColumnIr>,
+    /// The flow a Databricks streaming table's `FLOW` clause defines.
+    pub(crate) flow: Option<super::flow_plan::FlowPlan>,
+    /// The principal `ALTER TABLE … [SET] OWNER TO <principal>` makes the
+    /// table's owner.
+    pub(crate) new_owner: Option<super::privilege_plan::PrivilegeGrantee>,
+}
+
+/// A column a `CREATE TABLE` declares.
+#[derive(Debug, Clone)]
+pub(crate) struct TableColumnIr {
+    pub(crate) name: Span,
+    pub(crate) data_type: Option<Span>,
+    pub(crate) not_null: bool,
+    pub(crate) default: bool,
+    pub(crate) generated: bool,
+    pub(crate) identity: bool,
+    /// The masking policy or mask function the column names.
+    pub(crate) mask: Option<TableTarget>,
+    /// The string of the column's `COMMENT`.
+    pub(crate) comment: Option<Span>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TableTarget {
     pub name: String,
@@ -222,17 +402,22 @@ pub struct TableTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct TableOptions {
-    pub or_replace: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub temporary: bool,
     /// Snowflake `TRANSIENT`: the table persists, without Fail-safe.
     pub transient: bool,
     /// Snowflake `CREATE PROCEDURE SCOPED { TEMP | TEMPORARY } TABLE …` — a
     /// table scoped to a single stored-procedure execution (also `temporary`).
     pub scoped: bool,
-    pub if_not_exists: bool,
     pub if_exists: bool,
     pub cascade: bool,
     pub restrict: bool,
+    /// Snowflake `COPY GRANTS`: the replaced table's grants are kept.
+    pub copy_grants: bool,
+    /// Databricks `PRIVATE`: a pipeline's streaming table kept out of the
+    /// catalog.
+    pub private: bool,
 }
 
 /// Per-category typed flags collected from
@@ -243,6 +428,11 @@ pub struct TableOptions {
 pub struct TableAlterFlags {
     pub column_added: bool,
     pub column_dropped: bool,
+    pub not_null_dropped: bool,
+    pub columns_replaced: bool,
+    pub location_set: bool,
+    /// Redshift `APPEND FROM source`: the table its rows are moved from.
+    pub appended_from: Option<TableTarget>,
     pub renamed: bool,
     pub row_access_policy_added: bool,
     pub row_access_policy_removed: bool,
@@ -320,19 +510,35 @@ pub fn lower_create_table_to_table_plan(s: &AstCreateTable, source: &str) -> Tab
         }),
     };
     TablePlan {
+        clone_origin: s
+            .clone_source
+            .as_ref()
+            .map(|clone| super::CloneOrigin::of(clone.span, s.time_travel.as_deref(), source)),
         action: TableAction::Create,
+        object_kind: crate::facts::ObjectKind::Table,
         target: Some(target_from_name(source, &s.name)),
         options: TableOptions {
-            or_replace: s.or_replace_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, false),
             temporary: s.persistence == Some(crate::ast::AstTablePersistence::Temporary),
             transient: s.persistence == Some(crate::ast::AstTablePersistence::Transient),
             scoped: s.scoped_span.is_some(),
-            if_not_exists: false,
             if_exists: false,
             cascade: false,
             restrict: false,
+            copy_grants: s.copy_grants_span.is_some(),
+            private: s.private_span.is_some(),
         },
-        alter_flags: TableAlterFlags::default(),
+        // A column mask or a row filter declared with the table is
+        // attached as an ALTER attaches one.
+        alter_flags: TableAlterFlags {
+            masking_policy_added: s
+                .columns
+                .iter()
+                .any(|column| column.masking_policy.is_some() || column.dynamic_mask.is_some()),
+            row_access_policy_added: s.row_filter_function.is_some()
+                || s.row_access_policy.is_some(),
+            ..TableAlterFlags::default()
+        },
         actions: Vec::new(),
         clone,
         physical,
@@ -345,6 +551,63 @@ pub fn lower_create_table_to_table_plan(s: &AstCreateTable, source: &str) -> Tab
             .data_retention_time_in_days_span
             .and_then(|sp| resolve_data_retention_days(source, sp)),
         renames: Vec::new(),
+        properties: s
+            .tblproperties
+            .iter()
+            .map(|entry| table_property(source, entry.key_span, entry.value.as_ref(), false))
+            .collect(),
+        source_options: s
+            .source_options
+            .iter()
+            .map(|entry| table_property(source, entry.key_span, entry.value.as_ref(), false))
+            .collect(),
+        attrs: TableAttrs {
+            comment: s.comment.and_then(|comment| comment.text),
+            location: s.location,
+            location_credential: s.location_credential,
+            data_source: s.data_source,
+            cluster_by: s
+                .cluster_by_exprs
+                .iter()
+                .flatten()
+                .map(|key| key.span())
+                .collect(),
+            partition_by: s.partition_keys.clone(),
+            columns: s
+                .columns
+                .iter()
+                .filter_map(|column| {
+                    Some(TableColumnIr {
+                        name: column.name_span?,
+                        data_type: column.data_type_span,
+                        not_null: column.not_null,
+                        default: column.default_expr_span.is_some(),
+                        generated: column.virtual_expr_span.is_some(),
+                        identity: column.identity_or_autoincrement_span.is_some(),
+                        mask: column
+                            .masking_policy
+                            .as_ref()
+                            .map(|policy| target_from_name(source, policy)),
+                        comment: column.comment,
+                    })
+                })
+                .collect(),
+            flow: s.flow.as_ref().map(|flow| {
+                super::flow_plan::lower_table_flow_to_flow_plan(
+                    flow,
+                    super::lower_ddl::target_from_name(&s.name, source),
+                    CreateDisposition::of(s.or_clause, false),
+                    s.node_id,
+                    source,
+                )
+            }),
+            new_owner: None,
+        },
+        expectations: s
+            .constraints
+            .iter()
+            .filter_map(|constraint| expectation_of(constraint, source))
+            .collect(),
         truncated: Vec::new(),
         node_id: s.node_id,
         span: s.span,
@@ -358,8 +621,17 @@ pub fn lower_create_table_to_table_plan(s: &AstCreateTable, source: &str) -> Tab
 pub fn lower_alter_table_to_table_plan(s: &AstAlterTable, source: &str) -> TablePlan {
     let mut flags = TableAlterFlags::default();
     let mut actions = Vec::new();
+    let mut properties = Vec::new();
+    let mut attrs = TableAttrs::default();
     for action in &s.actions {
-        classify_alter_action(&action.kind, &mut flags, &mut actions);
+        classify_alter_action(
+            &action.kind,
+            source,
+            &mut flags,
+            &mut actions,
+            &mut properties,
+            &mut attrs,
+        );
     }
     // `ALTER TABLE … SET DATA_RETENTION_TIME_IN_DAYS = <n>` sets the
     // value. A multi-parameter `SET a = …, b = …` splits its
@@ -374,17 +646,25 @@ pub fn lower_alter_table_to_table_plan(s: &AstAlterTable, source: &str) -> Table
         .find_map(|action| resolve_data_retention_days(source, action.span));
 
     TablePlan {
+        clone_origin: None,
         action: TableAction::Alter,
+        object_kind: match s.table_kind {
+            crate::ast::AstAlteredTable::Table | crate::ast::AstAlteredTable::Streaming => {
+                crate::facts::ObjectKind::Table
+            }
+            crate::ast::AstAlteredTable::External => crate::facts::ObjectKind::ExternalTable,
+        },
         target: Some(target_from_name(source, &s.name)),
         options: TableOptions {
-            or_replace: false,
+            disposition: CreateDisposition::Create,
             temporary: false,
             transient: false,
             scoped: false,
-            if_not_exists: false,
             if_exists: s.if_exists_span.is_some(),
             cascade: false,
             restrict: false,
+            copy_grants: false,
+            private: false,
         },
         alter_flags: flags,
         actions,
@@ -393,25 +673,19 @@ pub fn lower_alter_table_to_table_plan(s: &AstAlterTable, source: &str) -> Table
         kind: None,
         data_retention_days,
         renames: Vec::new(),
+        properties,
+        expectations: Vec::new(),
+        source_options: Vec::new(),
+        attrs,
         truncated: Vec::new(),
         node_id: s.node_id,
         span: s.span,
     }
 }
 
-/// Lower a generic `AstStmt::Drop` into a [`TablePlan`] when the
-/// `object_type_span` resolves to `TABLE` (case-insensitive,
-/// whitespace-tolerant).
-///
-/// Returns `None` for any other object type — DROP for non-table
-/// targets is handled by other lowerings (`lower_drop_stage_to_stage_plan`,
-/// `lower_drop_dynamic_table_to_dynamic_table_plan`, etc.).
-pub fn lower_drop_table_to_table_plan(s: &AstDrop, source: &str) -> Option<TablePlan> {
-    let object_type_span = s.object_type_span?;
-    let text = source.get(object_type_span.start as usize..object_type_span.end as usize)?;
-    if normalize_object_type(text) != "TABLE" {
-        return None;
-    }
+/// Lower a generic `AstStmt::Drop` of a `TABLE`, or MySQL's `TEMPORARY
+/// TABLE` where `temporary` says, into a [`TablePlan`].
+pub fn lower_drop_table_to_table_plan(s: &AstDrop, temporary: bool, source: &str) -> TablePlan {
     let target = s
         .target_name
         .as_ref()
@@ -420,18 +694,21 @@ pub fn lower_drop_table_to_table_plan(s: &AstDrop, source: &str) -> Option<Table
         matches!(s.cascade_restrict_span, Some(span) if matches_keyword(source, span, "CASCADE"));
     let restrict =
         matches!(s.cascade_restrict_span, Some(span) if matches_keyword(source, span, "RESTRICT"));
-    Some(TablePlan {
+    TablePlan {
+        clone_origin: None,
         action: TableAction::Drop,
+        object_kind: crate::facts::ObjectKind::Table,
         target,
         options: TableOptions {
-            or_replace: false,
-            temporary: false,
+            disposition: CreateDisposition::Create,
+            temporary,
             transient: false,
             scoped: false,
-            if_not_exists: false,
             if_exists: s.if_exists_span.is_some(),
             cascade,
             restrict,
+            copy_grants: false,
+            private: false,
         },
         alter_flags: TableAlterFlags::default(),
         actions: Vec::new(),
@@ -440,10 +717,14 @@ pub fn lower_drop_table_to_table_plan(s: &AstDrop, source: &str) -> Option<Table
         kind: None,
         data_retention_days: None,
         renames: Vec::new(),
+        properties: Vec::new(),
+        expectations: Vec::new(),
+        source_options: Vec::new(),
+        attrs: TableAttrs::default(),
         truncated: Vec::new(),
         node_id: s.node_id,
         span: s.span,
-    })
+    }
 }
 
 /// Lower a typed [`AstTruncate`] into a [`TablePlan`]. Always
@@ -462,17 +743,20 @@ pub fn lower_truncate_to_table_plan(s: &AstTruncate, source: &str) -> TablePlan 
             .collect()
     };
     TablePlan {
+        clone_origin: None,
         action: TableAction::Truncate,
+        object_kind: crate::facts::ObjectKind::Table,
         target,
         options: TableOptions {
-            or_replace: false,
+            disposition: CreateDisposition::Create,
             temporary: false,
             transient: false,
             scoped: false,
-            if_not_exists: false,
             if_exists: s.if_exists_span.is_some(),
             cascade: false,
             restrict: false,
+            copy_grants: false,
+            private: false,
         },
         alter_flags: TableAlterFlags::default(),
         actions: Vec::new(),
@@ -481,6 +765,10 @@ pub fn lower_truncate_to_table_plan(s: &AstTruncate, source: &str) -> TablePlan 
         kind: None,
         data_retention_days: None,
         renames: Vec::new(),
+        properties: Vec::new(),
+        expectations: Vec::new(),
+        source_options: Vec::new(),
+        attrs: TableAttrs::default(),
         truncated,
         node_id: s.node_id,
         span: s.span,
@@ -494,7 +782,9 @@ pub fn lower_drop_all_row_access_policies_to_table_plan(
     source: &str,
 ) -> TablePlan {
     TablePlan {
+        clone_origin: None,
         action: TableAction::DropAllRowAccessPolicies,
+        object_kind: crate::facts::ObjectKind::Table,
         target: Some(target_from_span(source, s.table_name_span)),
         options: TableOptions::default(),
         alter_flags: TableAlterFlags::default(),
@@ -504,6 +794,10 @@ pub fn lower_drop_all_row_access_policies_to_table_plan(
         kind: None,
         data_retention_days: None,
         renames: Vec::new(),
+        properties: Vec::new(),
+        expectations: Vec::new(),
+        source_options: Vec::new(),
+        attrs: TableAttrs::default(),
         truncated: Vec::new(),
         node_id: s.node_id,
         span: s.span,
@@ -524,7 +818,9 @@ pub fn lower_mysql_rename_table_to_table_plan(s: &AstMysqlRenameTable, source: &
         })
         .collect();
     TablePlan {
+        clone_origin: None,
         action: TableAction::Rename,
+        object_kind: crate::facts::ObjectKind::Table,
         target: s
             .pairs
             .first()
@@ -540,6 +836,10 @@ pub fn lower_mysql_rename_table_to_table_plan(s: &AstMysqlRenameTable, source: &
         kind: None,
         data_retention_days: None,
         renames,
+        properties: Vec::new(),
+        expectations: Vec::new(),
+        source_options: Vec::new(),
+        attrs: TableAttrs::default(),
         truncated: Vec::new(),
         node_id: s.node_id,
         span: s.span,
@@ -552,13 +852,29 @@ pub fn lower_mysql_rename_table_to_table_plan(s: &AstMysqlRenameTable, source: &
 /// produces a compile-time gap rather than a silent miss.
 fn classify_alter_action(
     kind: &AstAlterTableActionKind,
+    source: &str,
     flags: &mut TableAlterFlags,
     actions: &mut Vec<IrTableAlterAction>,
+    properties: &mut Vec<IrTableProperty>,
+    attrs: &mut TableAttrs,
 ) {
     use AstAlterTableActionKind as K;
     match kind {
+        K::OwnerTo { owner } => {
+            attrs.new_owner = Some(super::privilege_plan::unqualified_grantee(*owner));
+        }
         // ───────────── Column shape ─────────────
-        K::AddColumn { .. } => flags.column_added = true,
+        // A column added with a mask puts one on it.
+        K::AddColumn { columns, .. } => {
+            flags.column_added = true;
+            flags.masking_policy_added |= columns.iter().any(|column| {
+                column.masking_policy.is_some()
+                    || column
+                        .definition
+                        .as_ref()
+                        .is_some_and(|created| created.dynamic_mask.is_some())
+            });
+        }
         K::DropColumn { .. } => flags.column_dropped = true,
         K::RenameTo { .. } => flags.renamed = true,
 
@@ -579,6 +895,7 @@ fn classify_alter_action(
         // one flag; Databricks `SET MASK` joins the same intent.
         K::SetColumnMaskingPolicy(_)
         | K::SetColumnMask { .. }
+        | K::AddColumnMasked { .. }
         | K::SetColumnProjectionPolicy(_) => flags.masking_policy_added = true,
         K::UnsetColumnMaskingPolicy { .. }
         | K::DropColumnMask { .. }
@@ -600,9 +917,27 @@ fn classify_alter_action(
         // Surfaced as typed action variants so DBX-TBL-* rules compose
         // against `actions: { exists: { kind: <variant> } }` rather
         // than per-rule verdict flags.
-        K::SetTblProperties { .. } => actions.push(IrTableAlterAction::SetTblProperties),
-        K::UnsetTblProperties { .. } => actions.push(IrTableAlterAction::UnsetTblProperties),
-        K::ClusterBy { is_none, .. } => {
+        K::SetTblProperties {
+            properties: set, ..
+        } => {
+            actions.push(IrTableAlterAction::SetTblProperties);
+            properties.extend(
+                set.iter().map(|entry| {
+                    table_property(source, entry.key_span, entry.value.as_ref(), false)
+                }),
+            );
+        }
+        K::UnsetTblProperties { keys, .. } => {
+            actions.push(IrTableAlterAction::UnsetTblProperties);
+            properties.extend(
+                keys.iter()
+                    .map(|key| table_property(source, *key, None, true)),
+            );
+        }
+        K::ClusterBy { is_none, exprs, .. } => {
+            attrs
+                .cluster_by
+                .extend(exprs.iter().flatten().map(|key| key.span()));
             actions.push(IrTableAlterAction::ClusterBy { disabled: *is_none })
         }
         K::SetJoinPolicy { .. } => actions.push(IrTableAlterAction::SetJoinPolicy),
@@ -627,7 +962,6 @@ fn classify_alter_action(
 
         K::RenameColumn { .. }
         | K::ChangeColumn { .. }
-        | K::AlterColumn { .. }
         | K::AlterColumnList { .. }
         | K::AddConstraint { .. }
         | K::DropConstraint { .. }
@@ -646,18 +980,82 @@ fn classify_alter_action(
         | K::SetDefaultCollate { .. }
         | K::DropPrimaryKey { .. }
         | K::AlterColumnSetOptions { .. }
-        | K::AlterColumnDropNotNull { .. }
         | K::AlterColumnSetDataType { .. }
         | K::AlterColumnSetDefault { .. }
         | K::AlterColumnDropDefault { .. }
-        | K::OwnerTo { .. }
         | K::SetSchema { .. }
         | K::AttachPartition { .. }
         | K::DetachPartition { .. }
         | K::SwitchTo { .. }
         | K::GovernanceSpan { .. }
-        | K::Unknown { .. }
-        | K::NamedAction { .. } => {}
+        | K::Unknown { .. } => {}
+
+        K::AlterColumn { nullability, .. } => match nullability {
+            crate::ast::AstAlteredNullability::NotNullDropped
+            | crate::ast::AstAlteredNullability::Redefined { not_null: false } => {
+                flags.not_null_dropped = true
+            }
+            crate::ast::AstAlteredNullability::NotNullSet
+            | crate::ast::AstAlteredNullability::Redefined { not_null: true }
+            | crate::ast::AstAlteredNullability::Kept => {}
+        },
+        K::AlterColumnDropNotNull { .. } => flags.not_null_dropped = true,
+        K::NamedAction {
+            kind, name_span, ..
+        } => match kind {
+            crate::ast::AstNamedTableAction::ReplaceColumns => flags.columns_replaced = true,
+            crate::ast::AstNamedTableAction::AppendFrom => {
+                flags.appended_from = name_span.map(|span| target_from_span(source, span));
+            }
+            crate::ast::AstNamedTableAction::SetLocation => flags.location_set = true,
+            crate::ast::AstNamedTableAction::RefreshFiles => {
+                actions.push(IrTableAlterAction::RefreshFiles)
+            }
+            crate::ast::AstNamedTableAction::AddFiles => actions.push(IrTableAlterAction::AddFiles),
+            crate::ast::AstNamedTableAction::RemoveFiles => {
+                actions.push(IrTableAlterAction::RemoveFiles)
+            }
+            crate::ast::AstNamedTableAction::DropConstraint
+            | crate::ast::AstNamedTableAction::DropIndex
+            | crate::ast::AstNamedTableAction::DropForeignKey
+            | crate::ast::AstNamedTableAction::DropCheck
+            | crate::ast::AstNamedTableAction::DropPartition
+            | crate::ast::AstNamedTableAction::DropPeriod
+            | crate::ast::AstNamedTableAction::AddPrimaryKey
+            | crate::ast::AstNamedTableAction::AddUnique
+            | crate::ast::AstNamedTableAction::AddCheck
+            | crate::ast::AstNamedTableAction::AddIndex
+            | crate::ast::AstNamedTableAction::AddPartition
+            | crate::ast::AstNamedTableAction::AddPeriod
+            | crate::ast::AstNamedTableAction::AddDefault
+            | crate::ast::AstNamedTableAction::CheckConstraint
+            | crate::ast::AstNamedTableAction::NocheckConstraint
+            | crate::ast::AstNamedTableAction::EnableTrigger
+            | crate::ast::AstNamedTableAction::DisableTrigger
+            | crate::ast::AstNamedTableAction::ChangeTracking
+            | crate::ast::AstNamedTableAction::FiletableNamespace
+            | crate::ast::AstNamedTableAction::Rebuild
+            | crate::ast::AstNamedTableAction::RenameIndex
+            | crate::ast::AstNamedTableAction::RenameConstraint
+            | crate::ast::AstNamedTableAction::AlterIndex
+            | crate::ast::AstNamedTableAction::AlterConstraint
+            | crate::ast::AstNamedTableAction::ValidateConstraint
+            | crate::ast::AstNamedTableAction::TableOption
+            | crate::ast::AstNamedTableAction::Inherit
+            | crate::ast::AstNamedTableAction::NoInherit
+            | crate::ast::AstNamedTableAction::ReplicaIdentity
+            | crate::ast::AstNamedTableAction::Distribution
+            | crate::ast::AstNamedTableAction::PartitionMaintenance
+            | crate::ast::AstNamedTableAction::RuleState
+            | crate::ast::AstNamedTableAction::SearchOptimization
+            | crate::ast::AstNamedTableAction::DropUnique
+            | crate::ast::AstNamedTableAction::ResetOptions
+            | crate::ast::AstNamedTableAction::RowLevelSecurity
+            | crate::ast::AstNamedTableAction::KeysState
+            | crate::ast::AstNamedTableAction::DropFeature
+            | crate::ast::AstNamedTableAction::PredictiveOptimization
+            | crate::ast::AstNamedTableAction::RefreshSchedule => {}
+        },
     }
 }
 
@@ -708,13 +1106,6 @@ pub(crate) fn target_from_span(source: &str, span: Span) -> TableTarget {
         span,
         temporary: false,
     }
-}
-
-fn normalize_object_type(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_uppercase()
 }
 
 fn matches_keyword(source: &str, span: Span, keyword: &str) -> bool {

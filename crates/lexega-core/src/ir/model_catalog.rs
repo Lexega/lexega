@@ -21,7 +21,7 @@
 //! nullability, constraints — that hold at `RelPlan::ModelRef`
 //! boundaries.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::context::node_metadata::{
     ColumnRef, IdentKey, ModelOutputSchema, TableKey, TableRef, TaintLabel,
@@ -119,12 +119,55 @@ impl ModelEntry {
 /// A catalog [`Self::as_of`] a point of its insertions reads the entries
 /// inserted before it, sharing their store with the catalog it was taken
 /// from.
+///
+/// A catalog may await models ([`Self::await_model`]): a reader of one that
+/// finds no entry for it resolves to [`ModelResolution::Awaited`], and the
+/// catalog notes the read ([`Self::take_awaited_reads`]). It then notes too
+/// each read that finds no model ([`Self::take_unanswered_reads`]), and the
+/// model each other read finds ([`Self::take_answered_reads`]).
 #[derive(Clone, Debug, Default)]
 pub struct ModelCatalog {
     relations: std::sync::Arc<Relations>,
     /// The insertions this catalog reads: those before this one; all where
     /// `None`.
     horizon: Option<u64>,
+    /// What its readers found, where it awaits a model; a catalog taken as
+    /// of a point notes nothing.
+    reads: Option<std::sync::Arc<std::sync::Mutex<NotedReads>>>,
+}
+
+/// The reads a [`ModelCatalog`] notes.
+#[derive(Debug, Default)]
+struct NotedReads {
+    /// The awaited relations readers resolved to.
+    awaited: BTreeSet<TableKey>,
+    /// The relations, as read, readers resolved to no model.
+    unanswered: BTreeSet<TableKey>,
+    /// The relations of the models readers found, as each was inserted.
+    answered: BTreeSet<TableKey>,
+}
+
+/// What a reader of a relation finds of it in a [`ModelCatalog`].
+#[derive(Clone, Copy, Debug)]
+pub enum ModelResolution<'c> {
+    /// A model inserted: the relation as written where it was inserted,
+    /// with its entry.
+    Model(&'c TableRef, &'c ModelEntry),
+    /// A model the catalog awaits, whose entry is not there yet: the key of
+    /// its relation.
+    Awaited(&'c TableKey),
+    /// No model the catalog holds or awaits.
+    NoModel,
+}
+
+impl<'c> ModelResolution<'c> {
+    /// The model inserted, with its entry, where the reader found one.
+    pub fn model(self) -> Option<(&'c TableRef, &'c ModelEntry)> {
+        match self {
+            ModelResolution::Model(table, entry) => Some((table, entry)),
+            ModelResolution::Awaited(_) | ModelResolution::NoModel => None,
+        }
+    }
 }
 
 /// The store of a [`ModelCatalog`].
@@ -141,6 +184,8 @@ struct Relations {
     keyed_under: Option<NormalizationConfig>,
     /// How many entries were inserted.
     inserted: u64,
+    /// The relations of the models awaited, by name.
+    awaited: HashMap<IdentKey, BTreeSet<TableKey>>,
 }
 
 /// One entry inserted for a relation.
@@ -245,6 +290,7 @@ impl ModelCatalog {
                     (deferred.make)(&Self {
                         relations: std::sync::Arc::clone(&self.relations),
                         horizon: Some(inserted.at),
+                        reads: None,
                     })
                 })
                 .as_ref(),
@@ -271,7 +317,15 @@ impl ModelCatalog {
         Self {
             relations: std::sync::Arc::clone(&self.relations),
             horizon: Some(insertions.min(self.insertions())),
+            reads: None,
         }
+    }
+
+    /// Drop the entries inserted after the first `insertions`
+    /// ([`Self::insertions`]): a relation one of them replaced reads its
+    /// entry from before again.
+    pub fn retract(&mut self, insertions: u64) {
+        self.horizon = Some(insertions.min(self.insertions()));
     }
 
     /// Build a `ModelCatalog` from the analyzer's `external_model_schemas`.
@@ -305,34 +359,160 @@ impl ModelCatalog {
         let _ = self.read(&TableKey::of(&relation_named(key)));
     }
 
-    /// The relation `table` names, as written where it was inserted, with
-    /// its entry: the one whose parts are all `table`'s, or, where `table`
-    /// names fewer parts, the one relation whose parts include them all;
-    /// none where two do.
-    pub fn resolve(&self, table: &TableRef) -> Option<(&TableRef, &ModelEntry)> {
+    /// What a reader of `table` finds: the relation whose parts are all
+    /// `table`'s, or, where `table` names fewer parts, the one relation,
+    /// inserted or awaited, whose parts include them all (none where two
+    /// do). An inserted relation is the model, as written where it was
+    /// inserted, with its entry, and the read is noted by its key; an
+    /// awaited one whose entry is not there is awaited, and the read is
+    /// noted. A read that finds no model is noted too, by `table`'s key.
+    pub fn resolve(&self, table: &TableRef) -> ModelResolution<'_> {
         self.check_folding();
         let reader = TableKey::of(table);
-        if let Some(read) = self.read(&reader) {
-            return Some(read);
+        if let Some((table, entry)) = self.read(&reader) {
+            return self.answered_read(table, entry);
         }
-        let mut named = self
+        let awaited = self.relations.awaited.get(reader.name());
+        if let Some(key) = awaited.and_then(|keys| keys.get(&reader)) {
+            return self.awaited_read(key);
+        }
+        let inserted = self
             .relations
             .by_name
-            .get(reader.name())?
-            .iter()
+            .get(reader.name())
+            .into_iter()
+            .flatten()
             .filter(|key| key.names(&reader))
-            .filter_map(|key| self.read(key));
-        let (Some(only), None) = (named.next(), named.next()) else {
-            return None;
-        };
-        Some(only)
+            .filter_map(|key| self.read(key).map(|(t, e)| ModelResolution::Model(t, e)));
+        let waiting = awaited
+            .into_iter()
+            .flatten()
+            .filter(|key| key.names(&reader) && self.read(key).is_none())
+            .map(ModelResolution::Awaited);
+        let mut named = inserted.chain(waiting);
+        match (named.next(), named.next()) {
+            (Some(ModelResolution::Awaited(key)), None) => self.awaited_read(key),
+            (Some(ModelResolution::Model(table, entry)), None) => self.answered_read(table, entry),
+            (Some(only @ ModelResolution::NoModel), None) => only,
+            (Some(_), Some(_)) | (None, None) | (None, Some(_)) => {
+                self.note(|reads| reads.unanswered.insert(reader));
+                ModelResolution::NoModel
+            }
+        }
     }
 
-    /// Returns `true` when nothing was inserted into what this catalog
-    /// reads (no model injection context). A deferred entry counts unmade,
-    /// so a catalog that is not empty may still resolve no relation.
+    /// A read of the awaited relation `key`, noted.
+    fn awaited_read<'c>(&'c self, key: &'c TableKey) -> ModelResolution<'c> {
+        self.note(|reads| reads.awaited.insert(key.clone()));
+        ModelResolution::Awaited(key)
+    }
+
+    /// A read that found the model of `table`, with its entry, noted.
+    fn answered_read<'c>(
+        &'c self,
+        table: &'c TableRef,
+        entry: &'c ModelEntry,
+    ) -> ModelResolution<'c> {
+        self.note(|reads| reads.answered.insert(TableKey::of(table)));
+        ModelResolution::Model(table, entry)
+    }
+
+    /// Note a read with `noting`, where the catalog notes reads.
+    fn note(&self, noting: impl FnOnce(&mut NotedReads) -> bool) {
+        if let Some(reads) = &self.reads {
+            noting(
+                &mut reads
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
+    }
+
+    /// The reads noted since the last call that `taken` takes.
+    fn take_noted(
+        &self,
+        taken: impl FnOnce(&mut NotedReads) -> &mut BTreeSet<TableKey>,
+    ) -> BTreeSet<TableKey> {
+        self.reads
+            .as_ref()
+            .map(|reads| {
+                std::mem::take(taken(
+                    &mut reads
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ))
+            })
+            .unwrap_or_default()
+    }
+
+    /// Await the model whose relation `key` names, read as [`Self::insert`]
+    /// reads it: until [`Self::settle`], a reader of it that finds no entry
+    /// there resolves to [`ModelResolution::Awaited`]. Returns the key of
+    /// the relation.
+    pub fn await_model(&mut self, key: &str) -> TableKey {
+        let key = self.key(&relation_named(key));
+        self.relations_mut()
+            .awaited
+            .entry(key.name().clone())
+            .or_default()
+            .insert(key.clone());
+        self.reads.get_or_insert_with(Default::default);
+        key
+    }
+
+    /// Stop awaiting the model of the relation `key`: it was analyzed,
+    /// whether or not an entry is there for it.
+    pub fn settle(&mut self, key: &TableKey) {
+        let awaited = &mut self.relations_mut().awaited;
+        if let Some(keys) = awaited.get_mut(key.name()) {
+            keys.remove(key);
+            if keys.is_empty() {
+                awaited.remove(key.name());
+            }
+        }
+    }
+
+    /// Whether the catalog awaits the model of the relation `key`.
+    pub fn is_awaited(&self, key: &TableKey) -> bool {
+        self.relations
+            .awaited
+            .get(key.name())
+            .is_some_and(|keys| keys.contains(key))
+    }
+
+    /// The awaited relations readers of this catalog resolved to since the
+    /// last call, each once.
+    pub fn take_awaited_reads(&self) -> BTreeSet<TableKey> {
+        self.take_noted(|reads| &mut reads.awaited)
+    }
+
+    /// The relations readers of this catalog resolved to no model since the
+    /// last call, each once, by the key of the relation as read. Noted where
+    /// the catalog awaits a model, as awaited reads are.
+    pub fn take_unanswered_reads(&self) -> BTreeSet<TableKey> {
+        self.take_noted(|reads| &mut reads.unanswered)
+    }
+
+    /// The relations of the models readers found since the last call, each
+    /// as it was inserted, where the catalog awaits a model (it notes reads
+    /// then).
+    pub fn take_answered_reads(&self) -> BTreeSet<TableKey> {
+        self.take_noted(|reads| &mut reads.answered)
+    }
+
+    /// The key of the relation `key` names, read as [`Self::insert`] reads
+    /// it.
+    pub fn key_of(&self, key: &str) -> TableKey {
+        self.check_folding();
+        TableKey::of(&relation_named(key))
+    }
+
+    /// Returns `true` when the catalog tells a reader nothing: nothing was
+    /// inserted into what it reads, and it awaits no model. A deferred entry
+    /// counts unmade, so a catalog that is not empty may still resolve no
+    /// relation.
     pub fn is_empty(&self) -> bool {
-        self.insertions() == 0
+        self.insertions() == 0 && self.relations.awaited.is_empty()
     }
 
     /// Iterate every relation, as written, with its entry, in the order of
@@ -484,12 +664,18 @@ mod tests {
         let mut catalog = ModelCatalog::default();
         let postgres = set_normalization_dialect("postgresql");
         catalog.insert_entry(&table(&["prod", "a", "t"]), entry());
-        assert!(catalog.resolve(&table(&["PROD", "A", "T"])).is_some());
+        assert!(catalog
+            .resolve(&table(&["PROD", "A", "T"]))
+            .model()
+            .is_some());
         drop(postgres);
 
         let _snowflake = set_normalization_dialect("snowflake");
         let read = catch_unwind(AssertUnwindSafe(|| {
-            catalog.resolve(&table(&["prod", "a", "t"])).is_some()
+            catalog
+                .resolve(&table(&["prod", "a", "t"]))
+                .model()
+                .is_some()
         }));
         let written = catch_unwind(AssertUnwindSafe(|| {
             catalog
@@ -508,6 +694,7 @@ mod tests {
         let filtered = |catalog: &ModelCatalog, parts: &[&str]| {
             catalog
                 .resolve(&table(parts))
+                .model()
                 .map(|(_, entry)| entry.has_filter)
         };
         let one = catalog_of(&[&["prod", "a", "x"], &["prod", "a", "t"]]);
@@ -531,6 +718,7 @@ mod tests {
         let filtered = |catalog: &ModelCatalog, parts: &[&str]| {
             catalog
                 .resolve(&table(parts))
+                .model()
                 .map(|(_, entry)| entry.has_filter)
         };
         // `t` (no filter), `u` (filter), then `t` replaced (filter).
@@ -581,8 +769,8 @@ mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
             // Reads what was inserted before it, and nothing after.
             let mut made = entry();
-            made.has_filter = before.resolve(&table(&["t"])).is_some()
-                && before.resolve(&table(&["v"])).is_none();
+            made.has_filter = before.resolve(&table(&["t"])).model().is_some()
+                && before.resolve(&table(&["v"])).model().is_none();
             Some(made)
         });
         let unread = Arc::new(AtomicUsize::new(0));
@@ -594,7 +782,10 @@ mod tests {
         catalog.insert_entry(&table(&["prod", "a", "v"]), entry());
         assert_eq!(made.load(Ordering::SeqCst), 0);
         for _ in 0..2 {
-            let read = catalog.resolve(&table(&["u"])).map(|(_, e)| e.has_filter);
+            let read = catalog
+                .resolve(&table(&["u"]))
+                .model()
+                .map(|(_, e)| e.has_filter);
             assert_eq!(read, Some(true));
         }
         assert_eq!(made.load(Ordering::SeqCst), 1);
@@ -624,7 +815,10 @@ mod tests {
         assert_eq!(made.load(Ordering::SeqCst), 0);
         catalog.make("PROD.A.T");
         assert_eq!(made.load(Ordering::SeqCst), 1);
-        let read = catalog.resolve(&table(&["t"])).map(|(_, e)| e.has_filter);
+        let read = catalog
+            .resolve(&table(&["t"]))
+            .model()
+            .map(|(_, e)| e.has_filter);
         assert_eq!(read, Some(true));
         assert_eq!(made.load(Ordering::SeqCst), 1);
     }
@@ -638,6 +832,7 @@ mod tests {
         let filtered = |catalog: &ModelCatalog, parts: &[&str]| {
             catalog
                 .resolve(&table(parts))
+                .model()
                 .map(|(_, entry)| entry.has_filter)
         };
         // `prod.a.t` (no filter), `prod.b.t` (filter).
@@ -675,8 +870,147 @@ mod tests {
         assert_eq!(catalog.entries().count(), 0);
         assert_eq!(made.load(Ordering::SeqCst), 1);
         assert!(catalog.debug_keys().is_empty());
-        assert!(catalog.resolve(&table(&["t"])).is_none());
+        assert!(catalog.resolve(&table(&["t"])).model().is_none());
         assert_eq!(made.load(Ordering::SeqCst), 1);
+    }
+
+    // A reader of an awaited model with no entry resolves to it awaited, and
+    // the read is noted once; settled, the relation is no model; one with an
+    // entry is the model.
+    #[test]
+    fn a_reader_of_an_awaited_model_resolves_to_it_awaited_and_is_noted() {
+        let _snowflake = set_normalization_dialect("snowflake");
+        let awaited = |catalog: &ModelCatalog, parts: &[&str]| match catalog.resolve(&table(parts))
+        {
+            ModelResolution::Awaited(key) => Some(key.to_string()),
+            ModelResolution::Model(..) | ModelResolution::NoModel => None,
+        };
+        let mut catalog = catalog_of(&[&["prod", "a", "t"]]);
+        assert!(catalog.take_awaited_reads().is_empty());
+        let u = catalog.await_model("prod.a.u");
+        let t = catalog.await_model("prod.a.t");
+        assert!(!catalog.is_empty() && catalog.is_awaited(&u));
+        assert_eq!(awaited(&catalog, &["prod", "a", "u"]), Some(u.to_string()));
+        assert_eq!(awaited(&catalog, &["U"]), Some(u.to_string()));
+        assert_eq!(awaited(&catalog, &["b", "u"]), None);
+        // An awaited relation with an entry is the model.
+        assert_eq!(awaited(&catalog, &["t"]), None);
+        assert!(catalog.resolve(&table(&["t"])).model().is_some());
+        assert_eq!(catalog.take_awaited_reads(), BTreeSet::from([u.clone()]));
+        assert!(catalog.take_awaited_reads().is_empty());
+
+        // A catalog as of a point awaits the same models and notes nothing.
+        let view = catalog.as_of(1);
+        assert_eq!(awaited(&view, &["u"]), Some(u.to_string()));
+        assert!(catalog.take_awaited_reads().is_empty());
+
+        catalog.settle(&u);
+        catalog.settle(&t);
+        assert!(!catalog.is_awaited(&u));
+        assert!(matches!(
+            catalog.resolve(&table(&["u"])),
+            ModelResolution::NoModel
+        ));
+        assert!(catalog.take_awaited_reads().is_empty());
+        assert!(ModelCatalog::default().is_empty());
+        let mut only_awaited = ModelCatalog::default();
+        only_awaited.await_model("prod.a.u");
+        assert!(!only_awaited.is_empty() && only_awaited.insertions() == 0);
+    }
+
+    // A read that finds no model is noted by the key of the relation as read,
+    // once, where the catalog awaits a model: a relation it holds no model
+    // of, or one a reader of fewer parts names twice. A catalog as of a
+    // point notes nothing.
+    #[test]
+    fn a_read_that_finds_no_model_is_noted_where_the_catalog_awaits_one() {
+        let _snowflake = set_normalization_dialect("snowflake");
+        let mut catalog = catalog_of(&[&["prod", "a", "t"]]);
+        assert!(catalog
+            .resolve(&table(&["prod", "a", "x"]))
+            .model()
+            .is_none());
+        assert!(catalog.take_unanswered_reads().is_empty());
+        catalog.await_model("prod.a.u");
+        catalog.await_model("prod.b.t");
+        for parts in [
+            &["prod", "a", "x"][..],
+            &["x"],
+            &["x"],
+            &["t"],
+            &["prod", "a", "t"],
+            &["u"],
+        ] {
+            let _ = catalog.resolve(&table(parts));
+        }
+        assert_eq!(
+            catalog.take_unanswered_reads(),
+            BTreeSet::from([
+                catalog.key_of("prod.a.x"),
+                catalog.key_of("x"),
+                catalog.key_of("t"),
+            ])
+        );
+        assert!(catalog.take_unanswered_reads().is_empty());
+        assert_eq!(catalog.take_awaited_reads().len(), 1);
+        let view = catalog.as_of(1);
+        assert!(matches!(
+            view.resolve(&table(&["y"])),
+            ModelResolution::NoModel
+        ));
+        assert!(catalog.take_unanswered_reads().is_empty());
+    }
+
+    // A reader of fewer parts names one relation among those inserted and
+    // those awaited: one of each it names is none.
+    #[test]
+    fn a_reader_of_fewer_parts_counts_the_awaited_relations_it_names() {
+        let _snowflake = set_normalization_dialect("snowflake");
+        let mut catalog = catalog_of(&[&["prod", "a", "t"]]);
+        catalog.await_model("prod.b.t");
+        assert!(matches!(
+            catalog.resolve(&table(&["t"])),
+            ModelResolution::NoModel
+        ));
+        assert!(catalog.resolve(&table(&["a", "t"])).model().is_some());
+        assert!(matches!(
+            catalog.resolve(&table(&["b", "t"])),
+            ModelResolution::Awaited(_)
+        ));
+        assert_eq!(catalog.take_awaited_reads().len(), 1);
+    }
+
+    // Retracting the entries inserted after a point drops them: a replaced
+    // relation reads its entry from before, and an insertion after follows
+    // the point.
+    #[test]
+    fn retracting_drops_the_entries_inserted_after_a_point() {
+        let _snowflake = set_normalization_dialect("snowflake");
+        let filtered = |catalog: &ModelCatalog, parts: &[&str]| {
+            catalog
+                .resolve(&table(parts))
+                .model()
+                .map(|(_, entry)| entry.has_filter)
+        };
+        let mut catalog = catalog_of(&[&["prod", "a", "t"]]);
+        catalog.await_model("prod.a.u");
+        let point = catalog.insertions();
+        let mut replaced = entry();
+        replaced.has_filter = true;
+        catalog.insert_entry(&table(&["prod", "a", "t"]), replaced);
+        catalog.insert_entry(&table(&["prod", "a", "u"]), entry());
+        assert_eq!(filtered(&catalog, &["t"]), Some(true));
+        catalog.retract(point);
+        assert_eq!(catalog.insertions(), point);
+        assert_eq!(filtered(&catalog, &["t"]), Some(false));
+        assert!(matches!(
+            catalog.resolve(&table(&["u"])),
+            ModelResolution::Awaited(_)
+        ));
+        catalog.insert_entry(&table(&["prod", "a", "v"]), entry());
+        assert_eq!(catalog.insertions(), point + 1);
+        assert_eq!(catalog.debug_keys().len(), 2);
+        assert_eq!(catalog.take_awaited_reads().len(), 1);
     }
 
     #[test]
@@ -694,6 +1028,7 @@ mod tests {
                 assert_eq!(
                     catalog
                         .resolve(&table(&["prod", "a", name]))
+                        .model()
                         .map(|(_, entry)| entry.has_filter),
                     Some(filter),
                     "{dialect} {name}"

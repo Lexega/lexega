@@ -107,12 +107,7 @@ fn grant_object_class_multi_grantee_typed() {
     assert_eq!(body.objects.len(), 1);
     match &body.objects[0] {
         AstGrantObject::Single { object_kind, .. } => {
-            assert_eq!(
-                *object_kind,
-                AstObjectKind::Other {
-                    lexemes: vec!["OBJECT".to_string()]
-                }
-            );
+            assert_eq!(*object_kind, AstObjectKind::SchemaObject);
         }
         o => panic!("expected Single object, got {:?}", o),
     }
@@ -163,18 +158,13 @@ fn revoke_object_class_cascade_typed() {
         "REVOKE SELECT ON OBJECT::dbo.t FROM u1 CASCADE;",
     ));
     assert_eq!(r.cascade_mode, Some(AstCascadeMode::Cascade));
-    assert!(r.grant_option_for.is_none());
+    assert!(r.option_for.is_none());
     let body = expect_revoke_privilege_body(r.shape);
     assert_eq!(body.privileges.privileges[0].kind, AstPrivilegeKind::Select);
     assert_eq!(body.grantees.len(), 1);
     match &body.objects[0] {
         AstGrantObject::Single { object_kind, .. } => {
-            assert_eq!(
-                *object_kind,
-                AstObjectKind::Other {
-                    lexemes: vec!["OBJECT".to_string()]
-                }
-            );
+            assert_eq!(*object_kind, AstObjectKind::SchemaObject);
         }
         o => panic!("expected Single object, got {:?}", o),
     }
@@ -196,7 +186,7 @@ fn revoke_grant_option_for_typed() {
     let r = expect_revoke(parse_one_mssql(
         "REVOKE GRANT OPTION FOR SELECT ON OBJECT::dbo.t FROM u1;",
     ));
-    assert!(r.grant_option_for.is_some());
+    assert!(r.option_for.is_some());
     let body = expect_revoke_privilege_body(r.shape);
     assert_eq!(body.privileges.privileges[0].kind, AstPrivilegeKind::Select);
 }
@@ -239,4 +229,43 @@ fn formatter_safe_on_typed_mssql_dcl_shapes() {
     format_and_verify_mssql("REVOKE SELECT ON OBJECT::dbo.t FROM u1 CASCADE;");
     format_and_verify_mssql("REVOKE GRANT OPTION FOR SELECT ON OBJECT::dbo.t FROM u1;");
     format_and_verify_mssql("DENY CONTROL SERVER TO public;");
+}
+
+// ── No ON: the securable the permission's names imply ────────────────
+
+#[test]
+fn a_permission_with_no_on_is_on_the_server_or_the_current_database() {
+    use lexega_syntax::ast::AstImpliedSecurable::{CurrentDatabase, Server};
+    for (sql, implied) in [
+        ("GRANT CONTROL SERVER TO l;", Server),
+        ("GRANT IMPERSONATE ANY LOGIN TO l;", Server),
+        ("GRANT ALTER ANY LOGIN, VIEW SERVER STATE TO l;", Server),
+        ("grant shutdown to l;", Server),
+        ("GRANT CONTROL TO u;", CurrentDatabase),
+        ("GRANT ALTER ANY USER TO u;", CurrentDatabase),
+        ("GRANT CREATE TABLE, CREATE VIEW TO u;", CurrentDatabase),
+        ("GRANT SELECT TO u;", CurrentDatabase),
+        ("GRANT ALL TO u;", CurrentDatabase),
+    ] {
+        let body = expect_grant_privilege_body(parse_one_mssql(sql));
+        assert!(body.objects.is_empty(), "{sql}");
+        assert_eq!(body.implied_securable, Some(implied), "{sql}");
+    }
+    let on = expect_grant_privilege_body(parse_one_mssql("GRANT CONTROL ON SCHEMA::s TO u;"));
+    assert_eq!(on.implied_securable, None);
+
+    let revoke = |sql: &str| {
+        expect_revoke_privilege_body(expect_revoke(parse_one_mssql(sql)).shape).implied_securable
+    };
+    assert_eq!(revoke("REVOKE CONTROL FROM u;"), Some(CurrentDatabase));
+    assert_eq!(revoke("REVOKE CONTROL SERVER FROM l;"), Some(Server));
+    assert_eq!(revoke("REVOKE SELECT ON OBJECT::dbo.t FROM u;"), None);
+
+    let deny = |sql: &str| match parse_one_mssql(sql) {
+        AstStmt::Deny(d) => d.implied_securable,
+        other => panic!("expected DENY, got {:?}", std::mem::discriminant(&other)),
+    };
+    assert_eq!(deny("DENY CONTROL TO u;"), Some(CurrentDatabase));
+    assert_eq!(deny("DENY CONNECT SQL TO l;"), Some(Server));
+    assert_eq!(deny("DENY SELECT ON OBJECT::dbo.t TO u;"), None);
 }

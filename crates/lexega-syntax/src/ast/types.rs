@@ -66,6 +66,36 @@ use crate::error::ExpectInvariant;
 use crate::lexer::{Keyword, Span, TokenKind};
 use crate::syntax::{SyntaxJinjaDelimiterId, SyntaxJinjaInlineFragmentId};
 
+/// The word after `OR` in `CREATE OR REPLACE`, Snowflake's and T-SQL's
+/// `CREATE OR ALTER`, and Databricks' `CREATE OR REFRESH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstOrWord {
+    Replace,
+    Alter,
+    Refresh,
+}
+
+impl AstOrWord {
+    pub(crate) const ALL: [AstOrWord; 3] =
+        [AstOrWord::Replace, AstOrWord::Alter, AstOrWord::Refresh];
+
+    pub(crate) fn written(self) -> &'static str {
+        match self {
+            AstOrWord::Replace => "REPLACE",
+            AstOrWord::Alter => "ALTER",
+            AstOrWord::Refresh => "REFRESH",
+        }
+    }
+}
+
+/// An `OR <word>` clause of a CREATE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AstOrClause {
+    pub word: AstOrWord,
+    /// From `OR` through its word.
+    pub span: Span,
+}
+
 // ============================================================================
 // Defensive Design: Unknown Clause Preservation
 // ============================================================================
@@ -99,8 +129,8 @@ pub struct AstUnknownClause {
     /// we store its span here for better diagnostics.
     pub introducer: Option<Span>,
 
-    /// Exact text range in source covering the entire unknown construct
-    pub span: Span,
+    /// The whole construct, kept as written: no fact reads it.
+    pub text: UnreadText,
 
     /// What kind of unknown thing this is
     pub kind: UnknownKind,
@@ -279,31 +309,9 @@ pub struct AstQueryTail {
     pub offset_keyword_span: Option<Span>,
     /// Span of the comma in the MySQL `LIMIT offset, count` form.
     pub limit_offset_comma_span: Option<Span>,
-    /// The parenthesised query and its tail: from the `(` through the tail.
+    /// The parenthesised query and its tail: from the opening parenthesis
+    /// through the tail.
     pub query_span: Span,
-}
-
-/// Payload for [`AstTableRef::paren_group`]. Boxed off the parent to keep
-/// `AstTableRef` small enough for deeply nested subquery chains.
-#[derive(Debug, Clone)]
-pub struct ParenGroupInfo {
-    pub lparen_span: Span,
-    pub rparen_span: Span,
-    /// Number of `joins` entries that were inside the parens. Joins past
-    /// this index were chained after the closing `)`.
-    pub inner_join_count: u16,
-    /// `Some` when the group was written as the ODBC outer-join escape
-    /// `{oj …}`: the span covers the `oj` introducer and `lparen_span` /
-    /// `rparen_span` hold the braces. The join is otherwise identical to
-    /// the parenthesised form; only the formatter consumes this.
-    pub odbc_oj_span: Option<Span>,
-    /// `[AS] alias [(column, …)]` as written after the `)` of a group that
-    /// joins tables (PostgreSQL `(a JOIN b ON …) AS j (c1, …)`). The group
-    /// is then the derived table `(SELECT * FROM a JOIN b ON …) AS j (c1,
-    /// …)`: the reference's `subquery` is that `SELECT *`, not written, over
-    /// the group's tables, and its `alias` / `alias_columns` the written
-    /// ones.
-    pub alias_span: Option<Span>,
 }
 
 /// ODBC datetime/GUID escape kind: `{d '…'}` / `{t '…'}` / `{ts '…'}` /
@@ -624,47 +632,14 @@ pub struct AstScript {
     /// dollar-quoted text is a string: a body in another language, one that
     /// does not parse, or a value.
     pub read_bodies: Vec<Span>,
-    /// Each value a statement gives a setting or a session variable (`SET
-    /// name = value`, `ALTER … SET name = value`, a routine's `SET` clause,
-    /// `ALTER SESSION SET`, a MySQL user variable), in source order.
-    pub setting_values: Vec<SettingValue>,
-    /// Each option a bulk load names with a value: those of T-SQL `BULK
-    /// INSERT … WITH (…)` and those `OPENROWSET(BULK …)` takes after its
-    /// file, in source order.
-    pub bulk_options: Vec<BulkOption>,
-    /// Each variable a statement takes a name from (`IDENTIFIER($v)`,
-    /// `IDENTIFIER(:v)`), in source order: the name is the variable's value.
-    pub held_names: Vec<Span>,
     /// Statements the parser stopped reading before their end, at a token
     /// it does not bind, in source order.
     pub cut_statements: Vec<CutStatement>,
 }
 
-/// An option a bulk load names, with its value
-/// ([`AstScript::bulk_options`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BulkOption {
-    /// The option's name as written.
-    pub name: Span,
-    /// Its value as written: a literal, a word or a number.
-    pub value: Span,
-}
-
-/// A value a statement gives a setting or a session variable
-/// ([`AstScript::setting_values`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SettingValue {
-    /// The setting's name as written; `None` for a variable, whose name
-    /// names no setting.
-    pub setting: Option<Span>,
-    /// Each part of the value: a quoted string's text between its quotes,
-    /// and each other token that is a value (a number, a word).
-    pub parts: Vec<Span>,
-}
-
 /// A statement read up to a token the parser does not bind. The text from
 /// that token on is the statement's own; the script holds it as the
-/// `OpaqueContent` (`Error` in a body) node after the statement.
+/// `OpaqueContent` node after the statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CutStatement {
     /// The statement as read.
@@ -692,6 +667,9 @@ pub struct AstBlockStmt {
     pub begin_token: Option<crate::cst::TokenId>,
     /// Span covering the ATOMIC keyword (Databricks: BEGIN ATOMIC ... END)
     pub atomic_span: Option<Span>,
+    /// Span covering `NOT ATOMIC` (Databricks' default, written:
+    /// BEGIN NOT ATOMIC ... END)
+    pub not_atomic_span: Option<Span>,
     /// Declarations that appear in the DECLARE header section
     /// of a Snowflake Scripting block, i.e. before BEGIN.
     pub decls: Vec<AstStmt>,
@@ -777,10 +755,13 @@ pub struct AstForStmt {
     pub for_span: Span,
     /// TokenId for the FOR keyword
     pub for_token: Option<crate::cst::TokenId>,
-    pub loop_var_span: Span,
-    /// Span covering the IN keyword
-    pub in_span: Span,
-    /// TokenId for the IN keyword
+    /// The loop variable as written (a word, or Databricks'
+    /// `IDENTIFIER(…)`); `None` for Databricks' `FOR query DO`, which
+    /// names none.
+    pub loop_var_span: Option<Span>,
+    /// Span covering the IN or AS keyword after the variable
+    pub in_span: Option<Span>,
+    /// TokenId for the IN or AS keyword
     pub in_token: Option<crate::cst::TokenId>,
     pub range_or_cursor_span: Span,
     /// What the loop iterates, read from `range_or_cursor_span`.
@@ -794,7 +775,7 @@ pub struct AstForStmt {
     pub end_span: Option<Span>,
     /// TokenId for the END keyword
     pub end_token: Option<crate::cst::TokenId>,
-    /// TokenId for the FOR keyword after END
+    /// TokenId for the FOR or LOOP keyword after END
     pub end_for_token: Option<crate::cst::TokenId>,
     /// TokenId for the semicolon after END FOR
     pub semicolon_token: Option<crate::cst::TokenId>,
@@ -902,7 +883,7 @@ pub struct AstWhileStmt {
     pub end_span: Option<Span>,
     /// TokenId for the END keyword
     pub end_token: Option<crate::cst::TokenId>,
-    /// TokenId for the WHILE keyword after END
+    /// TokenId for the WHILE or LOOP keyword after END
     pub end_while_token: Option<crate::cst::TokenId>,
     /// TokenId for the semicolon after END WHILE
     pub semicolon_token: Option<crate::cst::TokenId>,
@@ -1013,6 +994,8 @@ pub enum AstStmt {
     /// Standalone VALUES query (PostgreSQL)
     /// VALUES (1, 'a'), (2, 'b') [ORDER BY ...] [LIMIT ...] [OFFSET ...]
     ValuesQuery(Box<AstValuesQuery>),
+    /// Databricks / BigQuery pipe query: `FROM t |> WHERE … |> SELECT …`.
+    PipeQuery(Box<AstPipeQuery>),
     /// Opaque content that should be emitted verbatim (e.g., set operators in Jinja blocks)
     OpaqueContent {
         node_id: crate::ast::NodeId,
@@ -1069,6 +1052,9 @@ pub enum AstStmt {
     /// T-SQL `{CREATE|ALTER|DROP} { SERVER AUDIT [SPECIFICATION] |
     /// DATABASE AUDIT SPECIFICATION } <name> …` — audit lifecycle.
     MssqlAuditDdl(Box<AstMssqlAuditDdl>),
+    /// T-SQL `{CREATE|ALTER} EVENT SESSION <name> ON …` and `CREATE EVENT
+    /// NOTIFICATION <name> ON …`.
+    MssqlEventDdl(Box<AstMssqlEventDdl>),
     /// T-SQL `{CREATE|ALTER|DROP} { MASTER KEY | SYMMETRIC KEY |
     /// ASYMMETRIC KEY | CERTIFICATE | [DATABASE SCOPED] CREDENTIAL }` —
     /// encryption-hierarchy and credential lifecycle.
@@ -1200,6 +1186,14 @@ pub enum AstStmt {
     CreateSecurityIntegration(Box<AstCreateSecurityIntegration>),
     /// `ALTER SECURITY INTEGRATION [IF EXISTS] <name> { SET | UNSET | RENAME TO } …`
     AlterSecurityIntegration(Box<AstAlterSecurityIntegration>),
+    /// `CREATE [OR REPLACE] CATALOG INTEGRATION [IF NOT EXISTS] <name> CATALOG_SOURCE = … …`
+    CreateCatalogIntegration(Box<AstCreateCatalogIntegration>),
+    /// `ALTER CATALOG INTEGRATION [IF EXISTS] <name> SET …`
+    AlterCatalogIntegration(Box<AstAlterCatalogIntegration>),
+    /// `CREATE [OR REPLACE] MCP SERVER [IF NOT EXISTS] <name> FROM SPECIFICATION <string>`
+    CreateMcpServer(Box<AstCreateMcpServer>),
+    /// `CREATE EXTERNAL MCP SERVER <name> WITH DISPLAY_NAME = … URL = … API_INTEGRATION = …`
+    CreateExternalMcpServer(Box<AstCreateExternalMcpServer>),
     /// `ALTER REPLICATION GROUP [IF EXISTS] <name> { SET | UNSET | ADD … | REMOVE … } …`
     AlterReplicationGroup(Box<AstAlterReplicationGroup>),
     /// `ALTER FAILOVER GROUP [IF EXISTS] <name> { SET | UNSET | ADD … | REMOVE … } …`
@@ -1272,6 +1266,10 @@ pub enum AstStmt {
     AlterService(Box<AstAlterService>),
     // Notebook statements (Snowflake; DROP NOTEBOOK routes through generic `Drop`)
     CreateNotebook(Box<AstCreateNotebook>),
+    CreateSnapshot(Box<AstCreateSnapshot>),
+    AlterSnapshot(Box<AstAlterNamedObject>),
+    CreateContact(Box<AstCreateContact>),
+    AlterContact(Box<AstAlterNamedObject>),
     AlterNotebook(Box<AstAlterNotebook>),
     // Semantic view statements (Snowflake; DROP SEMANTIC VIEW routes through generic `Drop`)
     CreateSemanticView(Box<AstCreateSemanticView>),
@@ -1400,8 +1398,10 @@ pub enum AstStmt {
     PgDeallocate(Box<AstPgDeallocate>),
     /// COPY statement (PostgreSQL)
     PgCopy(Box<AstPgCopy>),
-    /// REFRESH MATERIALIZED VIEW (PostgreSQL)
-    PgRefreshMatview(Box<AstPgRefreshMatview>),
+    /// `REFRESH`: a materialized view, streaming table or foreign object
+    /// brought up to date, or the cached data of a table, function or path
+    /// reloaded (PostgreSQL, Redshift, Databricks).
+    Refresh(Box<AstRefresh>),
     /// LISTEN channel (PostgreSQL pub/sub)
     PgListen(Box<AstPgListen>),
     /// NOTIFY channel [, 'payload'] (PostgreSQL pub/sub)
@@ -1469,6 +1469,9 @@ pub enum AstStmt {
     PgDropTablespace(Box<AstPgSimpleUtility>),
     /// EXPORT DATA [WITH CONNECTION conn] OPTIONS(...) AS query (BigQuery)
     BqExportData(Box<AstBqExportData>),
+    /// A Databricks command read whole: tags on an object, widgets, the
+    /// disk cache, `INSERT OVERWRITE DIRECTORY` and table maintenance.
+    DbxCommand(Box<AstDbxCommand>),
     /// LOAD DATA INTO/OVERWRITE table ... FROM FILES(...) (BigQuery)
     BqLoadData(Box<AstBqLoadData>),
     MysqlLoadData(Box<AstMysqlLoadData>),
@@ -1668,6 +1671,9 @@ pub enum AstStmt {
         /// The text of each column's `DEFAULT` value and computed
         /// expression, as a `CREATE TABLE` column's is read.
         column_defaults: Vec<Span>,
+        /// The name of each column, in order; `None` for one whose name was
+        /// not read.
+        column_names: Vec<Option<Span>>,
     },
     /// Cursor declaration: DECLARE cursor_name CURSOR FOR query_or_resultset;
     DeclareCursor {
@@ -1857,8 +1863,9 @@ pub enum AstStmt {
         break_span: Span,
         /// TokenId for the BREAK/EXIT keyword
         break_token: Option<crate::cst::TokenId>,
-        /// TokenId for the optional label target (e.g., `outer` in `LEAVE outer;`)
-        label_token: Option<crate::cst::TokenId>,
+        /// The optional label target as written (`outer` in `LEAVE outer;`,
+        /// Databricks' `IDENTIFIER('outer')`).
+        label_span: Option<Span>,
         /// PL/pgSQL `WHEN`, where written: the loop is left only where
         /// `condition` holds.
         when_span: Option<Span>,
@@ -1875,8 +1882,9 @@ pub enum AstStmt {
         continue_span: Span,
         /// TokenId for the CONTINUE keyword
         continue_token: Option<crate::cst::TokenId>,
-        /// TokenId for the optional label target (e.g., `inner` in `ITERATE inner;`)
-        label_token: Option<crate::cst::TokenId>,
+        /// The optional label target as written (`inner` in `ITERATE inner;`,
+        /// Databricks' `IDENTIFIER('inner')`).
+        label_span: Option<Span>,
         /// PL/pgSQL `WHEN`, where written: the next iteration starts only
         /// where `condition` holds.
         when_span: Option<Span>,
@@ -2000,12 +2008,14 @@ pub enum AstStmt {
     /// integration (a data-egress surface), distinct from a code-bearing UDF.
     CreateExternalFunction(Box<AstCreateExternalFunction>),
     /// BEGIN TRANSACTION / START TRANSACTION statement
-    /// Syntax: `BEGIN [WORK | TRANSACTION] [NAME <name>]`
-    /// Syntax: `START TRANSACTION [NAME <name>]`
+    /// Syntax: `BEGIN [WORK | TRANSACTION] [mode [, ...]] [NAME <name>]`
+    /// Syntax: `START TRANSACTION [mode [, ...]] [NAME <name>]`
     BeginTransaction {
         node_id: crate::ast::NodeId,
         span: Span,
-        /// MySQL's `WITH CONSISTENT SNAPSHOT`, `READ WRITE`, `READ ONLY`.
+        /// Its transaction modes: PostgreSQL's `ISOLATION LEVEL …`, `READ
+        /// WRITE`, `READ ONLY` and `[NOT] DEFERRABLE`, MySQL's `WITH
+        /// CONSISTENT SNAPSHOT`.
         characteristics: Vec<Span>,
     },
     /// COMMIT statement
@@ -2031,10 +2041,11 @@ pub enum AstStmt {
         procedure_name_span: Span,
         /// Optional span covering the argument list in parentheses
         args_span: Option<Span>,
-        /// Typed argument list — populated when the parser can lift
-        /// each argument to an `AstExpr`, for consumers that need
-        /// per-argument inspection without re-tokenizing `args_span`.
-        args: Vec<AstCallArg>,
+        /// Typed argument list, each argument lifted to an `AstExpr`, for
+        /// consumers that need per-argument inspection without
+        /// re-tokenizing `args_span`. `Err` where an argument does not
+        /// parse: the text inside the parentheses, unread.
+        args: Result<Vec<AstCallArg>, UnreadText>,
         /// Syntax node ID for token-level access (parens, semicolon)
         syntax_id: Option<crate::syntax::SyntaxCallStmtId>,
         /// Optional semicolon token ID when CALL appears in scripting context
@@ -2054,8 +2065,12 @@ pub enum AstStmt {
         /// column list, a reference with no parts whose span covers them
         /// all.
         table_name: AstObjectRef,
-        /// Span covering the FROM clause (stage or location)
-        from_span: Span,
+        /// The `FROM`. `None` where the statement loads the table's own stage
+        /// (`COPY INTO t FILE_FORMAT = (TYPE = CSV)`), as `FROM @%t` does.
+        from_keyword: Option<Span>,
+        /// From `FROM`, or the first option where `FROM` is not written, to
+        /// the statement's end. `None` for `COPY INTO t` alone.
+        from_span: Option<Span>,
         /// Optional span covering all copy options and file format specifications
         options_span: Option<Span>,
         /// Typed `NAME = VALUE` copy options (`ON_ERROR`, `PURGE`, `FORCE`,
@@ -2079,9 +2094,10 @@ pub enum AstStmt {
         /// a name written as a string, a reference whose span is the string.
         file_format_name: Option<Box<AstObjectRef>>,
         /// Decomposed `KEY = VALUE` pairs from any inline
-        /// `CREDENTIALS=(...)` clause on the load — loading directly from
-        /// an external location embeds credentials on the statement, same
-        /// as the unload direction. Empty when absent (stage-name sources
+        /// `CREDENTIALS=(...)` clause on the load, or a Databricks source's
+        /// `WITH (CREDENTIAL (...))` temporary credentials — loading directly
+        /// from an external location embeds credentials on the statement,
+        /// same as the unload direction. Empty when absent (stage-name sources
         /// carry credentials on the stage object instead). Populated at
         /// parse time so downstream content predicates do not re-tokenize.
         credentials: Vec<AstStageCredentialOption>,
@@ -2139,12 +2155,11 @@ pub enum AstStmt {
         query_span: Span,
         /// The query the `('query')` string literal holds, read as SQL in
         /// the statement's dialect: a `Subquery` whose spans are where its
-        /// text is written in the source. `None` where that text is not one
-        /// statement that parses whole, or a token of it is not written in
-        /// the source as it reads (a quote or escape inside an inner
-        /// literal): the query is then unread, its text only in
-        /// `query_span`.
-        source: Option<AstUnloadSource>,
+        /// text is written in the source. The argument's text, unread, where
+        /// that text is not one statement that parses whole, or a token of it
+        /// is not written in the source as it reads (a quote or escape inside
+        /// an inner literal).
+        source: Result<AstUnloadSource, UnreadText>,
         /// Span covering the `TO 'location'` destination clause.
         to_span: Span,
         /// Parsed destination URL when the `TO` target is a string literal
@@ -2280,12 +2295,14 @@ pub struct AstDeny {
     /// `ON [class::]securable` clause: everything between the trailing `ON`
     /// and the next clause (`TO`), and the securable typed.
     pub object_span: Option<AstDenyObject>,
+    /// The securable a permission written with no `ON` is on.
+    pub implied_securable: Option<AstImpliedSecurable>,
     /// One or more `TO <principal>` targets.
     pub grantees: Vec<AstGrantee>,
     /// `CASCADE` keyword span (post-grantees).
     pub cascade: Option<Span>,
     /// `AS <principal>` delegation clause.
-    pub as_principal: Option<AstDenyAs>,
+    pub grantor: Option<AstGrantor>,
     /// Trailing semicolon token when DENY appears in scripting/Jinja context.
     pub semicolon_token: Option<crate::cst::TokenId>,
 }
@@ -2301,9 +2318,11 @@ pub struct AstDenyObject {
     pub object: Option<AstGrantObject>,
 }
 
-/// `AS <principal_name>` delegation clause on a DENY.
+/// The principal a GRANT, REVOKE or DENY acts for: T-SQL and MySQL `AS
+/// <principal>`, PostgreSQL `GRANTED BY <role>`. `keyword_span` covers
+/// `AS` or `GRANTED BY`.
 #[derive(Debug, Clone)]
-pub struct AstDenyAs {
+pub struct AstGrantor {
     pub keyword_span: Span,
     pub principal_name_span: Span,
 }
@@ -2340,9 +2359,9 @@ pub struct AstRevoke {
     pub span: Span,
     /// Span of the leading `REVOKE` keyword.
     pub keyword_span: Span,
-    /// `GRANT OPTION FOR` prefix span — present means revoke only the
-    /// grant-option, not the underlying privilege.
-    pub grant_option_for: Option<Span>,
+    /// `{GRANT | ADMIN | INHERIT | SET} OPTION FOR`: only that option is
+    /// removed, not the privilege or the role.
+    pub option_for: Option<AstOptionFor>,
     pub shape: AstRevokeShape,
     /// Trailing `RESTRICT` / `CASCADE` modifier.
     pub cascade_mode: Option<AstCascadeMode>,
@@ -2355,7 +2374,8 @@ pub struct AstRevoke {
 pub enum AstGrantShape {
     /// `GRANT <privilege list> ON <object> TO <grantee> [WITH GRANT OPTION]`
     Privilege(AstPrivilegeGrantBody),
-    /// `GRANT ROLE <name> TO <grantee>`
+    /// `GRANT ROLE <name> TO <grantee>`, `GRANT APPLICATION ROLE <app.name>
+    /// TO <grantee>`
     Role(AstRoleGrantBody),
     /// `GRANT DATABASE ROLE <db.name> TO <grantee>`
     DatabaseRole(AstRoleGrantBody),
@@ -2363,14 +2383,27 @@ pub enum AstGrantShape {
     Ownership(AstOwnershipGrantBody),
     /// `GRANT <role> [, …] TO <grantee> [, …] [WITH ADMIN OPTION]`: role
     /// membership, written without `ROLE` and `ON`.
-    Membership {
-        /// The roles granted, one name each.
-        roles: Vec<Span>,
-        grantees: Vec<AstGrantee>,
-    },
+    Membership(AstRoleMembership),
     /// Span-only fallback — the body span is captured here when the
     /// typed parse fails.
-    Unparsed { body_span: Span },
+    Unparsed { body: UnreadText },
+}
+
+/// A role membership `GRANT` or `REVOKE`: `GRANT <role> [, …] TO <grantee>
+/// [, …] [WITH <option> [, …]] [GRANTED BY <role>]`, `REVOKE [<option>
+/// OPTION FOR] <role> [, …] FROM <grantee> [, …] [GRANTED BY <role>]`.
+#[derive(Debug, Clone)]
+pub struct AstRoleMembership {
+    /// The roles granted or revoked, one name each.
+    pub roles: Vec<Span>,
+    pub grantees: Vec<AstGrantee>,
+    /// A GRANT's `WITH <option> [, …]`, each option in the order written.
+    pub options: Vec<AstRoleOption>,
+    /// `GRANTED BY <role>`.
+    pub grantor: Option<AstGrantor>,
+    /// Text after the grantees that is none of the clauses above, kept as
+    /// written.
+    pub unread: Option<UnreadText>,
 }
 
 /// Top-level REVOKE shape.
@@ -2378,19 +2411,16 @@ pub enum AstGrantShape {
 pub enum AstRevokeShape {
     /// `REVOKE <privilege list> ON <object> FROM <grantee>`
     Privilege(AstPrivilegeRevokeBody),
-    /// `REVOKE ROLE <name> FROM <grantee>`
+    /// `REVOKE ROLE <name> FROM <grantee>`, `REVOKE APPLICATION ROLE
+    /// <app.name> FROM <grantee>`
     Role(AstRoleGrantBody),
     /// `REVOKE DATABASE ROLE <db.name> FROM <grantee>`
     DatabaseRole(AstRoleGrantBody),
     /// `REVOKE <role> [, …] FROM <grantee> [, …]`: role membership,
     /// written without `ROLE` and `ON`.
-    Membership {
-        /// The roles revoked, one name each.
-        roles: Vec<Span>,
-        grantees: Vec<AstGrantee>,
-    },
+    Membership(AstRoleMembership),
     /// Span-only fallback — see `AstGrantShape::Unparsed`.
-    Unparsed { body_span: Span },
+    Unparsed { body: UnreadText },
 }
 
 /// Privilege-form body shared between `GRANT <priv>` and `REVOKE <priv>`.
@@ -2398,8 +2428,9 @@ pub enum AstRevokeShape {
 /// on the parent `AstRevoke`.
 ///
 /// `objects` cardinality encodes the dialect shape:
-/// - **empty** — server / account-tier permission whose source omits the
-///   `ON ...` clause (MSSQL `GRANT CONTROL SERVER TO ...`).
+/// - **empty** — a T-SQL permission whose source omits the `ON ...` clause
+///   (`GRANT CONTROL SERVER TO ...`, `GRANT CONTROL TO ...`), on the
+///   securable `implied_securable` says.
 /// - **single** — Snowflake / Databricks / MySQL / BigQuery / MSSQL
 ///   standard form. `GRANT SELECT ON FUTURE TABLES IN DATABASE foo`
 ///   is *one* `AstGrantObject::FutureInScope`, not many.
@@ -2415,11 +2446,16 @@ pub enum AstRevokeShape {
 pub struct AstPrivilegeGrantBody {
     pub privileges: AstPrivilegeList,
     pub objects: Vec<AstGrantObject>,
+    /// The securable a T-SQL permission written with no `ON` is on.
+    pub implied_securable: Option<AstImpliedSecurable>,
     pub grantees: Vec<AstGrantee>,
     /// `WITH GRANT OPTION` trailing clause span.
     pub with_grant_option: Option<Span>,
-    /// T-SQL trailing `AS <principal>`.
-    pub as_principal: Option<AstDenyAs>,
+    /// T-SQL trailing `AS <principal>`, or PostgreSQL `GRANTED BY <role>`.
+    pub grantor: Option<AstGrantor>,
+    /// Redshift `ASSUMEROLE`'s `FOR { ALL | COPY | UNLOAD | EXTERNAL
+    /// FUNCTION | CREATE MODEL } [, …]`.
+    pub for_operations: Option<Span>,
 }
 
 /// `REVOKE <privilege list> ON <object> FROM <grantee>`. See
@@ -2429,19 +2465,93 @@ pub struct AstPrivilegeGrantBody {
 pub struct AstPrivilegeRevokeBody {
     pub privileges: AstPrivilegeList,
     pub objects: Vec<AstGrantObject>,
+    /// The securable a T-SQL permission written with no `ON` is on.
+    pub implied_securable: Option<AstImpliedSecurable>,
     pub grantees: Vec<AstGrantee>,
-    /// T-SQL trailing `AS <principal>`.
-    pub as_principal: Option<AstDenyAs>,
+    /// T-SQL trailing `AS <principal>`, or PostgreSQL `GRANTED BY <role>`.
+    pub grantor: Option<AstGrantor>,
+    /// Redshift `ASSUMEROLE`'s `FOR …` list; see `AstPrivilegeGrantBody`.
+    pub for_operations: Option<Span>,
+}
+
+/// The securable a T-SQL `GRANT`, `REVOKE` or `DENY` written with no `ON`
+/// is on, as SQL Server's permission names say: a server permission
+/// (`CONTROL SERVER`, `ALTER ANY LOGIN`, `IMPERSONATE ANY LOGIN`, …, the
+/// list "GRANT Server Permissions" gives) is on the server; any other is a
+/// database permission, on the database the statement runs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstImpliedSecurable {
+    Server,
+    CurrentDatabase,
 }
 
 /// `GRANT/REVOKE [DATABASE] ROLE <name> TO/FROM <grantee>`.
 #[derive(Debug, Clone)]
 pub struct AstRoleGrantBody {
-    /// Span of the `ROLE` / `DATABASE ROLE` keyword(s).
+    /// Span of the `ROLE` / `DATABASE ROLE` / `APPLICATION ROLE` keyword(s).
     pub role_keyword_span: Span,
     /// Qualified role name span.
     pub role_name_span: Span,
     pub grantee: AstGrantee,
+    /// Snowflake `WITH GRANT OPTION`: the grantee role can grant the role
+    /// to other roles.
+    pub grant_option: Option<Span>,
+    /// Redshift `WITH ADMIN OPTION`, each option of the `WITH` list in the
+    /// order written.
+    pub options: Vec<AstRoleOption>,
+    /// Snowflake `FOR INTERVAL '<n unit>'` or `UNTIL '<timestamp>'`: when
+    /// the grant of the role to a user ends.
+    pub expiration: Option<AstGrantExpiration>,
+    /// Snowflake `RESET EXPIRATION`: the grant's end is set to this
+    /// statement's, not the later of the two.
+    pub reset_expiration: Option<Span>,
+}
+
+/// What a role grant lets the grantee do with the role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstRoleOptionKind {
+    /// `ADMIN`: grant the role to others.
+    Admin,
+    /// `INHERIT`: hold the role's privileges without switching to it.
+    Inherit,
+    /// `SET`: switch to the role with `SET ROLE`.
+    Set,
+}
+
+/// One option of a role grant's `WITH` list: `ADMIN OPTION`, `INHERIT
+/// FALSE`. `value` is false for `FALSE`, true for `TRUE` and `OPTION`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AstRoleOption {
+    pub kind: AstRoleOptionKind,
+    pub value: bool,
+    pub span: Span,
+}
+
+/// The option a REVOKE's `<option> OPTION FOR` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstGrantOption {
+    /// `GRANT OPTION FOR`: the grantee keeps the privilege but can no
+    /// longer grant it.
+    Grant,
+    /// `ADMIN`, `INHERIT` or `SET OPTION FOR`: that option of a role
+    /// grant.
+    Role(AstRoleOptionKind),
+}
+
+/// A REVOKE's `<option> OPTION FOR`; `span` covers the three words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AstOptionFor {
+    pub option: AstGrantOption,
+    pub span: Span,
+}
+
+/// When a grant of a role ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstGrantExpiration {
+    /// `FOR INTERVAL '<n unit>'`: the string literal.
+    ForInterval { interval: Span },
+    /// `UNTIL '<timestamp>'`: the string literal.
+    Until { timestamp: Span },
 }
 
 /// `GRANT OWNERSHIP ON <object> TO <role|db-role> [COPY|REVOKE CURRENT GRANTS]`.
@@ -2466,6 +2576,16 @@ pub enum AstCascadeMode {
     Cascade,
 }
 
+/// A securable a GRANT or REVOKE names by its words alone
+/// ([`AstGrantObject::Nameless`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstNamelessSecurable {
+    /// `ANY FILE`: reading and writing storage paths directly.
+    AnyFile,
+    /// `ANONYMOUS FUNCTION`: running functions not stored in the catalog.
+    AnonymousFunction,
+}
+
 /// What the GRANT/REVOKE operates on.
 #[derive(Debug, Clone)]
 pub enum AstGrantObject {
@@ -2473,32 +2593,66 @@ pub enum AstGrantObject {
     Account { keyword_span: Span },
     /// `ON METASTORE` (Databricks Unity Catalog metastore-tier singleton).
     Metastore { keyword_span: Span },
-    /// `ON <object_type> <name>[(<arg-types>)]`.
+    /// A securable written by its words alone, with no name: Databricks'
+    /// `ON ANY FILE` and `ON ANONYMOUS FUNCTION`. `keyword_span` covers
+    /// the words.
+    Nameless {
+        securable: AstNamelessSecurable,
+        keyword_span: Span,
+    },
+    /// `ON [<object_type>] <name>[(<arg-types>)]`.
     Single {
         object_kind: AstObjectKind,
-        kind_span: Span,
+        /// The object type as written; `None` where the grammar gives the
+        /// kind: a name with no type before it (a table in PostgreSQL,
+        /// Redshift and MySQL; an `OBJECT` in T-SQL), each later name of a
+        /// list (`ON TABLE a, b`), an IAM role of Redshift's `ASSUMEROLE`,
+        /// the account of MySQL's `PROXY`.
+        kind_span: Option<Span>,
         name_span: Span,
         /// `(<arg-types>)` for FUNCTION / PROCEDURE / DATA METRIC FUNCTION.
         function_signature: Option<AstFunctionSignature>,
     },
-    /// `ON ALL <plural> IN { DATABASE | SCHEMA } <scope>`.
+    /// `ON ALL <plural> IN { DATABASE | SCHEMA } <scope>`: `kind` is the
+    /// kind the plural names (`TABLES` → `Table`). MySQL's `ON [<object_type>]
+    /// db.*` is every object of the type, a table where none is written, in
+    /// the database.
     AllInScope {
-        plural_kind: AstPluralObjectKind,
-        plural_kind_span: Span,
+        kind: AstObjectKind,
+        /// The plural or object type as written; `None` for MySQL's `db.*`
+        /// with no type.
+        kind_span: Option<Span>,
         scope: AstObjectScope,
     },
     /// `ON FUTURE <plural> IN { DATABASE | SCHEMA } <scope>`.
     FutureInScope {
-        plural_kind: AstPluralObjectKind,
-        plural_kind_span: Span,
+        kind: AstObjectKind,
+        kind_span: Span,
         scope: AstObjectScope,
+    },
+    /// `ON ALL` with no plural or scope: every object of `kind`, the kind
+    /// the privilege is on (Redshift's `ASSUMEROLE ON ALL`: every IAM role).
+    All {
+        kind: AstObjectKind,
+        keyword_span: Span,
+    },
+    /// `ON DEFAULT`: the default object of `kind`, the kind the privilege is
+    /// on (Redshift's `ASSUMEROLE ON default`: the cluster's default IAM
+    /// role).
+    Default {
+        kind: AstObjectKind,
+        keyword_span: Span,
     },
 }
 
 #[derive(Debug, Clone)]
 pub enum AstObjectScope {
-    /// `IN DATABASE <name>`
-    Database { name_span: Span, keyword_span: Span },
+    /// `IN DATABASE <name>`; MySQL's `db.*` names the database `db` with
+    /// no keyword (`keyword_span` is `None`).
+    Database {
+        name_span: Span,
+        keyword_span: Option<Span>,
+    },
     /// `IN SCHEMA <name>`
     Schema { name_span: Span, keyword_span: Span },
     /// `IN CATALOG <name>` — Databricks Unity Catalog top-level
@@ -2548,6 +2702,13 @@ pub enum AstObjectKind {
     ResourceMonitor,
     ComputePool,
     ExternalVolume,
+    /// An AWS IAM role, by its ARN: what Redshift's `GRANT ASSUMEROLE ON
+    /// '<role arn>'` grants the use of.
+    IamRole,
+    /// T-SQL's `OBJECT` class: a table, view, procedure, function or other
+    /// object a schema holds (`ON OBJECT::dbo.t`, and `ON dbo.t`, where no
+    /// class is written).
+    SchemaObject,
     Connection,
     FailoverGroup,
     ReplicationGroup,
@@ -2583,8 +2744,132 @@ pub enum AstObjectKind {
     ExternalLocation,
     /// Databricks Unity Catalog storage credential (`ON STORAGE CREDENTIAL <name>`).
     StorageCredential,
+    /// Databricks Unity Catalog service credential (`ON SERVICE CREDENTIAL <name>`).
+    ServiceCredential,
     /// Databricks Unity Catalog metastore (`ON METASTORE`).
     Metastore,
+    /// `DATA EXCHANGE LISTING`.
+    Listing,
+    /// `NOTEBOOK`.
+    Notebook,
+    /// `WORKSPACE`.
+    Workspace,
+    /// `AGENT`.
+    Agent,
+    /// `CORTEX EXTENSION`.
+    CortexExtension,
+    /// `CORTEX SEARCH SERVICE`.
+    CortexSearchService,
+    /// `DATASET`.
+    Dataset,
+    /// `DBT PROJECT`.
+    DbtProject,
+    /// `DCM PROJECT`.
+    DcmProject,
+    /// `EVENT TABLE`.
+    EventTable,
+    /// `EXPERIMENT`.
+    Experiment,
+    /// `GATEWAY`.
+    Gateway,
+    /// `GIT REPOSITORY`.
+    GitRepository,
+    /// `IMAGE REPOSITORY`.
+    ImageRepository,
+    /// `INTERACTIVE TABLE`.
+    InteractiveTable,
+    /// `JOIN POLICY`.
+    JoinPolicy,
+    /// `MAINTENANCE POLICY`.
+    MaintenancePolicy,
+    /// `MCP SERVER`.
+    McpServer,
+    /// `EXTERNAL MCP SERVER`.
+    ExternalMcpServer,
+    /// `MODEL`.
+    Model,
+    /// `MODEL MONITOR`.
+    ModelMonitor,
+    /// `ONLINE FEATURE TABLE`.
+    OnlineFeatureTable,
+    /// `PACKAGES POLICY`.
+    PackagesPolicy,
+    /// `PRIVACY POLICY`.
+    PrivacyPolicy,
+    /// `RESTRICTED SESSION SCOPE`.
+    RestrictedSessionScope,
+    /// `SNAPSHOT`.
+    Snapshot,
+    /// `SNAPSHOT POLICY`.
+    SnapshotPolicy,
+    /// `SNAPSHOT SET`.
+    SnapshotSet,
+    /// `STORAGE LIFECYCLE POLICY`.
+    StorageLifecyclePolicy,
+    /// `APPLICATION SERVICE`.
+    ApplicationService,
+    /// `ARTIFACT REPOSITORY`.
+    ArtifactRepository,
+    /// `CONTACT`.
+    Contact,
+    /// `ORGANIZATION PROFILE`.
+    OrganizationProfile,
+    /// `TABLE FUNCTION`: a function that returns a table (BigQuery).
+    TableFunction,
+    /// `MANAGED ACCOUNT` (Snowflake reader account).
+    ManagedAccount,
+    /// `SECURITY INTEGRATION`.
+    SecurityIntegration,
+    /// `CATALOG INTEGRATION`.
+    CatalogIntegration,
+    /// `TRIGGER`.
+    Trigger,
+    /// `INDEX`.
+    Index,
+    /// `TYPE` (PostgreSQL user-defined type).
+    Type,
+    /// `DOMAIN` (PostgreSQL).
+    Domain,
+    /// `EXTENSION` (PostgreSQL).
+    Extension,
+    /// `PUBLICATION` (PostgreSQL logical replication).
+    Publication,
+    /// `SUBSCRIPTION` (PostgreSQL logical replication).
+    Subscription,
+    /// `RULE` (PostgreSQL rewrite rule).
+    Rule,
+    /// `TABLESPACE`.
+    Tablespace,
+    /// `VARIABLE` or `VAR` (a session variable).
+    Variable,
+    /// `COLUMN`, a tag's (Databricks `SET TAG ON COLUMN`).
+    Column,
+    /// `EXTERNAL METADATA` (Databricks).
+    ExternalMetadata,
+    /// `STREAMING TABLE` (Databricks).
+    StreamingTable,
+    /// `FOREIGN CATALOG` (Databricks Lakehouse Federation).
+    ForeignCatalog,
+    /// `FOREIGN SCHEMA` (Databricks Lakehouse Federation).
+    ForeignSchema,
+    /// `FOREIGN TABLE`.
+    ForeignTable,
+    /// `MODEL SERVICE` (Databricks).
+    ModelService,
+    /// `MODEL PROVIDER SERVICE` (Databricks).
+    ModelProviderService,
+    /// `MCP SERVICE` (Databricks).
+    McpService,
+    /// `AGENT SERVICE` (Databricks).
+    AgentService,
+    /// `SKILL` (Databricks).
+    Skill,
+    /// `PROVIDER` (Databricks Delta Sharing).
+    Provider,
+    /// `RECIPIENT` (Databricks Delta Sharing).
+    Recipient,
+    /// `CREDENTIAL` (Databricks).
+    Credential,
     /// Object kind not enumerated above. Carries the source lexemes so
     /// downstream projection can normalize to `Privilege::Other` /
     /// `ObjectKind::Generic` without losing the spelling.
@@ -2593,37 +2878,129 @@ pub enum AstObjectKind {
     },
 }
 
-/// Plural form for `ALL <plural>` and `FUTURE <plural>` clauses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AstPluralObjectKind {
-    Tables,
-    Views,
-    MaterializedViews,
-    DynamicTables,
-    ExternalTables,
-    IcebergTables,
-    HybridTables,
-    Schemas,
-    Functions,
-    Procedures,
-    DataMetricFunctions,
-    Sequences,
-    Stages,
-    FileFormats,
-    Streams,
-    Tasks,
-    Pipes,
-    Tags,
-    SemanticViews,
-    MaskingPolicies,
-    RowAccessPolicies,
-    AggregationPolicies,
-    AuthenticationPolicies,
-    PasswordPolicies,
-    NetworkPolicies,
-    SessionPolicies,
-    ProjectionPolicies,
-    Other { lexemes: Vec<String> },
+impl AstObjectKind {
+    /// A principal: a user or role a statement names as the object it acts
+    /// on (`GRANT … ON USER u`, T-SQL `USER::u`), named as a principal is.
+    pub fn is_principal(&self) -> bool {
+        match self {
+            AstObjectKind::User | AstObjectKind::Role => true,
+            AstObjectKind::Table
+            | AstObjectKind::View
+            | AstObjectKind::MaterializedView
+            | AstObjectKind::DynamicTable
+            | AstObjectKind::ExternalTable
+            | AstObjectKind::IcebergTable
+            | AstObjectKind::HybridTable
+            | AstObjectKind::Schema
+            | AstObjectKind::Database
+            | AstObjectKind::Warehouse
+            | AstObjectKind::Share
+            | AstObjectKind::Application
+            | AstObjectKind::ApplicationPackage
+            | AstObjectKind::Account
+            | AstObjectKind::Integration
+            | AstObjectKind::ResourceMonitor
+            | AstObjectKind::ComputePool
+            | AstObjectKind::ExternalVolume
+            | AstObjectKind::IamRole
+            | AstObjectKind::SchemaObject
+            | AstObjectKind::Connection
+            | AstObjectKind::FailoverGroup
+            | AstObjectKind::ReplicationGroup
+            | AstObjectKind::Stage
+            | AstObjectKind::FileFormat
+            | AstObjectKind::Function
+            | AstObjectKind::Procedure
+            | AstObjectKind::DataMetricFunction
+            | AstObjectKind::Sequence
+            | AstObjectKind::Stream
+            | AstObjectKind::Task
+            | AstObjectKind::Pipe
+            | AstObjectKind::Tag
+            | AstObjectKind::Secret
+            | AstObjectKind::Service
+            | AstObjectKind::Streamlit
+            | AstObjectKind::Alert
+            | AstObjectKind::NetworkRule
+            | AstObjectKind::SemanticView
+            | AstObjectKind::MaskingPolicy
+            | AstObjectKind::RowAccessPolicy
+            | AstObjectKind::AggregationPolicy
+            | AstObjectKind::AuthenticationPolicy
+            | AstObjectKind::PasswordPolicy
+            | AstObjectKind::NetworkPolicy
+            | AstObjectKind::SessionPolicy
+            | AstObjectKind::ProjectionPolicy
+            | AstObjectKind::Catalog
+            | AstObjectKind::Volume
+            | AstObjectKind::ExternalLocation
+            | AstObjectKind::StorageCredential
+            | AstObjectKind::ServiceCredential
+            | AstObjectKind::Metastore
+            | AstObjectKind::Listing
+            | AstObjectKind::Notebook
+            | AstObjectKind::Workspace
+            | AstObjectKind::Agent
+            | AstObjectKind::CortexExtension
+            | AstObjectKind::CortexSearchService
+            | AstObjectKind::Dataset
+            | AstObjectKind::DbtProject
+            | AstObjectKind::DcmProject
+            | AstObjectKind::EventTable
+            | AstObjectKind::Experiment
+            | AstObjectKind::Gateway
+            | AstObjectKind::GitRepository
+            | AstObjectKind::ImageRepository
+            | AstObjectKind::InteractiveTable
+            | AstObjectKind::JoinPolicy
+            | AstObjectKind::MaintenancePolicy
+            | AstObjectKind::McpServer
+            | AstObjectKind::ExternalMcpServer
+            | AstObjectKind::Model
+            | AstObjectKind::ModelMonitor
+            | AstObjectKind::OnlineFeatureTable
+            | AstObjectKind::PackagesPolicy
+            | AstObjectKind::PrivacyPolicy
+            | AstObjectKind::RestrictedSessionScope
+            | AstObjectKind::Snapshot
+            | AstObjectKind::SnapshotPolicy
+            | AstObjectKind::SnapshotSet
+            | AstObjectKind::StorageLifecyclePolicy
+            | AstObjectKind::ApplicationService
+            | AstObjectKind::ArtifactRepository
+            | AstObjectKind::Contact
+            | AstObjectKind::OrganizationProfile
+            | AstObjectKind::TableFunction
+            | AstObjectKind::ManagedAccount
+            | AstObjectKind::SecurityIntegration
+            | AstObjectKind::CatalogIntegration
+            | AstObjectKind::Trigger
+            | AstObjectKind::Index
+            | AstObjectKind::Type
+            | AstObjectKind::Domain
+            | AstObjectKind::Extension
+            | AstObjectKind::Publication
+            | AstObjectKind::Subscription
+            | AstObjectKind::Rule
+            | AstObjectKind::Tablespace
+            | AstObjectKind::Variable
+            | AstObjectKind::Column
+            | AstObjectKind::ExternalMetadata
+            | AstObjectKind::StreamingTable
+            | AstObjectKind::ForeignCatalog
+            | AstObjectKind::ForeignSchema
+            | AstObjectKind::ForeignTable
+            | AstObjectKind::ModelService
+            | AstObjectKind::ModelProviderService
+            | AstObjectKind::McpService
+            | AstObjectKind::AgentService
+            | AstObjectKind::Skill
+            | AstObjectKind::Provider
+            | AstObjectKind::Recipient
+            | AstObjectKind::Credential
+            | AstObjectKind::Other { .. } => false,
+        }
+    }
 }
 
 /// `TO <grantee>` / `FROM <grantee>`.
@@ -2647,8 +3024,15 @@ pub enum AstGrantee {
     /// `GROUP <name>` — Redshift permission group grantee (also a
     /// deprecated PG noise-word form). Distinct from `Role`: Redshift
     /// groups are the legacy membership primitive, so they must not
-    /// collapse to `Role` (mirrors [`PrincipalKind::Group`]).
+    /// collapse to `Role`.
     Group { name_span: Span, keyword_span: Span },
+    /// A grantee written with no keyword (`TO bob`, ``TO `data-eng` ``,
+    /// MySQL's `TO 'bob'@'%'` with its host): what it names is the
+    /// dialect's to say ([`crate::dialect::Dialect::unqualified_grantee`]).
+    Unqualified { name_span: Span },
+    /// Databricks `RECIPIENT <name>`: a Delta Sharing recipient, outside
+    /// the account.
+    Recipient { name_span: Span, keyword_span: Span },
 }
 
 /// Privilege list on a GRANT/REVOKE statement.
@@ -2749,6 +3133,21 @@ pub enum AstPrivilegeKind {
     CreateExternalLocation,
     /// `SET SHARE PERMISSION` — Delta Sharing administrative privilege.
     SetSharePermission,
+    /// `BROWSE` — an object's metadata, none of its data.
+    Browse,
+    /// `ACCESS` — use of a service credential.
+    Access,
+    /// `CREATE CATALOG` — metastore-tier privilege to create catalogs.
+    CreateCatalog,
+    /// `CREATE CONNECTION` — metastore-tier privilege to create
+    /// connections to external systems.
+    CreateConnection,
+    /// `CREATE SERVICE CREDENTIAL` — metastore-tier privilege to create
+    /// credentials for external cloud services.
+    CreateServiceCredential,
+    /// `MANAGE ALLOWLIST` — metastore-tier privilege over which libraries
+    /// and init scripts may run.
+    ManageAllowlist,
     /// Privilege name not enumerated above. Carries the source
     /// lexeme(s) so downstream projection normalizes to
     /// `Privilege::Other(IdentName)`.
@@ -2933,6 +3332,279 @@ impl AstRoutineLanguage {
     }
 }
 
+/// An option a procedure's or function's header writes between its
+/// parameters and its body, or after a dollar-quoted body.
+#[derive(Debug, Clone)]
+pub struct AstRoutineCharacteristic {
+    pub span: Span,
+    pub kind: AstRoutineCharacteristicKind,
+}
+
+/// The options an `ALTER FUNCTION`, `PROCEDURE` or `ROUTINE` sets:
+/// PostgreSQL's `STABLE SECURITY DEFINER SET search_path = public RESTRICT`,
+/// MySQL's `SQL SECURITY DEFINER COMMENT 'x'`.
+#[derive(Debug, Clone)]
+pub struct AstRoutineAlteration {
+    pub span: Span,
+    /// Every option but a `search_path` of schemas, in written order.
+    pub options: Vec<AstRoutineCharacteristic>,
+    /// The schemas a `SET search_path { TO | = } a [, …]` names.
+    pub search_path: Option<Vec<Span>>,
+    /// PostgreSQL's `RESTRICT` after the options.
+    pub restrict_span: Option<Span>,
+    /// Text after the options that is no option.
+    pub unread: Option<UnreadText>,
+}
+
+impl AstRoutineAlteration {
+    /// The rights the first `SECURITY` or `SQL SECURITY` option gives.
+    pub fn security(&self) -> Option<ExecuteAsMode> {
+        self.options.iter().find_map(|option| match option.kind {
+            AstRoutineCharacteristicKind::Security { mode, .. } => Some(mode),
+            AstRoutineCharacteristicKind::Comment { .. }
+            | AstRoutineCharacteristicKind::Language(_)
+            | AstRoutineCharacteristicKind::Deterministic
+            | AstRoutineCharacteristicKind::NotDeterministic
+            | AstRoutineCharacteristicKind::ContainsSql
+            | AstRoutineCharacteristicKind::NoSql
+            | AstRoutineCharacteristicKind::ReadsSqlData
+            | AstRoutineCharacteristicKind::ModifiesSqlData
+            | AstRoutineCharacteristicKind::Volatility(_)
+            | AstRoutineCharacteristicKind::Leakproof
+            | AstRoutineCharacteristicKind::NotLeakproof
+            | AstRoutineCharacteristicKind::NullInput(_)
+            | AstRoutineCharacteristicKind::Parallel(_)
+            | AstRoutineCharacteristicKind::Cost { .. }
+            | AstRoutineCharacteristicKind::Rows { .. }
+            | AstRoutineCharacteristicKind::Support { .. }
+            | AstRoutineCharacteristicKind::Window
+            | AstRoutineCharacteristicKind::Transform { .. }
+            | AstRoutineCharacteristicKind::Setting { .. }
+            | AstRoutineCharacteristicKind::Reset { .. }
+            | AstRoutineCharacteristicKind::Nonatomic
+            | AstRoutineCharacteristicKind::DefaultCollation { .. }
+            | AstRoutineCharacteristicKind::CopyGrants
+            | AstRoutineCharacteristicKind::Memoizable
+            | AstRoutineCharacteristicKind::Property { .. }
+            | AstRoutineCharacteristicKind::Secrets { .. }
+            | AstRoutineCharacteristicKind::Credentials { .. }
+            | AstRoutineCharacteristicKind::Environment { .. }
+            | AstRoutineCharacteristicKind::ParameterStylePandas
+            | AstRoutineCharacteristicKind::Options { .. }
+            | AstRoutineCharacteristicKind::WithConnection { .. }
+            | AstRoutineCharacteristicKind::Order { .. }
+            | AstRoutineCharacteristicKind::Encryption
+            | AstRoutineCharacteristicKind::Recompile
+            | AstRoutineCharacteristicKind::SchemaBinding
+            | AstRoutineCharacteristicKind::NativeCompilation
+            | AstRoutineCharacteristicKind::Inline { .. }
+            | AstRoutineCharacteristicKind::ForReplication => None,
+        })
+    }
+}
+
+/// What an [`AstRoutineCharacteristic`] states.
+#[derive(Debug, Clone)]
+pub enum AstRoutineCharacteristicKind {
+    /// `COMMENT [=] '<string>'`.
+    Comment {
+        /// The string, its quotes included.
+        value_span: Span,
+    },
+    /// `LANGUAGE <name>`.
+    Language(AstRoutineLanguage),
+    /// `DETERMINISTIC`.
+    Deterministic,
+    /// `NOT DETERMINISTIC`.
+    NotDeterministic,
+    /// `CONTAINS SQL`.
+    ContainsSql,
+    /// `NO SQL`.
+    NoSql,
+    /// `READS SQL DATA`.
+    ReadsSqlData,
+    /// `MODIFIES SQL DATA`.
+    ModifiesSqlData,
+    /// `[EXTERNAL] SECURITY { DEFINER | INVOKER }` and `SQL SECURITY {
+    /// DEFINER | INVOKER }`: `Owner` for `DEFINER`, `Caller` for `INVOKER`.
+    Security {
+        spelling: AstSecuritySpelling,
+        mode: ExecuteAsMode,
+    },
+    /// `IMMUTABLE`, `STABLE` or `VOLATILE`.
+    Volatility(AstVolatility),
+    /// `LEAKPROOF`.
+    Leakproof,
+    /// `NOT LEAKPROOF`.
+    NotLeakproof,
+    /// `CALLED ON NULL INPUT`, `RETURNS NULL ON NULL INPUT` or `STRICT`.
+    NullInput(AstNullInput),
+    /// `PARALLEL { UNSAFE | RESTRICTED | SAFE }`.
+    Parallel(AstParallelSafety),
+    /// `COST <number>`.
+    Cost {
+        /// The number as written.
+        value_span: Span,
+    },
+    /// `ROWS <number>`.
+    Rows {
+        /// The number as written.
+        value_span: Span,
+    },
+    /// `SUPPORT <function>`.
+    Support {
+        /// The function's name as written.
+        function_span: Span,
+    },
+    /// `WINDOW`.
+    Window,
+    /// `TRANSFORM FOR TYPE <type> [, FOR TYPE <type> …]`.
+    Transform {
+        /// Each type as written.
+        type_spans: Vec<Span>,
+    },
+    /// `SET <setting> { TO | = } <value> [, …]` or `SET <setting> FROM
+    /// CURRENT`, for every setting but a `search_path` of schemas, which
+    /// the routine's `search_path` keeps.
+    Setting {
+        name_span: Span,
+        value: AstRoutineSettingValue,
+    },
+    /// PostgreSQL's `RESET <setting>`, or `RESET ALL` (`None`), in an
+    /// `ALTER`.
+    Reset { setting_span: Option<Span> },
+    /// `NONATOMIC`.
+    Nonatomic,
+    /// `DEFAULT COLLATION <name>`.
+    DefaultCollation { name_span: Span },
+    /// `COPY GRANTS` or `COPY = ( GRANTS )`.
+    CopyGrants,
+    /// `MEMOIZABLE`.
+    Memoizable,
+    /// `<property> = <value>`.
+    Property {
+        name: AstRoutineProperty,
+        /// The value as written: a string, a name or a parenthesized list.
+        value_span: Span,
+    },
+    /// `SECRETS [=] ( … )`.
+    Secrets {
+        /// The list, its parentheses included.
+        list_span: Span,
+    },
+    /// `CREDENTIALS ( … )`.
+    Credentials {
+        /// The list, its parentheses included.
+        list_span: Span,
+    },
+    /// `ENVIRONMENT ( … )`.
+    Environment {
+        /// The list, its parentheses included.
+        list_span: Span,
+    },
+    /// `PARAMETER STYLE PANDAS`.
+    ParameterStylePandas,
+    /// `OPTIONS ( … )`.
+    Options {
+        /// The list, its parentheses included.
+        list_span: Span,
+    },
+    /// `[REMOTE] WITH CONNECTION <connection>`.
+    WithConnection {
+        name_span: Span,
+        /// `REMOTE` is written.
+        remote: bool,
+    },
+    /// `ORDER ( <column> [ASC | DESC] [, …] )`, a CLR table function's.
+    Order {
+        /// The list, its parentheses included.
+        list_span: Span,
+    },
+    /// `ENCRYPTION`.
+    Encryption,
+    /// `RECOMPILE`.
+    Recompile,
+    /// `SCHEMABINDING`.
+    SchemaBinding,
+    /// `NATIVE_COMPILATION`.
+    NativeCompilation,
+    /// `INLINE = { ON | OFF }`.
+    Inline {
+        /// `ON` is written.
+        on: bool,
+    },
+    /// `FOR REPLICATION`.
+    ForReplication,
+}
+
+/// How an [`AstRoutineCharacteristicKind::Security`] option is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstSecuritySpelling {
+    /// `SECURITY …`.
+    Plain,
+    /// `EXTERNAL SECURITY …`.
+    External,
+    /// `SQL SECURITY …`.
+    Sql,
+}
+
+/// A routine's volatility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstVolatility {
+    Immutable,
+    Stable,
+    Volatile,
+}
+
+/// What a routine does when an argument is NULL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstNullInput {
+    /// `CALLED ON NULL INPUT`.
+    Called,
+    /// `RETURNS NULL ON NULL INPUT`.
+    ReturnsNull,
+    /// `STRICT`.
+    Strict,
+}
+
+/// A routine's `PARALLEL` safety.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstParallelSafety {
+    Unsafe,
+    Restricted,
+    Safe,
+}
+
+/// The value an [`AstRoutineCharacteristicKind::Setting`] gives.
+#[derive(Debug, Clone)]
+pub enum AstRoutineSettingValue {
+    /// `{ TO | = } <value> [, …]`: each value as written.
+    Values(Vec<Span>),
+    /// `FROM CURRENT`.
+    FromCurrent,
+}
+
+/// A routine property written `<NAME> = <value>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstRoutineProperty {
+    /// `RUNTIME_VERSION`.
+    RuntimeVersion,
+    /// `TARGET_PATH`.
+    TargetPath,
+    /// `ARTIFACT_REPOSITORY`.
+    ArtifactRepository,
+    /// `EXTERNAL_ACCESS_INTEGRATIONS`.
+    ExternalAccessIntegrations,
+}
+
+/// A library a MySQL JavaScript routine's `USING ( … )` names:
+/// `[schema.]name [[AS] alias]`.
+#[derive(Debug, Clone)]
+pub struct AstUsedLibrary {
+    pub name_span: Span,
+    pub alias_span: Option<Span>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AstCreateProcedureStmt {
     pub node_id: crate::ast::NodeId,
@@ -2941,30 +3613,38 @@ pub struct AstCreateProcedureStmt {
     pub create_span: Span,
     /// Which statement defines the procedure.
     pub verb: AstDefinitionVerb,
-    pub or_replace_span: Option<Span>,
-    pub or_alter_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
+    /// Snowflake `TEMP` / `TEMPORARY`: the procedure lasts for the session.
+    pub temp_keyword_span: Option<Span>,
+    /// Snowflake `SECURE`: the definition is shown only to the owner.
+    pub secure_keyword_span: Option<Span>,
     pub procedure_keyword_span: Span,
     pub name_span: Span,
-    pub params_span: Span,
+    /// The number of T-SQL's `; <number>` after the name: which procedure of
+    /// the group sharing the name it is.
+    pub number_span: Option<Span>,
+    /// The parameter list: its parentheses, or T-SQL's parameters written
+    /// without them, from the first parameter to the last, after the
+    /// `; <number>` where one is written; `None` where neither is.
+    pub params_span: Option<Span>,
+    /// Whether `params_span` is the list's parentheses: false for T-SQL's
+    /// parameters written without them, and where no parameter is written.
+    pub params_parenthesized: bool,
     /// Typed parameter list. Populated by the dialect-specific
     /// procedure-param parsers; empty when the parser fell through
     /// (unparseable signature). When non-empty, every element's
     /// `span` lies within `params_span` (formatter byte-exactness
     /// invariant).
     pub params: Vec<AstProcedureParam>,
-    pub returns_span: Span,
+    /// From `RETURNS` to the end of the return type; `None` where no
+    /// `RETURNS` is written.
+    pub returns_span: Option<Span>,
     /// The language of the body: what its `LANGUAGE` clause names, before
     /// or after the body, or `Sql` where none is written.
     pub language: AstRoutineLanguage,
-    pub body_span: Span,
-    pub body_stmt: Option<Box<AstStmt>>,
-    /// The statements of a body written without `BEGIN … END` where
-    /// statement terminators are optional (T-SQL): every statement up to
-    /// the batch separator or the end of input. Empty for any other body;
-    /// `body_stmt` is then `None`. `body_span` covers them as written.
-    pub body_statements: Vec<AstStmt>,
-    pub opening_delimiter_token: Option<crate::cst::TokenId>,
-    pub closing_delimiter_token: Option<crate::cst::TokenId>,
+    /// Where the procedure's code is.
+    pub code: AstProcedureCode,
     /// `WITH EXECUTE AS { OWNER | CALLER | SELF | 'user_name' }` clause
     /// (T-SQL) or `EXECUTE AS { OWNER | CALLER }` (Snowflake scripting).
     /// `None` when absent.
@@ -2977,6 +3657,185 @@ pub struct AstCreateProcedureStmt {
     /// The entries of a PostgreSQL `SET search_path { TO | = } a, b`
     /// option, before or after the body: the path the body runs under.
     pub search_path: Option<Vec<Span>>,
+    /// The header's options, in written order. In MySQL, its
+    /// characteristics up to the first header text that is none; MySQL
+    /// applies the last of each: `language` is the last `LANGUAGE` among
+    /// them and `execute_as_mode` the last `SQL SECURITY`, unless a clause
+    /// past such text gives it. The mode is `None` where text before the
+    /// body that is read as no clause writes `SECURITY`. Elsewhere, every
+    /// option before the body and after a dollar-quoted one but `LANGUAGE`,
+    /// `EXECUTE AS`, `SET search_path` and the handler's clauses, which
+    /// have fields of their own; a `SECURITY` option also sets
+    /// `execute_as_mode`.
+    pub characteristics: Vec<AstRoutineCharacteristic>,
+    /// Header text read as no option, before the body or after a
+    /// dollar-quoted one: the procedure is read in part. Not used where the
+    /// body follows MySQL's characteristics, whose other text is the body's.
+    pub header_unread: Vec<UnreadText>,
+    /// The libraries MySQL's `USING ( … )`, written anywhere among the
+    /// characteristics, names.
+    pub used_libraries: Vec<AstUsedLibrary>,
+}
+
+/// Where a procedure's code is.
+#[derive(Debug, Clone)]
+pub enum AstProcedureCode {
+    /// Written in the statement: after `AS`, or a statement the clauses
+    /// lead to directly.
+    Inline {
+        body: AstRoutineBody,
+        /// The statements of a body written without `BEGIN … END`: where
+        /// statement terminators are optional (T-SQL), every statement up
+        /// to the batch separator or the end of input; in MySQL, the one
+        /// statement, if one is read, after an `OpaqueContent` for each text
+        /// before it that is not, in source order. A block after such text
+        /// is that statement. In a dollar-quoted SQL body that is no block
+        /// (PostgreSQL's `LANGUAGE sql`, PL/pgSQL), every statement up to
+        /// the closing delimiter. Empty for any other body. Where it holds
+        /// any, `body.stmt` is `None` and `body.span` covers them.
+        statements: Vec<AstStmt>,
+        /// Snowflake `HANDLER = '<handler>'`: the function, or the class and
+        /// method, of the body that runs.
+        handler: Option<Span>,
+        libraries: AstRoutineLibraries,
+    },
+    /// A stage holds the code (Snowflake): no body is written.
+    Staged(AstStagedCode),
+}
+
+/// Where a function's code is.
+#[derive(Debug, Clone)]
+pub enum AstFunctionCode {
+    /// Written in the statement: after `AS` or `RETURN`, or a block the
+    /// clauses lead to directly.
+    Inline {
+        body: AstRoutineBody,
+        /// The statements of a dollar-quoted SQL body that is no block and
+        /// holds more than one (PostgreSQL's `LANGUAGE sql`), up to the
+        /// closing delimiter. Empty for any other body. Where it holds any,
+        /// `body.stmt` is `None`.
+        statements: Vec<AstStmt>,
+        /// Snowflake `HANDLER = '<handler>'`: the function, or the class and
+        /// method, of the body that runs.
+        handler: Option<Span>,
+        libraries: AstRoutineLibraries,
+    },
+    /// A stage holds the code (Snowflake): no body is written.
+    Staged(AstStagedCode),
+}
+
+/// A routine body written in the statement: its text and what the parser
+/// read of it.
+#[derive(Debug, Clone)]
+pub struct AstRoutineBody {
+    /// The body's text, a dollar-quoted body's delimiters excluded; `None`
+    /// where it has none: nothing follows `AS`, or only whitespace and
+    /// comments lie between the delimiters.
+    pub span: Option<Span>,
+    /// The body read as one statement: a block, or the statement a
+    /// dollar-quoted or `RETURN` body holds. `None` where it is not read
+    /// as one.
+    pub stmt: Option<Box<AstStmt>>,
+    /// The body's text that is in no statement: a T-SQL inline function's
+    /// from its `RETURN` on, where no query follows; in a dollar-quoted
+    /// SQL body read as statements, the text from a dollar delimiter that
+    /// ends them to the closing one.
+    pub unread: Option<UnreadText>,
+    /// The `$$` / `$tag$` that opens a dollar-quoted body.
+    pub opening_delimiter_token: Option<crate::cst::TokenId>,
+    /// The `$$` / `$tag$` that closes it.
+    pub closing_delimiter_token: Option<crate::cst::TokenId>,
+    /// The string literal a quoted body is written as, its quotes included.
+    /// A SQL body's statements are read in place: each token where the
+    /// source writes it, one level of quotes in. `None` for any other body.
+    pub literal: Option<Span>,
+}
+
+/// The files and packages a Snowflake routine's code loads, each string as
+/// written.
+#[derive(Debug, Clone, Default)]
+pub struct AstRoutineLibraries {
+    /// Each file `IMPORTS = ( … )` names: a JAR, a Python module, an
+    /// archive.
+    pub imports: Vec<Span>,
+    /// Each package `PACKAGES = ( … )` names.
+    pub packages: Vec<Span>,
+}
+
+/// The code of a Snowflake routine that writes no body: a file its
+/// `IMPORTS` names holds it.
+#[derive(Debug, Clone)]
+pub struct AstStagedCode {
+    /// `HANDLER = '<handler>'`: the function, or the class and method,
+    /// that runs.
+    pub handler: Span,
+    pub libraries: AstRoutineLibraries,
+}
+
+impl AstProcedureCode {
+    /// The body written in the statement; `None` for staged code.
+    pub fn body(&self) -> Option<&AstRoutineBody> {
+        match self {
+            Self::Inline { body, .. } => Some(body),
+            Self::Staged(_) => None,
+        }
+    }
+
+    /// The statements of a T-SQL or MySQL body written without `BEGIN … END`.
+    pub fn statements(&self) -> &[AstStmt] {
+        match self {
+            Self::Inline { statements, .. } => statements,
+            Self::Staged(_) => &[],
+        }
+    }
+
+    /// `HANDLER = '<handler>'`, where written.
+    pub fn handler(&self) -> Option<Span> {
+        match self {
+            Self::Inline { handler, .. } => *handler,
+            Self::Staged(staged) => Some(staged.handler),
+        }
+    }
+
+    pub fn libraries(&self) -> &AstRoutineLibraries {
+        match self {
+            Self::Inline { libraries, .. } => libraries,
+            Self::Staged(staged) => &staged.libraries,
+        }
+    }
+}
+
+impl AstFunctionCode {
+    /// The body written in the statement; `None` for staged code.
+    pub fn body(&self) -> Option<&AstRoutineBody> {
+        match self {
+            Self::Inline { body, .. } => Some(body),
+            Self::Staged(_) => None,
+        }
+    }
+
+    /// The statements of a SQL body read as more than one.
+    pub fn statements(&self) -> &[AstStmt] {
+        match self {
+            Self::Inline { statements, .. } => statements,
+            Self::Staged(_) => &[],
+        }
+    }
+
+    /// `HANDLER = '<handler>'`, where written.
+    pub fn handler(&self) -> Option<Span> {
+        match self {
+            Self::Inline { handler, .. } => *handler,
+            Self::Staged(staged) => Some(staged.handler),
+        }
+    }
+
+    pub fn libraries(&self) -> &AstRoutineLibraries {
+        match self {
+            Self::Inline { libraries, .. } => libraries,
+            Self::Staged(staged) => &staged.libraries,
+        }
+    }
 }
 
 /// What a function's `RETURNS` clause says one call returns.
@@ -2999,13 +3858,36 @@ pub struct AstCreateFunctionStmt {
     pub create_span: Span,
     /// Which statement defines the function.
     pub verb: AstDefinitionVerb,
-    pub or_replace_span: Option<Span>,
-    pub or_alter_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub temp_keyword_span: Option<Span>,
+    /// Snowflake `SECURE`: the definition is shown only to the owner.
+    pub secure_keyword_span: Option<Span>,
     pub aggregate_keyword_span: Option<Span>,
     pub function_keyword_span: Span,
     pub if_not_exists_span: Option<Span>,
     pub name_span: Span,
+    /// MySQL `DEFINER = { user | CURRENT_USER }` security-context clause.
+    /// See [`AstCreateProcedureStmt::definer`]. `None` when absent.
+    pub definer: Option<AstDefiner>,
+    /// What defines the function: a signature and code, or a class.
+    pub definition: AstFunctionDefinition,
+}
+
+/// What defines a function.
+#[derive(Debug, Clone)]
+pub enum AstFunctionDefinition {
+    /// A parameter list, the options and the code.
+    Routine(Box<AstFunctionRoutine>),
+    /// Hive-style `AS '<class>' [USING { JAR | FILE | ARCHIVE } '<uri>' [,
+    /// …]]`: a function a JVM class implements. It writes no parameter
+    /// list, return type or language.
+    Class(AstFunctionClass),
+}
+
+/// A function written with a parameter list.
+#[derive(Debug, Clone)]
+pub struct AstFunctionRoutine {
     pub params_span: Span,
     /// Typed parameter list. See [`AstCreateProcedureStmt::params`]
     /// for the same invariants.
@@ -3014,17 +3896,81 @@ pub struct AstCreateFunctionStmt {
     /// Databricks function whose type follows from its body, a PostgreSQL
     /// function with `OUT` parameters).
     pub returns: Option<AstReturnsClause>,
-    pub body_span: Span,
-    pub body_stmt: Option<Box<AstStmt>>,
-    pub opening_delimiter_token: Option<crate::cst::TokenId>,
-    pub closing_delimiter_token: Option<crate::cst::TokenId>,
-    /// MySQL `DEFINER = { user | CURRENT_USER }` security-context clause.
-    /// See [`AstCreateProcedureStmt::definer`]. `None` when absent.
-    pub definer: Option<AstDefiner>,
+    /// The body's language: SQL (the default), or the one a `LANGUAGE`
+    /// clause names. A body in another language is not SQL, whatever the
+    /// parser made of its text.
+    pub language: AstRoutineLanguage,
     /// The entries of a PostgreSQL `SET search_path { TO | = } a, b`
     /// clause, the path the function's body runs under, each a name or a
     /// string; `None` where no such clause is written.
     pub search_path: Option<Vec<Span>>,
+    /// The rights the body runs with, from the first `EXECUTE AS`,
+    /// `[EXTERNAL] SECURITY` or `SQL SECURITY` written; `None` where none is.
+    pub execute_as_mode: Option<ExecuteAsMode>,
+    /// The header's options in written order, as
+    /// [`AstCreateProcedureStmt::characteristics`] keeps them outside MySQL.
+    pub characteristics: Vec<AstRoutineCharacteristic>,
+    /// Header text read as no option: the function is read in part.
+    pub header_unread: Vec<UnreadText>,
+    /// Where the function's code is.
+    pub code: AstFunctionCode,
+}
+
+/// A Hive-style function's class and the files it loads.
+#[derive(Debug, Clone)]
+pub struct AstFunctionClass {
+    /// The class, a string.
+    pub class: Span,
+    /// The files of its `USING { JAR | FILE | ARCHIVE } '<uri>' [, …]`.
+    pub resources: Vec<AstFunctionResource>,
+    /// The words of `USING` the parser read no file from (`USING JAR`
+    /// with no URI).
+    pub unread: Option<UnreadText>,
+}
+
+impl AstCreateFunctionStmt {
+    /// The parameter list, the options and the code; `None` for a class.
+    pub fn routine(&self) -> Option<&AstFunctionRoutine> {
+        match &self.definition {
+            AstFunctionDefinition::Routine(routine) => Some(routine),
+            AstFunctionDefinition::Class(_) => None,
+        }
+    }
+
+    /// The typed parameters; none for a class.
+    pub fn params(&self) -> &[AstProcedureParam] {
+        self.routine().map_or(&[], |routine| &routine.params)
+    }
+
+    /// The body written in the statement; `None` for staged code and a
+    /// class.
+    pub fn body(&self) -> Option<&AstRoutineBody> {
+        self.routine().and_then(|routine| routine.code.body())
+    }
+
+    /// The statements of a SQL body read as more than one; none for staged
+    /// code and a class.
+    pub fn statements(&self) -> &[AstStmt] {
+        self.routine()
+            .map_or(&[], |routine| routine.code.statements())
+    }
+}
+
+/// A file a Hive-style function or Databricks' `ADD` loads.
+#[derive(Debug, Clone, Copy)]
+pub struct AstFunctionResource {
+    pub kind: AstResourceKind,
+    /// The file's URI or path, as written.
+    pub uri: Span,
+}
+
+/// What kind of file is loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstResourceKind {
+    /// A JAR, whose code the session can run.
+    Jar,
+    File,
+    Archive,
 }
 
 /// A function's `RETURNS` clause as written.
@@ -3041,7 +3987,8 @@ pub struct AstCreateTableFunctionStmt {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub temp_keyword_span: Option<Span>,
     pub table_keyword_span: Span,
     pub function_keyword_span: Span,
@@ -3051,8 +3998,11 @@ pub struct AstCreateTableFunctionStmt {
     /// Typed parameter list. See [`AstCreateProcedureStmt::params`]
     /// for the same invariants.
     pub params: Vec<AstProcedureParam>,
-    pub returns_span: Span,
-    pub body_span: Span,
+    /// From `RETURNS` to the end of the return type; `None` where no
+    /// `RETURNS` is written.
+    pub returns_span: Option<Span>,
+    /// The query after `AS`; `None` where nothing follows it.
+    pub body_span: Option<Span>,
     pub body_stmt: Option<Box<AstStmt>>,
 }
 
@@ -3204,8 +4154,10 @@ pub struct CaseBranch {
 pub struct AstTableLikeItem {
     /// The table whose columns it copies.
     pub table: AstObjectRef,
-    /// The whole item, `LIKE` through its last option.
+    /// The whole item, `LIKE` through its last token.
     pub span: Span,
+    /// The text after its last option.
+    pub unread: Option<UnreadText>,
 }
 
 #[derive(Debug, Clone)]
@@ -3213,10 +4165,9 @@ pub struct AstCreateTable {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub keyword_span: Span,
-    /// Where the statement replaces a table that exists: the span of `OR
-    /// REPLACE` (or Databricks' `OR REFRESH`), or, for Databricks `REPLACE
-    /// TABLE`, of the leading `REPLACE`, the same span as `keyword_span`.
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written; for Databricks `REPLACE TABLE`, the
+    /// leading `REPLACE` with the same span as `keyword_span`.
+    pub or_clause: Option<AstOrClause>,
     /// Span covering the `PROCEDURE SCOPED` prefix of a Snowflake
     /// procedure-scoped temporary table (`CREATE [OR REPLACE] PROCEDURE
     /// SCOPED { TEMP | TEMPORARY } TABLE …`). Emitted before `temp_kind_span`.
@@ -3231,6 +4182,11 @@ pub struct AstCreateTable {
     /// How long the table lives, from its modifiers. `None` for a permanent
     /// table, which a Databricks `LIVE` or `STREAMING` table is.
     pub persistence: Option<AstTablePersistence>,
+    /// Databricks `PRIVATE` before `STREAMING TABLE`: a streaming table only
+    /// the pipeline that defines it reads, kept out of the catalog.
+    pub private_span: Option<Span>,
+    /// A Databricks streaming table's `FLOW` clause.
+    pub flow: Option<AstTableFlow>,
     /// Snowflake `ICEBERG` / `HYBRID` / `EVENT` table variant, declared
     /// between the temp modifier and `TABLE`. `None` for ordinary tables.
     pub table_kind: Option<AstTableKind>,
@@ -3277,8 +4233,32 @@ pub struct AstCreateTable {
     pub clone_location_span: Option<Span>,
     /// Span for TIMESTAMP AS OF / VERSION AS OF clause (Databricks)
     pub clone_temporal_span: Option<Span>,
+    /// The `AS` before the query. Absent where the statement holds no query
+    /// or the query is written without it.
+    pub as_span: Option<Span>,
     /// CTAS query: parsed SELECT or SetSelect statement, or unparsed span as fallback
-    pub ctas_query: Option<Result<Box<AstStmt>, Span>>,
+    pub ctas_query: Option<Result<Box<AstStmt>, UnreadText>>,
+    /// PostgreSQL's `WITH [NO] DATA` after the query.
+    pub with_data_clause_span: Option<Span>,
+    /// The entries of the table's `TBLPROPERTIES (…)` clause, in order.
+    pub tblproperties: Vec<AstTableProperty>,
+    /// The entries of a data source's `OPTIONS (…)` (`USING jdbc OPTIONS
+    /// (url '…', password '…')`), in order.
+    pub source_options: Vec<AstTableProperty>,
+    /// The table's `COMMENT [=] '…'` clause.
+    pub comment: Option<AstTableComment>,
+    /// The string of Databricks / Hive `LOCATION '…'`: where the table's
+    /// files are.
+    pub location: Option<Span>,
+    /// The name of the storage credential Databricks' `LOCATION '…' WITH
+    /// (CREDENTIAL <name>)` reads the location with.
+    pub location_credential: Option<Span>,
+    /// The name a table's `USING` gives: a Databricks data source
+    /// (`USING DELTA`, `USING JDBC`) or a PostgreSQL table access method.
+    pub data_source: Option<Span>,
+    /// The keys of `PARTITIONED BY (…)` (each column's name) or `PARTITION
+    /// BY …` (each expression), in order.
+    pub partition_keys: Vec<Span>,
     pub time_travel: Option<Box<AstTimeTravelClause>>,
     pub table_options_span: Option<Span>,
     pub cluster_by_span: Option<Span>,
@@ -3294,7 +4274,6 @@ pub struct AstCreateTable {
     pub partition_by_span: Option<Span>,
     pub copy_grants_span: Option<Span>,
     pub copy_tags_span: Option<Span>,
-    pub retention_span: Option<Span>,
     pub change_tracking_span: Option<Span>,
     pub data_retention_time_in_days_span: Option<Span>,
     pub max_data_extension_time_in_days_span: Option<Span>,
@@ -3323,7 +4302,6 @@ pub struct AstCreateTable {
     /// The tags of the WITH TAG clause, each name read as an object name.
     pub tags: Vec<AstTagRef>,
     pub enable_schema_evolution_span: Option<Span>,
-    pub table_comment_span: Option<Span>,
     /// The `WITH ROW ACCESS POLICY` clause; Databricks' `WITH ROW FILTER`.
     pub with_row_access_policy_span: Option<Span>,
     /// The `WITH <option>` clause no other field holds (`WITH CONTACT = …`).
@@ -3337,12 +4315,25 @@ pub struct AstCreateTable {
     pub constraints: Vec<AstCreateTableConstraint>,
 }
 
+/// A table option `COMMENT [=] value`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AstTableComment {
+    /// From `COMMENT` to the next table option's first word, or to the end
+    /// of the options.
+    pub span: Span,
+    /// The value, where it is a string literal.
+    pub text: Option<Span>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AstCreateTableColumn {
     pub node_id: crate::ast::NodeId,
     pub full_span: Span,
     pub name_span: Option<Span>,
     pub type_span: Option<Span>,
+    /// The type alone: `type_span` without a `MASK` or `PROJECTION POLICY`
+    /// clause written in its run.
+    pub data_type_span: Option<Span>,
     pub collate_span: Option<Span>,
     pub not_null_span: Option<Span>,
     pub default_expr_span: Option<Span>,
@@ -3374,10 +4365,14 @@ pub struct AstCreateTableColumn {
     pub masking_policy_using: Vec<Span>,
     /// The policy a `[WITH] PROJECTION POLICY name` clause names.
     pub projection_policy: Option<AstObjectRef>,
+    /// SQL Server dynamic data masking: `MASKED WITH (FUNCTION = '…')`.
+    pub dynamic_mask: Option<AstDynamicMask>,
     pub tag_span: Option<Span>,
     /// The tags of the column's WITH TAG clause, each name read as an object name.
     pub tags: Vec<AstTagRef>,
     pub comment_span: Option<Span>,
+    /// The string of that `COMMENT`.
+    pub comment: Option<Span>,
     /// The expression after `DEFAULT`, where its text is one.
     pub default_expr: Option<Box<AstExpr>>,
     /// The generated column's expression after `AS`, where its text is one.
@@ -3387,6 +4382,9 @@ pub struct AstCreateTableColumn {
     pub check_expr: Option<Box<AstExpr>>,
     /// The span of that `CHECK`'s parenthesized condition, where written.
     pub check_span: Option<Span>,
+    /// The text after the column's type and options, up to the end of the
+    /// column.
+    pub unread: Option<UnreadText>,
 }
 
 impl AstCreateTableColumn {
@@ -3420,6 +4418,9 @@ pub struct AstCreateTableConstraint {
     /// `EXCLUDE`'s elements and predicate, a T-SQL `DEFAULT … FOR`'s value),
     /// where each is read; `None` where a part holding a literal is not.
     pub expressions: Option<Vec<AstExpr>>,
+    /// The text after the constraint's or the index's syntax, up to the end
+    /// of the item; all of it where it is not written as one.
+    pub unread: Option<UnreadText>,
 }
 
 /// A key a column's own constraint makes of it.
@@ -3450,6 +4451,25 @@ pub enum AstConstraintKind {
         references_table: AstObjectRef,
         references_columns: Vec<Span>,
     },
+    /// Databricks `EXPECT (<condition>) [ON VIOLATION {FAIL UPDATE | DROP
+    /// ROW}]`: a pipeline expectation on the rows written.
+    Expect {
+        /// The condition, where the text in its parentheses is one
+        /// expression.
+        condition: Option<Box<AstExpr>>,
+        on_violation: AstExpectationAction,
+    },
+}
+
+/// What a pipeline does with a row that fails an expectation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstExpectationAction {
+    /// No `ON VIOLATION`: the row is kept and the failure counted.
+    Warn,
+    /// `ON VIOLATION DROP ROW`: the row is left out.
+    DropRow,
+    /// `ON VIOLATION FAIL UPDATE`: the update stops.
+    FailUpdate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3538,6 +4558,18 @@ pub struct AstViewSqlSecurity {
     pub mode: ViewSqlSecurityMode,
 }
 
+/// The data source of a Databricks `CREATE TEMPORARY VIEW … USING
+/// data_source [OPTIONS ( option_key [=] option_value [, …] )]`.
+#[derive(Debug, Clone)]
+pub struct AstViewSource {
+    /// From `USING` to the end of the clause.
+    pub span: Span,
+    /// The data source's name: `CSV`, `org.apache.spark.sql.json`.
+    pub name: Span,
+    /// The entries of `OPTIONS (…)`, in order.
+    pub options: Vec<AstTableProperty>,
+}
+
 /// Represents a Snowflake CREATE VIEW statement with all supported options.
 /// Follows the same architectural pattern as AstCreateTable with comprehensive
 /// span tracking for all syntactic elements.
@@ -3548,12 +4580,13 @@ pub struct AstCreateView {
     pub span: Span,
     /// Span covering the CREATE keyword
     pub keyword_span: Span,
-    /// Optional span covering OR REPLACE clause
-    pub or_replace_span: Option<Span>,
-    /// Optional span covering OR ALTER clause (T-SQL)
-    pub or_alter_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// Optional span covering SECURE keyword
     pub secure_span: Option<Span>,
+    /// Snowflake `INTERACTIVE` (`CREATE INTERACTIVE MATERIALIZED VIEW`): a
+    /// view an interactive warehouse serves.
+    pub interactive_span: Option<Span>,
     /// MySQL `ALGORITHM = { UNDEFINED | MERGE | TEMPTABLE }` clause span.
     /// Recognition-only — a view-resolution performance hint with no governance
     /// bearing; captured so the clause round-trips. `None` when absent.
@@ -3585,6 +4618,10 @@ pub struct AstCreateView {
     pub column_list_id: Option<crate::syntax::SyntaxViewColumnListId>,
     /// Parsed column definitions from columns_span
     pub columns: Vec<AstCreateViewColumn>,
+    /// The constraints its column list holds, read as a table's are: a
+    /// Databricks pipeline materialized view's `CONSTRAINT <name> EXPECT
+    /// (…)`, a key.
+    pub constraints: Vec<AstCreateTableConstraint>,
     /// Optional span covering WITH ROW ACCESS POLICY clause (at view level)
     pub row_access_policy_span: Option<Span>,
     /// The policy `ROW ACCESS POLICY name ON (…)` names.
@@ -3620,13 +4657,17 @@ pub struct AstCreateView {
     /// This preserves any unrecognized options to prevent data loss
     /// If None, there were no options. If Some, it covers the entire options region.
     pub options_span: Option<Span>,
-    /// The SELECT statement defining the view (after AS keyword)
-    /// Stored as Result: Ok(parsed) or Err(span) for unparseable queries
-    pub query: Result<Box<AstStmt>, Span>,
+    /// The query defining the view (after `AS`), or its text where it does
+    /// not parse; `None` for a view with no query (`AS REPLICA OF`, a view
+    /// over a data source).
+    pub query: Option<Result<Box<AstStmt>, UnreadText>>,
     /// Optional semicolon token ID when CREATE VIEW appears in scripting/Jinja context
     pub semicolon_token: Option<crate::cst::TokenId>,
 
     // ---- Materialized view extensions ----
+    /// Databricks `PRIVATE` before `MATERIALIZED VIEW`: a materialized view
+    /// only the pipeline that defines it reads, kept out of the catalog.
+    pub private_span: Option<Span>,
     /// Optional span covering the MATERIALIZED keyword (makes this a CREATE MATERIALIZED VIEW)
     pub materialized_span: Option<Span>,
     /// Optional span covering PARTITION BY clause (BigQuery)
@@ -3638,6 +4679,10 @@ pub struct AstCreateView {
     /// Optional span covering AS REPLICA OF source_view (BigQuery cross-region replication)
     /// When present, `query` is `Err(Span::default())` — the REPLICA OF replaces the query.
     pub replica_of_span: Option<Span>,
+    /// Databricks `USING data_source [OPTIONS (…)]`: a temporary view backed
+    /// by files instead of a query. When present, `query` is
+    /// `Err(Span::default())`.
+    pub source: Option<Box<AstViewSource>>,
     /// Optional span covering a trailing `WITH NO SCHEMA BINDING` clause (Redshift
     /// late-binding views). Appears AFTER the AS query, unlike the other WITH clauses.
     pub with_no_schema_binding_span: Option<Span>,
@@ -3661,6 +4706,95 @@ pub enum AstViewCheckOptionMode {
     Cascaded,
 }
 
+/// PostgreSQL `ROWS FROM (f(…) [AS (…)], …)` ([`AstRowsFromSource`]).
+#[derive(Debug, Clone)]
+pub struct AstRowsFrom {
+    pub node_id: crate::ast::NodeId,
+    /// From `ROWS` through the closing `)`.
+    pub span: Span,
+    pub functions: Vec<AstRowsFromFunction>,
+}
+
+/// One function of a `ROWS FROM (…)`.
+#[derive(Debug, Clone)]
+pub struct AstRowsFromFunction {
+    pub call: Box<AstExpr>,
+    /// The columns its `AS (…)` declares, in order.
+    pub columns: Option<Vec<AstTableFunctionColumn>>,
+}
+
+/// How a set operation pairs its branches' columns by name
+/// ([`AstSetSelect::pairing`]): the mode written before the operator and
+/// the names written after it, either or both.
+#[derive(Debug, Clone)]
+pub struct AstSetPairing {
+    /// BigQuery `INNER`, `FULL [OUTER]` or `LEFT [OUTER]`.
+    pub mode: Option<AstSetMode>,
+    pub names: Option<AstSetNames>,
+}
+
+/// A set operation's mode: which columns it keeps of its inputs.
+#[derive(Debug, Clone)]
+pub struct AstSetMode {
+    pub kind: AstSetModeKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstSetModeKind {
+    /// The columns both inputs have.
+    Inner,
+    /// Every column of both inputs.
+    Full,
+    /// The left input's columns.
+    Left,
+}
+
+/// The names a set operation pairs columns by. Each holds the clause's
+/// span.
+#[derive(Debug, Clone)]
+pub enum AstSetNames {
+    /// `BY NAME`.
+    ByName { span: Span },
+    /// `BY NAME ON (…)`: the columns listed.
+    ByNameOn {
+        span: Span,
+        columns: Vec<AstIdentifier>,
+    },
+    /// `[STRICT] CORRESPONDING`: the columns every input has.
+    Corresponding { span: Span, strict: bool },
+    /// `[STRICT] CORRESPONDING BY (…)`: the columns listed.
+    CorrespondingBy {
+        span: Span,
+        strict: bool,
+        columns: Vec<AstIdentifier>,
+    },
+}
+
+impl AstSetNames {
+    pub fn span(&self) -> Span {
+        match self {
+            AstSetNames::ByName { span }
+            | AstSetNames::ByNameOn { span, .. }
+            | AstSetNames::Corresponding { span, .. }
+            | AstSetNames::CorrespondingBy { span, .. } => *span,
+        }
+    }
+}
+
+/// SQL Server dynamic data masking on a column: `MASKED WITH (FUNCTION =
+/// '<function>')`.
+#[derive(Debug, Clone, Copy)]
+pub struct AstDynamicMask {
+    /// The `MASKED` keyword.
+    pub masked_span: Span,
+    /// From `WITH` through the closing parenthesis.
+    pub with_span: Span,
+    /// The string literal `FUNCTION =` names (`'email()'`,
+    /// `'partial(0, "XXX", 4)'`).
+    pub function: Option<Span>,
+}
+
 /// Represents a column definition in CREATE VIEW column list.
 /// Snowflake allows comments and policies on view columns.
 #[derive(Debug, Clone)]
@@ -3670,6 +4804,11 @@ pub struct AstCreateViewColumn {
     pub full_span: Span,
     /// Span covering the column name
     pub name_span: Span,
+    /// The data type a data source view declares: `CREATE TEMPORARY VIEW
+    /// v (a INT) USING parquet`.
+    pub data_type: Option<Span>,
+    /// `NOT NULL` after the data type.
+    pub not_null: Option<Span>,
     /// Optional span covering COMMENT clause for this column
     pub comment_span: Option<Span>,
     /// Optional span covering MASKING POLICY clause
@@ -3686,6 +4825,8 @@ pub struct AstCreateViewColumn {
     pub tag_span: Option<Span>,
     /// The tags of the column's TAG clause, each name read as an object name.
     pub tags: Vec<AstTagRef>,
+    /// The text after the column's syntax, up to the end of the item.
+    pub unread: Option<UnreadText>,
 }
 
 // ============================================================================
@@ -3713,10 +4854,8 @@ pub struct AstCreateDynamicTable {
     pub span: Span,
     /// Span covering the CREATE keyword
     pub create_span: Span,
-    /// Optional span covering OR REPLACE clause
-    pub or_replace_span: Option<Span>,
-    /// Optional span covering OR ALTER clause
-    pub or_alter_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// Optional span covering TRANSIENT keyword
     pub transient_span: Option<Span>,
     /// Span covering DYNAMIC keyword
@@ -3729,6 +4868,12 @@ pub struct AstCreateDynamicTable {
     pub if_not_exists_span: Option<Span>,
     /// The table's name.
     pub name: AstObjectRef,
+    /// `CLONE <source> [ { AT | BEFORE } ( … ) ]`, through its time travel.
+    pub clone_span: Option<Span>,
+    /// The dynamic table `CLONE` copies.
+    pub clone_source: Option<AstObjectRef>,
+    /// The point in time `CLONE … AT | BEFORE ( … )` copies it at.
+    pub clone_time_travel: Option<Box<AstTimeTravelClause>>,
     /// Optional span covering the column definitions (parenthesized list)
     pub columns_span: Option<Span>,
     /// Span covering TARGET_LAG = ...
@@ -3777,9 +4922,9 @@ pub struct AstCreateDynamicTable {
     pub backfill_from_span: Option<Span>,
     /// Span covering the AS keyword
     pub as_span: Option<Span>,
-    /// The SELECT statement defining the dynamic table (after AS keyword)
-    /// Stored as Result: Ok(parsed) or Err(span) for unparseable queries
-    pub query: Result<Box<AstStmt>, Span>,
+    /// The SELECT statement defining the dynamic table (after AS keyword):
+    /// Ok(parsed) or Err(span) for an unparseable query. `None` for a clone.
+    pub query: Option<Result<Box<AstStmt>, UnreadText>>,
     /// Span covering all options between name and AS (for defensive parsing)
     pub options_span: Option<Span>,
 }
@@ -3833,10 +4978,8 @@ pub struct AstCreateTask {
     pub span: Span,
     /// Span covering the CREATE keyword
     pub create_span: Span,
-    /// Optional span covering OR REPLACE clause
-    pub or_replace_span: Option<Span>,
-    /// Optional span covering OR ALTER clause
-    pub or_alter_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// Span covering TASK keyword (note: TASK is Identifier, not Keyword)
     pub task_span: Span,
     /// Optional span covering IF NOT EXISTS clause
@@ -3905,6 +5048,9 @@ pub struct AstCreateTask {
     pub after: Vec<AstObjectRef>,
     /// Optional span covering `WHEN <condition>`
     pub when_span: Option<Span>,
+    /// The condition after `WHEN`, or its text, unread, where it did not
+    /// parse.
+    pub when: Option<Result<Box<AstExpr>, UnreadText>>,
     /// Optional span covering `EXECUTE AS OWNER|CALLER|USER <name>`
     pub execute_as_span: Option<Span>,
     /// The user `EXECUTE AS USER name` names.
@@ -3917,7 +5063,7 @@ pub struct AstCreateTask {
     pub as_span: Option<Span>,
     /// The SQL statement body (stored procedure call, EXECUTE IMMEDIATE, or SQL statement)
     /// Stored as Result: Ok(parsed) or Err(span) for unparseable content
-    pub body: Option<Result<Box<AstStmt>, Span>>,
+    pub body: Option<Result<Box<AstStmt>, UnreadText>>,
     /// Optional span covering CLONE <source_task_name>
     pub clone_span: Option<Span>,
     /// The task `CLONE` copies, read as an object name.
@@ -4069,7 +5215,7 @@ pub enum AstAlterTaskActionKind {
         modify_span: Span,
         as_span: Span,
         /// The SQL statement body (parsed or unparseable span)
-        body: Result<Box<AstStmt>, Span>,
+        body: Result<Box<AstStmt>, UnreadText>,
     },
     /// MODIFY WHEN <boolean_expr> - change the WHEN condition
     ModifyWhen {
@@ -4077,9 +5223,13 @@ pub enum AstAlterTaskActionKind {
         when_span: Span,
         /// Span covering the condition expression
         condition_span: Span,
+        /// The condition, or its text, unread, where it did not parse.
+        condition: Result<Box<AstExpr>, UnreadText>,
     },
     /// REMOVE WHEN - remove the WHEN condition
     RemoveWhen { remove_span: Span, when_span: Span },
+    /// An action the parser does not read, kept as written.
+    Unknown { text: UnreadText },
 }
 
 // ============================================================================
@@ -4108,8 +5258,8 @@ pub struct AstCreateWarehouse {
     pub create_span: Span,
     /// Span covering WAREHOUSE keyword (note: Identifier, not Keyword)
     pub warehouse_span: Span,
-    /// Optional span covering OR REPLACE
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// Optional span covering IF NOT EXISTS
     pub if_not_exists_span: Option<Span>,
     /// Span covering the warehouse name (may be qualified)
@@ -4175,8 +5325,6 @@ pub struct AstAlterWarehouse {
     pub action_span: Span,
     /// Parsed action kind
     pub action: AstAlterWarehouseAction,
-    /// Unknown actions/properties — defensive design
-    pub extras: Vec<crate::ast::AstUnknownClause>,
 }
 
 /// One ALTER WAREHOUSE action
@@ -4227,6 +5375,8 @@ pub enum AstAlterWarehouseActionKind {
         /// The tags, each name read as an object name.
         tags: Vec<AstTagRef>,
     },
+    /// An action the parser does not read, kept as written.
+    Unknown { text: UnreadText },
 }
 
 /// DROP WAREHOUSE [IF EXISTS] name
@@ -4266,8 +5416,8 @@ pub struct AstCreatePipe {
     pub create_span: Span,
     /// Span covering PIPE keyword (Identifier, not Keyword)
     pub pipe_span: Span,
-    /// Optional span covering OR REPLACE
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// Optional span covering IF NOT EXISTS
     pub if_not_exists_span: Option<Span>,
     /// Span covering the pipe name (may be qualified)
@@ -4287,8 +5437,9 @@ pub struct AstCreatePipe {
 
     /// Optional span covering the AS keyword
     pub as_span: Option<Span>,
-    /// Span covering the COPY INTO body (everything after AS)
-    pub copy_body_span: Option<Span>,
+    /// The `COPY INTO` statement the pipe loads with (everything after
+    /// `AS`), or its text, unread, where it is not one statement.
+    pub copy: Option<Result<Box<AstStmt>, UnreadText>>,
 
     /// Unknown properties — defensive design
     pub extras: Vec<crate::ast::AstUnknownClause>,
@@ -4312,8 +5463,6 @@ pub struct AstAlterPipe {
     pub action_span: Span,
     /// Parsed action kind
     pub action: AstAlterPipeAction,
-    /// Unknown actions/properties — defensive design
-    pub extras: Vec<crate::ast::AstUnknownClause>,
 }
 
 /// One ALTER PIPE action
@@ -4352,6 +5501,8 @@ pub enum AstAlterPipeActionKind {
         refresh_span: Span,
         options_span: Option<Span>,
     },
+    /// An action the parser does not read, kept as written.
+    Unknown { text: UnreadText },
 }
 
 /// DROP PIPE [IF EXISTS] name
@@ -4446,8 +5597,8 @@ pub struct AstCreateStream {
     pub span: Span,
     /// Span covering the CREATE keyword
     pub create_span: Span,
-    /// Optional span covering OR REPLACE clause
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// Span covering STREAM identifier (note: STREAM is Identifier, not Keyword)
     pub stream_span: Span,
     /// Optional span covering IF NOT EXISTS clause
@@ -4605,8 +5756,8 @@ pub struct AstCreateStage {
     pub span: Span,
     /// Span covering CREATE keyword
     pub create_span: Span,
-    /// Optional OR REPLACE span
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// Optional TEMPORARY/TEMP span
     pub temporary_span: Option<Span>,
     /// Span covering STAGE keyword
@@ -4729,6 +5880,8 @@ pub struct AstCopyOption {
     /// Span covering the value side — a scalar token, or the full `(...)`
     /// block for parenthesized values such as `FILE_FORMAT = (...)`.
     pub value_span: Span,
+    /// The kind of the value: its one token's, or `List`.
+    pub value_kind: AstSettingValueKind,
 }
 
 /// The source side of a `COPY INTO <location> FROM <source>` (unload): a
@@ -4793,7 +5946,8 @@ pub struct AstCreateRowAccessPolicy {
 
     // Keyword spans (for semantic tracking and governance)
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub row_span: Span,
     pub access_span: Span,
     pub policy_span: Span,
@@ -4885,8 +6039,11 @@ pub struct AstAlterTable {
     pub syntax_id: Option<crate::syntax::SyntaxAlterTableStmtId>,
     /// Span covering the ALTER keyword.
     pub alter_span: Span,
-    /// Span covering the TABLE keyword.
+    /// Span covering the TABLE keyword, with Databricks' `STREAMING` or
+    /// Snowflake's `EXTERNAL` where written before it.
     pub table_span: Span,
+    /// The kind of table the statement names, by the word before `TABLE`.
+    pub table_kind: AstAlteredTable,
     /// Optional span covering IF EXISTS.
     pub if_exists_span: Option<Span>,
     /// The table's name. Where the tokens before the actions are not one
@@ -4900,6 +6057,17 @@ pub struct AstAlterTable {
     /// Parsed actions. When parsing is incomplete, this may be empty even if
     /// actions_span is non-empty; callers should treat that as partial coverage.
     pub actions: Vec<AstAlterTableAction>,
+}
+
+/// The kind of table an `ALTER … TABLE` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstAlteredTable {
+    /// `ALTER TABLE`.
+    Table,
+    /// Databricks `ALTER STREAMING TABLE`.
+    Streaming,
+    /// Snowflake `ALTER EXTERNAL TABLE`.
+    External,
 }
 
 /// One ALTER TABLE action.
@@ -4967,8 +6135,13 @@ pub enum AstAlteredNullability {
     /// `ALTER COLUMN v BIGINT [NOT] NULL`, MySQL `MODIFY v INT`): the
     /// column is `NOT NULL` only where it writes `NOT NULL`.
     Redefined { not_null: bool },
+    /// `DROP NOT NULL`: the column may now hold NULL.
+    NotNullDropped,
+    /// `SET NOT NULL`.
+    NotNullSet,
     /// The operation changes the part of the column its first word names
-    /// (`TYPE`, `SET …`, `DROP …`, `COMMENT`, …), not its NULL-ability.
+    /// (`TYPE`, `SET DEFAULT`, `DROP DEFAULT`, `COMMENT`, …), not its
+    /// NULL-ability.
     Kept,
 }
 
@@ -5019,6 +6192,8 @@ pub enum AstAlterTableActionKind {
         /// What the definition writes of NULL: `Some(false)` for `NOT
         /// NULL`, `Some(true)` for `NULL`, `None` where it writes neither.
         null_written: Option<bool>,
+        /// Where the definition places the column, where it says.
+        placement: Option<AstColumnPlacement>,
     },
     /// SWAP WITH <other_table>
     SwapWith {
@@ -5062,14 +6237,17 @@ pub enum AstAlterTableActionKind {
         altered_type: AstAlteredType,
         /// The default a `SET DEFAULT <expr>` operation gives the column.
         default_span: Option<Span>,
+        /// Where the operation places the column (`FIRST`, `AFTER col`),
+        /// where it says.
+        placement: Option<AstColumnPlacement>,
     },
     /// `{ALTER | MODIFY} ( [COLUMN] <name> <operation>, … )`. `list_span`
     /// covers the parentheses and what they hold.
     AlterColumnList {
         alter_span: Span,
         list_span: Span,
-        /// Each item's column name.
-        columns: Vec<Span>,
+        /// Each item, in order.
+        columns: Vec<AstListedColumnAlteration>,
     },
 
     /// `ADD [CONSTRAINT [name]] ...` (constraint text preserved span-first);
@@ -5087,6 +6265,9 @@ pub enum AstAlterTableActionKind {
         /// The value a T-SQL `DEFAULT <value> FOR <column>` constraint gives
         /// its column.
         default_span: Option<Span>,
+        /// The constraint's text, where it is not written as a constraint's
+        /// syntax is.
+        unread: Option<UnreadText>,
     },
     /// `DROP CONSTRAINT <name>`
     DropConstraint {
@@ -5231,6 +6412,16 @@ pub enum AstAlterTableActionKind {
         /// function reads besides the masked column.
         using_columns_span: Option<Span>,
         using_columns: Vec<AstExpr>,
+    },
+
+    /// SQL Server `ALTER COLUMN <col> ADD MASKED WITH (FUNCTION = '…')`:
+    /// dynamic data masking is put on the column.
+    AddColumnMasked {
+        alter_span: Option<Span>,
+        column_span: Option<Span>,
+        column_name_span: Span,
+        add_span: Span,
+        mask: AstDynamicMask,
     },
 
     /// Databricks `ALTER COLUMN <col> DROP MASK`, SQL Server `ALTER COLUMN
@@ -5396,6 +6587,9 @@ pub enum AstAlterTableActionKind {
         primary_span: Option<Span>,
         key_span: Option<Span>,
         if_exists_span: Option<Span>,
+        /// Databricks `RESTRICT` or `CASCADE` (which drops the foreign keys
+        /// that reference the key).
+        behavior_span: Option<Span>,
     },
 
     /// ALTER COLUMN <col> SET OPTIONS (key=value, ...) — BigQuery column options
@@ -5461,6 +6655,8 @@ pub enum AstAlterTableActionKind {
         tblproperties_span: Option<Span>,
         /// Span covering the entire parenthesized properties list including parens
         properties_span: Span,
+        /// The list's entries, in order.
+        properties: Vec<AstTableProperty>,
     },
 
     /// UNSET TBLPROPERTIES [IF EXISTS] ('key', ...) — Databricks Delta table properties removal
@@ -5470,6 +6666,8 @@ pub enum AstAlterTableActionKind {
         if_exists_span: Option<Span>,
         /// Span covering the entire parenthesized keys list including parens
         keys_span: Span,
+        /// Each key of the list, as written.
+        keys: Vec<Span>,
     },
 
     /// PG `[ENABLE | DISABLE | FORCE | NO FORCE] ROW LEVEL SECURITY` —
@@ -5499,12 +6697,12 @@ pub enum AstAlterTableActionKind {
     /// T-SQL `SWITCH [PARTITION n] TO <target> [PARTITION n] [WITH (…)]`
     SwitchTo { target: AstObjectRef },
 
-    /// Action spans for governance / metadata features where detailed parsing
-    /// is not yet implemented (complex policies, etc.).
-    GovernanceSpan { span: Span },
+    /// An action whose leading words name no action the parser reads (a
+    /// governance or metadata clause), kept as written.
+    GovernanceSpan { text: UnreadText },
 
-    /// Unknown / unclassified action.
-    Unknown { span: Span },
+    /// An action the parser does not read, kept as written.
+    Unknown { text: UnreadText },
 
     /// An action whose leading words say what it is; `span` covers the
     /// whole action as written.
@@ -5515,6 +6713,9 @@ pub enum AstAlterTableActionKind {
         /// it drops (`IF EXISTS` skipped), or the parent table `[NO]
         /// INHERIT` names; `None` for any other action.
         name_span: Option<Span>,
+        /// The action's text, where what follows its leading words is not
+        /// written as the action's syntax is.
+        unread: Option<UnreadText>,
     },
 }
 
@@ -5578,7 +6779,8 @@ pub enum AstNamedTableAction {
     /// `CONVERT TO CHARACTER SET`, `FORCE`, `ORDER BY`, a storage option
     /// (`KEY_BLOCK_SIZE`, `CHECKSUM`, `COMPRESSION`, `ENCRYPTION`,
     /// `STATS_PERSISTENT`, `PACK_KEYS`, `MAX_ROWS`, `MIN_ROWS`,
-    /// `AVG_ROW_LENGTH`, `DELAY_KEY_WRITE`, `INSERT_METHOD`) or `TABLESPACE`.
+    /// `AVG_ROW_LENGTH`, `DELAY_KEY_WRITE`, `INSERT_METHOD`) or `TABLESPACE`;
+    /// PostgreSQL `CLUSTER ON index`, `OF type` and `NOT OF`.
     TableOption,
     /// `INHERIT parent`
     Inherit,
@@ -5592,7 +6794,9 @@ pub enum AstNamedTableAction {
     /// A partition kept or moved: `{TRUNCATE | COALESCE | REORGANIZE |
     /// ANALYZE | CHECK | OPTIMIZE | REPAIR | EXCHANGE | DISCARD | IMPORT |
     /// ARCHIVE | UNARCHIVE} PARTITION …`, `{DISCARD | IMPORT} TABLESPACE`,
-    /// `REMOVE PARTITIONING`, `PARTITION BY …`, `RECOVER PARTITIONS`, `TOUCH`.
+    /// `REMOVE PARTITIONING`, `PARTITION BY …`, `RECOVER PARTITIONS`, `TOUCH`,
+    /// and Databricks' `PARTITION (…) SET LOCATION …` / `RENAME TO PARTITION
+    /// (…)`.
     PartitionMaintenance,
     /// `{ENABLE [ALWAYS | REPLICA] | DISABLE} RULE name`
     RuleState,
@@ -5611,6 +6815,24 @@ pub enum AstNamedTableAction {
     /// `{ENABLE | DISABLE | INHERIT} PREDICTIVE OPTIMIZATION`, or
     /// `PREDICTIVE OPTIMIZATION …`
     PredictiveOptimization,
+    /// Databricks `{ADD | ALTER} SCHEDULE …`, `{ADD | ALTER} TRIGGER ON
+    /// UPDATE …` or `DROP SCHEDULE`: when a streaming table refreshes.
+    RefreshSchedule,
+    /// Databricks / Hive `REPLACE COLUMNS (…)`: every column replaced by the
+    /// list.
+    ReplaceColumns,
+    /// Databricks / Hive `SET LOCATION '…'`: where the table's files are.
+    SetLocation,
+    /// Redshift `APPEND FROM source [IGNOREEXTRA | FILLTARGET]`: the
+    /// source's rows are moved into the table, leaving the source empty.
+    AppendFrom,
+    /// Snowflake external table `REFRESH ['<relative-path>']`: the table's
+    /// metadata is read again from the files its stage holds.
+    RefreshFiles,
+    /// Snowflake external table `ADD FILES ( '<path>' [, …] )`.
+    AddFiles,
+    /// Snowflake external table `REMOVE FILES ( '<path>' [, …] )`.
+    RemoveFiles,
 }
 
 /// PG `ROW LEVEL SECURITY` toggle on `ALTER TABLE`.
@@ -5659,6 +6881,28 @@ pub struct AstAlterTableColumnDef {
     /// The definition read as a `CREATE TABLE` column is, for the
     /// expressions it holds.
     pub definition: Option<Box<AstCreateTableColumn>>,
+    /// Where the definition places the column, where it says.
+    pub placement: Option<AstColumnPlacement>,
+}
+
+/// An item of a list of column alterations, `[COLUMN] <name> <operation>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AstListedColumnAlteration {
+    /// The column's name.
+    pub name_span: Span,
+    /// Where the operation places the column, where it says.
+    pub placement: Option<AstColumnPlacement>,
+}
+
+/// Where a column definition or alteration places the column among the
+/// table's columns: the last `FIRST`, or `AFTER` and a name, written outside
+/// parentheses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstColumnPlacement {
+    /// `FIRST`: before every other column.
+    First { span: Span },
+    /// `AFTER <column>`: directly after that column.
+    After { span: Span, column_span: Span },
 }
 
 // ============================================================================
@@ -5685,6 +6929,12 @@ pub struct AstAlterView {
     pub span: Span,
     /// Span covering the ALTER keyword.
     pub alter_span: Span,
+    /// MySQL `ALGORITHM = …` before `VIEW`, as [`AstCreateView`] holds it.
+    pub algorithm_span: Option<Span>,
+    /// MySQL `DEFINER = …` before `VIEW`.
+    pub definer: Option<AstDefiner>,
+    /// MySQL `SQL SECURITY { DEFINER | INVOKER }` before `VIEW`.
+    pub sql_security: Option<AstViewSqlSecurity>,
     /// Span covering the VIEW keyword.
     pub view_span: Span,
     /// Optional span covering IF EXISTS.
@@ -5693,6 +6943,8 @@ pub struct AstAlterView {
     pub name_span: Span,
     /// Parsed action for this ALTER VIEW.
     pub action: AstAlterViewAction,
+    /// The action's text, where it is not written as an action's syntax.
+    pub unread: Option<UnreadText>,
 }
 
 /// One ALTER VIEW action.
@@ -5705,7 +6957,8 @@ pub struct AstAlterViewAction {
 /// The column policy an `UNSET … POLICY` action detaches.
 #[derive(Debug, Clone, Copy)]
 pub enum AstColumnPolicyUnset {
-    /// `UNSET MASKING POLICY`; `span` covers those words.
+    /// `UNSET MASKING POLICY`, or Databricks' `DROP MASK`; `span` covers
+    /// those words.
     Masking { span: Span },
     /// `UNSET PROJECTION POLICY`; `span` covers those words.
     Projection { span: Span },
@@ -5715,11 +6968,14 @@ pub enum AstColumnPolicyUnset {
 #[derive(Debug, Clone)]
 pub enum AstAlterViewActionKind {
     // ── BigQuery ─────────────────────────────────────────────────────
-    /// SET OPTIONS (key=value, ...) — BigQuery view options
+    /// SET OPTIONS (key=value, ...) — BigQuery view options; PostgreSQL's
+    /// `SET ( option [= value], … )`, with no `OPTIONS`.
     SetOptions {
         set_span: Option<Span>,
         options_span: Option<Span>,
         options_list_span: Span,
+        /// The list's entries, each a name and its value as written.
+        options: Vec<AstObjectProperty>,
     },
 
     /// ALTER COLUMN [IF EXISTS] <col> SET OPTIONS (...) — BigQuery column options
@@ -5836,8 +7092,43 @@ pub enum AstAlterViewActionKind {
     /// SET DATA_METRIC_SCHEDULE / UNSET DATA_METRIC_SCHEDULE / ADD|DROP DATA METRIC FUNCTION ...
     DataMetricFunction { action_span: Span },
 
+    /// `[SET] OWNER TO principal`.
+    OwnerTo { principal: Span },
+
+    /// `[(columns)] [WITH attribute [, …]] AS query [WITH [CASCADED |
+    /// LOCAL] CHECK OPTION]`: the view's new definition.
+    Definition(Box<AstViewDefinition>),
+
     /// Opaque remainder — for actions not yet parsed.
     OpaqueRemainder { remainder_span: Span },
+}
+
+impl AstAlterView {
+    /// The definition an `AS` restates and its query, where the query
+    /// parsed; `None` for any other action.
+    pub fn parsed_definition(&self) -> Option<(&AstViewDefinition, &AstStmt)> {
+        let AstAlterViewActionKind::Definition(definition) = &self.action.kind else {
+            return None;
+        };
+        let query = definition.query.as_deref().ok()?;
+        Some((definition, query))
+    }
+}
+
+/// A view's definition an `ALTER VIEW … AS` restates.
+#[derive(Debug, Clone)]
+pub struct AstViewDefinition {
+    /// The column list, its parentheses included.
+    pub columns_span: Option<Span>,
+    /// Each column of the list, as [`AstCreateView::columns`] holds it.
+    pub columns: Vec<AstCreateViewColumn>,
+    /// T-SQL's `WITH { ENCRYPTION | SCHEMABINDING | VIEW_METADATA } [, …]`
+    /// before `AS`.
+    pub attributes_span: Option<Span>,
+    /// The query, or its text where it does not parse.
+    pub query: Result<Box<AstStmt>, UnreadText>,
+    /// `WITH [CASCADED | LOCAL] CHECK OPTION`.
+    pub with_check_option_span: Option<Span>,
 }
 
 // ============================================================================
@@ -5866,6 +7157,8 @@ pub struct AstAlterMaterializedView {
     pub name_span: Span,
     /// Parsed action for this ALTER MATERIALIZED VIEW.
     pub action: AstAlterMaterializedViewAction,
+    /// The action's text, where it is not written as an action's syntax.
+    pub unread: Option<UnreadText>,
 }
 
 /// One ALTER MATERIALIZED VIEW action.
@@ -5955,6 +7248,10 @@ pub enum AstAlterMaterializedViewActionKind {
         /// The tags, each name read as an object name.
         tags: Vec<AstTagRef>,
     },
+
+    /// `[SET] OWNER TO principal`: Databricks, for a materialized view
+    /// a standalone Databricks SQL pipeline backs.
+    OwnerTo { principal: Span },
 
     /// Opaque remainder — for actions not yet parsed.
     OpaqueRemainder { remainder_span: Span },
@@ -6300,7 +7597,7 @@ pub enum AstAlterDynamicTableActionKind {
     // Unknown / Fallback
     // ========================================================================
     /// Unknown / unclassified action (span-safe fallback).
-    Unknown { span: Span },
+    Unknown { text: UnreadText },
 }
 
 // ============================================================================
@@ -6329,20 +7626,34 @@ pub struct AstAlterFunction {
     pub span: Span,
     /// Span covering the ALTER keyword.
     pub alter_span: Span,
-    /// Span covering the FUNCTION keyword.
+    /// Span covering the FUNCTION or ROUTINE keyword.
     pub function_span: Span,
+    /// What the keyword names: a function, or PostgreSQL's routine, which
+    /// may be a function, a procedure or an aggregate.
+    pub object: AstAlteredRoutine,
     /// Optional span covering IF EXISTS.
     pub if_exists_span: Option<Span>,
     /// Span covering the function name (qualified or simple).
     pub name_span: Span,
-    /// Span covering the argument type list including parentheses.
-    pub signature_span: Span,
+    /// Span covering the argument type list including parentheses; `None`
+    /// where the name is written alone (Databricks).
+    pub signature_span: Option<Span>,
     /// Span covering the action (everything after the signature).
     pub action_span: Span,
     /// The parsed action.
     pub action: AstAlterFunctionAction,
     /// Unknown clauses captured for defensive parsing (future Snowflake features).
     pub extras: Vec<AstUnknownClause>,
+}
+
+/// What an [`AstAlterFunction`]'s keyword names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstAlteredRoutine {
+    /// `ALTER FUNCTION`.
+    Function,
+    /// PostgreSQL's `ALTER ROUTINE`: a function, a procedure or an
+    /// aggregate.
+    Routine,
 }
 
 /// One ALTER FUNCTION action.
@@ -6455,11 +7766,28 @@ pub enum AstAlterFunctionActionKind {
         udf_span: Span,
     },
 
+    /// `[SET] OWNER TO principal` (Databricks, PostgreSQL).
+    OwnerTo { principal: Span },
+
+    /// PostgreSQL's options or MySQL's characteristics.
+    Characteristics(AstRoutineAlteration),
+    /// PostgreSQL's `SET SCHEMA <schema>`.
+    SetSchema {
+        set_span: Span,
+        schema_span: Span,
+        name_span: Span,
+    },
+    /// PostgreSQL's `[NO] DEPENDS ON EXTENSION <extension>`.
+    DependsOnExtension {
+        no_span: Option<Span>,
+        extension_span: Span,
+    },
+
     // ========================================================================
     // Unknown / Fallback
     // ========================================================================
     /// Unknown / unclassified action (span-safe fallback).
-    Unknown { span: Span },
+    Unknown { text: UnreadText },
 }
 
 // ============================================================================
@@ -6492,8 +7820,9 @@ pub struct AstAlterProcedure {
     pub if_exists_span: Option<Span>,
     /// Span covering the procedure name (qualified or simple).
     pub name_span: Span,
-    /// Span covering the argument type list including parentheses.
-    pub signature_span: Span,
+    /// Span covering the argument type list including parentheses; `None`
+    /// where the name is written alone (MySQL, PostgreSQL).
+    pub signature_span: Option<Span>,
     /// Span covering the action (everything after the signature).
     pub action_span: Span,
     /// The parsed action.
@@ -6520,6 +7849,14 @@ pub enum ExecuteAsMode {
     Caller,
     /// EXECUTE AS RESTRICTED CALLER - caller's rights with restrictions
     RestrictedCaller,
+    /// T-SQL `EXECUTE AS SELF` - the module runs as the user who creates
+    /// or alters it.
+    Creator,
+    /// T-SQL `EXECUTE AS '<user>'` - the module runs as that database user.
+    User {
+        /// The string literal naming the user.
+        name_span: Span,
+    },
 }
 
 /// ALTER PROCEDURE action kinds.
@@ -6584,11 +7921,27 @@ pub enum AstAlterProcedureActionKind {
         mode_span: Span,
     },
 
+    /// PostgreSQL's `OWNER TO principal`.
+    OwnerTo { principal: Span },
+    /// PostgreSQL's options or MySQL's characteristics.
+    Characteristics(AstRoutineAlteration),
+    /// PostgreSQL's `SET SCHEMA <schema>`.
+    SetSchema {
+        set_span: Span,
+        schema_span: Span,
+        name_span: Span,
+    },
+    /// PostgreSQL's `[NO] DEPENDS ON EXTENSION <extension>`.
+    DependsOnExtension {
+        no_span: Option<Span>,
+        extension_span: Span,
+    },
+
     // ========================================================================
     // Unknown / Fallback
     // ========================================================================
     /// Unknown / unclassified action (span-safe fallback).
-    Unknown { span: Span },
+    Unknown { text: UnreadText },
 }
 
 // ============================================================================
@@ -6768,7 +8121,8 @@ pub struct AstCreateMaskingPolicy {
 
     // Keyword spans (for semantic tracking and governance)
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub masking_span: Span,
     pub policy_span: Span,
@@ -7028,8 +8382,9 @@ pub struct SetEncryptionAction {
     pub type_spec_span: Option<Span>,
     /// Encryption type string (AWS_CSE, AWS_SSE_S3, AWS_SSE_KMS, GCS_SSE_KMS, AZURE_CSE, NONE)
     pub encryption_type_span: Option<Span>,
-    /// Optional MASTER_KEY specification span
-    pub master_key_span: Option<Span>,
+    /// `MASTER_KEY = '<key>'`, the client-side key the files are encrypted
+    /// with: a credential setting, read as a `CREDENTIALS` entry is
+    pub master_key: Option<AstStageCredentialOption>,
     /// Optional KMS_KEY_ID specification span
     pub kms_key_id_span: Option<Span>,
     /// TokenId for the opening paren of the encryption spec
@@ -7200,7 +8555,7 @@ pub enum AstAlterStageActionKind {
     },
 
     /// Unknown / unclassified action.
-    Unknown { span: Span },
+    Unknown { text: UnreadText },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7213,8 +8568,8 @@ pub enum AstStageFileFormatSpec {
 
 /// Object class named by a `SHOW <objects>` statement. Enumerates the
 /// common + governance-relevant classes; the long tail falls back to
-/// `Other(raw_phrase)`. `Grants` and `Policies` carry typed sub-shape.
-#[derive(Debug, Clone, PartialEq)]
+/// `Other(class words)`. `Grants` and `Policies` carry typed sub-shape.
+#[derive(Debug, Clone)]
 pub enum AstShowKind {
     Objects,
     Tables,
@@ -7246,7 +8601,8 @@ pub enum AstShowKind {
     Policies(ShowPolicyKind),
     /// `SHOW [FUTURE] GRANTS …` — privilege-graph enumeration.
     Grants(ShowGrantsSpec),
-    /// Long-tail class; carries the raw object phrase, upper-cased.
+    /// Long-tail class; carries its words, upper-cased (`CREATE TABLE`,
+    /// `TBLPROPERTIES`, `REGIONS`).
     Other(String),
 }
 
@@ -7267,21 +8623,25 @@ pub enum ShowPolicyKind {
 }
 
 /// Typed shape of `SHOW [FUTURE] GRANTS …`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ShowGrantsSpec {
     /// `SHOW FUTURE GRANTS …`.
     pub future: bool,
+    /// Databricks' `SHOW GRANTS <principal> ON …`: the principal whose
+    /// grants on the object are listed.
+    pub principal: Option<ShowName>,
     pub relation: ShowGrantsRelation,
 }
 
 /// Which side of the grant graph a `SHOW GRANTS` enumerates.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum ShowGrantsRelation {
     /// Bare `SHOW GRANTS` — privileges held by the current user.
     CurrentUser,
     /// `SHOW GRANTS ON ACCOUNT` / `ON <object_class> <name>`.
     On(ShowGrantsObject),
-    /// `SHOW GRANTS TO { ROLE | USER | SHARE | … } <name>`.
+    /// `SHOW GRANTS TO { ROLE | USER | SHARE | … } <name>`, and MySQL's
+    /// `SHOW GRANTS FOR <account>`, a user's.
     To(ShowPrincipal),
     /// `SHOW GRANTS OF { ROLE | SHARE | … } <name>`.
     Of(ShowPrincipal),
@@ -7291,15 +8651,17 @@ pub enum ShowGrantsRelation {
 }
 
 /// Object side of `SHOW GRANTS ON …`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum ShowGrantsObject {
     /// `ON ACCOUNT`.
     Account,
     /// `ON <object_class> <name>` — `object_class` is the upper-cased
-    /// class noun (e.g. `TABLE`, `DATABASE`, `SCHEMA`).
+    /// class words (e.g. `TABLE`, `DATABASE`, `SCHEMA`), `kind` the kind
+    /// of object they name where they name one.
     Named {
         object_class: String,
-        name: ShowName,
+        kind: Option<AstObjectKind>,
+        name: AstObjectRef,
     },
 }
 
@@ -7322,33 +8684,46 @@ pub enum ShowPrincipalKind {
     Other(String),
 }
 
-/// `IN <scope>` filter on a SHOW statement.
-#[derive(Debug, Clone, PartialEq)]
+/// `{ IN | FROM } <scope>` filter on a SHOW statement.
+#[derive(Debug, Clone)]
 pub enum ShowScope {
     /// `IN ACCOUNT`.
     Account,
-    /// `IN DATABASE [name]`.
-    Database(Option<ShowName>),
-    /// `IN SCHEMA [name]`.
-    Schema(Option<ShowName>),
-    /// `IN TABLE name`.
-    Table(ShowName),
+    /// `IN DATABASE [name]`, or a name alone where the class lists a
+    /// database's schemas (`SHOW SCHEMAS IN db`).
+    Database(Option<AstObjectRef>),
+    /// `IN SCHEMA [name]`, or a name alone where the class lists a
+    /// schema's objects (`SHOW TABLES IN s`).
+    Schema(Option<AstObjectRef>),
+    /// `IN TABLE name`, or a name alone where the class lists a table's
+    /// parts (`SHOW COLUMNS IN t`).
+    Table(AstObjectRef),
     /// `IN VIEW name`.
-    View(ShowName),
-    /// Any other scope keyword (e.g. `MODEL`, `APPLICATION`); `kind`
-    /// is the upper-cased keyword.
+    View(AstObjectRef),
+    /// Any other scope words (e.g. `MODEL`, `APPLICATION PACKAGE`,
+    /// `SESSION`): `kind` the words upper-cased, `object` the kind of
+    /// object they name where they name one.
     Other {
         kind: String,
-        name: Option<ShowName>,
+        object: Option<AstObjectKind>,
+        name: Option<AstObjectRef>,
     },
 }
 
-/// A (possibly qualified) name captured in a SHOW clause, with its
-/// source span. `text` is the raw name as written.
+/// A principal's name in a SHOW clause, as written, with its source span.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShowName {
     pub text: String,
     pub span: Span,
+}
+
+/// The object a `SHOW` names after its class words (`SHOW CREATE TABLE t`,
+/// `SHOW TBLPROPERTIES t`, `SHOW PARTITIONS t`, Redshift's `SHOW TABLE t`):
+/// its kind and its name.
+#[derive(Debug, Clone)]
+pub struct ShowSubject {
+    pub kind: AstObjectKind,
+    pub name: AstObjectRef,
 }
 
 #[derive(Debug, Clone)]
@@ -7359,6 +8734,11 @@ pub struct AstShow {
     /// Typed `IN <scope>` filter, when present. `None` for grants
     /// (the IN container is folded into the grants relation).
     pub scope: Option<ShowScope>,
+    /// The object named after the class words, where the class names one.
+    pub subject: Option<ShowSubject>,
+    /// `{ IN | FROM } <table> { IN | FROM } <schema>`: the schema
+    /// (Databricks) or database (MySQL) the table is in.
+    pub table_schema: Option<AstObjectRef>,
     /// Span covering the SHOW keyword.
     pub keyword_span: Span,
     /// Optional TERSE modifier span.
@@ -7371,8 +8751,11 @@ pub struct AstShow {
     /// distinguish specific SHOW commands listed in the
     /// Snowflake documentation.
     pub object_span: Option<Span>,
+    /// The `LIKE` keyword, where the pattern is written with one.
+    pub like_span: Option<Span>,
     /// Optional LIKE pattern span, e.g. LIKE 'FOO%'. The span
-    /// covers only the pattern expression token for now.
+    /// covers only the pattern expression token for now. Databricks
+    /// writes the pattern after the `IN` scope, with or without `LIKE`.
     pub like_pattern_span: Option<Span>,
     /// Span covering the IN keyword in "IN DATABASE mydb".
     /// Used by the formatter to emit the IN keyword with trivia.
@@ -7389,6 +8772,11 @@ pub struct AstShow {
     pub limit_span: Option<Span>,
     /// Optional FROM offset span in `LIMIT <n> FROM <m>`.
     pub limit_from_span: Option<Span>,
+    /// Databricks `SHOW COLUMNS IN <table> { IN | FROM } <schema>`: the
+    /// second clause, keyword included.
+    pub table_schema_span: Option<Span>,
+    /// Databricks `SHOW TABLE EXTENDED … PARTITION (…)`: the clause.
+    pub partition_span: Option<Span>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7407,7 +8795,7 @@ pub struct AstUse {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub kind: AstUseKind,
-    /// Span covering the USE keyword
+    /// Span covering the USE keyword, or the SET of Databricks' `SET CATALOG`
     pub use_keyword_span: Span,
     /// Span covering the context type keyword (ROLE, DATABASE, SCHEMA, WAREHOUSE)
     /// May be None for USE DATABASE (where DATABASE keyword is optional)
@@ -7416,63 +8804,22 @@ pub struct AstUse {
     pub object_span: Span,
 }
 
-/// What a `DESCRIBE` describes, as the words after `DESCRIBE` say. `Other` is
-/// no object word: the tokens are a bare name (`DESC orders`) or not a name
-/// the parser types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a `DESCRIBE` describes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AstDescribeKind {
-    Table,
-    View,
-    MaterializedView,
-    DynamicTable,
-    ExternalTable,
-    EventTable,
-    IcebergTable,
-    Function,
-    Procedure,
-    MaskingPolicy,
-    RowAccessPolicy,
-    AggregationPolicy,
-    ProjectionPolicy,
-    JoinPolicy,
-    NetworkPolicy,
-    PasswordPolicy,
-    SessionPolicy,
-    AuthenticationPolicy,
-    PackagesPolicy,
-    NetworkRule,
-    Stage,
-    FileFormat,
-    Stream,
-    Pipe,
-    Task,
-    Alert,
-    Sequence,
-    Schema,
-    Database,
-    Catalog,
-    Warehouse,
-    User,
-    Share,
-    Integration,
-    Secret,
-    Streamlit,
-    Service,
-    Connection,
-    Credential,
-    ExternalLocation,
-    Volume,
-    Provider,
-    Recipient,
+    /// An object of the kind its words name: `DESCRIBE TABLE t`.
+    Object(AstObjectKind),
+    /// Databricks `DESCRIBE DETAIL <table>`.
     Detail,
-    /// `DESCRIBE RESULT <query id>`: no object.
-    Result,
-    /// `DESCRIBE TRANSACTION <id>`: no object.
-    Transaction,
-    /// `DESCRIBE QUERY <statement>`: no object.
-    Query,
-    /// `DESCRIBE SEARCH OPTIMIZATION ON <table>`.
+    /// Snowflake `DESCRIBE SEARCH OPTIMIZATION ON <table>`.
     SearchOptimization,
+    /// Snowflake `DESCRIBE RESULT <query id>`.
+    Result,
+    /// Snowflake `DESCRIBE TRANSACTION <id>`.
+    Transaction,
+    /// Databricks `DESCRIBE QUERY <query>`.
+    Query,
+    /// No kind word: `DESCRIBE t`.
     Other,
 }
 
@@ -7483,9 +8830,9 @@ pub struct AstDescribe {
     pub kind: AstDescribeKind,
     /// Span covering the DESCRIBE / DESC keyword.
     pub keyword_span: Span,
-    /// Span covering everything after DESCRIBE up to a `TYPE` clause:
-    /// the object words and the object, e.g. TABLE my_table, VIEW my_view,
-    /// FUNCTION my_func(NUMBER).
+    /// Span covering what is described, up to a `TYPE` clause: the object
+    /// words, the object and the clauses after it, e.g. TABLE my_table,
+    /// VIEW my_view, FUNCTION my_func(NUMBER), or a query or statement.
     pub object_span: Option<Span>,
     /// The described object's name, after the object words and any
     /// `EXTENDED` / `FORMATTED`. `None` for a kind that names no object
@@ -7545,8 +8892,13 @@ pub struct AstDrop {
     pub span: Span,
     /// Span covering the DROP keyword.
     pub keyword_span: Span,
-    /// Span covering the object type (TABLE, VIEW, etc.).
+    /// Span covering the object type (TABLE, VIEW, etc.), with a
+    /// `TEMPORARY` before it.
     pub object_type_span: Option<Span>,
+    /// What the object words name.
+    pub object_kind: AstObjectKind,
+    /// `TEMPORARY` or `TEMP` before the object words.
+    pub temporary: bool,
     /// Optional span covering the IF EXISTS phrase.
     pub if_exists_span: Option<Span>,
     /// The object to drop (possibly qualified). Where the tokens are not
@@ -7569,6 +8921,12 @@ pub struct AstInsert {
     pub keyword_span: Span,
     /// Optional span covering the INTO keyword.
     pub into_span: Option<Span>,
+    /// Databricks `WITH SCHEMA EVOLUTION` after `INSERT`: the target takes
+    /// the columns the source has and it lacks.
+    pub with_schema_evolution_span: Option<Span>,
+    /// Databricks `ONCE` after `INSERT`, in a flow: the insert runs one
+    /// time.
+    pub once_span: Option<Span>,
     /// Optional span covering the OVERWRITE keyword, if present.
     pub overwrite_span: Option<Span>,
     /// Databricks `TABLE` written before the target (`INSERT OVERWRITE
@@ -7593,6 +8951,9 @@ pub struct AstInsert {
     /// column. Empty where there is no list or an entry is not one
     /// expression.
     pub columns: Vec<AstExpr>,
+    /// Databricks `BY NAME` in place of the column list: each column the
+    /// source returns is written to the target's column of its name.
+    pub by_name_span: Option<Span>,
     /// Span covering everything after INSERT up to a semicolon or EOF.
     pub body_span: Option<Span>,
     /// Very shallow classification of the INSERT source: VALUES list
@@ -7607,8 +8968,9 @@ pub struct AstInsert {
     pub values_span: Option<Span>,
     /// Span covering just the VALUES keyword token (for trivia-preserving emission).
     pub values_keyword_span: Option<Span>,
-    /// If source_kind is Values, spans for each parenthesized row in the
-    /// VALUES list.
+    /// If source_kind is Values, the span of each row: its parentheses
+    /// and what they hold, or, for a row written without them (Databricks
+    /// `VALUES 1, 2`), its one expression.
     pub values_rows_spans: Vec<Span>,
     /// If source_kind is Values, parsed expressions for each VALUES row.
     /// Each inner Vec represents one row's expressions.
@@ -7668,6 +9030,54 @@ pub struct AstInsert {
     pub set_assignments: Vec<(String, AstExpr)>,
     /// Optional ON DUPLICATE KEY UPDATE clause.
     pub on_duplicate_key_update: Option<AstOnDuplicateKeyUpdate>,
+
+    // Databricks extensions
+    /// Databricks: the `REPLACE WHERE`, `REPLACE USING` or `REPLACE ON`
+    /// clause written before the source.
+    pub replace: Option<AstInsertReplace>,
+    /// The alias written after a parenthesized query source
+    /// (`(SELECT …) AS s`), with its `AS` where written.
+    pub source_alias_span: Option<Span>,
+    /// The alias `source_alias_span` covers, without its `AS`.
+    pub source_alias_name_span: Option<Span>,
+}
+
+/// Databricks `REPLACE …` clause of an `INSERT INTO`: the rows of the
+/// target the statement deletes before it writes the source's rows.
+#[derive(Debug, Clone)]
+pub enum AstInsertReplace {
+    /// `REPLACE WHERE <condition>`: the rows the condition matches.
+    Where {
+        /// The clause, from `REPLACE` through the condition.
+        span: Span,
+        condition: Box<AstExpr>,
+    },
+    /// `REPLACE USING (c [, …])`: the rows equal to a row of the source
+    /// on the listed columns.
+    Using {
+        /// The clause, from `REPLACE` through the list's `)`, or through
+        /// a flow's `SEQUENCE BY <column>`.
+        span: Span,
+        columns: Vec<AstExpr>,
+        /// The column of a flow's `SEQUENCE BY`.
+        sequence_by: Option<Box<AstExpr>>,
+    },
+    /// `REPLACE ON <condition>`: the rows the condition matches with a
+    /// row of the source.
+    On {
+        /// The clause, from `REPLACE` through the condition.
+        span: Span,
+        condition: Box<AstExpr>,
+    },
+}
+
+impl AstInsertReplace {
+    /// The clause, from `REPLACE` to its last token.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Where { span, .. } | Self::Using { span, .. } | Self::On { span, .. } => *span,
+        }
+    }
 }
 
 /// MySQL 8.0.19 row alias of an INSERT: `AS alias [(col, ...)]` after the
@@ -7987,9 +9397,13 @@ pub enum AstMergeActionKind {
         by_span: Span,
         name_span: Span,
     }, // UPDATE ALL BY NAME
+    /// `UPDATE SET *`, with Databricks' `EXCEPT (…)` list where written.
+    /// `update_span` covers the action through the list.
     UpdateSetStar {
         update_span: Span,
-    }, // UPDATE SET *
+        /// The columns `EXCEPT (…)` leaves out.
+        except: Vec<Span>,
+    },
     UpdateSet {
         set_span: Span,
         assignments: Vec<AstSetAssignment>, // Individual SET assignments
@@ -8003,9 +9417,13 @@ pub enum AstMergeActionKind {
         by_span: Span,
         name_span: Span,
     }, // INSERT ALL BY NAME
+    /// `INSERT *`, with Databricks' `EXCEPT (…)` list where written.
+    /// `insert_span` covers the action through the list.
     InsertStar {
         insert_span: Span,
-    }, // INSERT *
+        /// The columns `EXCEPT (…)` leaves out.
+        except: Vec<Span>,
+    },
     /// BigQuery `INSERT ROW`: every column of the source row, in order,
     /// into the target's columns in order. `insert_span` covers both words.
     InsertRow {
@@ -8105,19 +9523,1208 @@ macro_rules! impl_node_id_match {
     };
 }
 
-/// Generates `span()` and `node_id()` accessors for an AST enum.
+/// Text a statement holds that the parser kept as written and that the
+/// analysis does not read: a query, a body, an action or an argument written
+/// in a grammar the parser does not read. A statement holding any is read
+/// only in part ([`AstStmt::unread`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadText {
+    pub span: Span,
+}
+
+/// A node that may hold [`UnreadText`]: each node type that holds some, at
+/// any depth below a statement, says where.
+pub trait HoldsUnread {
+    /// Push the span of each unread text the node holds, in written order.
+    fn push_unread(&self, out: &mut Vec<Span>);
+}
+
+impl HoldsUnread for UnreadText {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        out.push(self.span);
+    }
+}
+
+impl<T: HoldsUnread> HoldsUnread for Option<T> {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        if let Some(node) = self {
+            node.push_unread(out);
+        }
+    }
+}
+
+impl<T: HoldsUnread> HoldsUnread for Vec<T> {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        for node in self {
+            node.push_unread(out);
+        }
+    }
+}
+
+impl<T: HoldsUnread + ?Sized> HoldsUnread for Box<T> {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        (**self).push_unread(out);
+    }
+}
+
+// The query an `UNLOAD` reads is a statement of its own; only its text,
+// where it did not parse, is the `UNLOAD`'s.
+impl HoldsUnread for Result<AstUnloadSource, UnreadText> {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            Ok(AstUnloadSource::Subquery(_) | AstUnloadSource::Table { .. }) => {}
+            Err(text) => text.push_unread(out),
+        }
+    }
+}
+
+// A call's arguments: where one did not parse, the list's text.
+impl HoldsUnread for Result<Vec<AstCallArg>, UnreadText> {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            Ok(_) => {}
+            Err(text) => text.push_unread(out),
+        }
+    }
+}
+
+impl HoldsUnread for AstMssqlExec {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.args.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstPgExecute {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match &self.args {
+            Ok(_) => {}
+            Err(text) => text.push_unread(out),
+        }
+    }
+}
+
+// A rule's commands are statements of their own (`AstStmt::bodies`): only
+// their text, where they did not parse, is the rule's.
+impl HoldsUnread for AstPgCreateRule {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        if let Err(actions) = &self.actions {
+            actions.push_unread(out);
+        }
+    }
+}
+
+// What a routine's body is read as is a statement of its own
+// (`AstStmt::bodies`).
+impl HoldsUnread for AstRoutineBody {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.unread.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstProcedureCode {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstProcedureCode::Inline { body, .. } => body.push_unread(out),
+            AstProcedureCode::Staged(_) => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstFunctionCode {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstFunctionCode::Inline { body, .. } => body.push_unread(out),
+            AstFunctionCode::Staged(_) => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstFunctionRoutine {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.header_unread.push_unread(out);
+        self.code.push_unread(out);
+    }
+}
+
+// The block is a statement of its own (`AstStmt::bodies`).
+impl HoldsUnread for AstDoBlock {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.unread.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateProcedureStmt {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.header_unread.push_unread(out);
+        self.code.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateFunctionStmt {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.definition.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstFunctionDefinition {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstFunctionDefinition::Routine(routine) => routine.push_unread(out),
+            AstFunctionDefinition::Class(class) => class.push_unread(out),
+        }
+    }
+}
+
+impl HoldsUnread for AstFunctionClass {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.unread.push_unread(out);
+    }
+}
+
+// An insert flow's INSERT is a statement of its own (`AstStmt::bodies`).
+impl HoldsUnread for AstCreateFlow {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.mode.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstFlowMode {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstFlowMode::AutoCdc { changes, .. } | AstFlowMode::ApplyChanges(changes) => {
+                changes.push_unread(out)
+            }
+            AstFlowMode::Insert(_) => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstFlowChanges {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.source.push_unread(out);
+        self.unread.push_unread(out);
+    }
+}
+
+// A snapshot's queries are the flow's own.
+impl HoldsUnread for AstFlowSource {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstFlowSource::Relation(_) | AstFlowSource::StreamCall(_) => {}
+            AstFlowSource::Snapshot { query, version } => {
+                push_query_unread(query, out);
+                if let Some(version) = version {
+                    push_query_unread(version, out);
+                }
+            }
+        }
+    }
+}
+
+impl HoldsUnread for AstDbxCommand {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+        self.unread.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstDbxCommandKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstDbxCommandKind::ConvertToDelta {
+                partition_columns, ..
+            } => partition_columns.push_unread(out),
+            AstDbxCommandKind::Tag { .. }
+            | AstDbxCommandKind::CreateWidget { .. }
+            | AstDbxCommandKind::RemoveWidget { .. }
+            | AstDbxCommandKind::CacheSelect { .. }
+            | AstDbxCommandKind::ClearCache
+            | AstDbxCommandKind::InsertDirectory { .. }
+            | AstDbxCommandKind::Reorg { .. }
+            | AstDbxCommandKind::Sync { .. }
+            | AstDbxCommandKind::Generate { .. }
+            | AstDbxCommandKind::CreateBloomFilterIndex { .. }
+            | AstDbxCommandKind::DropBloomFilterIndex { .. }
+            | AstDbxCommandKind::CreateRecipient { .. }
+            | AstDbxCommandKind::AlterRecipient { .. }
+            | AstDbxCommandKind::AlterProvider { .. }
+            | AstDbxCommandKind::Analyze { .. }
+            | AstDbxCommandKind::FsckRepair { .. }
+            | AstDbxCommandKind::RepairPrivileges { .. }
+            | AstDbxCommandKind::LoadData { .. }
+            | AstDbxCommandKind::CreatePolicy(_)
+            | AstDbxCommandKind::DropPolicy { .. }
+            | AstDbxCommandKind::ListResources { .. }
+            | AstDbxCommandKind::AddResource { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstRefresh {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.unread.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstStmt {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        out.extend(self.unread());
+    }
+}
+
+/// The unread text of a query a statement holds as part of itself, or that
+/// query's own where it parsed.
+fn push_query_unread(query: &Result<Box<AstStmt>, UnreadText>, out: &mut Vec<Span>) {
+    match query {
+        Ok(query) => query.push_unread(out),
+        Err(text) => text.push_unread(out),
+    }
+}
+
+impl HoldsUnread for AstCreateTableColumn {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.unread.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateTableConstraint {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.unread.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstTableLikeItem {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.unread.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterTableColumnDef {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        if let Some(definition) = &self.definition {
+            definition.push_unread(out);
+        }
+    }
+}
+
+impl HoldsUnread for AstCreateTable {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.columns.push_unread(out);
+        self.constraints.push_unread(out);
+        self.like_elements.push_unread(out);
+        if let Some(query) = &self.ctas_query {
+            push_query_unread(query, out);
+        }
+        if let Some(flow) = &self.flow {
+            flow.push_unread(out);
+        }
+    }
+}
+
+impl HoldsUnread for AstTableFlow {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+// An insert flow's query is the table's (`AstCreateTable::ctas_query`).
+impl HoldsUnread for AstTableFlowKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstTableFlowKind::AutoCdc { changes, .. } => changes.push_unread(out),
+            AstTableFlowKind::Insert { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstAlterView {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+        self.unread.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterViewAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterViewActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        use AstAlterViewActionKind as K;
+        match self {
+            K::Definition(definition) => definition.push_unread(out),
+            K::SetOptions { .. }
+            | K::AlterColumnSetOptions { .. }
+            | K::RenameTo { .. }
+            | K::RenameColumn { .. }
+            | K::SetSecure { .. }
+            | K::UnsetSecure { .. }
+            | K::SetComment { .. }
+            | K::UnsetComment { .. }
+            | K::SetChangeTracking { .. }
+            | K::SetTag { .. }
+            | K::UnsetTag { .. }
+            | K::AddRowAccessPolicy { .. }
+            | K::DropRowAccessPolicy { .. }
+            | K::DropAllRowAccessPolicies { .. }
+            | K::SetAggregationPolicy { .. }
+            | K::UnsetAggregationPolicy { .. }
+            | K::SetJoinPolicy { .. }
+            | K::UnsetJoinPolicy { .. }
+            | K::AlterColumn { .. }
+            | K::AddColumn { .. }
+            | K::DataMetricFunction { .. }
+            | K::OwnerTo { .. }
+            | K::OpaqueRemainder { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstViewDefinition {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        for column in &self.columns {
+            column.push_unread(out);
+        }
+        push_query_unread(&self.query, out);
+    }
+}
+
+impl HoldsUnread for AstAlterMaterializedView {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.unread.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateViewColumn {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.unread.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateView {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        for column in &self.columns {
+            column.push_unread(out);
+        }
+        for constraint in &self.constraints {
+            constraint.push_unread(out);
+        }
+        if let Some(query) = &self.query {
+            push_query_unread(query, out);
+        }
+    }
+}
+
+impl HoldsUnread for AstCreateDynamicTable {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        if let Some(query) = &self.query {
+            push_query_unread(query, out);
+        }
+    }
+}
+
+impl HoldsUnread for AstCreateExternalTable {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        if let Some(query) = &self.as_query {
+            push_query_unread(query, out);
+        }
+    }
+}
+
+// A task's body is a statement of its own (`AstStmt::bodies`): only its
+// text where it did not parse is the task's.
+impl HoldsUnread for AstCreateTask {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        if let Some(Err(when)) = &self.when {
+            when.push_unread(out);
+        }
+        if let Some(Err(body)) = &self.body {
+            body.push_unread(out);
+        }
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateAlert {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        if let Some(condition) = &self.condition {
+            push_query_unread(condition, out);
+        }
+        if let Some(action) = &self.action {
+            push_query_unread(action, out);
+        }
+    }
+}
+
+impl HoldsUnread for AstAlterTask {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterTaskAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterTaskActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstAlterTaskActionKind::ModifyAs { body, .. } => push_query_unread(body, out),
+            AstAlterTaskActionKind::ModifyWhen { condition, .. } => {
+                if let Err(text) = condition {
+                    text.push_unread(out);
+                }
+            }
+            AstAlterTaskActionKind::Unknown { text } => text.push_unread(out),
+            AstAlterTaskActionKind::Resume { .. }
+            | AstAlterTaskActionKind::Suspend { .. }
+            | AstAlterTaskActionKind::AddAfter { .. }
+            | AstAlterTaskActionKind::RemoveAfter { .. }
+            | AstAlterTaskActionKind::Set { .. }
+            | AstAlterTaskActionKind::SetTag { .. }
+            | AstAlterTaskActionKind::SetFinalize { .. }
+            | AstAlterTaskActionKind::Unset { .. }
+            | AstAlterTaskActionKind::UnsetTag { .. }
+            | AstAlterTaskActionKind::UnsetFinalize { .. }
+            | AstAlterTaskActionKind::RemoveWhen { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstAlterAlert {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterAlertAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterAlertActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstAlterAlertActionKind::ModifyAction { body, .. } => push_query_unread(body, out),
+            AstAlterAlertActionKind::ModifyCondition { condition, .. } => {
+                push_query_unread(condition, out)
+            }
+            AstAlterAlertActionKind::Resume { .. }
+            | AstAlterAlertActionKind::Suspend { .. }
+            | AstAlterAlertActionKind::Set { .. }
+            | AstAlterAlertActionKind::Unset { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstAlterTable {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.actions.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterTableAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterTableActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstAlterTableActionKind::GovernanceSpan { text }
+            | AstAlterTableActionKind::Unknown { text } => text.push_unread(out),
+            AstAlterTableActionKind::NamedAction { unread, .. }
+            | AstAlterTableActionKind::AddConstraint { unread, .. } => unread.push_unread(out),
+            AstAlterTableActionKind::AddColumn { columns, .. } => columns.push_unread(out),
+            AstAlterTableActionKind::RenameTo { .. }
+            | AstAlterTableActionKind::RenameColumn { .. }
+            | AstAlterTableActionKind::ChangeColumn { .. }
+            | AstAlterTableActionKind::SwapWith { .. }
+            | AstAlterTableActionKind::DropColumn { .. }
+            | AstAlterTableActionKind::AlterColumn { .. }
+            | AstAlterTableActionKind::AlterColumnList { .. }
+            | AstAlterTableActionKind::DropConstraint { .. }
+            | AstAlterTableActionKind::ClusterBy { .. }
+            | AstAlterTableActionKind::DropClusteringKey { .. }
+            | AstAlterTableActionKind::SuspendRecluster { .. }
+            | AstAlterTableActionKind::ResumeRecluster { .. }
+            | AstAlterTableActionKind::Set { .. }
+            | AstAlterTableActionKind::Unset { .. }
+            | AstAlterTableActionKind::AddRowAccessPolicy { .. }
+            | AstAlterTableActionKind::DropRowAccessPolicy { .. }
+            | AstAlterTableActionKind::DropAllRowAccessPolicies { .. }
+            | AstAlterTableActionKind::SetRowFilter { .. }
+            | AstAlterTableActionKind::DropRowFilter { .. }
+            | AstAlterTableActionKind::SetAggregationPolicy { .. }
+            | AstAlterTableActionKind::UnsetAggregationPolicy { .. }
+            | AstAlterTableActionKind::SetJoinPolicy { .. }
+            | AstAlterTableActionKind::UnsetJoinPolicy { .. }
+            | AstAlterTableActionKind::SetColumnMaskingPolicy { .. }
+            | AstAlterTableActionKind::UnsetColumnMaskingPolicy { .. }
+            | AstAlterTableActionKind::SetColumnMask { .. }
+            | AstAlterTableActionKind::AddColumnMasked { .. }
+            | AstAlterTableActionKind::DropColumnMask { .. }
+            | AstAlterTableActionKind::SetColumnProjectionPolicy { .. }
+            | AstAlterTableActionKind::UnsetColumnProjectionPolicy { .. }
+            | AstAlterTableActionKind::SetTag { .. }
+            | AstAlterTableActionKind::UnsetTag { .. }
+            | AstAlterTableActionKind::SetColumnTag { .. }
+            | AstAlterTableActionKind::UnsetColumnTag { .. }
+            | AstAlterTableActionKind::AddSearchOptimization { .. }
+            | AstAlterTableActionKind::DropSearchOptimization { .. }
+            | AstAlterTableActionKind::SetDataMetricSchedule { .. }
+            | AstAlterTableActionKind::UnsetDataMetricSchedule { .. }
+            | AstAlterTableActionKind::AddDataMetricFunction { .. }
+            | AstAlterTableActionKind::DropDataMetricFunction { .. }
+            | AstAlterTableActionKind::AddStorageLifecyclePolicy { .. }
+            | AstAlterTableActionKind::DropStorageLifecyclePolicy { .. }
+            | AstAlterTableActionKind::SetOptions { .. }
+            | AstAlterTableActionKind::SetDefaultCollate { .. }
+            | AstAlterTableActionKind::DropPrimaryKey { .. }
+            | AstAlterTableActionKind::AlterColumnSetOptions { .. }
+            | AstAlterTableActionKind::AlterColumnDropNotNull { .. }
+            | AstAlterTableActionKind::AlterColumnSetDataType { .. }
+            | AstAlterTableActionKind::AlterColumnSetDefault { .. }
+            | AstAlterTableActionKind::AlterColumnDropDefault { .. }
+            | AstAlterTableActionKind::SetTblProperties { .. }
+            | AstAlterTableActionKind::UnsetTblProperties { .. }
+            | AstAlterTableActionKind::RowLevelSecurity { .. }
+            | AstAlterTableActionKind::OwnerTo { .. }
+            | AstAlterTableActionKind::SetSchema { .. }
+            | AstAlterTableActionKind::AttachPartition { .. }
+            | AstAlterTableActionKind::DetachPartition { .. }
+            | AstAlterTableActionKind::SwitchTo { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstGrant {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.shape.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstGrantShape {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstGrantShape::Membership(membership) => membership.push_unread(out),
+            AstGrantShape::Unparsed { body } => body.push_unread(out),
+            AstGrantShape::Privilege(_)
+            | AstGrantShape::Role(_)
+            | AstGrantShape::DatabaseRole(_)
+            | AstGrantShape::Ownership(_) => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstRevoke {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.shape.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstRevokeShape {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstRevokeShape::Membership(membership) => membership.push_unread(out),
+            AstRevokeShape::Unparsed { body } => body.push_unread(out),
+            AstRevokeShape::Privilege(_)
+            | AstRevokeShape::Role(_)
+            | AstRevokeShape::DatabaseRole(_) => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstRoleMembership {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.unread.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterDatabase {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterDatabaseAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterDatabaseActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstAlterDatabaseActionKind::Unknown(f0) => {
+                f0.push_unread(out);
+            }
+            AstAlterDatabaseActionKind::RenameTo { .. }
+            | AstAlterDatabaseActionKind::SwapWith { .. }
+            | AstAlterDatabaseActionKind::SetProperties { .. }
+            | AstAlterDatabaseActionKind::UnsetProperties { .. }
+            | AstAlterDatabaseActionKind::SetTag { .. }
+            | AstAlterDatabaseActionKind::UnsetTag { .. }
+            | AstAlterDatabaseActionKind::SetComment { .. }
+            | AstAlterDatabaseActionKind::UnsetComment { .. }
+            | AstAlterDatabaseActionKind::EnableReplication { .. }
+            | AstAlterDatabaseActionKind::DisableReplication { .. }
+            | AstAlterDatabaseActionKind::Refresh { .. }
+            | AstAlterDatabaseActionKind::EnableFailover { .. }
+            | AstAlterDatabaseActionKind::DisableFailover { .. }
+            | AstAlterDatabaseActionKind::Primary { .. }
+            | AstAlterDatabaseActionKind::ModifyName { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstAlterDatashare {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterDatashareAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterDatashareActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstAlterDatashareActionKind::Unknown(f0) => {
+                f0.push_unread(out);
+            }
+            AstAlterDatashareActionKind::AddObject { .. }
+            | AstAlterDatashareActionKind::RemoveObject { .. }
+            | AstAlterDatashareActionKind::SetPublicAccessible { .. }
+            | AstAlterDatashareActionKind::SetIncludeNew { .. }
+            | AstAlterDatashareActionKind::SetProperty { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstAlterDynamicTable {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterDynamicTableAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterDynamicTableActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstAlterDynamicTableActionKind::Unknown { text, .. } => {
+                text.push_unread(out);
+            }
+            AstAlterDynamicTableActionKind::Suspend { .. }
+            | AstAlterDynamicTableActionKind::Resume { .. }
+            | AstAlterDynamicTableActionKind::RenameTo { .. }
+            | AstAlterDynamicTableActionKind::SwapWith { .. }
+            | AstAlterDynamicTableActionKind::Refresh { .. }
+            | AstAlterDynamicTableActionKind::Set { .. }
+            | AstAlterDynamicTableActionKind::Unset { .. }
+            | AstAlterDynamicTableActionKind::SetComment { .. }
+            | AstAlterDynamicTableActionKind::UnsetComment { .. }
+            | AstAlterDynamicTableActionKind::ClusterBy { .. }
+            | AstAlterDynamicTableActionKind::DropClusteringKey { .. }
+            | AstAlterDynamicTableActionKind::SuspendRecluster { .. }
+            | AstAlterDynamicTableActionKind::ResumeRecluster { .. }
+            | AstAlterDynamicTableActionKind::SetColumnComment { .. }
+            | AstAlterDynamicTableActionKind::UnsetColumnComment { .. }
+            | AstAlterDynamicTableActionKind::AddRowAccessPolicy { .. }
+            | AstAlterDynamicTableActionKind::DropRowAccessPolicy { .. }
+            | AstAlterDynamicTableActionKind::DropAllRowAccessPolicies { .. }
+            | AstAlterDynamicTableActionKind::SetAggregationPolicy { .. }
+            | AstAlterDynamicTableActionKind::UnsetAggregationPolicy { .. }
+            | AstAlterDynamicTableActionKind::SetColumnMaskingPolicy { .. }
+            | AstAlterDynamicTableActionKind::UnsetColumnMaskingPolicy { .. }
+            | AstAlterDynamicTableActionKind::SetColumnProjectionPolicy { .. }
+            | AstAlterDynamicTableActionKind::UnsetColumnProjectionPolicy { .. }
+            | AstAlterDynamicTableActionKind::SetTag { .. }
+            | AstAlterDynamicTableActionKind::UnsetTag { .. }
+            | AstAlterDynamicTableActionKind::SetColumnTag { .. }
+            | AstAlterDynamicTableActionKind::UnsetColumnTag { .. }
+            | AstAlterDynamicTableActionKind::AddSearchOptimization { .. }
+            | AstAlterDynamicTableActionKind::DropSearchOptimization { .. }
+            | AstAlterDynamicTableActionKind::SuspendSearchOptimization { .. }
+            | AstAlterDynamicTableActionKind::ResumeSearchOptimization { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstAlterFailoverGroup {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterFunction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterFunctionAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterFunctionActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstAlterFunctionActionKind::Unknown { text, .. } => {
+                text.push_unread(out);
+            }
+            AstAlterFunctionActionKind::Characteristics(alteration) => {
+                alteration.push_unread(out);
+            }
+            AstAlterFunctionActionKind::SetSchema { .. }
+            | AstAlterFunctionActionKind::DependsOnExtension { .. }
+            | AstAlterFunctionActionKind::RenameTo { .. }
+            | AstAlterFunctionActionKind::SetSecure { .. }
+            | AstAlterFunctionActionKind::UnsetSecure { .. }
+            | AstAlterFunctionActionKind::SetProperties { .. }
+            | AstAlterFunctionActionKind::UnsetProperties { .. }
+            | AstAlterFunctionActionKind::SetTag { .. }
+            | AstAlterFunctionActionKind::UnsetTag { .. }
+            | AstAlterFunctionActionKind::SetApiIntegration { .. }
+            | AstAlterFunctionActionKind::SetHeaders { .. }
+            | AstAlterFunctionActionKind::SetContextHeaders { .. }
+            | AstAlterFunctionActionKind::SetMaxBatchRows { .. }
+            | AstAlterFunctionActionKind::SetCompression { .. }
+            | AstAlterFunctionActionKind::SetRequestTranslator { .. }
+            | AstAlterFunctionActionKind::SetResponseTranslator { .. }
+            | AstAlterFunctionActionKind::OwnerTo { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstRoutineAlteration {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.unread.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterNetworkPolicy {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterNetworkPolicyAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterNetworkPolicyActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstAlterNetworkPolicyActionKind::Set { extras, .. } => {
+                extras.push_unread(out);
+            }
+            AstAlterNetworkPolicyActionKind::UnsetComment { .. }
+            | AstAlterNetworkPolicyActionKind::Add { .. }
+            | AstAlterNetworkPolicyActionKind::Remove { .. }
+            | AstAlterNetworkPolicyActionKind::RenameTo { .. }
+            | AstAlterNetworkPolicyActionKind::SetTag { .. }
+            | AstAlterNetworkPolicyActionKind::UnsetTag { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstAlterPipe {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterProcedure {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterProcedureAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterProcedureActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstAlterProcedureActionKind::Unknown { text, .. } => {
+                text.push_unread(out);
+            }
+            AstAlterProcedureActionKind::Characteristics(alteration) => {
+                alteration.push_unread(out);
+            }
+            AstAlterProcedureActionKind::OwnerTo { .. }
+            | AstAlterProcedureActionKind::SetSchema { .. }
+            | AstAlterProcedureActionKind::DependsOnExtension { .. }
+            | AstAlterProcedureActionKind::RenameTo { .. }
+            | AstAlterProcedureActionKind::SetSecure { .. }
+            | AstAlterProcedureActionKind::UnsetSecure { .. }
+            | AstAlterProcedureActionKind::SetProperties { .. }
+            | AstAlterProcedureActionKind::UnsetComment { .. }
+            | AstAlterProcedureActionKind::SetTag { .. }
+            | AstAlterProcedureActionKind::UnsetTag { .. }
+            | AstAlterProcedureActionKind::ExecuteAs { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstAlterReplicationGroup {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterSchema {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterSchemaAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterSchemaActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstAlterSchemaActionKind::Unknown(f0) => {
+                f0.push_unread(out);
+            }
+            AstAlterSchemaActionKind::RenameTo { .. }
+            | AstAlterSchemaActionKind::SwapWith { .. }
+            | AstAlterSchemaActionKind::SetProperties { .. }
+            | AstAlterSchemaActionKind::UnsetProperties { .. }
+            | AstAlterSchemaActionKind::SetTag { .. }
+            | AstAlterSchemaActionKind::UnsetTag { .. }
+            | AstAlterSchemaActionKind::SetComment { .. }
+            | AstAlterSchemaActionKind::UnsetComment { .. }
+            | AstAlterSchemaActionKind::EnableManagedAccess { .. }
+            | AstAlterSchemaActionKind::DisableManagedAccess { .. }
+            | AstAlterSchemaActionKind::SetManagedAccess { .. }
+            | AstAlterSchemaActionKind::UnsetManagedAccess { .. }
+            | AstAlterSchemaActionKind::SetManagedLocation { .. }
+            | AstAlterSchemaActionKind::SetDbProperties { .. }
+            | AstAlterSchemaActionKind::OwnerTo { .. }
+            | AstAlterSchemaActionKind::PredictiveOptimization { .. }
+            | AstAlterSchemaActionKind::DefaultCollation { .. }
+            | AstAlterSchemaActionKind::SetTags { .. }
+            | AstAlterSchemaActionKind::UnsetTags { .. }
+            | AstAlterSchemaActionKind::Transfer { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstAlterSecurityIntegration {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterSecurityIntegrationAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterSecurityIntegrationActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstAlterSecurityIntegrationActionKind::Unknown(f0) => {
+                f0.push_unread(out);
+            }
+            AstAlterSecurityIntegrationActionKind::Set { .. }
+            | AstAlterSecurityIntegrationActionKind::Unset { .. }
+            | AstAlterSecurityIntegrationActionKind::Rename { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstAlterShare {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterShareAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterShareActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstAlterShareActionKind::Unknown(f0) => {
+                f0.push_unread(out);
+            }
+            AstAlterShareActionKind::AddObject { unread, .. } => unread.push_unread(out),
+            AstAlterShareActionKind::AddAccounts { .. }
+            | AstAlterShareActionKind::RemoveAccounts { .. }
+            | AstAlterShareActionKind::SetAccounts { .. }
+            | AstAlterShareActionKind::Set { .. }
+            | AstAlterShareActionKind::Unset { .. }
+            | AstAlterShareActionKind::RemoveObject { .. }
+            | AstAlterShareActionKind::OwnerTo { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstAlterStage {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+        self.additional_actions.push_unread(out);
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterStageAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterStageActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstAlterStageActionKind::Unknown { text, .. } => {
+                text.push_unread(out);
+            }
+            AstAlterStageActionKind::RenameTo { .. }
+            | AstAlterStageActionKind::SetTag(..)
+            | AstAlterStageActionKind::UnsetTag(..)
+            | AstAlterStageActionKind::SetEncryption(..)
+            | AstAlterStageActionKind::SetUrl(..)
+            | AstAlterStageActionKind::SetCredentials(..)
+            | AstAlterStageActionKind::SetStorageIntegration(..)
+            | AstAlterStageActionKind::SetFileFormat(..)
+            | AstAlterStageActionKind::SetComment { .. }
+            | AstAlterStageActionKind::SetUsePrivatelink { .. }
+            | AstAlterStageActionKind::SetDirectory(..)
+            | AstAlterStageActionKind::RefreshDirectory(..)
+            | AstAlterStageActionKind::Set { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstAlterWarehouse {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.action.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateAggregationPolicy {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateApiIntegration {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateAuthenticationPolicy {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateDatabase {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateExternalAccessIntegration {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateNetworkPolicy {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreatePasswordPolicy {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.extras.push_unread(out);
+    }
+}
+
+// A pipe's `COPY` is a statement of its own (`AstStmt::bodies`): only its
+// text where it did not parse is the pipe's.
+impl HoldsUnread for AstCreatePipe {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        if let Some(Err(copy)) = &self.copy {
+            copy.push_unread(out);
+        }
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateProjectionPolicy {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateSchema {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateSessionPolicy {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateStage {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateTag {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstCreateWarehouse {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.extras.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstReplicationFailoverGroupAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstReplicationFailoverGroupActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstReplicationFailoverGroupActionKind::Unknown(f0) => {
+                f0.push_unread(out);
+            }
+            AstReplicationFailoverGroupActionKind::Set { .. }
+            | AstReplicationFailoverGroupActionKind::Unset { .. }
+            | AstReplicationFailoverGroupActionKind::AddTo { .. }
+            | AstReplicationFailoverGroupActionKind::RemoveFrom { .. }
+            | AstReplicationFailoverGroupActionKind::Move { .. }
+            | AstReplicationFailoverGroupActionKind::Refresh { .. }
+            | AstReplicationFailoverGroupActionKind::Suspend { .. }
+            | AstReplicationFailoverGroupActionKind::Resume { .. }
+            | AstReplicationFailoverGroupActionKind::Primary { .. }
+            | AstReplicationFailoverGroupActionKind::RenameTo { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstUnknownClause {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.text.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterPipeAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterPipeActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstAlterPipeActionKind::Unknown { text, .. } => {
+                text.push_unread(out);
+            }
+            AstAlterPipeActionKind::Set { .. }
+            | AstAlterPipeActionKind::SetTag { .. }
+            | AstAlterPipeActionKind::UnsetTag { .. }
+            | AstAlterPipeActionKind::Refresh { .. } => {}
+        }
+    }
+}
+
+impl HoldsUnread for AstAlterWarehouseAction {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        self.kind.push_unread(out);
+    }
+}
+
+impl HoldsUnread for AstAlterWarehouseActionKind {
+    fn push_unread(&self, out: &mut Vec<Span>) {
+        match self {
+            AstAlterWarehouseActionKind::Unknown { text, .. } => {
+                text.push_unread(out);
+            }
+            AstAlterWarehouseActionKind::Suspend { .. }
+            | AstAlterWarehouseActionKind::Resume { .. }
+            | AstAlterWarehouseActionKind::AbortAllQueries { .. }
+            | AstAlterWarehouseActionKind::RenameTo { .. }
+            | AstAlterWarehouseActionKind::Set { .. }
+            | AstAlterWarehouseActionKind::Unset { .. }
+            | AstAlterWarehouseActionKind::SetTag { .. }
+            | AstAlterWarehouseActionKind::UnsetTag { .. } => {}
+        }
+    }
+}
+
+/// Generates `span()`, `node_id()` and `unread()` accessors for an AST enum.
 ///
 /// Eliminates ~350 lines of boilerplate match arms by declaring the access
-/// pattern once. Each variant falls into one of three categories:
+/// pattern once. Each variant falls into one of these categories:
 ///
 /// - `struct_variants`: `Variant(inner)` where inner has `.span` and `.node_id` fields
+/// - `unread_struct_variants`: as `struct_variants`, whose inner type holds
+///   [`UnreadText`] ([`HoldsUnread`])
 /// - `inline_variants`: `Variant { span, node_id, .. }` with fields destructured directly
+/// - `unread_inline_variants`: as `inline_variants`, with the fields that hold
+///   [`UnreadText`]
 /// - `custom_span`: variants needing a custom expression for `span()` (but standard `node_id`)
 macro_rules! impl_ast_accessors {
     (
         $Enum:ident,
         struct_variants: [ $( $sv:ident ),* $(,)? ],
+        unread_struct_variants: [ $( $uv:ident ),* $(,)? ],
         inline_variants: [ $( $iv:ident ),* $(,)? ],
+        unread_inline_variants: [ $( $uiv:ident { $( $uf:ident ),+ } ),* $(,)? ],
         custom_span: { $( $cv:ident ($cb:ident) => $cexpr:expr ),* $(,)? } $(,)?
     ) => {
         impl $Enum {
@@ -8125,7 +10732,9 @@ macro_rules! impl_ast_accessors {
             pub fn span(&self) -> Span {
                 match self {
                     $( $Enum::$sv(s) => s.span, )*
+                    $( $Enum::$uv(s) => s.span, )*
                     $( $Enum::$iv { span, .. } => *span, )*
+                    $( $Enum::$uiv { span, .. } => *span, )*
                     $( $Enum::$cv($cb) => $cexpr, )*
                 }
             }
@@ -8137,9 +10746,29 @@ macro_rules! impl_ast_accessors {
             pub fn node_id(&self) -> crate::ast::NodeId {
                 match self {
                     $( $Enum::$sv(s) => s.node_id, )*
+                    $( $Enum::$uv(s) => s.node_id, )*
                     $( $Enum::$iv { node_id, .. } => *node_id, )*
+                    $( $Enum::$uiv { node_id, .. } => *node_id, )*
                     $( $Enum::$cv(s) => s.node_id, )*
                 }
+            }
+
+            /// The span of each text the statement holds that the parser
+            /// kept as written and the analysis does not read, in written
+            /// order: empty where it was read whole. A statement it runs as
+            /// part of itself ([`Self::bodies`]) answers for its own.
+            pub fn unread(&self) -> Vec<Span> {
+                let mut out = Vec::new();
+                match self {
+                    $( $Enum::$sv(_) => {} )*
+                    $( $Enum::$uv(s) => HoldsUnread::push_unread(s, &mut out), )*
+                    $( $Enum::$iv { .. } => {} )*
+                    $( $Enum::$uiv { $( $uf, )+ .. } => {
+                        $( HoldsUnread::push_unread($uf, &mut out); )+
+                    } )*
+                    $( $Enum::$cv(_) => {} )*
+                }
+                out
             }
         }
     };
@@ -8148,18 +10777,18 @@ macro_rules! impl_ast_accessors {
 impl_ast_accessors!(AstStmt,
     struct_variants: [
         // DML / queries
-        Insert, ReplaceInto, MultiInsert, Update, Delete, Merge,
+        Insert, ReplaceInto, MultiInsert, Update, Delete, Merge, PipeQuery,
         // DDL
-        CreateTable, CreateView, CreateDynamicTable, CreateTask, CreateStage,
-        CreateIndex, CreateSynonym, CommentOn, DoBlock, Perform, Vacuum, AnalyzeStmt, Explain, PsqlGexec, MysqlDo, ExecuteTask, MysqlCreateLoadableFunction, MysqlAdmin,
+
+        CreateIndex, CreateSynonym, CommentOn, Perform, Vacuum, AnalyzeStmt, Explain, PsqlGexec, MysqlDo, ExecuteTask, MysqlCreateLoadableFunction, MysqlAdmin,
         // Policies (create)
-        CreateRowAccessPolicy, CreateMaskingPolicy, CreateNetworkPolicy,
-        CreateSessionPolicy, CreateAuthenticationPolicy, CreateApiIntegration,
-        CreateNotificationIntegration,
-        CreatePasswordPolicy, CreateAggregationPolicy, CreateProjectionPolicy,
-        CreateStorageIntegration, CreateExternalAccessIntegration,
+        CreateRowAccessPolicy, CreateMaskingPolicy,
+
+
+
+        CreateStorageIntegration, CreateNotificationIntegration,
         // Policies (alter)
-        AlterRowAccessPolicy, AlterMaskingPolicy, AlterNetworkPolicy,
+        AlterRowAccessPolicy, AlterMaskingPolicy,
         AlterSessionPolicy, AlterAuthenticationPolicy, AlterApiIntegration,
         AlterNotificationIntegration,
         AlterPasswordPolicy, AlterAggregationPolicy, AlterProjectionPolicy,
@@ -8167,11 +10796,13 @@ impl_ast_accessors!(AstStmt,
         // Session-parameter mutation (Snowflake): ALTER SESSION SET/UNSET
         AlterSession,
         // Snowflake share / security integration / replication & failover groups
-        CreateShare, AlterShare,
+        CreateShare,
         // Redshift datashare (cross-account data sharing)
-        CreateDatashare, AlterDatashare,
-        CreateSecurityIntegration, AlterSecurityIntegration,
-        AlterReplicationGroup, AlterFailoverGroup,
+        CreateDatashare,
+        CreateSecurityIntegration,
+        CreateCatalogIntegration, AlterCatalogIntegration,
+        CreateMcpServer, CreateExternalMcpServer,
+
         // Principal attachment (Snowflake): ALTER USER/ACCOUNT { SET | UNSET } AUTHENTICATION POLICY
         AlterUser, AlterAccount,
         // Policies (drop)
@@ -8181,15 +10812,14 @@ impl_ast_accessors!(AstStmt,
         DropPasswordPolicy, DropAggregationPolicy,
         DropProjectionPolicy, DropStorageIntegration, DropExternalAccessIntegration,
         // DDL (alter/drop)
-        AlterTable, AlterView, AlterMaterializedView,
-        AlterDynamicTable, AlterFunction, AlterProcedure,
-        AlterStage, AlterTask, DropTask, Drop, Truncate,
+
+        DropTask, Drop, Truncate,
         // Warehouse
-        CreateWarehouse, AlterWarehouse, DropWarehouse,
+        DropWarehouse,
         // Pipe
-        CreatePipe, AlterPipe, DropPipe,
+        DropPipe,
         // Tag
-        CreateTag, AlterTag, UndropTag,
+        AlterTag, UndropTag,
         CreateFileFormat, AlterFileFormat,
         // Secret
         CreateSecret, AlterSecret,
@@ -8208,7 +10838,7 @@ impl_ast_accessors!(AstStmt,
         // Service (SPCS)
         CreateService, AlterService,
         // Notebook
-        CreateNotebook, AlterNotebook,
+        CreateNotebook, AlterNotebook, CreateSnapshot, AlterSnapshot, CreateContact, AlterContact,
         // Semantic view
         CreateSemanticView, AlterSemanticView,
         // Cortex search service
@@ -8225,7 +10855,7 @@ impl_ast_accessors!(AstStmt,
         ExecuteImmediateFrom,
         CreateExternalFunction,
         // Alert
-        CreateAlert, AlterAlert,
+
         // Join policy
         CreateJoinPolicy, AlterJoinPolicy, DropJoinPolicy,
         // Data metric function
@@ -8235,8 +10865,8 @@ impl_ast_accessors!(AstStmt,
         // Stream
         CreateStream, AlterStream, DropStream,
         // Database / Schema
-        CreateDatabase, AlterDatabase, DropDatabase, UndropDatabase,
-        CreateSchema, AlterSchema, DropSchema, UndropSchema,
+        DropDatabase, UndropDatabase,
+        DropSchema, UndropSchema,
         UndropTable, UndropType,
         // Utility
         Show, Describe, Use,
@@ -8246,14 +10876,14 @@ impl_ast_accessors!(AstStmt,
         JinjaConditionalStmt,
         // PostgreSQL
         CreateType, AlterType, CreateExtension, CreateSequence, AlterSequence,
-        CreateProcedure, CreateFunction, CreateTableFunction,
+        CreateTableFunction,
         CreatePgTrigger, AlterPgTrigger, DropPgTrigger,
         CreateDomain, AlterDomain, DropDomain,
         CreatePgPolicy, AlterPgPolicy, DropPgPolicy,
         AlterIndex, Reindex,
-        PgPrepare, PgExecute, PgDeallocate, PgCopy, PgRefreshMatview,
+        PgPrepare, PgDeallocate, PgCopy,
         PgListen, PgNotify, PgUnlisten, PgLockTable,
-        PgCreateRule, MssqlCreateRule, PgCreateAggregate, PgCreateOperator,
+        MssqlCreateRule, PgCreateAggregate, PgCreateOperator,
         PgAlterSystem, PgAlterTablespace, PgDropOwned, PgReassignOwned,
         PgDiscard, PgCluster, PgPublication, PgSubscription,
         CreatePrincipal, AlterPrincipal, DropPrincipal,
@@ -8266,7 +10896,7 @@ impl_ast_accessors!(AstStmt,
         BqCreateSearchIndex, BqDropSearchIndex,
         BqCreateVectorIndex, BqDropVectorIndex, BqAlterVectorIndex,
         BqCreateModel, BqAlterModel, BqExportModel, BqDropModel,
-        CreateExternalTable, CreateExternalSchema,
+        CreateExternalSchema,
         // Databricks
         Optimize,
         DescribeHistory,
@@ -8300,9 +10930,7 @@ impl_ast_accessors!(AstStmt,
         CreateConnection,
         AlterConnection,
         DropConnection,
-        CreateFlow,
         // MSSQL
-        MssqlExec,
         MssqlTryCatch,
         MssqlIf,
         MssqlWhile,
@@ -8335,8 +10963,20 @@ impl_ast_accessors!(AstStmt,
         MssqlDropExternalModel,
         MssqlCreateVectorIndex,
         // GRANT / REVOKE — typed boxed-struct variants.
-        Grant, Revoke, Deny, AlterAuthorization,
-        MssqlExecuteAs, MssqlAuditDdl, MssqlSecurityObjectDdl,
+        Deny, AlterAuthorization,
+        MssqlExecuteAs, MssqlAuditDdl, MssqlEventDdl, MssqlSecurityObjectDdl,
+    ],
+    // Their inner types hold unread text (`HoldsUnread`).
+    unread_struct_variants: [
+        Grant, Revoke, AlterTable, AlterView, AlterMaterializedView, CreateTable, CreateView, CreateDynamicTable, CreateTask, AlterTask, CreateAlert, AlterAlert, CreateExternalTable,
+        CreateStage, CreateNetworkPolicy, CreateSessionPolicy, CreateAuthenticationPolicy, CreateApiIntegration, CreatePasswordPolicy, CreateAggregationPolicy, CreateProjectionPolicy, AlterNetworkPolicy, AlterShare, AlterDatashare, AlterSecurityIntegration, AlterReplicationGroup, AlterFailoverGroup, AlterDynamicTable, AlterFunction, AlterProcedure, AlterStage, CreateWarehouse, AlterWarehouse, CreatePipe, AlterPipe, CreateTag, CreateExternalAccessIntegration, CreateDatabase, AlterDatabase, CreateSchema, AlterSchema,
+        PgCreateRule,
+        DbxCommand,
+        Refresh,
+        CreateFlow,
+        CreateFunction, CreateProcedure, DoBlock,
+        MssqlExec,
+        PgExecute,
     ],
     inline_variants: [
         // Inline struct variants (destructured by field name)
@@ -8348,11 +10988,13 @@ impl_ast_accessors!(AstStmt,
         OpenCursor, FetchCursor, CloseCursor,
         Await, Cancel,
         ExecuteImmediate, BeginTransaction, Commit, Rollback,
-        Call, CopyIntoTable, CopyIntoLocation, Unload, RedshiftCopy,
+        CopyIntoTable, CopyIntoLocation, RedshiftCopy,
         JinjaPlaceholder,
         Error, OpaqueContent, GoBatchSeparator, SqlcmdCommand, ClauseFragment,
         Reconfigure, MssqlServerCommand, MssqlRevert,
     ],
+    // Inline variants with the fields that hold unread text.
+    unread_inline_variants: [Unload { source }, Call { args }],
     custom_span: {
         // A parenthesised query spans its parentheses (and a `WITH` before
         // them), and a tail after its `)` through the tail.
@@ -8429,11 +11071,15 @@ pub enum BodyRole {
     ExceptionHandler,
     /// The statement a `DECLARE … HANDLER` runs.
     HandlerAction,
-    /// The body of a procedure, function, trigger, event, task or `DO`
-    /// block, or the commands of a PostgreSQL rule.
+    /// The body of a procedure, function, trigger, event, task, pipe or `DO`
+    /// block, an alert's action, or the commands of a PostgreSQL rule.
     Routine,
     /// The `EXEC` a T-SQL `INSERT … EXEC` takes its rows from.
     InsertExec,
+    /// The query a statement runs as part of itself: `CACHE SELECT`'s, a
+    /// widget's `CHOICES`, `INSERT OVERWRITE DIRECTORY`'s, the statement an
+    /// alert's condition runs, the statement `EXPLAIN ANALYZE` runs.
+    Query,
 }
 
 /// A body a statement holds: its statements, and where it sits.
@@ -8441,6 +11087,26 @@ pub enum BodyRole {
 pub struct StatementBody<'a> {
     pub role: BodyRole,
     pub stmts: &'a [AstStmt],
+    /// The procedure or function whose body it is, where the statement
+    /// defines one.
+    pub routine: Option<DefinedRoutine>,
+}
+
+/// A procedure or function a statement defines.
+#[derive(Debug, Clone, Copy)]
+pub struct DefinedRoutine {
+    pub kind: DefinedRoutineKind,
+    /// The span of its name.
+    pub name_span: Span,
+    /// The rights its body runs with, where the statement writes them.
+    pub rights: Option<ExecuteAsMode>,
+}
+
+/// Which kind of routine a statement defines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefinedRoutineKind {
+    Procedure,
+    Function,
 }
 
 impl AstStmt {
@@ -8454,7 +11120,14 @@ impl AstStmt {
     /// cursor's, a prepared statement's) is no body.
     pub fn bodies(&self) -> Vec<StatementBody<'_>> {
         let mut bodies = Vec::new();
-        let mut push = |role: BodyRole, stmts| bodies.push(StatementBody { role, stmts });
+        let mut defined = None;
+        let mut push = |role: BodyRole, stmts| {
+            bodies.push(StatementBody {
+                role,
+                stmts,
+                routine: None,
+            })
+        };
         match self {
             AstStmt::PipeChain { stmts, .. } => push(BodyRole::Pipe, stmts),
             AstStmt::Block(b) => {
@@ -8505,13 +11178,61 @@ impl AstStmt {
                 push(BodyRole::Catch, &t.catch_body);
             }
             AstStmt::CreateProcedure(p) => {
-                if let Some(body) = p.body_stmt.as_deref() {
-                    push(BodyRole::Routine, std::slice::from_ref(body));
-                }
-                push(BodyRole::Routine, &p.body_statements);
+                push_routine(
+                    &mut push,
+                    p.code.body().and_then(|body| body.stmt.as_deref()),
+                );
+                push(BodyRole::Routine, p.code.statements());
+                defined = Some(DefinedRoutine {
+                    kind: DefinedRoutineKind::Procedure,
+                    name_span: p.name_span,
+                    rights: p.execute_as_mode,
+                });
             }
-            AstStmt::CreateFunction(f) => push_routine(&mut push, f.body_stmt.as_deref()),
+            AstStmt::CreateFunction(f) => {
+                push_routine(&mut push, f.body().and_then(|body| body.stmt.as_deref()));
+                push(BodyRole::Routine, f.statements());
+                defined = Some(DefinedRoutine {
+                    kind: DefinedRoutineKind::Function,
+                    name_span: f.name_span,
+                    rights: f.routine().and_then(|routine| routine.execute_as_mode),
+                });
+            }
             AstStmt::DoBlock(d) => push_routine(&mut push, d.body_stmt.as_deref()),
+            AstStmt::CreateFlow(f) => match &f.mode {
+                AstFlowMode::Insert(insert) => push_routine(&mut push, Some(insert)),
+                AstFlowMode::AutoCdc { .. } | AstFlowMode::ApplyChanges(_) => {}
+            },
+            AstStmt::DbxCommand(c) => {
+                let query = match &c.kind {
+                    AstDbxCommandKind::CreateWidget { choices, .. } => choices.as_deref(),
+                    AstDbxCommandKind::CacheSelect { query } => Some(query.as_ref()),
+                    AstDbxCommandKind::InsertDirectory { source, .. } => source.as_deref(),
+                    AstDbxCommandKind::Tag { .. }
+                    | AstDbxCommandKind::RemoveWidget { .. }
+                    | AstDbxCommandKind::ClearCache
+                    | AstDbxCommandKind::ConvertToDelta { .. }
+                    | AstDbxCommandKind::Reorg { .. }
+                    | AstDbxCommandKind::CreateRecipient { .. }
+                    | AstDbxCommandKind::AlterRecipient { .. }
+                    | AstDbxCommandKind::AlterProvider { .. }
+                    | AstDbxCommandKind::AddResource { .. }
+                    | AstDbxCommandKind::ListResources { .. }
+                    | AstDbxCommandKind::Analyze { .. }
+                    | AstDbxCommandKind::FsckRepair { .. }
+                    | AstDbxCommandKind::RepairPrivileges { .. }
+                    | AstDbxCommandKind::LoadData { .. }
+                    | AstDbxCommandKind::CreatePolicy(_)
+                    | AstDbxCommandKind::DropPolicy { .. }
+                    | AstDbxCommandKind::Sync { .. }
+                    | AstDbxCommandKind::Generate { .. }
+                    | AstDbxCommandKind::CreateBloomFilterIndex { .. }
+                    | AstDbxCommandKind::DropBloomFilterIndex { .. } => None,
+                };
+                if let Some(query) = query {
+                    push(BodyRole::Query, std::slice::from_ref(query));
+                }
+            }
             AstStmt::CreateEvent(e) => push_routine(&mut push, e.body_stmt.as_deref()),
             AstStmt::AlterEvent(e) => push_routine(&mut push, e.body_stmt.as_deref()),
             AstStmt::CreateMysqlTrigger(t) => push_routine(&mut push, t.body_stmt.as_deref()),
@@ -8520,8 +11241,71 @@ impl AstStmt {
                     push_routine(&mut push, Some(&**body))
                 }
             }
+            AstStmt::CreatePipe(pipe) => {
+                if let Some(Ok(copy)) = pipe.copy.as_ref() {
+                    push_routine(&mut push, Some(&**copy))
+                }
+            }
+            // A task's body an `ALTER TASK … MODIFY AS` sets.
+            AstStmt::AlterTask(t) => match &t.action.kind {
+                AstAlterTaskActionKind::ModifyAs { body: Ok(body), .. } => {
+                    push_routine(&mut push, Some(&**body))
+                }
+                AstAlterTaskActionKind::ModifyAs { body: Err(_), .. }
+                | AstAlterTaskActionKind::Resume { .. }
+                | AstAlterTaskActionKind::Suspend { .. }
+                | AstAlterTaskActionKind::AddAfter { .. }
+                | AstAlterTaskActionKind::RemoveAfter { .. }
+                | AstAlterTaskActionKind::Set { .. }
+                | AstAlterTaskActionKind::SetTag { .. }
+                | AstAlterTaskActionKind::SetFinalize { .. }
+                | AstAlterTaskActionKind::Unset { .. }
+                | AstAlterTaskActionKind::UnsetTag { .. }
+                | AstAlterTaskActionKind::UnsetFinalize { .. }
+                | AstAlterTaskActionKind::ModifyWhen { .. }
+                | AstAlterTaskActionKind::RemoveWhen { .. }
+                | AstAlterTaskActionKind::Unknown { .. } => {}
+            },
+            // An alert runs its condition's statement each time it is
+            // checked, and its action where that statement returns a row.
+            AstStmt::CreateAlert(a) => {
+                if let Some(Ok(condition)) = a.condition.as_ref() {
+                    push(BodyRole::Query, std::slice::from_ref(&**condition));
+                }
+                if let Some(Ok(action)) = a.action.as_ref() {
+                    push_routine(&mut push, Some(&**action))
+                }
+            }
+            AstStmt::AlterAlert(a) => match &a.action.kind {
+                AstAlterAlertActionKind::ModifyAction { body: Ok(body), .. } => {
+                    push_routine(&mut push, Some(&**body))
+                }
+                AstAlterAlertActionKind::ModifyCondition {
+                    condition: Ok(condition),
+                    ..
+                } => push(BodyRole::Query, std::slice::from_ref(&**condition)),
+                AstAlterAlertActionKind::ModifyAction { body: Err(_), .. }
+                | AstAlterAlertActionKind::ModifyCondition {
+                    condition: Err(_), ..
+                }
+                | AstAlterAlertActionKind::Resume { .. }
+                | AstAlterAlertActionKind::Suspend { .. }
+                | AstAlterAlertActionKind::Set { .. }
+                | AstAlterAlertActionKind::Unset { .. } => {}
+            },
             AstStmt::CreateMssqlTrigger(t) => push(BodyRole::Routine, &t.body),
-            AstStmt::PgCreateRule(r) => push(BodyRole::Routine, &r.actions),
+            AstStmt::PgCreateRule(r) => {
+                if let Ok(actions) = &r.actions {
+                    push(BodyRole::Routine, actions)
+                }
+            }
+            // `EXPLAIN ANALYZE` runs the statement it explains; without it
+            // the statement is only planned.
+            AstStmt::Explain(e) => {
+                if e.runs_statement() {
+                    push(BodyRole::Query, std::slice::from_ref(&*e.inner_stmt));
+                }
+            }
             AstStmt::Insert(i) => {
                 if let Some(exec) = i.execute.as_deref() {
                     push(BodyRole::InsertExec, std::slice::from_ref(exec));
@@ -8530,13 +11314,13 @@ impl AstStmt {
             AstStmt::Select(_)
             | AstStmt::Perform(_)
             | AstStmt::SetSelect(_)
+            | AstStmt::PipeQuery(_)
             | AstStmt::ValuesQuery(_)
             | AstStmt::ReplaceInto(_)
             | AstStmt::MultiInsert(_)
             | AstStmt::Update(_)
             | AstStmt::Delete(_)
             | AstStmt::Merge(_)
-            | AstStmt::Explain(_)
             | AstStmt::PsqlGexec(_)
             | AstStmt::MysqlDo(_)
             | AstStmt::ExecuteTask(_)
@@ -8561,6 +11345,10 @@ impl AstStmt {
             | AstStmt::AlterDatashare(_)
             | AstStmt::CreateSecurityIntegration(_)
             | AstStmt::AlterSecurityIntegration(_)
+            | AstStmt::CreateCatalogIntegration(_)
+            | AstStmt::AlterCatalogIntegration(_)
+            | AstStmt::CreateMcpServer(_)
+            | AstStmt::CreateExternalMcpServer(_)
             | AstStmt::AlterReplicationGroup(_)
             | AstStmt::AlterFailoverGroup(_)
             | AstStmt::AlterAuthenticationPolicy(_)
@@ -8593,7 +11381,6 @@ impl AstStmt {
             | AstStmt::AlterStorageIntegration(_)
             | AstStmt::AlterStream(_)
             | AstStmt::AlterTable(_)
-            | AstStmt::AlterTask(_)
             | AstStmt::AlterType(_)
             | AstStmt::AlterUser(_)
             | AstStmt::AlterView(_)
@@ -8653,7 +11440,6 @@ impl AstStmt {
             | AstStmt::CreateExternalAccessIntegration(_)
             | AstStmt::CreateExternalLocation(_)
             | AstStmt::CreateExternalSchema(_)
-            | AstStmt::CreateFlow(_)
             | AstStmt::CreateIndex(_)
             | AstStmt::CreateSynonym(_)
             | AstStmt::CreateMaskingPolicy(_)
@@ -8661,7 +11447,6 @@ impl AstStmt {
             | AstStmt::CreatePasswordPolicy(_)
             | AstStmt::CreatePgPolicy(_)
             | AstStmt::CreatePgTrigger(_)
-            | AstStmt::CreatePipe(_)
             | AstStmt::CreateProjectionPolicy(_)
             | AstStmt::CreateJoinPolicy(_)
             | AstStmt::CreateRowAccessPolicy(_)
@@ -8686,6 +11471,7 @@ impl AstStmt {
             | AstStmt::MssqlExecuteAs(_)
             | AstStmt::MssqlRevert { .. }
             | AstStmt::MssqlAuditDdl(_)
+            | AstStmt::MssqlEventDdl(_)
             | AstStmt::MssqlSecurityObjectDdl(_)
             | AstStmt::Describe(_)
             | AstStmt::DescribeHistory(_)
@@ -8772,7 +11558,7 @@ impl AstStmt {
             | AstStmt::PgPrepare(_)
             | AstStmt::PgPublication(_)
             | AstStmt::PgReassignOwned(_)
-            | AstStmt::PgRefreshMatview(_)
+            | AstStmt::Refresh(_)
             | AstStmt::PgSet(_)
             | AstStmt::PgSubscription(_)
             | AstStmt::PgUnlisten(_)
@@ -8826,6 +11612,10 @@ impl AstStmt {
             | AstStmt::CreateService(_)
             | AstStmt::AlterService(_)
             | AstStmt::CreateNotebook(_)
+            | AstStmt::CreateSnapshot(_)
+            | AstStmt::AlterSnapshot(_)
+            | AstStmt::CreateContact(_)
+            | AstStmt::AlterContact(_)
             | AstStmt::AlterNotebook(_)
             | AstStmt::CreateSemanticView(_)
             | AstStmt::AlterSemanticView(_)
@@ -8840,10 +11630,8 @@ impl AstStmt {
             | AstStmt::CreateManagedAccount(_)
             | AstStmt::CreateAccount(_)
             | AstStmt::StageFileCommand(_)
-            | AstStmt::CreateAlert(_)
             | AstStmt::CreateDataMetricFunction(_)
             | AstStmt::CreateReplicationFailoverGroup(_)
-            | AstStmt::AlterAlert(_)
             | AstStmt::Use(_)
             | AstStmt::Vacuum(_)
             | AstStmt::CreateExternalTable(_)
@@ -8853,6 +11641,10 @@ impl AstStmt {
             | AstStmt::SetVariable { .. }
             | AstStmt::MysqlSet(_)
             | AstStmt::Return { .. } => {}
+        }
+        // Every body of a routine's definition is its body.
+        for body in &mut bodies {
+            body.routine = defined;
         }
         bodies
     }
@@ -8884,6 +11676,9 @@ pub struct AstSetSelect {
     /// lives in the SyntaxSetOperator node referenced by `set_op_syntax_id`.
     pub modifier: AstSetModifier,
     pub right: Box<AstStmt>,
+    /// How the branches' columns are paired by name, where they are not
+    /// paired by position: `BY NAME`, `CORRESPONDING [BY (…)]`.
+    pub pairing: Option<Box<AstSetPairing>>,
     /// Optional syntax ID for the set operator (UNION/INTERSECT/EXCEPT keyword + optional ALL/DISTINCT).
     /// Used by the formatter to emit source tokens instead of synthesizing keywords.
     pub set_op_syntax_id: Option<crate::syntax::SyntaxSetOperatorId>,
@@ -9517,13 +12312,66 @@ pub struct AstObjectRef {
     /// payload; consumers should treat it as opaque and not
     /// attempt to dot-split it.
     pub parts: Option<Vec<Option<AstNamePart>>>,
-    /// Parsed argument for IDENTIFIER() function (e.g., IDENTIFIER('table_name') or IDENTIFIER(:var))
-    /// When present, indicates this is an IDENTIFIER() construct with a parsed argument.
-    /// The span field still covers the entire IDENTIFIER(...) construct.
-    pub identifier_arg: Option<Box<crate::ast::AstExpr>>,
+    /// The parts of a name one or more of whose parts is `IDENTIFIER(…)`
+    /// (`IDENTIFIER('t')`, `IDENTIFIER(:var)`,
+    /// `IDENTIFIER('prod').finance.ledger`, `prod.IDENTIFIER('finance').t`),
+    /// as written; `span` still covers the whole name. Boxed: a name is
+    /// held by value throughout the tree.
+    pub identifier: Option<Box<AstIdentifierName>>,
     /// What kind of name the reference is, as the token that names the
     /// object says.
     pub name_kind: AstTableNameKind,
+}
+
+/// The parts of an object name one or more of whose parts is
+/// `IDENTIFIER(…)`, as written ([`AstObjectRef::identifier`]).
+#[derive(Debug, Clone)]
+pub struct AstIdentifierName {
+    pub parts: Vec<AstWrittenPart>,
+}
+
+/// One part of a name as written ([`AstIdentifierName`]). Closed enum.
+#[derive(Debug, Clone)]
+pub enum AstWrittenPart {
+    /// A part as [`AstObjectRef::parts`] holds one; `None` for an omitted
+    /// part.
+    Name(Option<AstNamePart>),
+    /// `IDENTIFIER(…)`, at `span`, with its argument where the parser read
+    /// it as one expression.
+    Identifier {
+        span: Span,
+        argument: Option<crate::ast::AstExpr>,
+    },
+}
+
+impl AstObjectRef {
+    /// The argument of the name's first `IDENTIFIER(…)` part, where the
+    /// parser read it.
+    pub fn identifier_arg(&self) -> Option<&crate::ast::AstExpr> {
+        self.identifier
+            .as_ref()?
+            .parts
+            .iter()
+            .find_map(|part| match part {
+                AstWrittenPart::Identifier { argument, .. } => argument.as_ref(),
+                AstWrittenPart::Name(_) => None,
+            })
+    }
+
+    /// Sets `arguments`, in order, as the arguments of the name's
+    /// `IDENTIFIER(…)` parts.
+    pub fn set_identifier_args(&mut self, arguments: Vec<Option<crate::ast::AstExpr>>) {
+        let Some(name) = self.identifier.as_mut() else {
+            return;
+        };
+        let calls = name.parts.iter_mut().filter_map(|part| match part {
+            AstWrittenPart::Identifier { argument, .. } => Some(argument),
+            AstWrittenPart::Name(_) => None,
+        });
+        for (slot, argument) in calls.zip(arguments) {
+            *slot = argument;
+        }
+    }
 }
 
 /// One tag of a tag list: `name = 'value'` (`SET TAG`, `WITH TAG`) or the
@@ -9668,6 +12516,20 @@ pub struct AstColumnRef {
     pub node_id: crate::ast::NodeId,
     pub qualifier: Option<AstObjectRef>,
     pub name: AstIdentifier,
+}
+
+impl AstColumnRef {
+    /// The text the reference is written over: from its qualifier, where
+    /// it has one, to the end of its name. The name alone is `name.span`.
+    pub fn span(&self) -> Span {
+        Span {
+            start: self
+                .qualifier
+                .as_ref()
+                .map_or(self.name.span.start, |qualifier| qualifier.span.start),
+            end: self.name.span.end,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -9826,7 +12688,8 @@ pub struct AstSelectItem {
     /// (`SELECT @v = col FROM t`), this is the RHS only — the
     /// assignment target lives in [`Self::assign_target`].
     pub expr: AstExpr,
-    pub alias: Option<AstIdentifierWithAs>,
+    /// The alias, as written.
+    pub alias: Option<AstSelectAlias>,
     /// `Some` only when the projection is the T-SQL
     /// `SELECT @v = expr FROM ...` assignment-projection form.
     /// Carries the typed `@v` target identifier and the `=`
@@ -9840,10 +12703,87 @@ pub struct AstSelectItem {
     /// always `None` for other dialects (they have no equivalent
     /// projection-assignment syntax).
     pub assign_target: Option<AstSelectItemAssignTarget>,
-    /// The `=` after [`Self::alias`] where the alias is written before the
-    /// expression: T-SQL `SELECT column_alias = expression` ("SELECT
-    /// Clause"). `None` for an alias written after it.
-    pub alias_first: Option<Span>,
+    pub span: Span,
+}
+
+/// A select item's alias, as written.
+#[derive(Debug, Clone)]
+pub enum AstSelectAlias {
+    /// After the expression, without `AS`: `expr name`, `expr 'name'`.
+    Bare(AstSelectAliasName),
+    /// After the expression and `AS`: `expr AS name`, `expr AS 'name'`.
+    As {
+        as_span: Span,
+        name: AstSelectAliasName,
+    },
+    /// Before the expression and `=`, T-SQL `SELECT column_alias =
+    /// expression` ("SELECT Clause"): `name = expr`, `'name' = expr`.
+    First {
+        name: AstSelectAliasName,
+        /// The `=`.
+        eq_span: Span,
+    },
+    /// Databricks `expr AS (a, b)`: the names of the columns a generator
+    /// yields.
+    List(Box<AstSelectAliasList>),
+}
+
+impl AstSelectAlias {
+    /// The one name the alias gives the item; `None` for a list.
+    pub fn name(&self) -> Option<&AstIdentifier> {
+        match self {
+            AstSelectAlias::Bare(name)
+            | AstSelectAlias::As { name, .. }
+            | AstSelectAlias::First { name, .. } => Some(name.ident()),
+            AstSelectAlias::List(_) => None,
+        }
+    }
+
+    /// The alias as written, its `AS` or `=` included.
+    pub fn span(&self) -> Span {
+        match self {
+            AstSelectAlias::Bare(name) => name.ident().span,
+            AstSelectAlias::As { as_span, name } => Span {
+                start: as_span.start,
+                end: name.ident().span.end,
+            },
+            AstSelectAlias::First { name, eq_span } => Span {
+                start: name.ident().span.start,
+                end: eq_span.end,
+            },
+            AstSelectAlias::List(list) => Span {
+                start: list.as_span.start,
+                end: list.span.end,
+            },
+        }
+    }
+}
+
+/// The name a select item's alias writes.
+#[derive(Debug, Clone)]
+pub enum AstSelectAliasName {
+    /// A name, quoted or not, or one a template writes some or all of
+    /// (`c_{{ s }}`, `{{ name }}`, `{% if … %}a{% else %}b{% endif %}`).
+    Name(AstIdentifier),
+    /// A string the dialect takes as a name (T-SQL `'Customer Name'`).
+    String(AstIdentifier),
+}
+
+impl AstSelectAliasName {
+    /// The name, or the string, as written.
+    pub fn ident(&self) -> &AstIdentifier {
+        match self {
+            AstSelectAliasName::Name(ident) | AstSelectAliasName::String(ident) => ident,
+        }
+    }
+}
+
+/// A select item's alias column list, `AS ( name [, name]… )`.
+#[derive(Debug, Clone)]
+pub struct AstSelectAliasList {
+    pub as_span: Span,
+    pub columns: Vec<AstIdentifier>,
+    /// The parentheses and what they hold.
     pub span: Span,
 }
 
@@ -9892,6 +12832,231 @@ pub struct AstValues {
     pub row_keywords: Vec<Option<Span>>,
     pub span: Span,
     pub syntax_id: Option<crate::syntax::SyntaxValuesId>,
+}
+
+/// A pipe query (Databricks, BigQuery): an input and the operators written
+/// after it, `FROM orders |> WHERE amount > 0 |> SELECT id`, each reading
+/// the table the one before it yields.
+#[derive(Debug, Clone)]
+pub struct AstPipeQuery {
+    pub node_id: crate::ast::NodeId,
+    /// The `WITH` written before the input: the input and every operator
+    /// read the tables it names.
+    pub with_clause: Option<Box<AstWithClause>>,
+    pub input: AstPipeInput,
+    pub operators: Vec<AstPipeOperator>,
+    pub span: Span,
+}
+
+/// What a pipe query's first operator reads.
+#[derive(Debug, Clone)]
+pub enum AstPipeInput {
+    /// `FROM` and its list, with no select list.
+    From {
+        from_span: Span,
+        items: Vec<FromItem>,
+        span: Span,
+    },
+    /// A query: a `SELECT`, `TABLE t`, `VALUES`, a set operation or a
+    /// parenthesized query.
+    Query(Box<AstStmt>),
+}
+
+/// One `|> operator` of a pipe query.
+#[derive(Debug, Clone)]
+pub struct AstPipeOperator {
+    pub node_id: crate::ast::NodeId,
+    /// The `|>`, or Databricks' bare `|`.
+    pub arrow_span: Span,
+    /// The operator's first word.
+    pub keyword_span: Span,
+    pub kind: AstPipeOperatorKind,
+    /// From the operator's first word to its end.
+    pub span: Span,
+}
+
+/// A pipe operator, as written; each reads the table the operators before
+/// it yield.
+#[derive(Debug, Clone)]
+pub enum AstPipeOperatorKind {
+    /// `SELECT [ALL | DISTINCT] [AS STRUCT | AS VALUE] items [GROUP BY keys]
+    /// [WINDOW …]`.
+    Select(Box<AstPipeSelect>),
+    /// `EXTEND items [WINDOW …]`: every column, then the items.
+    Extend(Box<AstPipeExtend>),
+    /// `SET column = value, …`: every column, these replaced.
+    Set {
+        set_span: Span,
+        assignments: Vec<AstSetAssignment>,
+    },
+    /// `DROP column, …`: every column but these.
+    Drop {
+        drop_span: Span,
+        columns: Vec<AstIdentifier>,
+    },
+    /// `RENAME column [AS] name, …`: every column, these renamed.
+    Rename {
+        rename_span: Span,
+        items: Vec<AstPipeRenameItem>,
+    },
+    /// `AS alias`: the table so far, named.
+    As { as_span: Span, alias: AstIdentifier },
+    /// `WHERE predicate`.
+    Where {
+        where_span: Span,
+        predicate: Box<AstExpr>,
+    },
+    /// `LIMIT count [OFFSET skip]`, or `OFFSET skip`.
+    Limit(AstPipeLimit),
+    /// `AGGREGATE items [GROUP [AND ORDER] BY keys]`.
+    Aggregate(Box<AstPipeAggregate>),
+    /// `DISTINCT`: every column, each row once.
+    Distinct { distinct_span: Span },
+    /// `ORDER BY …`.
+    OrderBy(Box<AstOrderBy>),
+    /// A join, or a chain of them, with the table so far on the left.
+    Join(Vec<Box<AstJoin>>),
+    /// A set operator and the queries after it; the table so far is its
+    /// first operand.
+    SetOperation(Box<AstPipeSetOperation>),
+    /// `CALL f(…) [[AS] alias]`: the table function `f`, given the table so
+    /// far as its first argument.
+    Call {
+        call_span: Span,
+        call: Box<AstExpr>,
+        alias: Option<AstIdentifierWithAs>,
+    },
+    /// `TABLESAMPLE …`.
+    TableSample(Box<AstSampleClause>),
+    /// `WITH …`: the operators after it read the tables it names.
+    With(Box<AstWithClause>),
+    /// `PIVOT (…) [[AS] alias]`.
+    Pivot {
+        pivot: Box<AstPivotClause>,
+        alias: Option<AstIdentifierWithAs>,
+    },
+    /// `UNPIVOT (…) [[AS] alias]`.
+    Unpivot {
+        unpivot: Box<AstUnpivotClause>,
+        alias: Option<AstIdentifierWithAs>,
+    },
+    /// `MATCH_RECOGNIZE (…)`.
+    MatchRecognize(Box<AstMatchRecognize>),
+}
+
+/// A pipe `SELECT`.
+#[derive(Debug, Clone)]
+pub struct AstPipeSelect {
+    pub select_span: Span,
+    pub quantifier: Option<AstPipeQuantifier>,
+    /// `AS STRUCT` or `AS VALUE`.
+    pub as_qualifier: Option<Span>,
+    pub items: Vec<ProjectionItem>,
+    /// The keys the items are grouped by (Databricks).
+    pub group_by: Option<AstPipeGrouping>,
+    pub window: Option<AstWindowClause>,
+}
+
+/// `ALL` or `DISTINCT` after a pipe `SELECT`.
+#[derive(Debug, Clone, Copy)]
+pub enum AstPipeQuantifier {
+    All(Span),
+    Distinct(Span),
+}
+
+/// A pipe `EXTEND`.
+#[derive(Debug, Clone)]
+pub struct AstPipeExtend {
+    pub extend_span: Span,
+    pub items: Vec<ProjectionItem>,
+    pub window: Option<AstWindowClause>,
+}
+
+/// `column [AS] name` in a pipe `RENAME`.
+#[derive(Debug, Clone)]
+pub struct AstPipeRenameItem {
+    pub node_id: crate::ast::NodeId,
+    pub from: AstIdentifier,
+    pub as_span: Option<Span>,
+    pub to: AstIdentifier,
+}
+
+/// A pipe `LIMIT` or `OFFSET`.
+#[derive(Debug, Clone)]
+pub enum AstPipeLimit {
+    /// `LIMIT count [OFFSET skip]`.
+    Limit {
+        limit_span: Span,
+        count: Box<AstExpr>,
+        offset: Option<AstPipeOffset>,
+    },
+    /// `OFFSET skip`.
+    Offset(AstPipeOffset),
+}
+
+/// `OFFSET skip`.
+#[derive(Debug, Clone)]
+pub struct AstPipeOffset {
+    pub offset_span: Span,
+    pub skip: Box<AstExpr>,
+}
+
+/// A pipe `AGGREGATE`.
+#[derive(Debug, Clone)]
+pub struct AstPipeAggregate {
+    pub aggregate_span: Span,
+    pub items: Vec<AstPipeAggregateItem>,
+    pub grouping: Option<AstPipeGrouping>,
+}
+
+/// An aggregate or a grouping key of a pipe operator, `expr [[AS] alias]
+/// [ASC | DESC] [NULLS {FIRST | LAST}]`.
+#[derive(Debug, Clone)]
+pub struct AstPipeAggregateItem {
+    pub node_id: crate::ast::NodeId,
+    pub expr: AstExpr,
+    pub alias: Option<AstSelectAlias>,
+    /// The direction written after it, where one is.
+    pub sort: Option<AstOrderSuffix>,
+    pub span: Span,
+}
+
+/// `[ASC | DESC] [NULLS {FIRST | LAST}]`, written.
+#[derive(Debug, Clone, Copy)]
+pub struct AstOrderSuffix {
+    pub asc: Option<bool>,
+    pub nulls_first: Option<bool>,
+    pub syntax_id: crate::syntax::SyntaxOrderItemId,
+    pub span: Span,
+}
+
+/// The `GROUP [AND ORDER] BY` of a pipe `AGGREGATE` or `SELECT`.
+#[derive(Debug, Clone)]
+pub enum AstPipeGrouping {
+    /// `GROUP [AND ORDER] BY key [[AS] alias] [ASC | DESC], …`.
+    Keys {
+        group_span: Span,
+        and_order_span: Option<Span>,
+        by_span: Span,
+        keys: Vec<AstPipeAggregateItem>,
+        span: Span,
+    },
+    /// `GROUP [AND ORDER] BY` `ROLLUP`, `CUBE`, `GROUPING SETS`, `ALL` or
+    /// `()`, read as a `GROUP BY` is.
+    Shared {
+        group_by: AstGroupBy,
+        and_order_span: Option<Span>,
+    },
+}
+
+/// A pipe set operator and the queries after it.
+#[derive(Debug, Clone)]
+pub struct AstPipeSetOperation {
+    pub op: AstSetOpKind,
+    pub modifier: AstSetModifier,
+    pub pairing: Option<Box<AstSetPairing>>,
+    pub set_op_syntax_id: crate::syntax::SyntaxSetOperatorId,
+    pub queries: Vec<AstStmt>,
 }
 
 /// Standalone VALUES query (PostgreSQL): VALUES (...), (...) [ORDER BY ...] [LIMIT ...] [OFFSET ...]
@@ -9997,6 +13162,12 @@ pub enum AstSampleMethod {
 pub enum AstSampleSize {
     Probability(AstExpr), // Percentage 0-100
     Rows(AstExpr),        // Fixed number of rows (up to 1,000,000)
+    /// `BUCKET <bucket> OUT OF <buckets>` (Databricks, Spark): the rows
+    /// that hash into one of so many buckets.
+    Bucket {
+        bucket: AstExpr,
+        buckets: AstExpr,
+    },
 }
 
 /// Represents a SAMPLE or TABLESAMPLE clause
@@ -10142,6 +13313,17 @@ pub struct AstTableHintClause {
     pub span: Span,
 }
 
+/// A Databricks table reference's options: `WITH ( CREDENTIAL my_cred )`,
+/// `WITH ( fetchSize = 0 )`.
+#[derive(Debug, Clone)]
+pub struct AstTableOptions {
+    /// From `WITH` through the closing `)`.
+    pub span: Span,
+    /// Each `<key> [=] <value>`: `CREDENTIAL my_cred` is the key
+    /// `CREDENTIAL` with the value `my_cred`.
+    pub entries: Vec<AstTableProperty>,
+}
+
 /// A single table hint within a `WITH (...)` clause.
 #[derive(Debug, Clone)]
 pub struct AstTableHint {
@@ -10244,7 +13426,8 @@ pub enum AstTableHintKind {
 pub struct AstTableRef {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
-    pub name: Box<AstObjectRef>,
+    /// What the reference reads.
+    pub source: AstTableSource,
     pub prefix_inline_fragments: Box<Vec<JinjaInlineFragment>>,
     pub alias: Option<Box<AstIdentifier>>,
     pub alias_columns: Option<Box<Vec<AstIdentifier>>>, // Column list after alias: AS t(col1, col2, ...)
@@ -10254,53 +13437,18 @@ pub struct AstTableRef {
     pub result_alias: Option<Box<AstIdentifier>>,
     /// Column list after result_alias: AS p(col1, col2, ...) for PIVOT
     pub result_alias_columns: Option<Box<Vec<AstIdentifier>>>,
-    /// Subquery for derived tables. Can be AstStmt::Select or AstStmt::SetSelect (UNION/INTERSECT/EXCEPT)
-    pub subquery: Option<Box<AstStmt>>,
-    /// Opening paren span for derived table subquery (None if not a subquery)
-    pub subquery_lparen_span: Option<Span>,
-    /// Closing paren span for derived table subquery (None if not a subquery)
-    pub subquery_rparen_span: Option<Span>,
-    /// Parenthesised join group `(t1 a JOIN t2 b ON …)` (standard SQL
-    /// `joined_table` production). When `Some`, this AstTableRef was
-    /// promoted from inside the parens; the boxed payload carries the
-    /// span of `(`, the span of `)`, and the count of `joins` entries
-    /// that were inside the parens. Post-paren joins (e.g.
-    /// `(a JOIN b ON …) JOIN c ON …`) are appended to `joins` after
-    /// that count. Boxed to keep `AstTableRef` lean for deep nesting.
-    pub paren_group: Option<Box<ParenGroupInfo>>,
-    pub values: Option<Box<AstValues>>,
     /// Span of LATERAL keyword when present (for correlated subqueries/table functions).
     pub lateral_keyword_span: Option<Span>,
     pub only_span: Option<Span>, // PostgreSQL: FROM ONLY parent_table (exclude child tables in inheritance)
     /// Where the dialect reads it (Databricks), a streaming read of the
-    /// table `name` names: the text `STREAM name` or `STREAM ( name )`.
+    /// source: the text `STREAM name` or `STREAM ( name )`; before a table
+    /// function's call (`STREAM read_files(…)`), the `STREAM` keyword.
     pub stream_span: Option<Span>,
     pub time_travel: Option<Box<AstTimeTravelClause>>, // Boxed: was 408 bytes
     pub sample: Option<Box<AstSampleClause>>,          // Boxed: was 792 bytes
     pub changes: Option<Box<AstChangesClause>>,        // Boxed: was 832 bytes
-    pub stage_options: Option<Box<AstStageOptions>>, // Options for stage references: ( FILE_FORMAT => ..., PATTERN => ... )
-    /// The stage of a stage reference (`FROM @stage/path`); `name` holds
-    /// the whole reference as written.
-    pub stage: Option<Box<AstStageRef>>,
-    pub table_function: Option<Box<AstExpr>>, // TABLE(function_call) for UDTFs
-    /// T-SQL TVF schema clause: `OPENJSON(...) WITH (colName type [path] [AS JSON], ...)`
-    pub tvf_schema_span: Option<Span>,
-    /// The columns the table-valued function call declares, in order: those
-    /// of a T-SQL `OPENJSON(…) WITH (a int '$.a', …)` schema, or of a
-    /// `JSON_TABLE(…, '$[*]' COLUMNS (a INT PATH '$.a', …))` clause, its
-    /// nested `COLUMNS` lists' among them. `None` where the call declares
-    /// none, or its list is written in a grammar not read.
-    pub table_function_columns: Option<Box<Vec<AstTableFunctionColumn>>>,
-    /// PostgreSQL `AS t (a int, b text)` after a table function: the
-    /// column-definition list, from `(` through `)`, whose columns are
-    /// `table_function_columns`.
-    pub column_definitions_span: Option<Span>,
-    /// PostgreSQL `f(…) WITH ORDINALITY`: the function's rows numbered,
-    /// the number a column after its own.
-    pub with_ordinality_span: Option<Span>,
-    pub with_offset: Option<Box<AstWithOffset>>, // Boxed: BigQuery: WITH OFFSET [AS alias] for UNNEST
-    pub pivot: Option<Box<AstPivotClause>>,      // Boxed: PIVOT clause
-    pub unpivot: Option<Box<AstUnpivotClause>>,  // Boxed: UNPIVOT clause
+    pub pivot: Option<Box<AstPivotClause>>,            // Boxed: PIVOT clause
+    pub unpivot: Option<Box<AstUnpivotClause>>,        // Boxed: UNPIVOT clause
     pub match_recognize: Option<Box<AstMatchRecognize>>, // Boxed: was 264 bytes
     /// T-SQL table hints: WITH (NOLOCK), WITH (UPDLOCK, HOLDLOCK), etc.
     pub table_hints: Option<Box<AstTableHintClause>>,
@@ -10310,13 +13458,278 @@ pub struct AstTableRef {
     /// MySQL partition selection: `tbl PARTITION (p0, p1)` between the
     /// table name and the alias.
     pub partition_selection: Option<Box<AstPartitionSelection>>,
+    /// SQL Server's `FOR PATH` after a node or edge table's name: the table
+    /// is read along a path of any length.
+    pub for_path: Option<Span>,
+    /// Databricks `WATERMARK <expr> [AS name] DELAY OF <interval>` after a
+    /// streamed table or query, before its alias.
+    pub watermark: Option<Box<AstWatermark>>,
+    /// Databricks `WITH ( { CREDENTIAL <name> | <key> [=] <value> } [, …] )`
+    /// after a table's name or a file path, before its alias.
+    pub options: Option<Box<AstTableOptions>>,
     pub syntax_id: Option<crate::syntax::SyntaxTableRefId>, // CST syntax node for alias AS keyword
     pub suffix_inline_fragments: Box<Vec<JinjaInlineFragment>>,
     pub joins: Box<Vec<Box<AstJoin>>>, // Boxed container to reduce AstTableRef inline size
 }
 
+/// What a table reference reads.
+#[derive(Debug, Clone)]
+pub enum AstTableSource {
+    /// A relation by its name: `db.s.t`, `IDENTIFIER('t')`, `TABLE t`, a
+    /// name a template writes (`{{ ref('m') }}`), a parameter (`$1`).
+    Named(Box<AstObjectRef>),
+    /// A derived table: a query, a set operation or a pipe query.
+    Subquery(Box<AstSubquerySource>),
+    /// `VALUES (…), (…)`, bare or in parentheses.
+    Values(Box<AstValuesSource>),
+    /// A Snowflake stage: `@stage/path [( FILE_FORMAT => …, PATTERN => … )]`.
+    Stage(Box<AstStageSource>),
+    /// The rows a table function's call yields.
+    TableFunction(Box<AstTableFunctionSource>),
+    /// PostgreSQL `ROWS FROM ( f(…) [, …] )`: the rows of its functions
+    /// side by side.
+    RowsFrom(Box<AstRowsFromSource>),
+    /// A table reference read with its joins as one source: a group in
+    /// parentheses (`(a JOIN b ON …)`) or in the ODBC outer-join escape
+    /// (`{oj a LEFT OUTER JOIN b ON …}`), or the join chain a `PIVOT`,
+    /// `UNPIVOT` or `MATCH_RECOGNIZE` written after it reads (`a JOIN b
+    /// USING (x) PIVOT (…)`).
+    Joined(Box<AstJoinedSource>),
+}
+
+/// A table reference read with its joins as one source
+/// ([`AstTableSource::Joined`]).
+#[derive(Debug, Clone)]
+pub struct AstJoinedSource {
+    /// The group's first table, with the joins inside the group.
+    pub table: Box<AstTableRef>,
+    /// What delimits the group.
+    pub delimiters: AstJoinedDelimiters,
+}
+
+/// What delimits a table reference read with its joins as one source.
+#[derive(Debug, Clone, Copy)]
+pub enum AstJoinedDelimiters {
+    Parens(AstParens),
+    /// `{oj …}`: the braces and the `oj` introducer.
+    OdbcEscape {
+        braces: AstParens,
+        oj: Span,
+    },
+    /// None: the join chain a wrapper written after it reads.
+    Unwritten,
+}
+
+impl AstJoinedSource {
+    /// The group as written: from its opening delimiter through its
+    /// closing one, or the chain's first table through its last join.
+    pub fn span(&self) -> Span {
+        match self.delimiters {
+            AstJoinedDelimiters::Parens(parens)
+            | AstJoinedDelimiters::OdbcEscape { braces: parens, .. } => parens.span(),
+            AstJoinedDelimiters::Unwritten => self.table.span,
+        }
+    }
+}
+
+impl AstTableSource {
+    /// The source as written, without the reference's alias and clauses:
+    /// the name, the parentheses and what they hold, `VALUES` and its
+    /// rows, the stage reference, the table function from `TABLE`, from
+    /// `LATERAL VIEW` or from its call, `ROWS FROM (…)`.
+    pub fn span(&self) -> Span {
+        match self {
+            AstTableSource::Named(name) => name.span,
+            AstTableSource::Subquery(subquery) => match subquery.parens {
+                Some(parens) => parens.span(),
+                None => subquery.query.span(),
+            },
+            AstTableSource::Values(values) => match values.parens {
+                Some(parens) => parens.span(),
+                None => values.values.span,
+            },
+            AstTableSource::Stage(stage) => stage.name.span,
+            AstTableSource::TableFunction(function) => function.span,
+            AstTableSource::RowsFrom(rows_from) => rows_from.rows_from.span,
+            AstTableSource::Joined(joined) => joined.span(),
+        }
+    }
+
+    /// The relation's name, where the source is one named.
+    pub fn named(&self) -> Option<&AstObjectRef> {
+        match self {
+            AstTableSource::Named(name) => Some(name),
+            AstTableSource::Subquery(_)
+            | AstTableSource::Values(_)
+            | AstTableSource::Stage(_)
+            | AstTableSource::TableFunction(_)
+            | AstTableSource::RowsFrom(_)
+            | AstTableSource::Joined(_) => None,
+        }
+    }
+
+    /// The parts of the name the source is written with: a relation's
+    /// name, the function's a table function is called after; `None` for a
+    /// source written with no dotted name.
+    pub fn name_parts(&self) -> Option<&[Option<AstNamePart>]> {
+        match self {
+            AstTableSource::Named(name) => name.parts.as_deref(),
+            AstTableSource::TableFunction(function) => match &function.form {
+                AstTableFunctionForm::Named(name) => name.parts.as_deref(),
+                AstTableFunctionForm::Table
+                | AstTableFunctionForm::Call
+                | AstTableFunctionForm::LateralView => None,
+            },
+            AstTableSource::Subquery(_)
+            | AstTableSource::Values(_)
+            | AstTableSource::Stage(_)
+            | AstTableSource::RowsFrom(_)
+            | AstTableSource::Joined(_) => None,
+        }
+    }
+
+    /// The derived table's query, where the source is one.
+    pub fn subquery(&self) -> Option<&AstStmt> {
+        match self {
+            AstTableSource::Subquery(subquery) => Some(&subquery.query),
+            AstTableSource::Named(_)
+            | AstTableSource::Values(_)
+            | AstTableSource::Stage(_)
+            | AstTableSource::TableFunction(_)
+            | AstTableSource::RowsFrom(_)
+            | AstTableSource::Joined(_) => None,
+        }
+    }
+
+    /// The table reference with its joins the source reads as one, where
+    /// it is one.
+    pub fn joined(&self) -> Option<&AstJoinedSource> {
+        match self {
+            AstTableSource::Joined(joined) => Some(joined),
+            AstTableSource::Named(_)
+            | AstTableSource::Subquery(_)
+            | AstTableSource::Values(_)
+            | AstTableSource::Stage(_)
+            | AstTableSource::TableFunction(_)
+            | AstTableSource::RowsFrom(_) => None,
+        }
+    }
+}
+
+/// The `(` and `)` around a parenthesised source.
+#[derive(Debug, Clone, Copy)]
+pub struct AstParens {
+    pub lparen: Span,
+    pub rparen: Span,
+}
+
+impl AstParens {
+    /// From the `(` through the `)`.
+    pub fn span(&self) -> Span {
+        Span {
+            start: self.lparen.start,
+            end: self.rparen.end,
+        }
+    }
+}
+
+/// A derived table ([`AstTableSource::Subquery`]).
+#[derive(Debug, Clone)]
+pub struct AstSubquerySource {
+    /// A `SELECT`, a set operation or a pipe query; the statement read
+    /// where the parentheses hold another (`(WITH c AS (…) INSERT …)`).
+    pub query: AstStmt,
+    /// The parentheses around the query; `None` for the derived table a
+    /// pipe block reads, which is not written.
+    pub parens: Option<AstParens>,
+}
+
+/// `VALUES` rows read as a table ([`AstTableSource::Values`]).
+#[derive(Debug, Clone)]
+pub struct AstValuesSource {
+    pub values: AstValues,
+    /// The parentheses around the rows, `(VALUES …)`; `None` for
+    /// `FROM VALUES …`.
+    pub parens: Option<AstParens>,
+}
+
+/// A stage reference ([`AstTableSource::Stage`]).
+#[derive(Debug, Clone)]
+pub struct AstStageSource {
+    /// The whole reference as written, `@` and path included; its name
+    /// kind is [`AstTableNameKind::Stage`].
+    pub name: AstObjectRef,
+    /// The stage and the path written against it.
+    pub stage: AstStageRef,
+    /// `( FILE_FORMAT => …, PATTERN => … )` after the reference.
+    pub options: Option<AstStageOptions>,
+}
+
+/// A table function's call read as a table
+/// ([`AstTableSource::TableFunction`]).
+#[derive(Debug, Clone)]
+pub struct AstTableFunctionSource {
+    /// How the call is written.
+    pub form: AstTableFunctionForm,
+    /// The call; `None` where what the parentheses of `TABLE( … )` hold is
+    /// not read as an expression.
+    pub call: Option<AstExpr>,
+    /// The function as written: from `TABLE` through its `)`, from the
+    /// `LATERAL` of a `LATERAL VIEW` through the call, else the call.
+    pub span: Span,
+    pub tail: AstTableFunctionTail,
+}
+
+/// How a table function's call is written as a table.
+#[derive(Debug, Clone)]
+pub enum AstTableFunctionForm {
+    /// Inside `TABLE( … )` (Snowflake).
+    Table,
+    /// After the function's name, read by the object-name reader
+    /// (`dbo.fn(1)`, `ML.PREDICT(…)`, `{{ s }}.fn(…)`): the name as read.
+    Named(Box<AstObjectRef>),
+    /// The call alone, read as an expression: a function the dialect reads
+    /// as a table function (`UNNEST(…)`), one after `LATERAL`, a generator
+    /// after a join's `LATERAL VIEW`, a pipe's `CALL`.
+    Call,
+    /// Databricks / Spark `LATERAL VIEW [OUTER] generator(…)` written as a
+    /// FROM item after a comma.
+    LateralView,
+}
+
+/// A PostgreSQL `ROWS FROM (…)` ([`AstTableSource::RowsFrom`]).
+#[derive(Debug, Clone)]
+pub struct AstRowsFromSource {
+    pub rows_from: AstRowsFrom,
+    pub tail: AstTableFunctionTail,
+}
+
+/// What a table function's call is read with, before its alias and after.
+#[derive(Debug, Clone, Default)]
+pub struct AstTableFunctionTail {
+    /// T-SQL `OPENJSON(…) WITH (colName type [path] [AS JSON], …)`: the
+    /// schema clause, from `WITH` through `)`.
+    pub schema_span: Option<Span>,
+    /// The columns the call declares, in order: those of a T-SQL
+    /// `OPENJSON(…) WITH (a int '$.a', …)` schema, of a `JSON_TABLE(…,
+    /// '$[*]' COLUMNS (a INT PATH '$.a', …))` clause, its nested `COLUMNS`
+    /// lists' among them, or of a PostgreSQL column-definition list. `None`
+    /// where the call declares none, or its list is written in a grammar
+    /// not read.
+    pub columns: Option<Vec<AstTableFunctionColumn>>,
+    /// PostgreSQL `AS t (a int, b text)` after the call: the
+    /// column-definition list, from `(` through `)`, whose columns are
+    /// `columns`.
+    pub column_definitions_span: Option<Span>,
+    /// PostgreSQL `f(…) WITH ORDINALITY`: the function's rows numbered,
+    /// the number a column after its own.
+    pub with_ordinality_span: Option<Span>,
+    /// BigQuery `UNNEST(…) WITH OFFSET [AS alias]`.
+    pub with_offset: Option<AstWithOffset>,
+}
+
 /// One column a table-valued function call declares
-/// ([`AstTableRef::table_function_columns`]): `a int '$.a'`, `a INT PATH
+/// ([`AstTableFunctionTail::columns`]): `a int '$.a'`, `a INT PATH
 /// '$.a'`, `id FOR ORDINALITY`.
 #[derive(Debug, Clone)]
 pub struct AstTableFunctionColumn {
@@ -10425,8 +13838,19 @@ pub enum AstJoinKind {
 #[derive(Debug, Clone)]
 pub enum AstJoinConstraint {
     On(Box<AstExpr>),
-    Using(Vec<AstIdentifier>),
+    Using(AstJoinUsing),
     None,
+}
+
+/// A join's `USING (c1, c2, …)`.
+#[derive(Debug, Clone)]
+pub struct AstJoinUsing {
+    /// The `USING` keyword.
+    pub using_span: Span,
+    pub lparen_span: Span,
+    /// The column names, in order.
+    pub columns: Vec<AstIdentifier>,
+    pub rparen_span: Span,
 }
 
 /// MATCH_CONDITION clause for ASOF JOIN
@@ -10448,6 +13872,9 @@ pub struct AstJoin {
     pub directed_keyword_span: Option<Span>,
     /// Span of LATERAL keyword when present.
     pub lateral_keyword_span: Option<Span>,
+    /// Databricks / Spark `LATERAL VIEW [OUTER]` written after a FROM item:
+    /// the span of `VIEW [OUTER]`. Such a join has no `JOIN` keyword.
+    pub lateral_view_span: Option<Span>,
     /// Span of ASOF keyword when present.
     pub asof_keyword_span: Option<Span>,
     /// Span of MySQL's `STRAIGHT_JOIN`, written in place of `JOIN`: an
@@ -10462,6 +13889,19 @@ pub struct AstJoin {
     pub constraint: AstJoinConstraint,
     pub suffix_inline_fragments: Vec<JinjaInlineFragment>,
     pub span: Span,
+}
+
+/// A Databricks watermark on a streamed source: rows whose `expr` value is
+/// older than the latest seen less `delay` are late, and dropped from
+/// stateful operations.
+#[derive(Debug, Clone)]
+pub struct AstWatermark {
+    pub span: Span,
+    /// The event-time value: a column, or an expression named by `alias`.
+    pub expr: AstExpr,
+    pub alias: Option<AstIdentifier>,
+    /// The interval after `DELAY OF`.
+    pub delay: AstExpr,
 }
 
 /// A T-SQL join hint as written: the word and what it asks for.
@@ -10605,9 +14045,21 @@ pub struct AstGroupItem {
 pub struct AstOrderBy {
     pub node_id: crate::ast::NodeId,
     pub items: Vec<Box<AstOrderItem>>, // Boxed: was 408 bytes each
+    /// `ORDER BY ALL`: the query's own columns, in order, are the keys.
+    /// `items` is then empty.
+    pub all: Option<AstOrderByAll>,
     pub prefix_inline_fragments: Vec<JinjaInlineFragment>,
     pub suffix_inline_fragments: Vec<JinjaInlineFragment>,
     pub span: Span,
+}
+
+/// `ALL [ASC | DESC] [NULLS {FIRST | LAST}]` of an `ORDER BY ALL`.
+#[derive(Debug, Clone, Copy)]
+pub struct AstOrderByAll {
+    /// From `ALL` through its direction and nulls ordering.
+    pub span: Span,
+    pub asc: Option<bool>,
+    pub nulls_first: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -11046,6 +14498,23 @@ pub enum AstDataType {
         /// Span covering the full type from INTERVAL through the last unit/precision
         span: Span,
     },
+    /// A type written as more than a name and what its parentheses hold: a
+    /// name of several words (`double precision`, `character varying(10)`),
+    /// a time zone (`timestamp(3) with time zone`), a character set (MySQL
+    /// `CHAR(10) CHARACTER SET utf8mb4`) or an array (`int[]`, `int ARRAY`)
+    Compound {
+        /// Each word, on both sides of the parentheses; the whole element
+        /// type where it is [`Self::Parameterized`] or
+        /// [`Self::CompoundInterval`]
+        words: Vec<Span>,
+        /// The length, precision and scale, with their parentheses
+        params_span: Option<Span>,
+        /// Each bound of an array, in order: `[]`, `[3]`, `ARRAY` or
+        /// `ARRAY[3]`; empty where the type is no array
+        bounds: Vec<Span>,
+        /// All of it
+        span: Span,
+    },
 }
 
 /// Logical chain operator for flattened OR/AND expressions.
@@ -11391,20 +14860,35 @@ pub enum AstExpr {
         negated: bool,
         span: Span,
     },
-    /// IN list with Jinja control flow - treat entire list as opaque source span
-    InListOpaque {
+    /// Whether an array holds a value: `<expr> [NOT] IN UNNEST(<array>)`
+    /// (BigQuery)
+    InUnnest {
         node_id: crate::ast::NodeId,
         expr: Box<AstExpr>,
         not_span: Option<Span>,
         in_span: Span,
-        /// Span covering '(' through ')' of the list content (preserves exact source)
-        list_span: Span,
+        /// `UNNEST` through `)`
+        unnest_span: Span,
+        array: Box<AstExpr>,
         span: Span,
     },
-    ExplSnowIdent {
+    /// SQL Server's graph predicate, `MATCH (<pattern> [AND <pattern>]…)`.
+    GraphMatch {
         node_id: crate::ast::NodeId,
-        ident_span: Span,
-        arg: Box<AstExpr>,
+        /// The `MATCH` keyword.
+        match_span: Span,
+        /// `(` through `)`.
+        pattern_span: Span,
+        /// Each pattern, in order, whether `AND` or `,` stands between two.
+        patterns: Vec<AstGraphPattern>,
+        span: Span,
+    },
+    /// A name used as a value one or more of whose parts is
+    /// `IDENTIFIER(…)` (`IDENTIFIER('c')`, `t.IDENTIFIER(:col)`), every part
+    /// as written: a column it names.
+    IdentifierName {
+        node_id: crate::ast::NodeId,
+        name: Box<AstIdentifierName>,
         span: Span,
     },
     Case {
@@ -11592,6 +15076,18 @@ pub enum AstExpr {
         syntax_id: crate::syntax::SyntaxQuantifiedSubqueryId,
         quantifier: AstQuantifier,
         subquery: Box<AstStmt>,
+        span: Span,
+    },
+    /// Comparison with each element of an array: `<expr> <op> ANY/ALL (<array>)`
+    /// (PostgreSQL). The operator and quantifier tokens are in the syntax layer.
+    QuantifiedArray {
+        node_id: crate::ast::NodeId,
+        left: Box<AstExpr>,
+        operator: BinaryOperator,
+        syntax_id: crate::syntax::SyntaxQuantifiedSubqueryId,
+        quantifier: AstQuantifier,
+        /// The array, with its parentheses ([`Self::Parenthesized`])
+        array: Box<AstExpr>,
         span: Span,
     },
     /// Scripting variable reference, e.g. :my_variable, used inside
@@ -12094,6 +15590,82 @@ pub enum AstExpr {
     },
 }
 
+/// One pattern of SQL Server's graph `MATCH`.
+#[derive(Debug, Clone)]
+pub enum AstGraphPattern {
+    /// Nodes joined by fixed steps: `a -(e)-> b <-(f)- c`.
+    Steps {
+        first: AstGraphNode,
+        steps: Vec<AstGraphStep>,
+        span: Span,
+    },
+    /// `SHORTEST_PATH(<path> [AND <path>]…)`: paths of any length.
+    ShortestPath {
+        keyword_span: Span,
+        paths: Vec<AstGraphPath>,
+        span: Span,
+    },
+    /// `LAST_NODE(a) = LAST_NODE(b)`: two paths ending at one node.
+    LastNodesEqual {
+        left: AstGraphNode,
+        right: AstGraphNode,
+        span: Span,
+    },
+}
+
+/// A node of a graph pattern: its alias, or `LAST_NODE(alias)`.
+#[derive(Debug, Clone)]
+pub struct AstGraphNode {
+    pub alias: AstIdentifier,
+    /// `LAST_NODE`, where the node is written as the last of a path.
+    pub last_node_span: Option<Span>,
+    pub span: Span,
+}
+
+/// The way an edge points between two nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstGraphDirection {
+    /// `-(edge)->`: from the node before to the node after.
+    Outgoing,
+    /// `<-(edge)-`: from the node after to the node before.
+    Incoming,
+}
+
+/// A fixed step: an edge, then the node it reaches.
+#[derive(Debug, Clone)]
+pub struct AstGraphStep {
+    pub direction: AstGraphDirection,
+    pub edge: AstIdentifier,
+    pub node: AstGraphNode,
+    pub span: Span,
+}
+
+/// A path of any length: a node outside the parentheses, the steps
+/// repeated inside them, and how often they may repeat.
+#[derive(Debug, Clone)]
+pub struct AstGraphPath {
+    /// The node outside the parentheses.
+    pub anchor: AstGraphNode,
+    /// Whether the anchor comes before the parentheses
+    /// (`a(-(e)->b)+`) or after them (`(a-(e)->)+b`).
+    pub anchor_first: bool,
+    /// Each step inside the parentheses: its edge and direction, and its
+    /// node (the node it reaches where the anchor comes first, the node it
+    /// leaves where the anchor comes after).
+    pub repeated: Vec<AstGraphStep>,
+    pub quantifier: AstGraphQuantifier,
+    pub span: Span,
+}
+
+/// How often a path's steps repeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstGraphQuantifier {
+    /// `+`: once or more.
+    OnceOrMore(Span),
+    /// `{1, n}`: one to `n` times; the span is the braces'.
+    UpTo { span: Span, most: Span },
+}
+
 /// Body content within a Jinja control block
 /// Can be either a parsed SQL expression or an unparsed span for complex/fragment content
 #[derive(Debug, Clone)]
@@ -12150,10 +15722,11 @@ impl AstExpr {
             .collect()
     }
 
-    /// Returns the span covering this entire expression.
+    /// The text the expression is written over, a column's qualifier
+    /// included.
     pub fn span(&self) -> Span {
         match self {
-            AstExpr::Ident { column_ref, .. } => column_ref.name.span,
+            AstExpr::Ident { column_ref, .. } => column_ref.span(),
             AstExpr::Literal { literal, .. } => literal.span(),
             AstExpr::Placeholder { span, .. } => *span,
             AstExpr::JinjaPlaceholder { span, .. } => *span,
@@ -12170,8 +15743,9 @@ impl AstExpr {
                 end: index_span.end,
             },
             AstExpr::InList { span, .. } => *span,
-            AstExpr::InListOpaque { span, .. } => *span,
-            AstExpr::ExplSnowIdent { span, .. } => *span,
+            AstExpr::InUnnest { span, .. } => *span,
+            AstExpr::GraphMatch { span, .. } => *span,
+            AstExpr::IdentifierName { span, .. } => *span,
             AstExpr::Case { span, .. } => *span,
             AstExpr::InSubquery { span, .. } => *span,
             AstExpr::BinaryOp { span, .. } => *span,
@@ -12185,6 +15759,7 @@ impl AstExpr {
             AstExpr::WindowExpr { span, .. } => *span,
             AstExpr::TvfWithSchema { span, .. } => *span,
             AstExpr::QuantifiedSubquery { span, .. } => *span,
+            AstExpr::QuantifiedArray { span, .. } => *span,
             AstExpr::ScriptingVarRef { span, .. } => *span,
             AstExpr::SessionVarRef { span, .. } => *span,
             AstExpr::QualifiedStar { span, .. } => *span,
@@ -12234,8 +15809,9 @@ impl AstExpr {
     pub fn node_id(&self) -> crate::ast::NodeId {
         // All AstExpr variants are inline structs with a `node_id` field.
         // This is kept as a manual match (rather than macro-generated) because
-        // AstExpr::span() has 3 special cases that make the shared macro awkward.
-        // But the node_id() access is completely uniform.
+        // AstExpr::span() derives the span of a column, a literal and a
+        // position reference from their parts, which makes the shared macro
+        // awkward. But the node_id() access is completely uniform.
         impl_node_id_match!(
             self,
             AstExpr,
@@ -12246,8 +15822,9 @@ impl AstExpr {
                 JinjaPlaceholder,
                 PositionRef,
                 InList,
-                InListOpaque,
-                ExplSnowIdent,
+                InUnnest,
+                GraphMatch,
+                IdentifierName,
                 Case,
                 InSubquery,
                 BinaryOp,
@@ -12261,6 +15838,7 @@ impl AstExpr {
                 WindowExpr,
                 TvfWithSchema,
                 QuantifiedSubquery,
+                QuantifiedArray,
                 ScriptingVarRef,
                 SessionVarRef,
                 QualifiedStar,
@@ -12430,8 +16008,23 @@ pub struct AstWithinGroup {
     pub node_id: crate::ast::NodeId,
     pub within_span: Span,
     pub group_span: Span,
+    pub lparen_span: Span,
+    /// What orders the group.
+    pub order: AstWithinGroupOrder,
+    /// The `ORDER BY` items; none for `GRAPH PATH`.
     pub order_by: Vec<AstOrderItem>,
+    pub rparen_span: Span,
     pub span: Span,
+}
+
+/// What orders an [`AstWithinGroup`].
+#[derive(Debug, Clone, Copy)]
+pub enum AstWithinGroupOrder {
+    /// `ORDER BY …`: its two keywords.
+    OrderBy { order_span: Span, by_span: Span },
+    /// SQL Server's `GRAPH PATH`: the order of the path a
+    /// `MATCH(SHORTEST_PATH(…))` traverses. Its two keywords.
+    GraphPath { graph_span: Span, path_span: Span },
 }
 
 /// FILTER (WHERE expr) clause on aggregate or window function calls.
@@ -12635,7 +16228,8 @@ pub struct AstCreateNetworkPolicy {
 
     // Keyword spans (for semantic tracking and governance)
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub network_span: Span, // NETWORK is Identifier, not Keyword!
     pub policy_span: Span,
     pub if_not_exists_span: Option<Span>,
@@ -12858,7 +16452,8 @@ pub struct AstCreateSessionPolicy {
 
     // Keyword spans (for semantic tracking and governance)
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub session_span: Span, // SESSION is a keyword
     pub policy_span: Span,
@@ -12870,6 +16465,14 @@ pub struct AstCreateSessionPolicy {
     /// Replaces individual `Option<Span>` fields for each property,
     /// enabling alignment and clean value extraction.
     pub properties: Vec<CreatePolicyProperty>,
+
+    /// The roles `ALLOWED_SECONDARY_ROLES = ( … )` lists, each a span.
+    pub allowed_secondary_roles: Option<Vec<Span>>,
+    /// The roles `BLOCKED_SECONDARY_ROLES = ( … )` lists, each a span.
+    pub blocked_secondary_roles: Option<Vec<Span>>,
+    /// The text of `AGENT_RESTRICTED_SESSION_SCOPE = '…'`, its quoting
+    /// removed.
+    pub agent_restricted_session_scope: Option<String>,
 
     /// Unknown properties not recognized by parser (defensive design).
     ///
@@ -12921,7 +16524,7 @@ pub struct AstSessionSetParam {
     pub value_span: Span,
     /// Literal kind of the value, captured from the lexer token (no
     /// downstream text re-classification).
-    pub value_kind: AstSessionValueKind,
+    pub value_kind: AstSettingValueKind,
 }
 
 /// One bare `<param>` name in `ALTER SESSION UNSET`.
@@ -12931,13 +16534,19 @@ pub struct AstSessionUnsetParam {
     pub name_span: Span,
 }
 
-/// Lexical kind of an `ALTER SESSION SET` value.
+/// The lexical kind of a value a setting is given (`ALTER SESSION SET`,
+/// `SET`, a COPY option).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AstSessionValueKind {
+pub enum AstSettingValueKind {
     String,
     Number,
     Boolean,
-    /// Any other single token (bare identifier, NULL, etc.).
+    Null,
+    /// A bare word (`ON_ERROR = CONTINUE`).
+    Name,
+    /// A parenthesized list (`FILE_FORMAT = ( TYPE = CSV )`).
+    List,
+    /// Any other value.
     Other,
 }
 
@@ -12990,20 +16599,25 @@ pub enum AstAlterSessionPolicyActionKind {
         new_name_span: Span,
     },
 
-    /// `SET SESSION_IDLE_TIMEOUT_MINS = <integer>`
-    SetSessionIdleTimeoutMins {
+    /// `SET SESSION_IDLE_TIMEOUT_MINS = <integer>` and the other settings
+    /// a number of minutes gives.
+    SetMinutes {
+        minutes: AstSessionPolicyMinutes,
         set_span: Option<Span>,
         property_span: Span,
         eq_span: Option<Span>,
         value_span: Span,
     },
 
-    /// `SET SESSION_UI_IDLE_TIMEOUT_MINS = <integer>`
-    SetSessionUiIdleTimeoutMins {
+    /// `SET AGENT_RESTRICTED_SESSION_SCOPE = { '<scope>' | $$ <yaml> $$ }`
+    SetAgentRestrictedSessionScope {
         set_span: Option<Span>,
         property_span: Span,
         eq_span: Option<Span>,
+        /// The string, quotes included.
         value_span: Span,
+        /// The string's text, its quoting removed.
+        value: Option<String>,
     },
 
     /// SET ALLOWED_SECONDARY_ROLES = (...)
@@ -13048,26 +16662,9 @@ pub enum AstAlterSessionPolicyActionKind {
         tags: Vec<AstTagRef>,
     },
 
-    /// UNSET SESSION_IDLE_TIMEOUT_MINS
-    UnsetSessionIdleTimeoutMins {
-        unset_span: Option<Span>,
-        property_span: Span,
-    },
-
-    /// UNSET SESSION_UI_IDLE_TIMEOUT_MINS
-    UnsetSessionUiIdleTimeoutMins {
-        unset_span: Option<Span>,
-        property_span: Span,
-    },
-
-    /// UNSET ALLOWED_SECONDARY_ROLES
-    UnsetAllowedSecondaryRoles {
-        unset_span: Option<Span>,
-        property_span: Span,
-    },
-
-    /// UNSET BLOCKED_SECONDARY_ROLES
-    UnsetBlockedSecondaryRoles {
+    /// `UNSET SESSION_IDLE_TIMEOUT_MINS` and the other settings.
+    UnsetSetting {
+        setting: AstSessionPolicySetting,
         unset_span: Option<Span>,
         property_span: Span,
     },
@@ -13087,6 +16684,58 @@ pub enum AstAlterSessionPolicyActionKind {
         /// The tags, each name read as an object name.
         tags: Vec<AstTagRef>,
     },
+}
+
+/// A session policy setting a number of minutes gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstSessionPolicyMinutes {
+    /// `SESSION_IDLE_TIMEOUT_MINS`
+    IdleTimeout,
+    /// `SESSION_UI_IDLE_TIMEOUT_MINS`
+    UiIdleTimeout,
+    /// `SESSION_MAX_LIFESPAN_MINS`
+    MaxLifespan,
+    /// `SESSION_UI_MAX_LIFESPAN_MINS`
+    UiMaxLifespan,
+}
+
+impl AstSessionPolicyMinutes {
+    /// The setting a property name, upper-cased, names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "SESSION_IDLE_TIMEOUT_MINS" => Some(Self::IdleTimeout),
+            "SESSION_UI_IDLE_TIMEOUT_MINS" => Some(Self::UiIdleTimeout),
+            "SESSION_MAX_LIFESPAN_MINS" => Some(Self::MaxLifespan),
+            "SESSION_UI_MAX_LIFESPAN_MINS" => Some(Self::UiMaxLifespan),
+            _ => None,
+        }
+    }
+}
+
+/// A session policy setting `UNSET` removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstSessionPolicySetting {
+    Minutes(AstSessionPolicyMinutes),
+    /// `ALLOWED_SECONDARY_ROLES`
+    AllowedSecondaryRoles,
+    /// `BLOCKED_SECONDARY_ROLES`
+    BlockedSecondaryRoles,
+    /// `AGENT_RESTRICTED_SESSION_SCOPE`
+    AgentRestrictedSessionScope,
+}
+
+impl AstSessionPolicySetting {
+    /// The setting a property name, upper-cased, names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        AstSessionPolicyMinutes::from_name(name)
+            .map(Self::Minutes)
+            .or(match name {
+                "ALLOWED_SECONDARY_ROLES" => Some(Self::AllowedSecondaryRoles),
+                "BLOCKED_SECONDARY_ROLES" => Some(Self::BlockedSecondaryRoles),
+                "AGENT_RESTRICTED_SESSION_SCOPE" => Some(Self::AgentRestrictedSessionScope),
+                _ => None,
+            })
+    }
 }
 
 /// DROP SESSION POLICY statement.
@@ -13144,8 +16793,8 @@ pub struct AstCreateAuthenticationPolicy {
 
     // Keyword spans (for semantic tracking and governance)
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
-    pub or_alter_span: Option<Span>, // CREATE OR ALTER variant
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub authentication_span: Span, // AUTHENTICATION is an Identifier
     pub policy_span: Span,
@@ -13443,6 +17092,9 @@ pub struct AstAlterAccount {
     pub alter_span: Span,
     /// Span of the ACCOUNT identifier
     pub account_span: Span,
+    /// The account an organization administrator alters (`ALTER ACCOUNT
+    /// acct_1 SET EDITION = …`); `None` for the current account.
+    pub account_name: Option<AstObjectRef>,
     /// Parsed action
     pub action: AstAlterAccountAction,
 }
@@ -13497,6 +17149,19 @@ pub enum AstAlterAccountActionKind {
         properties_span: Span,
         /// Spans of the unset property names.
         property_name_spans: Vec<Span>,
+    },
+    /// `RENAME TO <new_name> [SAVE_OLD_URL = { TRUE | FALSE }]`
+    RenameTo {
+        rename_span: Span,
+        new_name: AstObjectRef,
+        /// The `SAVE_OLD_URL` value.
+        save_old_url: Option<Span>,
+    },
+    /// `DROP OLD [ORGANIZATION] URL`
+    DropOldUrl {
+        drop_span: Span,
+        /// `ORGANIZATION`, where the organization URL is dropped.
+        organization_span: Option<Span>,
     },
 }
 
@@ -13579,7 +17244,8 @@ pub struct AstCreateApiIntegration {
 
     // Keyword spans (for semantic tracking)
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub api_span: Span, // "API" is Identifier, not Keyword!
     pub integration_span: Span,
@@ -13625,6 +17291,10 @@ pub struct AstCreateApiIntegration {
 
     /// API_USER_AUTHENTICATION = (TYPE = snowflake_github_app)
     pub api_user_authentication_span: Option<Span>,
+
+    /// The properties of `API_USER_AUTHENTICATION = ( … )`: `TYPE`, and
+    /// the OAuth client and endpoints (`OAUTH_CLIENT_ID`, …).
+    pub api_user_authentication: Vec<AstObjectProperty>,
 
     /// TLS_TRUSTED_CERTIFICATES = (secret_names)
     pub tls_trusted_certificates_span: Option<Span>,
@@ -13747,6 +17417,16 @@ pub enum AstAlterApiIntegrationActionKind {
     },
 
     /// `SET <property> = <value>` for a property outside the recognized set.
+    /// `SET API_USER_AUTHENTICATION = ( <property> = <value> … )`: the
+    /// properties, read as CREATE reads them.
+    SetUserAuthentication {
+        set_span: Option<Span>,
+        property_span: Span,
+        eq_span: Option<Span>,
+        /// The parentheses and what they hold.
+        value_span: Span,
+        properties: Vec<AstObjectProperty>,
+    },
     /// Recognized structurally (property + value spans) without asserting which
     /// known property it is — an unknown property must never be reported as a
     /// specific one such as API_KEY.
@@ -13857,7 +17537,8 @@ pub struct AstCreateNotificationIntegration {
     pub span: Span,
 
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub notification_span: Span,
     pub integration_span: Span,
@@ -13876,12 +17557,9 @@ pub struct AstCreateNotificationIntegration {
     /// `COMMENT = '...'`
     pub comment_span: Option<Span>,
 
-    /// Unrecognized properties preserved by the defensive-design path.
-    /// Provider-specific properties (`AWS_SNS_TOPIC_ARN`,
-    /// `AZURE_STORAGE_QUEUE_PRIMARY_URI`, `WEBHOOK_URL`, …) are
-    /// captured here today and may be promoted to typed slots when a
-    /// consumer needs them.
-    pub extras: Vec<AstUnknownClause>,
+    /// Every property, in the order written: the ones above and the
+    /// provider's (`AWS_SNS_TOPIC_ARN`, `WEBHOOK_URL`, `ALLOWED_RECIPIENTS`, …).
+    pub properties: Vec<AstObjectProperty>,
 }
 
 /// ALTER NOTIFICATION INTEGRATION statement.
@@ -13990,7 +17668,8 @@ pub struct AstCreateShare {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub share_span: Span,
     pub if_not_exists_span: Option<Span>,
     pub name_span: Span,
@@ -14053,20 +17732,37 @@ pub enum AstAlterShareActionKind {
         unset_span: Span,
         properties_span: Span,
     },
-    /// Databricks `ADD <object kind> name [AS alias] [PARTITION (…)] …`
+    /// Databricks `ADD [<object kind>] name [COMMENT '…'] [PARTITION (…)]
+    /// [AS alias] [WITH HISTORY | WITHOUT HISTORY]`: a table where no kind
+    /// is written.
     AddObject {
         add_span: Span,
         kind: AstShareObjectKind,
-        kind_span: Span,
+        /// The kind's words; `None` for a table written without `TABLE`.
+        kind_span: Option<Span>,
         object: AstObjectRef,
+        /// The string of `COMMENT '…'`.
+        comment: Option<Span>,
+        /// `PARTITION (…)`, from the word through its `)`: the rows of the
+        /// table the share holds.
+        partition: Option<Span>,
+        /// The name `AS` gives the object in the share.
+        shared_as: Option<AstObjectRef>,
+        /// `WITH HISTORY` or `WITHOUT HISTORY`.
+        history: Option<AstShareHistory>,
+        /// The text after what was read, to the statement's end.
+        unread: Option<UnreadText>,
     },
     /// Databricks `REMOVE <object kind> name`
     RemoveObject {
         remove_span: Span,
         kind: AstShareObjectKind,
-        kind_span: Span,
+        /// The kind's words; `None` for a table written without `TABLE`.
+        kind_span: Option<Span>,
         object: AstObjectRef,
     },
+    /// Databricks `[SET] OWNER TO principal`.
+    OwnerTo { principal: Span },
     /// Unrecognized action (defensive)
     Unknown(AstUnknownClause),
 }
@@ -14077,8 +17773,18 @@ pub enum AstShareObjectKind {
     Table,
     Schema,
     View,
+    MaterializedView,
     Volume,
     Model,
+}
+
+/// Whether a table a Databricks share adds is shared with its history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstShareHistory {
+    /// `WITH HISTORY`: recipients read earlier versions too.
+    With,
+    /// `WITHOUT HISTORY`.
+    Without,
 }
 
 /// CREATE DATASHARE statement (Amazon Redshift).
@@ -14095,7 +17801,8 @@ pub struct AstCreateDatashare {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub datashare_span: Span,
     pub if_not_exists_span: Option<Span>,
     pub name_span: Span,
@@ -14195,7 +17902,8 @@ pub struct AstCreateSecurityIntegration {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub security_span: Span,
     pub integration_span: Span,
@@ -14220,6 +17928,94 @@ pub struct AstCreateSecurityIntegration {
     pub properties_span: Option<Span>,
 }
 
+/// CREATE CATALOG INTEGRATION statement (Snowflake): a connection to an
+/// external Apache Iceberg catalog.
+///
+/// ```text
+/// CREATE [OR REPLACE] CATALOG INTEGRATION [IF NOT EXISTS] <name>
+///   CATALOG_SOURCE = { GLUE | ICEBERG_REST | OBJECT_STORE | POLARIS | … }
+///   TABLE_FORMAT = { ICEBERG | DELTA }
+///   [ REST_CONFIG = ( … ) ] [ REST_AUTHENTICATION = ( … ) ]
+///   ENABLED = { TRUE | FALSE } [ REFRESH_INTERVAL_SECONDS = <n> ] [ COMMENT = '…' ]
+/// ```
+#[derive(Debug, Clone)]
+pub struct AstCreateCatalogIntegration {
+    pub node_id: crate::ast::NodeId,
+    pub span: Span,
+    pub create_span: Span,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
+    pub if_not_exists_span: Option<Span>,
+    pub catalog_span: Span,
+    pub integration_span: Span,
+    pub name_span: Span,
+    /// Every property in declaration order; a list such as
+    /// `REST_AUTHENTICATION = ( … )` keeps its own properties.
+    pub properties: Vec<AstObjectProperty>,
+}
+
+/// ALTER CATALOG INTEGRATION statement (Snowflake):
+/// `ALTER CATALOG INTEGRATION [IF EXISTS] <name> SET <property> = <value> …`.
+#[derive(Debug, Clone)]
+pub struct AstAlterCatalogIntegration {
+    pub node_id: crate::ast::NodeId,
+    pub span: Span,
+    pub alter_span: Span,
+    pub catalog_span: Span,
+    pub integration_span: Span,
+    pub if_exists_span: Option<Span>,
+    pub name_span: Span,
+    pub set_span: Span,
+    /// The properties `SET` writes, as [`AstCreateCatalogIntegration::properties`].
+    pub properties: Vec<AstObjectProperty>,
+}
+
+/// CREATE MCP SERVER statement (Snowflake): an MCP server Snowflake hosts,
+/// whose tools a YAML specification lists.
+///
+/// ```text
+/// CREATE [OR REPLACE] MCP SERVER [IF NOT EXISTS] <name>
+///   FROM SPECIFICATION $$<specification_yaml>$$
+/// ```
+#[derive(Debug, Clone)]
+pub struct AstCreateMcpServer {
+    pub node_id: crate::ast::NodeId,
+    pub span: Span,
+    pub create_span: Span,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
+    pub if_not_exists_span: Option<Span>,
+    pub name_span: Span,
+    /// The specification string, quotes included.
+    pub specification_span: Span,
+    /// The specification's text, its quoting removed; `None` where the
+    /// string cannot be decoded.
+    pub specification: Option<String>,
+}
+
+/// CREATE EXTERNAL MCP SERVER statement (Snowflake): a connection to an MCP
+/// server outside Snowflake, reached through an API integration.
+///
+/// ```text
+/// CREATE EXTERNAL MCP SERVER <name>
+///   WITH DISPLAY_NAME = '…' URL = '…' API_INTEGRATION = <integration>
+/// ```
+#[derive(Debug, Clone)]
+pub struct AstCreateExternalMcpServer {
+    pub node_id: crate::ast::NodeId,
+    pub span: Span,
+    pub create_span: Span,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
+    pub if_not_exists_span: Option<Span>,
+    pub external_span: Span,
+    pub name_span: Span,
+    pub with_span: Option<Span>,
+    /// `DISPLAY_NAME`, `URL`, `API_INTEGRATION` and any other property, in
+    /// declaration order.
+    pub properties: Vec<AstObjectProperty>,
+}
+
 /// ALTER SECURITY INTEGRATION statement (Snowflake).
 ///
 /// Syntax: `ALTER SECURITY INTEGRATION [IF EXISTS] <name> { SET | UNSET } <props>`
@@ -14242,12 +18038,31 @@ pub struct AstAlterSecurityIntegrationAction {
     pub kind: AstAlterSecurityIntegrationActionKind,
 }
 
+/// One entry of a parenthesized property list (`TBLPROPERTIES (…)`):
+/// `'key' = value`, `key = value`, `key value`, or a key alone.
+#[derive(Debug, Clone)]
+pub struct AstTableProperty {
+    /// The entry, from its key through its value.
+    pub span: Span,
+    /// The key as written: a string, or a name with its dotted parts.
+    pub key_span: Span,
+    /// The value, read as an expression. `None` for a key alone and for a
+    /// value that is not one expression.
+    pub value: Option<AstExpr>,
+}
+
 /// One `<name> [= <value>]` property in a security-integration body.
 /// `value_span` is `None` when the property appears without `=`.
 #[derive(Debug, Clone)]
 pub struct AstObjectProperty {
     pub name_span: Span,
     pub value_span: Option<Span>,
+    /// The properties of a value written as a list of them, `( <name> =
+    /// <value> … )`; empty for any other value.
+    pub properties: Vec<AstObjectProperty>,
+    /// Each value of a value written as a list of values, `( <value>, … )`;
+    /// empty for any other value.
+    pub items: Vec<Span>,
 }
 
 #[derive(Debug, Clone)]
@@ -14291,7 +18106,8 @@ pub struct AstCreateNetworkRule {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub network_span: Span,
     pub rule_span: Span,
     pub if_not_exists_span: Option<Span>,
@@ -14359,7 +18175,8 @@ pub struct AstCreateResourceMonitor {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub resource_span: Span,
     pub monitor_span: Span,
     pub if_not_exists_span: Option<Span>,
@@ -14429,8 +18246,8 @@ pub struct AstCreateComputePool {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    /// Optional `OR REPLACE` span (Snowflake).
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub compute_span: Span,
     pub pool_span: Span,
     pub if_not_exists_span: Option<Span>,
@@ -14500,7 +18317,8 @@ pub struct AstCreateGitRepository {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub git_span: Span,
     pub repository_span: Span,
     pub if_not_exists_span: Option<Span>,
@@ -14561,13 +18379,14 @@ pub struct AstAlterGitRepository {
 ///
 /// An image repository is an OCI registry that container services pull images
 /// from. It has no governance value-slots (only COMMENT / TAG); recognition is
-/// its existence and whether it replaces an existing registry (`or_replace`).
+/// its existence and whether it replaces an existing registry (`or_clause`).
 #[derive(Debug, Clone)]
 pub struct AstCreateImageRepository {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub image_span: Span,
     pub repository_span: Span,
     pub if_not_exists_span: Option<Span>,
@@ -14619,7 +18438,8 @@ pub struct AstCreateStreamlit {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub streamlit_span: Span,
     pub if_not_exists_span: Option<Span>,
     pub name_span: Span,
@@ -14675,7 +18495,8 @@ pub struct AstCreateService {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub service_span: Span,
     pub if_not_exists_span: Option<Span>,
     pub name_span: Span,
@@ -14740,7 +18561,8 @@ pub struct AstCreateNotebook {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub notebook_span: Span,
     pub if_not_exists_span: Option<Span>,
     pub name_span: Span,
@@ -14778,6 +18600,79 @@ pub struct AstAlterNotebook {
     pub external_access_integrations_span: Option<Span>,
 }
 
+/// CREATE SNAPSHOT statement (Snowflake): a copy of a service's block
+/// storage volume.
+///
+/// Syntax: `CREATE [OR REPLACE] SNAPSHOT [IF NOT EXISTS] <name> FROM SERVICE
+/// <service> VOLUME "<volume>" INSTANCE <n> [COMMENT = '<text>'] [[WITH] TAG
+/// (…)]`
+#[derive(Debug, Clone)]
+pub struct AstCreateSnapshot {
+    pub node_id: crate::ast::NodeId,
+    pub span: Span,
+    pub create_span: Span,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
+    pub snapshot_span: Span,
+    pub if_not_exists_span: Option<Span>,
+    pub name_span: Span,
+    /// The service whose volume is copied, after `FROM SERVICE`.
+    pub service_span: Option<Span>,
+    /// The volume, after `VOLUME`.
+    pub volume_span: Option<Span>,
+    /// The service instance, after `INSTANCE`.
+    pub instance_span: Option<Span>,
+    /// Every `<name> [= <value>]` property after the clauses above.
+    pub properties: Vec<AstObjectProperty>,
+}
+
+/// CREATE CONTACT statement (Snowflake): whom to reach about an object.
+///
+/// Syntax: `CREATE [OR REPLACE] CONTACT [IF NOT EXISTS] <name> [SET] { USERS
+/// = ( '<user>' [, …] ) | EMAIL_DISTRIBUTION_LIST = '<email>' | URL =
+/// '<url>' } [COMMENT = '<text>']`
+#[derive(Debug, Clone)]
+pub struct AstCreateContact {
+    pub node_id: crate::ast::NodeId,
+    pub span: Span,
+    pub create_span: Span,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
+    pub contact_span: Span,
+    pub if_not_exists_span: Option<Span>,
+    pub name_span: Span,
+    /// `SET`, where written before the properties.
+    pub set_span: Option<Span>,
+    pub properties: Vec<AstObjectProperty>,
+}
+
+/// What an `ALTER` of a Snowflake object read as a property bag does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstNamedObjectAlterAction {
+    /// `SET <props>`
+    Set,
+    /// `UNSET <props>`
+    Unset,
+    /// `RENAME TO <new_name>`
+    RenameTo { new_name_span: Span },
+}
+
+/// `ALTER SNAPSHOT` or `ALTER CONTACT` (Snowflake): `ALTER <kind> [IF EXISTS]
+/// <name> { SET <props> | UNSET <props> | RENAME TO <new_name> }`.
+#[derive(Debug, Clone)]
+pub struct AstAlterNamedObject {
+    pub node_id: crate::ast::NodeId,
+    pub span: Span,
+    pub alter_span: Span,
+    /// The object's kind word: `SNAPSHOT`, `CONTACT`.
+    pub kind_span: Span,
+    pub if_exists_span: Option<Span>,
+    pub name_span: Span,
+    pub action: AstNamedObjectAlterAction,
+    /// The properties a `SET` or an `UNSET` names (empty otherwise).
+    pub properties: Vec<AstObjectProperty>,
+}
+
 /// One entry of a CREATE SEMANTIC VIEW `TABLES (...)` block: a logical table
 /// the model is built over and the physical table it references.
 #[derive(Debug, Clone, Copy)]
@@ -14809,7 +18704,8 @@ pub struct AstSemanticViewTable {
 pub struct AstCreateSemanticView {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub name_span: Span,
     /// The base-table access surface (TABLES block entries).
@@ -14870,7 +18766,8 @@ pub struct AstAlterSemanticView {
 pub struct AstCreateCortexSearchService {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub name_span: Span,
     /// `EMBEDDING_MODEL = '<model>'` value span when present.
@@ -14886,10 +18783,20 @@ pub enum AstCortexSearchServiceAction {
     Set,
     /// `UNSET <props>`
     Unset,
-    /// `RESUME` — resumes the refresh schedule.
-    Resume,
-    /// `SUSPEND` — suspends the refresh schedule.
-    Suspend,
+    /// `RESUME [INDEXING | SERVING]`
+    Resume { scope: Option<AstCortexSearchScope> },
+    /// `SUSPEND [INDEXING | SERVING]`
+    Suspend { scope: Option<AstCortexSearchScope> },
+}
+
+/// The layer of a Cortex Search service a `SUSPEND` or `RESUME` names;
+/// with none written, both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AstCortexSearchScope {
+    /// `INDEXING`: the refreshes that keep the index up to date.
+    Indexing,
+    /// `SERVING`: the queries the service answers.
+    Serving,
 }
 
 /// ALTER CORTEX SEARCH SERVICE statement (Snowflake).
@@ -14926,7 +18833,8 @@ pub struct AstAlterCortexSearchService {
 pub struct AstCreateApplication {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub name_span: Span,
     /// The app was installed `FROM LISTING` (external marketplace) rather than
@@ -14981,7 +18889,8 @@ pub struct AstAlterApplication {
 pub struct AstCreateApplicationPackage {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub name_span: Span,
     /// `DISTRIBUTION = <value>` value span when present.
@@ -15023,7 +18932,8 @@ pub struct AstAlterApplicationPackage {
 pub struct AstCreateListing {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub name_span: Span,
     /// `EXTERNAL` — published to the public Marketplace (vs an internal data
@@ -15043,7 +18953,11 @@ pub enum AstListingAction {
     Set,
     /// `UNSET <props>`
     Unset,
-    /// Any other recognized alter form (`PUBLISH`, `UNPUBLISH`, `ADD VERSION`,
+    /// `PUBLISH`: the listing becomes discoverable.
+    Publish,
+    /// `UNPUBLISH`: new consumers no longer discover the listing.
+    Unpublish,
+    /// Any other recognized alter form (`REVIEW`, `ADD VERSION`,
     /// `AS <manifest>`, `RENAME`, …), consumed to the statement terminator.
     Other,
 }
@@ -15053,7 +18967,8 @@ pub enum AstListingAction {
 /// Syntax:
 /// ```text
 /// ALTER LISTING [IF EXISTS] <name>
-///   { SET <props> | UNSET <props> | PUBLISH | UNPUBLISH | ... }
+///   { SET <props> | UNSET <props> | PUBLISH | UNPUBLISH
+///   | AS <manifest> [ PUBLISH = … ] [ … ] | ... }
 /// ```
 #[derive(Debug, Clone)]
 pub struct AstAlterListing {
@@ -15062,7 +18977,8 @@ pub struct AstAlterListing {
     pub if_exists_span: Option<Span>,
     pub name_span: Span,
     pub action: AstListingAction,
-    /// `SET PUBLISH = <value>` value span (SET only).
+    /// The value span of the `PUBLISH = <value>` written after `SET` or
+    /// after `AS <manifest>`.
     pub publish_span: Option<Span>,
 }
 
@@ -15082,7 +18998,8 @@ pub struct AstAlterListing {
 pub struct AstCreateManagedAccount {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub name_span: Span,
     /// `TYPE = <value>` value span when present (normally `READER`).
@@ -15144,8 +19061,8 @@ pub struct AstStageRef {
 pub struct AstCreateExternalFunction {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
-    /// `OR REPLACE` span when present.
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// `SECURE` span when present.
     pub secure_span: Option<Span>,
     /// The (possibly qualified) function name.
@@ -15222,7 +19139,8 @@ pub struct AstExecuteImmediateFrom {
 pub struct AstCreateAccount {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub name_span: Span,
 }
@@ -15245,7 +19163,8 @@ pub struct AstCreateAlert {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub alert_span: Span,
     pub if_not_exists_span: Option<Span>,
     pub name_span: Span,
@@ -15259,16 +19178,16 @@ pub struct AstCreateAlert {
     pub comment_span: Option<Span>,
     /// `IF` keyword span.
     pub if_span: Option<Span>,
-    /// `( EXISTS ( <query> ) )` condition span (balanced parens).
+    /// `( EXISTS ( <statement> ) )` condition span (balanced parens).
     pub condition_span: Option<Span>,
-    /// The condition inside the parentheses; `None` where it did not parse
-    /// (`condition_span` still covers it).
-    pub condition: Option<Box<AstExpr>>,
+    /// The statement the condition's `EXISTS ( … )` holds (a SELECT, SHOW or
+    /// CALL), or the condition's text, unread, where it did not read.
+    pub condition: Option<Result<Box<AstStmt>, UnreadText>>,
     /// `THEN` keyword span.
     pub then_span: Option<Span>,
     /// The action SQL after THEN: `Ok` when parsed, `Err(span)` when the
     /// body could not be parsed, `None` when absent.
-    pub action: Option<Result<Box<AstStmt>, Span>>,
+    pub action: Option<Result<Box<AstStmt>, UnreadText>>,
 }
 
 /// ALTER ALERT statement (Snowflake).
@@ -15313,18 +19232,19 @@ pub enum AstAlterAlertActionKind {
         unset_span: Span,
         property_name_spans: Vec<Span>,
     },
-    /// `MODIFY CONDITION EXISTS ( <query> )`
+    /// `MODIFY CONDITION EXISTS ( <statement> )`
     ModifyCondition {
         modify_span: Span,
         condition_span: Span,
-        /// The condition; `None` where its text did not parse.
-        condition: Option<Box<AstExpr>>,
+        /// The statement the `EXISTS ( … )` holds (a SELECT, SHOW or CALL), or
+        /// the condition's text, unread, where it did not read.
+        condition: Result<Box<AstStmt>, UnreadText>,
     },
     /// MODIFY ACTION <action_statement>
     ModifyAction {
         modify_span: Span,
         action_span: Span,
-        body: Result<Box<AstStmt>, Span>,
+        body: Result<Box<AstStmt>, UnreadText>,
     },
 }
 
@@ -15342,7 +19262,8 @@ pub struct AstCreateJoinPolicy {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// `JOIN` is an Identifier token here, not a Keyword.
     pub join_span: Span,
     pub policy_span: Span,
@@ -15438,7 +19359,8 @@ pub struct AstCreateDataMetricFunction {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// `SECURE` modifier — hides the function definition.
     pub secure_span: Option<Span>,
     /// `DATA` / `METRIC` are Identifier tokens; `FUNCTION` is a Keyword.
@@ -15468,7 +19390,8 @@ pub struct AstCreateSecret {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub secret_span: Span,
     pub if_not_exists_span: Option<Span>,
     pub name_span: Span,
@@ -15588,6 +19511,24 @@ pub enum AstReplicationFailoverGroupActionKind {
     },
     /// `MOVE DATABASES <list> TO REPLICATION GROUP <name>`
     Move { move_span: Span, body_span: Span },
+    /// `REFRESH`: a secondary group copies the primary's objects now.
+    Refresh { refresh_span: Span },
+    /// `SUSPEND [IMMEDIATE]`: a secondary group stops its scheduled
+    /// refreshes; `IMMEDIATE` also cancels one in progress.
+    Suspend {
+        suspend_span: Span,
+        immediate_span: Option<Span>,
+    },
+    /// `RESUME`: a secondary group starts its scheduled refreshes again.
+    Resume { resume_span: Span },
+    /// `PRIMARY`: a secondary failover group becomes the primary.
+    Primary { primary_span: Span },
+    /// `RENAME TO <new_name>`
+    RenameTo {
+        rename_span: Span,
+        to_span: Span,
+        new_name_span: Span,
+    },
     /// Unrecognized action (defensive)
     Unknown(AstUnknownClause),
 }
@@ -15609,8 +19550,8 @@ pub struct AstCreateReplicationFailoverGroup {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub create_span: Span,
-    /// Optional `OR REPLACE` span (Snowflake).
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// `REPLICATION` or `FAILOVER` (Identifier) — the group-type discriminator.
     pub group_type_span: Span,
     pub group_keyword_span: Span,
@@ -15687,7 +19628,8 @@ pub struct AstCreatePasswordPolicy {
 
     // Keyword spans (for semantic tracking and governance)
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub password_span: Span, // PASSWORD is Identifier, not Keyword!
     pub policy_span: Span,
@@ -16039,7 +19981,8 @@ pub struct AstCreateAggregationPolicy {
 
     // Keyword spans
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub aggregation_span: Span, // AGGREGATION is Identifier!
     pub policy_span: Span,
@@ -16235,7 +20178,8 @@ pub struct AstCreateProjectionPolicy {
 
     // Keyword spans (for semantic tracking and governance)
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub projection_span: Span, // PROJECTION is Identifier, not Keyword!
     pub policy_span: Span,
@@ -16437,7 +20381,8 @@ pub struct AstCreateStorageIntegration {
 
     // Keyword spans
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     pub storage_span: Span,
     pub integration_span: Span,
@@ -16577,6 +20522,15 @@ pub enum AstAlterStorageIntegrationActionKind {
         value_span: Span,
     },
 
+    /// SET ACTIVE = '<storage_location_name>': the location a
+    /// multi-location storage integration uses.
+    SetActive {
+        set_span: Option<Span>,
+        property_span: Span,
+        eq_span: Option<Span>,
+        value_span: Span,
+    },
+
     /// SET COMMENT = '...'
     SetComment {
         set_span: Option<Span>,
@@ -16669,7 +20623,8 @@ pub struct AstCreateExternalAccessIntegration {
 
     // Keyword spans
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub if_not_exists_span: Option<Span>,
     /// "EXTERNAL" is Identifier, not Keyword
     pub external_span: Span,
@@ -17031,6 +20986,15 @@ pub struct AstReturningItem {
 /// - CREATE DATABASE name FROM SHARE provider.share_name
 /// - `CREATE DATABASE name FROM LISTING listing_name [FILTERS]`
 /// - CREATE DATABASE name AS REPLICA OF account.db
+///
+/// T-SQL:
+/// - `CREATE DATABASE name [CONTAINMENT = …] [ON … [LOG ON …]] [COLLATE c] [WITH option, …]`
+/// - `CREATE DATABASE name ON … FOR {ATTACH [WITH …] | ATTACH_REBUILD_LOG}`
+/// - `CREATE DATABASE name ON … AS SNAPSHOT OF source`
+/// - `CREATE DATABASE name [COLLATE c] [(option, …)] [WITH option, …]` and
+///   `CREATE DATABASE name AS COPY OF [server.]source [(…)] [WITH (…)]` (Azure SQL)
+///
+/// PostgreSQL and Redshift: `CREATE DATABASE name [WITH] [OWNER [=] user] …`
 #[derive(Debug, Clone)]
 pub struct AstCreateDatabase {
     pub node_id: crate::ast::NodeId,
@@ -17038,8 +21002,8 @@ pub struct AstCreateDatabase {
     pub span: Span,
     /// Span covering CREATE keyword
     pub create_span: Span,
-    /// Optional OR REPLACE span
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// Optional TRANSIENT span
     pub transient_span: Option<Span>,
     /// Span covering DATABASE keyword
@@ -17050,8 +21014,11 @@ pub struct AstCreateDatabase {
     pub name_span: Span,
     /// The creation variant
     pub variant: AstCreateDatabaseVariant,
-    /// Optional properties span (DATA_RETENTION_TIME_IN_DAYS, etc.)
-    pub properties_span: Option<Span>,
+    /// Each list of files T-SQL writes, in order.
+    pub files: Vec<AstDatabaseFiles>,
+    /// Each property written (`DATA_RETENTION_TIME_IN_DAYS = 1`,
+    /// `TRUSTWORTHY ON`, `OWNER bob`, …), in order.
+    pub properties: Vec<Span>,
     /// Optional COMMENT clause span
     pub comment_span: Option<Span>,
     /// Optional TAG clause span
@@ -17062,11 +21029,72 @@ pub struct AstCreateDatabase {
     pub extras: Vec<AstUnknownClause>,
 }
 
+/// One list of files of a T-SQL `CREATE DATABASE`.
+#[derive(Debug, Clone)]
+pub struct AstDatabaseFiles {
+    /// Span covering the list and the words before it
+    pub span: Span,
+    /// What the files are of
+    pub of: AstDatabaseFilesOf,
+    /// Each `(NAME = …, FILENAME = …, …)`, in order
+    pub files: Vec<Span>,
+}
+
+/// What a list of [`AstDatabaseFiles`] is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstDatabaseFilesOf {
+    /// `ON [PRIMARY]`: the primary filegroup
+    Primary,
+    /// `FILEGROUP name [CONTAINS {FILESTREAM | MEMORY_OPTIMIZED_DATA}] [DEFAULT]`
+    Filegroup {
+        /// Span covering the filegroup's name
+        name_span: Span,
+        /// Span covering `CONTAINS …`
+        contains_span: Option<Span>,
+        /// True if DEFAULT is present
+        is_default: bool,
+    },
+    /// `LOG ON`: the log
+    Log,
+}
+
 /// Variants for CREATE DATABASE
 #[derive(Debug, Clone)]
 pub enum AstCreateDatabaseVariant {
     /// Standard CREATE DATABASE (no CLONE, FROM SHARE, etc.)
     Standard,
+    /// T-SQL CREATE DATABASE ... ON ... FOR ATTACH or FOR ATTACH_REBUILD_LOG
+    Attach {
+        /// Span covering FOR ATTACH or FOR ATTACH_REBUILD_LOG
+        for_attach_span: Span,
+        /// True for ATTACH_REBUILD_LOG
+        rebuild_log: bool,
+    },
+    /// T-SQL CREATE DATABASE ... ON ... AS SNAPSHOT OF source
+    Snapshot {
+        /// Span covering AS SNAPSHOT OF keywords
+        as_snapshot_span: Span,
+        /// Span covering the source database name
+        source_span: Span,
+    },
+    /// Azure SQL CREATE DATABASE ... AS COPY OF [server.]source
+    Copy {
+        /// Span covering AS COPY OF keywords
+        as_copy_span: Span,
+        /// Span covering the source database reference
+        source_span: Span,
+    },
+    /// Redshift CREATE DATABASE ... [WITH PERMISSIONS] FROM DATASHARE share OF [ACCOUNT id] NAMESPACE id
+    FromDatashare {
+        /// Span covering WITH PERMISSIONS
+        permissions_span: Option<Span>,
+        /// Span covering FROM DATASHARE keywords
+        from_datashare_span: Span,
+        /// Span covering the datashare's name
+        share_name_span: Span,
+        /// Span covering the producer after OF
+        producer_span: Span,
+    },
     /// CREATE DATABASE ... CLONE source [AT|BEFORE (...)] [IGNORE TABLES WITH INSUFFICIENT DATA RETENTION]
     Clone {
         /// Span covering CLONE keyword
@@ -17221,6 +21249,13 @@ pub enum AstAlterDatabaseActionKind {
     },
     /// PRIMARY
     Primary { primary_span: Span },
+    /// SQL Server `MODIFY NAME = new_name`: the database renamed.
+    ModifyName {
+        modify_span: Span,
+        /// The `NAME` keyword.
+        name_keyword_span: Span,
+        new_name_span: Span,
+    },
     /// Unknown action (defensive design)
     Unknown(AstUnknownClause),
 }
@@ -17268,20 +21303,23 @@ pub struct AstCreateSchema {
     pub span: Span,
     /// Span covering CREATE keyword
     pub create_span: Span,
-    /// Optional OR REPLACE span
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// Optional TRANSIENT span
     pub transient_span: Option<Span>,
     /// Span covering SCHEMA keyword
     pub schema_span: Span,
     /// Optional IF NOT EXISTS span
     pub if_not_exists_span: Option<Span>,
-    /// Span covering the schema name (may be qualified: db.schema)
+    /// Span covering the schema name (may be qualified: db.schema). Where
+    /// the statement writes `AUTHORIZATION owner` and no schema name, the
+    /// owner's name, which the schema takes.
     pub name_span: Span,
     /// The creation variant
     pub variant: AstCreateSchemaVariant,
-    /// Optional properties span (DATA_RETENTION_TIME_IN_DAYS, etc.)
-    pub properties_span: Option<Span>,
+    /// Each `KEY = value` property (`DATA_RETENTION_TIME_IN_DAYS = 1`, …), in
+    /// order, on either side of `WITH MANAGED ACCESS`.
+    pub properties: Vec<Span>,
     /// Optional WITH MANAGED ACCESS span (Snowflake)
     pub with_managed_access_span: Option<Span>,
     /// Optional MANAGED LOCATION clause span (Databricks Unity Catalog)
@@ -17298,8 +21336,14 @@ pub struct AstCreateSchema {
     pub tag_span: Option<Span>,
     /// The tags of the TAG clause, each name read as an object name.
     pub tags: Vec<AstTagRef>,
-    /// The role named by `AUTHORIZATION role` (PostgreSQL), as written.
+    /// The owner named by `AUTHORIZATION owner` (T-SQL, PostgreSQL), as
+    /// written.
     pub authorization: Option<Span>,
+    /// Whether schema elements follow the statement with no terminator
+    /// between (T-SQL): the `CREATE TABLE`, `CREATE VIEW`, `GRANT`,
+    /// `REVOKE` and `DENY` statements after it, each a statement of its
+    /// own, make and name their objects in the new schema.
+    pub elements_follow: bool,
     /// Unknown properties/clauses (defensive design)
     pub extras: Vec<AstUnknownClause>,
 }
@@ -17423,6 +21467,13 @@ pub enum AstAlterSchemaActionKind {
         unset_span: Span,
         managed_access_span: Span,
     },
+    /// Databricks `SET MANAGED LOCATION '<path>'`: where the schema's
+    /// managed tables are stored.
+    SetManagedLocation {
+        set_span: Span,
+        /// The path's string literal.
+        location_span: Span,
+    },
     /// SET DBPROPERTIES (key = val, ...) (Databricks)
     SetDbProperties {
         set_span: Option<Span>,
@@ -17460,8 +21511,37 @@ pub enum AstAlterSchemaActionKind {
         tags_span: Span,
         tag_list_span: Span,
     },
+    /// T-SQL `TRANSFER [<entity type> ::] securable`: a securable moved
+    /// into the schema from the schema its name is written with.
+    Transfer {
+        transfer_span: Span,
+        /// The entity type written before `::`; `None` where the statement
+        /// writes none, which T-SQL reads as an object.
+        entity: Option<AstSchemaTransferEntity>,
+        /// The securable's name, with the schema it leaves.
+        securable_span: Span,
+    },
     /// Unknown action (defensive design)
     Unknown(AstUnknownClause),
+}
+
+/// The entity type of a T-SQL `ALTER SCHEMA … TRANSFER`, as written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AstSchemaTransferEntity {
+    pub kind: AstSchemaTransferEntityKind,
+    /// The entity type's words and the `::` after them.
+    pub span: Span,
+}
+
+/// Which class of securable a T-SQL `ALTER SCHEMA … TRANSFER` moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstSchemaTransferEntityKind {
+    /// `OBJECT`: a table, view, routine, synonym or queue.
+    Object,
+    /// `TYPE`: a user-defined type.
+    Type,
+    /// `XML SCHEMA COLLECTION`.
+    XmlSchemaCollection,
 }
 
 /// DROP SCHEMA statement.
@@ -17496,7 +21576,8 @@ pub struct AstUndropSchema {
     pub name_span: Span,
 }
 
-/// UNDROP TABLE statement.
+/// UNDROP TABLE statement. Databricks also restores a materialized view
+/// with it, and names the relation by its id.
 #[derive(Debug, Clone)]
 pub struct AstUndropTable {
     pub node_id: crate::ast::NodeId,
@@ -17504,10 +21585,30 @@ pub struct AstUndropTable {
     pub span: Span,
     /// Span covering UNDROP keyword
     pub undrop_span: Span,
-    /// Span covering TABLE keyword
+    /// Span covering the `TABLE` keyword, `MATERIALIZED VIEW` or `VOLUME`
     pub table_span: Span,
-    /// Span covering the table name (may be qualified)
-    pub name_span: Span,
+    /// What the statement restores.
+    pub object: AstUndropObject,
+    /// The relation the statement restores.
+    pub target: AstUndropTarget,
+}
+
+/// What an `UNDROP TABLE`, `UNDROP MATERIALIZED VIEW` or Databricks
+/// `UNDROP VOLUME` restores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstUndropObject {
+    Table,
+    MaterializedView,
+    Volume,
+}
+
+/// How an `UNDROP` names its relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstUndropTarget {
+    /// By name (may be qualified): the name's span.
+    Name(Span),
+    /// `WITH ID '<id>'`: the span of the id string.
+    Id(Span),
 }
 
 /// Snowflake UNDROP TYPE statement
@@ -17551,7 +21652,8 @@ pub struct AstCreateTag {
 
     // Keyword spans
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub tag_span: Span,
     pub if_not_exists_span: Option<Span>,
 
@@ -17753,7 +21855,8 @@ pub struct AstCreateFileFormat {
 
     // Keyword spans
     pub create_span: Span,
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// Span of the TEMP / TEMPORARY / VOLATILE transience keyword, if present
     pub transient_span: Option<Span>,
     /// True when the transience keyword was VOLATILE (no Fail-safe), as
@@ -17862,17 +21965,16 @@ pub enum AstConflictAction {
     },
 }
 
-/// PostgreSQL EXPLAIN statement
-///
-/// Wraps an inner statement (SELECT, INSERT, UPDATE, DELETE) with optional
-/// analysis options. The inner statement is a full AST node, not opaque
-/// text.
+/// `EXPLAIN` of a statement: its plan shown, and with `ANALYZE` on, the
+/// statement run.
 ///
 /// Syntax forms:
 /// - `EXPLAIN SELECT ...`
-/// - `EXPLAIN ANALYZE SELECT ...`
+/// - `EXPLAIN ANALYZE VERBOSE SELECT ...` (PostgreSQL's older form)
 /// - `EXPLAIN (ANALYZE, COSTS, VERBOSE, FORMAT JSON) SELECT ...`
-/// - `EXPLAIN (ANALYZE true, BUFFERS true) SELECT ...`
+/// - `EXPLAIN (ANALYZE false) SELECT ...`
+/// - `EXPLAIN ANALYZE FORMAT = TREE SELECT ...` (MySQL)
+/// - `EXPLAIN FORMATTED SELECT ...` (Databricks)
 #[derive(Debug, Clone)]
 pub struct AstExplain {
     pub node_id: crate::ast::NodeId,
@@ -17882,8 +21984,29 @@ pub struct AstExplain {
     /// Span covering the options portion (ANALYZE keyword or parenthesized options list),
     /// if present. None for bare `EXPLAIN SELECT ...`.
     pub options_span: Option<Span>,
+    /// Its `ANALYZE` option, where one is written.
+    pub analyze: Option<AstExplainAnalyze>,
     /// The inner statement being explained
     pub inner_stmt: Box<AstStmt>,
+}
+
+impl AstExplain {
+    /// Whether the statement it explains runs: its `ANALYZE` option is on.
+    pub fn runs_statement(&self) -> bool {
+        self.analyze.is_some_and(|analyze| analyze.on)
+    }
+}
+
+/// An `EXPLAIN`'s `ANALYZE` option (PostgreSQL, MySQL). PostgreSQL: it
+/// "causes the statement to be actually executed, not only planned".
+#[derive(Debug, Clone, Copy)]
+pub struct AstExplainAnalyze {
+    /// The option as written, its value included: `ANALYZE`, `ANALYSE`,
+    /// `ANALYZE false`.
+    pub span: Span,
+    /// Whether it is on: written alone, or with any value but `false`,
+    /// `off` or `0`.
+    pub on: bool,
 }
 
 /// T-SQL index-type modifier between `CREATE [UNIQUE]` and `INDEX`.
@@ -17910,6 +22033,8 @@ pub struct AstCreateIndex {
     pub span: Span,
     /// Link to CST node for token-level formatting
     pub syntax_id: Option<crate::syntax::SyntaxCreateIndexStmtId>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// True if `UNIQUE` modifier is present
     pub unique: bool,
     /// T-SQL index-type modifier: `CLUSTERED` / `NONCLUSTERED` (None if unspecified)
@@ -17960,21 +22085,31 @@ pub struct AstCreateSynonym {
     pub target_span: Span,
 }
 
-/// PostgreSQL COMMENT ON statement
+/// COMMENT ON statement
 ///
-/// `COMMENT ON {TABLE | COLUMN | INDEX | SCHEMA | DATABASE | FUNCTION | TYPE | ...}
-///     object_name IS {'text' | NULL}`
+/// `COMMENT [IF EXISTS] ON {TABLE | COLUMN | INDEX | SCHEMA | DATABASE | FUNCTION | TYPE | ...}
+///     object IS {'text' | NULL}`
 #[derive(Debug, Clone)]
 pub struct AstCommentOn {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     /// Link to CST node for token-level formatting
     pub syntax_id: Option<crate::syntax::SyntaxCommentOnStmtId>,
-    /// The object kind span (e.g., TABLE, COLUMN, INDEX, FUNCTION, ...)
+    /// Snowflake's `IF EXISTS`
+    pub if_exists: bool,
+    /// The object kind span (e.g., TABLE, COLUMN, FOREIGN DATA WRAPPER, or
+    /// a Snowflake class's name)
     pub object_kind: Span,
-    /// The object name span (may be qualified: `schema.table.column`)
-    pub object_name: Span,
-    /// The comment value span (a string literal or NULL)
+    /// The object as written between its kind and `IS`: its name and what
+    /// follows it (`audit ON orders`, `total(integer)`), or the text in
+    /// place of a name (`(text AS int4)`)
+    pub object: Span,
+    /// The object name span (may be qualified: `schema.table.column`);
+    /// `None` for an operator, a cast, a large object, a transform and a
+    /// type that is not written as a name (`double precision`)
+    pub object_name: Option<Span>,
+    /// The comment value span: a string, NULL, or the placeholder, bind
+    /// variable or template in its place
     pub comment_value: Span,
 }
 
@@ -18000,6 +22135,9 @@ pub struct AstDoBlock {
     /// `None` for opaque/non-block bodies. Not used by the formatter, which
     /// emits [`Self::body_span`] verbatim.
     pub body_stmt: Option<Box<AstStmt>>,
+    /// The text between the block, and the `;` after it, and the closing
+    /// delimiter: no statement of the script.
+    pub unread: Option<UnreadText>,
 }
 
 /// PL/pgSQL `PERFORM query`
@@ -18094,6 +22232,7 @@ pub struct AstAnalyzeStmt {
 /// `CREATE TYPE name AS ENUM ('val1', 'val2', ...)`
 /// `CREATE TYPE name AS (attr type, ...)`
 /// `CREATE TYPE name AS RANGE (SUBTYPE = type, ...)`
+/// T-SQL: `CREATE TYPE name FROM base_type [NULL | NOT NULL]`
 #[derive(Debug, Clone)]
 pub struct AstCreateType {
     pub node_id: crate::ast::NodeId,
@@ -18104,6 +22243,27 @@ pub struct AstCreateType {
     pub type_name: Span,
     /// Span covering the inner content of the parenthesized body (between parens)
     pub body_inner_span: Option<Span>,
+    /// T-SQL `FROM <base type> [NULL | NOT NULL]`: the type is an alias of
+    /// a base type. `None` for every other form.
+    pub alias: Option<AstTypeAlias>,
+}
+
+/// The `FROM <base type> [NULL | NOT NULL]` of a T-SQL alias type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AstTypeAlias {
+    pub from_span: Span,
+    /// The base type, with its length, precision or scale where written.
+    pub base_type_span: Span,
+    /// `NULL` or `NOT NULL`, where written.
+    pub nullability: Option<AstTypeAliasNullability>,
+}
+
+/// Whether a T-SQL alias type says it holds `NULL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AstTypeAliasNullability {
+    /// True for `NOT NULL`, false for `NULL`.
+    pub not_null: bool,
+    pub span: Span,
 }
 
 /// PostgreSQL ALTER TYPE statement
@@ -18122,6 +22282,8 @@ pub struct AstAlterType {
     pub syntax_id: Option<crate::syntax::SyntaxAlterTypeStmtId>,
     /// The type name being altered
     pub type_name: Span,
+    /// The new owner `OWNER TO` names, where the statement changes it.
+    pub owner: Option<Span>,
 }
 
 /// PostgreSQL CREATE EXTENSION statement
@@ -18157,8 +22319,8 @@ pub struct AstCreateSequence {
     pub span: Span,
     /// Link to CST node for token-level formatting
     pub syntax_id: Option<crate::syntax::SyntaxCreateSequenceStmtId>,
-    /// True if OR REPLACE present (Snowflake) — resets the generator counter
-    pub or_replace: bool,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// True if TEMPORARY or TEMP keyword present
     pub temporary: bool,
     /// True if UNLOGGED keyword present
@@ -18292,8 +22454,8 @@ pub struct AstCreatePgTrigger {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
     pub syntax_id: Option<crate::syntax::SyntaxCreatePgTriggerStmtId>,
-    /// True if OR REPLACE present
-    pub or_replace: bool,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// True if CONSTRAINT trigger
     pub is_constraint: bool,
     /// Trigger name span
@@ -18417,7 +22579,8 @@ pub enum PgAlterTableTriggerStateTarget {
 pub struct AstPgCreateRule {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
-    pub or_replace: bool,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub rule_name: Span,
     /// The event's keyword: `SELECT`, `INSERT`, `UPDATE` or `DELETE`.
     pub event: Span,
@@ -18426,10 +22589,9 @@ pub struct AstPgCreateRule {
     pub condition: Option<Box<AstExpr>>,
     /// `true` for `DO INSTEAD`; `false` for `DO ALSO` and a bare `DO`.
     pub instead: bool,
-    /// The commands the rule runs, in order; empty for `NOTHING`, and where
-    /// a command does not parse (the statement is then kept as written, its
-    /// commands unread).
-    pub actions: Vec<AstStmt>,
+    /// The commands the rule runs, in order, empty for `NOTHING`; their
+    /// text, unread, where a command does not parse.
+    pub actions: Result<Vec<AstStmt>, UnreadText>,
 }
 
 /// T-SQL `CREATE RULE name AS <condition>`: a value constraint, bound to
@@ -18521,9 +22683,8 @@ pub struct AstCreatePrincipal {
     pub name_span: Span,
     /// `IF NOT EXISTS` clause present (Snowflake / MySQL).
     pub if_not_exists: bool,
-    /// `OR REPLACE` present (Snowflake `CREATE OR REPLACE DATABASE ROLE`)
-    /// — drops and recreates the principal.
-    pub or_replace: bool,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     pub options: CreatePrincipalOptions,
 }
 
@@ -18819,6 +22980,22 @@ pub struct AstPgSet {
     /// Each schema `SET search_path TO …` names, as written, in order;
     /// empty for `TO DEFAULT` and for every other form.
     pub search_path: Vec<Span>,
+    /// The parameter set, reset or shown, as written (`ROLE`, `SESSION
+    /// AUTHORIZATION`, `search_path`, `TIME ZONE`, `statement_timeout`,
+    /// `spark.sql.ansi.enabled`). None where every parameter is reset or
+    /// shown.
+    pub parameter: Option<Span>,
+    /// The value after `=` or `TO`, or after a parameter written without
+    /// either (`SET TIME ZONE 'UTC'`, `SET ROLE admin`).
+    pub value: Option<AstSettingValue>,
+}
+
+/// A value a `SET` gives a parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AstSettingValue {
+    pub span: Span,
+    /// The kind of the value's one token; `Other` for a value of several.
+    pub kind: AstSettingValueKind,
 }
 
 /// Closed enum of `SET` / `RESET` statement variants, 1:1 with PG
@@ -18826,17 +23003,16 @@ pub struct AstPgSet {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PgSetKind {
     /// `SET [SESSION | LOCAL] ROLE …` — changes the current role for
-    /// permission checks. Drives PG-ROLE-SET.
+    /// permission checks.
     SetRole,
     /// `SET [SESSION | LOCAL] SESSION AUTHORIZATION …` — impersonates
-    /// another database user. Drives PG-ROLE-SET.
+    /// another database user.
     SetSessionAuthorization,
     /// `SET [SESSION | LOCAL] search_path TO …` — modifies object
-    /// resolution scope. Drives PG-SESSION-CHG.
+    /// resolution scope.
     SetSearchPath,
-    /// `SET [SESSION | LOCAL] <other_config> { TO | = } …` —
-    /// catch-all for non-role / non-search_path SETs. Drives
-    /// PG-SESSION-SET.
+    /// `SET [SESSION | LOCAL] <other_config> { TO | = } …` — every other
+    /// parameter.
     SetParameter,
     /// `RESET ROLE`.
     ResetRole,
@@ -18847,8 +23023,11 @@ pub enum PgSetKind {
     /// `RESET <other_config>` — catch-all for non-role / non-search_path
     /// RESETs.
     ResetParameter,
-    /// `RESET ALL`.
+    /// `RESET ALL`, or Databricks' `RESET` alone.
     ResetAll,
+    /// Databricks `SET`, `SET -v` (every parameter) and `SET <key>` (one):
+    /// the values shown, none changed.
+    ShowParameter,
 }
 
 /// PostgreSQL DROP EXTENSION statement.
@@ -19426,6 +23605,11 @@ pub struct AstPgExecute {
     /// ...` (includes the USING keyword). Mutually exclusive with
     /// `args_span` in practice.
     pub using_span: Option<Span>,
+    /// The values bound to the prepared statement's parameters, in order:
+    /// the arguments in parentheses or after `USING`. `Err` where an
+    /// argument in parentheses is not one expression: the text inside the
+    /// parentheses, unread.
+    pub args: Result<Vec<crate::ast::AstExpr>, UnreadText>,
 }
 
 /// DEALLOCATE prepared statement (PostgreSQL).
@@ -19520,28 +23704,60 @@ pub enum PgCopyTarget {
     Placeholder(Span),
 }
 
-/// PostgreSQL REFRESH MATERIALIZED VIEW statement.
+/// `REFRESH`, as PostgreSQL, Redshift and Databricks write it.
 ///
 /// ```sql
-/// REFRESH MATERIALIZED VIEW [ CONCURRENTLY ] name [ WITH [ NO ] DATA ]
+/// REFRESH { MATERIALIZED VIEW | STREAMING TABLE } [ CONCURRENTLY ] name
+///     [ WITH [ NO ] DATA ] [ FULL ] [ WHERE predicate ] [ SYNC | ASYNC ]
+/// REFRESH FOREIGN { CATALOG | SCHEMA | TABLE } name [ RESOLVE DBFS LOCATION ]
+/// REFRESH { TABLE | FUNCTION } name
+/// REFRESH 'path'
 /// ```
 #[derive(Debug, Clone)]
-pub struct AstPgRefreshMatview {
+pub struct AstRefresh {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
-    pub syntax_id: Option<crate::syntax::SyntaxPgRefreshMatviewStmtId>,
-    /// Span covering "MATERIALIZED VIEW" (two tokens)
-    pub materialized_view_span: Span,
-    /// Whether CONCURRENTLY was specified
-    pub concurrently: bool,
-    /// Span of the CONCURRENTLY keyword (if present)
-    pub concurrently_span: Option<Span>,
-    /// Span covering the view name (possibly schema-qualified)
-    pub name_span: Span,
-    /// WITH DATA = Some(true), WITH NO DATA = Some(false), omitted = None
-    pub with_data: Option<bool>,
-    /// Span covering the `WITH [NO] DATA` clause (if present)
-    pub with_data_span: Option<Span>,
+    pub syntax_id: Option<crate::syntax::SyntaxRefreshStmtId>,
+    pub object: AstRefreshObject,
+    /// The words naming the object's kind (`MATERIALIZED VIEW`); none for a
+    /// path.
+    pub object_span: Option<Span>,
+    /// `CONCURRENTLY`.
+    pub concurrently: Option<Span>,
+    /// The object refreshed; absent for a path.
+    pub name: Option<AstObjectRef>,
+    /// The path of `REFRESH '<path>'`.
+    pub path: Option<Span>,
+    /// `WITH DATA` or `WITH NO DATA`.
+    pub with_data: Option<AstRefreshData>,
+    /// `FULL`: every row recomputed from the source.
+    pub full: Option<Span>,
+    /// `WHERE <predicate>`: the rows refreshed.
+    pub predicate: Option<AstRefreshPredicate>,
+    /// `SYNC` or `ASYNC`.
+    pub mode: Option<(AstRefreshMode, Span)>,
+    /// `RESOLVE DBFS LOCATION`.
+    pub resolve_dbfs_location: Option<Span>,
+    /// The text the statement holds that the parser did not read, in written
+    /// order: a clause out of order or unknown, or text after the clauses
+    /// read.
+    pub unread: Vec<UnreadText>,
+}
+
+/// `WITH [NO] DATA` of a `REFRESH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AstRefreshData {
+    /// `WITH DATA`: the view is filled; `WITH NO DATA`: it is left empty.
+    pub populate: bool,
+    pub span: Span,
+}
+
+/// `WHERE <predicate>` of a `REFRESH`.
+#[derive(Debug, Clone)]
+pub struct AstRefreshPredicate {
+    /// From `WHERE` to the predicate's end.
+    pub span: Span,
+    pub expr: Box<AstExpr>,
 }
 
 /// Simple PostgreSQL utility statement — span-based passthrough.
@@ -19627,6 +23843,531 @@ pub struct AstBqExportData {
     pub options_span: Span,
     /// The inner query statement after AS (typically a SELECT)
     pub query: Box<AstStmt>,
+}
+
+/// A Databricks command read whole ([`AstStmt::DbxCommand`]).
+#[derive(Debug, Clone)]
+pub struct AstDbxCommand {
+    pub node_id: crate::ast::NodeId,
+    pub span: Span,
+    pub kind: AstDbxCommandKind,
+    /// The text the command holds that the parser did not read, in written
+    /// order: a clause it does not know, or text after the parts it read.
+    pub unread: Vec<UnreadText>,
+}
+
+/// A column of `CREATE BLOOMFILTER INDEX … FOR COLUMNS (…)` or `DROP
+/// BLOOMFILTER INDEX … FOR COLUMNS (…)`.
+#[derive(Debug, Clone)]
+pub struct AstBloomFilterColumn {
+    pub name: Span,
+    /// The entries of the column's `OPTIONS (…)` (`fpp`, `numItems`).
+    pub options: Vec<AstTableProperty>,
+}
+
+/// What a Databricks command is.
+#[derive(Debug, Clone)]
+pub enum AstDbxCommandKind {
+    /// `{SET | UNSET} TAG ON <securable> <name> <key> [= <value>]`.
+    Tag {
+        unset: bool,
+        securable: AstTagSecurable,
+        /// The object; for a column, the relation that holds it.
+        object: AstObjectRef,
+        /// The column of `ON COLUMN <relation>.<column>`.
+        column: Option<Span>,
+        key: Span,
+        value: Option<Span>,
+    },
+    /// `CREATE WIDGET <type> <name> [DEFAULT <value>] [CHOICES <query>]`.
+    CreateWidget {
+        name: Span,
+        default: Option<Span>,
+        /// The query `CHOICES` runs.
+        choices: Option<Box<AstStmt>>,
+    },
+    /// `REMOVE WIDGET <name>`.
+    RemoveWidget { name: Span },
+    /// `CACHE SELECT … FROM <table> [WHERE …]`: the query whose data the
+    /// disk cache loads.
+    CacheSelect { query: Box<AstStmt> },
+    /// `CLEAR CACHE`.
+    ClearCache,
+    /// `INSERT OVERWRITE [LOCAL] DIRECTORY [<path>] USING <format>
+    /// [OPTIONS (…)] { VALUES … | <query> }`: rows written to files.
+    InsertDirectory {
+        local: bool,
+        /// The path written after `DIRECTORY`; absent where `OPTIONS`
+        /// gives it.
+        path: Option<Span>,
+        /// The format of `USING <format>`.
+        format: Option<Span>,
+        /// The entries of `OPTIONS (…)`.
+        options: Vec<AstTableProperty>,
+        /// The query or `VALUES` rows written, where read.
+        source: Option<Box<AstStmt>>,
+    },
+    /// `CONVERT TO DELTA <table> [NO STATISTICS] [PARTITIONED BY (…)]`.
+    ConvertToDelta {
+        table: AstObjectRef,
+        no_statistics: bool,
+        /// The columns of `PARTITIONED BY (<column> <type>, …)`.
+        partition_columns: Vec<AstAlterTableColumnDef>,
+    },
+    /// `REORG TABLE <table> { [WHERE …] APPLY (PURGE) | APPLY (…) }`.
+    Reorg {
+        table: AstObjectRef,
+        /// The rows of `WHERE <predicate>`.
+        predicate: Option<Box<AstExpr>>,
+        /// What `APPLY (…)` applies, where read.
+        apply: Option<AstReorgApply>,
+    },
+    /// `SYNC { SCHEMA | TABLE } <target> [AS EXTERNAL] FROM <source>
+    /// [SET OWNER <principal>] [DRY RUN]`.
+    Sync {
+        schema: bool,
+        target: AstObjectRef,
+        as_external: bool,
+        source: Option<AstObjectRef>,
+        /// The principal of `SET OWNER`.
+        owner: Option<Span>,
+        dry_run: bool,
+    },
+    /// `GENERATE <mode> FOR TABLE <table>`.
+    Generate { mode: Span, table: AstObjectRef },
+    /// `CREATE BLOOMFILTER INDEX ON [TABLE] <table> FOR COLUMNS (<column>
+    /// [OPTIONS (…)] [, …]) [OPTIONS (…)]`: a Bloom filter index on each
+    /// column listed.
+    CreateBloomFilterIndex {
+        table: AstObjectRef,
+        columns: Vec<AstBloomFilterColumn>,
+        /// The entries of the index's own `OPTIONS (…)`.
+        options: Vec<AstTableProperty>,
+    },
+    /// `DROP BLOOMFILTER INDEX ON [TABLE] <table> [FOR COLUMNS (<column>
+    /// [, …])]`: the table's Bloom filter index on each column listed, or
+    /// on every column.
+    DropBloomFilterIndex {
+        table: AstObjectRef,
+        /// The columns listed; none where the statement lists none.
+        columns: Vec<AstBloomFilterColumn>,
+    },
+    /// `CREATE RECIPIENT [IF NOT EXISTS] <name> [USING ID '<sharing id>']
+    /// [COMMENT …] [PROPERTIES (…)]`.
+    CreateRecipient {
+        name: AstObjectRef,
+        if_not_exists: bool,
+        /// The sharing identifier of `USING ID`: a recipient on Databricks.
+        /// Without it the recipient is an open-sharing one, given a token.
+        using_id: Option<Span>,
+        comment: Option<Span>,
+        /// The entries of `PROPERTIES (…)`.
+        properties: Vec<AstTableProperty>,
+    },
+    /// `ALTER RECIPIENT <name> <action>`.
+    AlterRecipient {
+        name: AstObjectRef,
+        /// The action, where read.
+        action: Option<AstAlterRecipientAction>,
+    },
+    /// `ALTER PROVIDER <name> <action>`.
+    AlterProvider {
+        name: AstObjectRef,
+        /// The action, where read.
+        action: Option<AstAlterProviderAction>,
+    },
+    /// `ANALYZE TABLE <table> [PARTITION (…)] COMPUTE …` or `ANALYZE TABLES
+    /// [{ IN | FROM } <schema>] COMPUTE …`: statistics or storage metrics
+    /// computed.
+    Analyze {
+        /// The table of `ANALYZE TABLE`.
+        table: Option<AstObjectRef>,
+        /// The schema of `ANALYZE TABLES IN <schema>`.
+        schema: Option<AstObjectRef>,
+        /// The entries of `PARTITION (…)`.
+        partition: Vec<AstTableProperty>,
+        /// What `COMPUTE` computes, where read.
+        compute: Option<AstAnalyzeCompute>,
+    },
+    /// `FSCK REPAIR TABLE <table> [<mode>] [DRY RUN]`: entries for files
+    /// that cannot be read removed from a Delta table's log.
+    FsckRepair {
+        table: AstObjectRef,
+        mode: Option<AstFsckMode>,
+        dry_run: bool,
+    },
+    /// `MSCK REPAIR { TABLE <t> | SCHEMA <s> | ANONYMOUS FUNCTION }
+    /// PRIVILEGES`: the privileges held on objects no longer there removed.
+    RepairPrivileges { object: Option<AstObjectRef> },
+    /// `LOAD DATA [LOCAL] INPATH '<path>' [OVERWRITE] INTO TABLE <table>
+    /// [PARTITION (…)]`: files loaded into a table.
+    LoadData {
+        local: bool,
+        path: Span,
+        /// `OVERWRITE`: the table's rows replaced by the files'.
+        overwrite: bool,
+        table: AstObjectRef,
+        /// The entries of `PARTITION (…)`.
+        partition: Vec<AstTableProperty>,
+    },
+    /// `CREATE [OR REPLACE] POLICY <name> ON <securable> …`: an
+    /// attribute-based access policy.
+    CreatePolicy(Box<AstAbacPolicy>),
+    /// `DROP POLICY <name> ON <securable>`.
+    DropPolicy { name: Span, on: AstAbacSecurable },
+    /// `LIST { JAR | JARS | FILE | FILES | ARCHIVE | ARCHIVES } [<path> …]`:
+    /// the files of that kind the session has loaded.
+    ListResources {
+        kind: AstResourceKind,
+        /// Each path, as written; none lists every one.
+        paths: Vec<Span>,
+    },
+    /// `ADD { JAR | JARS | FILE | FILES | ARCHIVE | ARCHIVES } <path> […]`:
+    /// files loaded into the session.
+    AddResource {
+        kind: AstResourceKind,
+        /// Each path, as written.
+        paths: Vec<Span>,
+    },
+}
+
+/// What `REORG TABLE … APPLY (…)` applies.
+#[derive(Debug, Clone)]
+pub enum AstReorgApply {
+    /// `PURGE`: rewrites files without the rows deleted.
+    Purge,
+    /// `UPGRADE UNIFORM (ICEBERG_COMPAT_VERSION = <n>)`.
+    UpgradeUniform { properties: Vec<AstTableProperty> },
+    /// `CHECKPOINT`.
+    Checkpoint,
+    /// `SET PARQUET (FORMAT_VERSION = <n>)`.
+    SetParquet { properties: Vec<AstTableProperty> },
+}
+
+/// What `ANALYZE … COMPUTE` computes.
+#[derive(Debug, Clone)]
+pub enum AstAnalyzeCompute {
+    /// `COMPUTE [DELTA] STATISTICS [NOSCAN | FOR COLUMNS … | FOR ALL
+    /// COLUMNS]`.
+    Statistics {
+        delta: bool,
+        scope: AstStatisticsScope,
+    },
+    /// `COMPUTE STORAGE METRICS`.
+    StorageMetrics,
+}
+
+/// The statistics `COMPUTE STATISTICS` computes.
+#[derive(Debug, Clone)]
+pub enum AstStatisticsScope {
+    /// The table's, nothing written after it.
+    Table,
+    /// `NOSCAN`: its size alone.
+    NoScan,
+    /// `FOR COLUMNS <column>, …`.
+    Columns(Vec<Span>),
+    /// `FOR ALL COLUMNS`.
+    AllColumns,
+}
+
+/// The mode of `FSCK REPAIR TABLE`.
+#[derive(Debug, Clone)]
+pub enum AstFsckMode {
+    /// `METADATA ONLY`.
+    MetadataOnly,
+    /// `VERIFY ALL FILES`.
+    VerifyAllFiles,
+    /// `VERIFY FILES MODIFIED BETWEEN <start> AND <end>`: each timestamp as
+    /// written.
+    VerifyFilesModifiedBetween { start: Span, end: Span },
+}
+
+/// The action of `ALTER RECIPIENT`.
+#[derive(Debug, Clone)]
+pub enum AstAlterRecipientAction {
+    /// `RENAME TO <name>`.
+    RenameTo(AstObjectRef),
+    /// `[SET] OWNER TO <principal>`.
+    OwnerTo { principal: Span },
+    /// `SET PROPERTIES (…)`.
+    SetProperties(Vec<AstTableProperty>),
+    /// `UNSET PROPERTIES (<key>, …)`: each key as written.
+    UnsetProperties(Vec<Span>),
+}
+
+/// The action of `ALTER PROVIDER`.
+#[derive(Debug, Clone)]
+pub enum AstAlterProviderAction {
+    /// `RENAME TO <name>`.
+    RenameTo(AstObjectRef),
+    /// `[SET] OWNER TO <principal>`.
+    OwnerTo { principal: Span },
+}
+
+/// When `REFRESH` returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstRefreshMode {
+    /// `SYNC`: when the refresh is done.
+    Sync,
+    /// `ASYNC`: at once.
+    Async,
+}
+
+/// A Databricks attribute-based access policy: a row filter, a column mask
+/// or a grant, applied to the objects of a securable that match it.
+#[derive(Debug, Clone)]
+pub struct AstAbacPolicy {
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
+    pub name: Span,
+    pub on: AstAbacSecurable,
+    /// `COMMENT '<text>'`.
+    pub comment: Option<Span>,
+    pub kind: AstAbacPolicyKind,
+    /// The principals `TO` names.
+    pub principals: Vec<AstGrantee>,
+    /// The principals `EXCEPT` exempts.
+    pub except: Vec<AstGrantee>,
+    /// The kind of object of `FOR <kind>` (`TABLES`), as written.
+    pub for_kind: Option<Span>,
+    /// The condition of `WHEN`.
+    pub when: Option<Box<AstExpr>>,
+    /// The columns of `MATCH COLUMNS`.
+    pub match_columns: Vec<AstAbacMatch>,
+    /// The arguments of `USING COLUMNS (…)`.
+    pub using_columns: Vec<AstExpr>,
+}
+
+/// The securable a Databricks policy is defined on.
+#[derive(Debug, Clone)]
+pub struct AstAbacSecurable {
+    pub kind: AstAbacSecurableKind,
+    /// Its name; absent for `METASTORE`.
+    pub name: Option<AstObjectRef>,
+}
+
+/// The kind of securable a Databricks policy is defined on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstAbacSecurableKind {
+    Metastore,
+    Catalog,
+    Schema,
+    Table,
+    ModelService,
+    ModelProviderService,
+    McpService,
+    AgentService,
+    Skill,
+}
+
+/// What a Databricks policy does.
+#[derive(Debug, Clone)]
+pub enum AstAbacPolicyKind {
+    /// `ROW FILTER <function>`.
+    RowFilter { function: AstObjectRef },
+    /// `COLUMN MASK <function> … ON COLUMN <alias>`.
+    ColumnMask {
+        function: AstObjectRef,
+        /// The alias of `ON COLUMN`.
+        column: Option<Span>,
+    },
+    /// `GRANT <privilege> [, …]`.
+    Grant { privileges: AstPrivilegeList },
+}
+
+/// One `<condition> [[AS] <alias>]` of a Databricks policy's `MATCH COLUMNS`.
+#[derive(Debug, Clone)]
+pub struct AstAbacMatch {
+    pub condition: AstExpr,
+    pub alias: Option<Span>,
+}
+
+/// A statement does not take an object of this kind where it names one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KindNotTaken;
+
+impl std::fmt::Display for KindNotTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the statement does not take this kind of object here")
+    }
+}
+
+impl std::error::Error for KindNotTaken {}
+
+/// The kind of `table` that `kind` is, where it is one.
+fn narrow_kind<T: Copy>(
+    table: &[(AstObjectKind, T)],
+    kind: &AstObjectKind,
+) -> Result<T, KindNotTaken> {
+    table
+        .iter()
+        .find_map(|(named, narrow)| (named == kind).then_some(*narrow))
+        .ok_or(KindNotTaken)
+}
+
+/// The kinds a Databricks `SET TAG ON` takes, each a kind's words name:
+/// `DATABASE` is a schema and `PROCEDURE` a function there.
+const TAG_SECURABLES: &[(AstObjectKind, AstTagSecurable)] = &[
+    (AstObjectKind::Catalog, AstTagSecurable::Catalog),
+    (AstObjectKind::Schema, AstTagSecurable::Schema),
+    (AstObjectKind::Database, AstTagSecurable::Schema),
+    (AstObjectKind::Table, AstTagSecurable::Table),
+    (AstObjectKind::View, AstTagSecurable::View),
+    (AstObjectKind::Column, AstTagSecurable::Column),
+    (AstObjectKind::Function, AstTagSecurable::Function),
+    (AstObjectKind::Procedure, AstTagSecurable::Function),
+    (AstObjectKind::Volume, AstTagSecurable::Volume),
+    (AstObjectKind::Secret, AstTagSecurable::Secret),
+    (
+        AstObjectKind::ExternalMetadata,
+        AstTagSecurable::ExternalMetadata,
+    ),
+];
+
+impl TryFrom<&AstObjectKind> for AstTagSecurable {
+    type Error = KindNotTaken;
+
+    fn try_from(kind: &AstObjectKind) -> Result<Self, Self::Error> {
+        narrow_kind(TAG_SECURABLES, kind)
+    }
+}
+
+impl From<AstTagSecurable> for AstObjectKind {
+    fn from(securable: AstTagSecurable) -> Self {
+        match securable {
+            AstTagSecurable::Catalog => AstObjectKind::Catalog,
+            AstTagSecurable::Schema => AstObjectKind::Schema,
+            AstTagSecurable::Table => AstObjectKind::Table,
+            AstTagSecurable::View => AstObjectKind::View,
+            AstTagSecurable::Column => AstObjectKind::Column,
+            AstTagSecurable::Function => AstObjectKind::Function,
+            AstTagSecurable::Volume => AstObjectKind::Volume,
+            AstTagSecurable::Secret => AstObjectKind::Secret,
+            AstTagSecurable::ExternalMetadata => AstObjectKind::ExternalMetadata,
+        }
+    }
+}
+
+/// The kinds a Databricks policy is defined on.
+const ABAC_SECURABLES: &[(AstObjectKind, AstAbacSecurableKind)] = &[
+    (AstObjectKind::Metastore, AstAbacSecurableKind::Metastore),
+    (AstObjectKind::Catalog, AstAbacSecurableKind::Catalog),
+    (AstObjectKind::Schema, AstAbacSecurableKind::Schema),
+    (AstObjectKind::Table, AstAbacSecurableKind::Table),
+    (
+        AstObjectKind::ModelService,
+        AstAbacSecurableKind::ModelService,
+    ),
+    (
+        AstObjectKind::ModelProviderService,
+        AstAbacSecurableKind::ModelProviderService,
+    ),
+    (AstObjectKind::McpService, AstAbacSecurableKind::McpService),
+    (
+        AstObjectKind::AgentService,
+        AstAbacSecurableKind::AgentService,
+    ),
+    (AstObjectKind::Skill, AstAbacSecurableKind::Skill),
+];
+
+impl TryFrom<&AstObjectKind> for AstAbacSecurableKind {
+    type Error = KindNotTaken;
+
+    fn try_from(kind: &AstObjectKind) -> Result<Self, Self::Error> {
+        narrow_kind(ABAC_SECURABLES, kind)
+    }
+}
+
+impl From<AstAbacSecurableKind> for AstObjectKind {
+    fn from(securable: AstAbacSecurableKind) -> Self {
+        match securable {
+            AstAbacSecurableKind::Metastore => AstObjectKind::Metastore,
+            AstAbacSecurableKind::Catalog => AstObjectKind::Catalog,
+            AstAbacSecurableKind::Schema => AstObjectKind::Schema,
+            AstAbacSecurableKind::Table => AstObjectKind::Table,
+            AstAbacSecurableKind::ModelService => AstObjectKind::ModelService,
+            AstAbacSecurableKind::ModelProviderService => AstObjectKind::ModelProviderService,
+            AstAbacSecurableKind::McpService => AstObjectKind::McpService,
+            AstAbacSecurableKind::AgentService => AstObjectKind::AgentService,
+            AstAbacSecurableKind::Skill => AstObjectKind::Skill,
+        }
+    }
+}
+
+/// The kinds a Databricks `REFRESH` refreshes by name.
+const REFRESH_OBJECTS: &[(AstObjectKind, AstRefreshObject)] = &[
+    (
+        AstObjectKind::MaterializedView,
+        AstRefreshObject::MaterializedView,
+    ),
+    (
+        AstObjectKind::StreamingTable,
+        AstRefreshObject::StreamingTable,
+    ),
+    (
+        AstObjectKind::ForeignCatalog,
+        AstRefreshObject::ForeignCatalog,
+    ),
+    (
+        AstObjectKind::ForeignSchema,
+        AstRefreshObject::ForeignSchema,
+    ),
+    (AstObjectKind::ForeignTable, AstRefreshObject::ForeignTable),
+    (AstObjectKind::Table, AstRefreshObject::Table),
+    (AstObjectKind::Function, AstRefreshObject::Function),
+];
+
+impl TryFrom<&AstObjectKind> for AstRefreshObject {
+    type Error = KindNotTaken;
+
+    fn try_from(kind: &AstObjectKind) -> Result<Self, Self::Error> {
+        narrow_kind(REFRESH_OBJECTS, kind)
+    }
+}
+
+impl AstRefreshObject {
+    /// The kind of the object refreshed by name; none for a path.
+    pub fn object_kind(self) -> Option<AstObjectKind> {
+        match self {
+            AstRefreshObject::MaterializedView => Some(AstObjectKind::MaterializedView),
+            AstRefreshObject::StreamingTable => Some(AstObjectKind::StreamingTable),
+            AstRefreshObject::ForeignCatalog => Some(AstObjectKind::ForeignCatalog),
+            AstRefreshObject::ForeignSchema => Some(AstObjectKind::ForeignSchema),
+            AstRefreshObject::ForeignTable => Some(AstObjectKind::ForeignTable),
+            AstRefreshObject::Table => Some(AstObjectKind::Table),
+            AstRefreshObject::Function => Some(AstObjectKind::Function),
+            AstRefreshObject::Path => None,
+        }
+    }
+}
+
+/// What a `REFRESH` refreshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstRefreshObject {
+    MaterializedView,
+    StreamingTable,
+    ForeignCatalog,
+    ForeignSchema,
+    ForeignTable,
+    /// `REFRESH TABLE`: the cached data and metadata of a table.
+    Table,
+    Function,
+    /// `REFRESH '<path>'`: the cached data of files at a path.
+    Path,
+}
+
+/// The object a Databricks `SET TAG ON` / `UNSET TAG ON` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstTagSecurable {
+    Catalog,
+    Schema,
+    Table,
+    View,
+    Column,
+    Function,
+    Volume,
+    Secret,
+    ExternalMetadata,
 }
 
 /// BigQuery LOAD DATA statement with structured AST fields.
@@ -19908,20 +24649,146 @@ pub struct AstBqSimpleUtility {
     pub span: Span,
 }
 
-/// Databricks CREATE FLOW statement — span-based passthrough.
-///
-/// Covers Lakeflow/SDP CDC flow definitions, including legacy
-/// `APPLY CHANGES INTO` and modern `AUTO CDC INTO` forms.
+/// A Databricks pipeline flow: `CREATE FLOW <name> [COMMENT '…'] AS {AUTO
+/// CDC [ONCE] | APPLY CHANGES | INSERT [ONCE]} INTO …`, and the statement
+/// `APPLY CHANGES INTO …`.
 #[derive(Debug, Clone)]
 pub struct AstCreateFlow {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// The flow's name (absent for `APPLY CHANGES INTO`, which has none).
     pub name: Option<AstObjectRef>,
+    /// The text of `COMMENT '<text>'`.
+    pub comment: Option<Span>,
+    /// What the flow does with its rows.
+    pub mode: AstFlowMode,
+}
+
+/// What a flow does with its rows.
+#[derive(Debug, Clone)]
+pub enum AstFlowMode {
+    /// `AUTO CDC [ONCE] INTO …`: applies the changes its source records.
+    AutoCdc {
+        /// `ONCE` is written: the flow runs one time.
+        once: bool,
+        changes: Box<AstFlowChanges>,
+    },
+    /// `APPLY CHANGES INTO …`, the older name of `AUTO CDC`.
+    ApplyChanges(Box<AstFlowChanges>),
+    /// `INSERT [ONCE] INTO … BY NAME …`: the insert the flow runs.
+    Insert(Box<AstStmt>),
+}
+
+/// A Databricks streaming table's `FLOW` clause: the flow the table is
+/// defined with, which writes the table and has no name.
+#[derive(Debug, Clone)]
+pub struct AstTableFlow {
+    /// From `FLOW` to the clause's last token; for an insert flow, to its
+    /// `BY NAME`, its query being the table's
+    /// ([`AstCreateTable::ctas_query`]).
+    pub span: Span,
+    pub kind: AstTableFlowKind,
+}
+
+/// What a streaming table's flow does with its rows.
+#[derive(Debug, Clone)]
+pub enum AstTableFlowKind {
+    /// `AUTO CDC [ONCE] FROM …`: the changes its source records, applied by
+    /// key. `changes.target` is `None`.
+    AutoCdc {
+        once: bool,
+        changes: Box<AstFlowChanges>,
+    },
+    /// `INSERT [ONCE] BY NAME <query>`, `REPLACE WHERE <condition> BY NAME
+    /// <query>` or `REPLACE USING (…) SEQUENCE BY <column> BY NAME <query>`.
+    Insert {
+        once: bool,
+        replace: Option<AstInsertReplace>,
+    },
+}
+
+/// The target, source and options of a change flow (`AUTO CDC`, `APPLY
+/// CHANGES`).
+#[derive(Debug, Clone)]
+pub struct AstFlowChanges {
     /// The table `INTO` names.
     pub target: Option<AstObjectRef>,
-    /// The relation `FROM` names; for `STREAM(t)`, the `t` inside.
-    pub source: Option<AstObjectRef>,
+    /// What `FROM` reads.
+    pub source: AstFlowSource,
+    /// The columns of `KEYS (…)`.
+    pub keys: Vec<AstIdentifier>,
+    /// The clauses after `KEYS`.
+    pub options: AstFlowCdcOptions,
+    /// Text after `FROM` the parser does not read.
+    pub unread: Vec<UnreadText>,
+}
+
+/// What a change flow reads.
+#[derive(Debug, Clone)]
+pub enum AstFlowSource {
+    /// A relation, or `STREAM(<relation>)`: its name, where one name is
+    /// written.
+    Relation(Option<AstObjectRef>),
+    /// `STREAM(<call>)`: a streaming read of the rows a table function
+    /// gives (`STREAM(read_files('…'))`).
+    StreamCall(Box<AstExpr>),
+    /// `SNAPSHOT (<query>) [WITH VERSION (<query>)]`.
+    Snapshot {
+        query: Result<Box<AstStmt>, UnreadText>,
+        /// The query that picks the next snapshot's version.
+        version: Option<Result<Box<AstStmt>, UnreadText>>,
+    },
+}
+
+/// The clauses of a change flow after `KEYS (…)`, each where written.
+#[derive(Debug, Clone, Default)]
+pub struct AstFlowCdcOptions {
+    /// `IGNORE NULL UPDATES [ON <columns>]`.
+    pub ignore_null_updates: Option<AstFlowIgnoreNullUpdates>,
+    /// The condition of `APPLY AS DELETE WHEN`.
+    pub apply_as_delete: Option<Box<AstExpr>>,
+    /// The condition of `APPLY AS TRUNCATE WHEN`.
+    pub apply_as_truncate: Option<Box<AstExpr>>,
+    /// The expression of `SEQUENCE BY`.
+    pub sequence_by: Option<Box<AstExpr>>,
+    /// The expression of `SYSTEM SEQUENCE BY`.
+    pub system_sequence_by: Option<Box<AstExpr>>,
+    /// The columns of `COLUMNS`.
+    pub columns: Option<AstFlowColumns>,
+    /// `STORED AS { SCD TYPE <n> | BITEMPORAL }`.
+    pub stored_as: Option<AstFlowStorage>,
+    /// The columns of `TRACK HISTORY ON`.
+    pub track_history: Option<AstFlowColumns>,
+    /// The column of `COLUMNS TO UPDATE`.
+    pub columns_to_update: Option<AstIdentifier>,
+}
+
+/// A change flow's `IGNORE NULL UPDATES [ON <columns>]`: a null in a change
+/// keeps the column's value.
+#[derive(Debug, Clone)]
+pub struct AstFlowIgnoreNullUpdates {
+    /// The columns `ON` names, where written; every column otherwise.
+    pub on: Option<AstFlowColumns>,
+}
+
+/// The columns a change flow's clause names.
+#[derive(Debug, Clone)]
+pub enum AstFlowColumns {
+    /// `col [, …]`, with or without parentheses.
+    Listed(Vec<AstIdentifier>),
+    /// `*`, with the columns of `EXCEPT (…)` where written.
+    All { except: Option<Vec<AstIdentifier>> },
+}
+
+/// How a change flow keeps its target's rows (`STORED AS`).
+#[derive(Debug, Clone, Copy)]
+pub enum AstFlowStorage {
+    /// `SCD TYPE <n>`: the number, as written.
+    ScdType(Span),
+    /// `BITEMPORAL`.
+    Bitemporal,
 }
 
 // ============================================================================
@@ -20029,6 +24896,8 @@ pub struct AstMssqlCreateExternalModel {
     pub name_span: Span,
     /// Optional AUTHORIZATION clause span
     pub authorization_span: Option<Span>,
+    /// The owner the AUTHORIZATION clause names.
+    pub owner_span: Option<Span>,
     /// WITH (...) options span (required)
     pub with_options_span: Span,
 }
@@ -20046,18 +24915,14 @@ pub struct AstMssqlCreateExternalDataSource {
     pub span: Span,
     /// Span covering 'CREATE EXTERNAL DATA SOURCE' keywords
     pub keyword_span: Span,
-    /// `CREATE OR { REPLACE | ALTER }` modifier present.
-    pub or_replace: bool,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// `IF NOT EXISTS` present.
     pub if_not_exists: bool,
     /// Span covering the data-source name
     pub name_span: Span,
-    /// True when a LOCATION clause is present.
-    pub location_present: bool,
-    /// Lowercased URI scheme of the LOCATION value (chars before `://`),
-    /// e.g. `hdfs`, `wasbs`, `abfss`, `https`, `sqlserver`. `None` when no
-    /// LOCATION, or the value has no `://` separator.
-    pub location_scheme: Option<String>,
+    /// The LOCATION value's literal, when a LOCATION clause is present.
+    pub location: Option<Span>,
     /// Typed TYPE value, when one of the documented classes is named.
     pub source_type: Option<AstExternalDataSourceType>,
     /// True when a `CREDENTIAL = <name>` clause is present.
@@ -20092,11 +24957,8 @@ pub struct AstMssqlAlterExternalDataSource {
     pub keyword_span: Span,
     /// Span covering the data-source name
     pub name_span: Span,
-    /// True when a LOCATION clause is present.
-    pub location_present: bool,
-    /// Lowercased URI scheme of the LOCATION value (chars before `://`).
-    /// `None` when no LOCATION, or the value has no `://` separator.
-    pub location_scheme: Option<String>,
+    /// The LOCATION value's literal, when a LOCATION clause is present.
+    pub location: Option<Span>,
     /// Typed TYPE value, when one of the documented classes is named.
     pub source_type: Option<AstExternalDataSourceType>,
     /// True when a `CREDENTIAL = <name>` clause is present.
@@ -20404,8 +25266,8 @@ pub struct AstBqCreateModel {
     pub span: Span,
     /// Span covering 'CREATE [OR REPLACE] MODEL [IF NOT EXISTS]' keywords
     pub keyword_span: Span,
-    /// Whether OR REPLACE was specified
-    pub or_replace: bool,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// Whether IF NOT EXISTS was specified
     pub if_not_exists: bool,
     /// Span covering the model name (may be backtick-quoted qualified name)
@@ -20533,6 +25395,8 @@ pub struct AstDescribeHistory {
     pub history_keyword_span: Span,
     /// Span of the table name (possibly qualified: catalog.schema.table)
     pub table_name_span: Span,
+    /// The row count of a trailing `LIMIT <n>`: the latest `n` operations.
+    pub limit_span: Option<Span>,
 }
 
 // ============================================================================
@@ -21149,6 +26013,9 @@ pub enum RepairPartitionsMode {
     Drop,
     /// `SYNC PARTITIONS`
     Sync,
+    /// Databricks `SYNC METADATA`: the table's metadata written to Unity
+    /// Catalog.
+    SyncMetadata,
 }
 
 /// Databricks / SparkSQL REPAIR TABLE statement.
@@ -21214,8 +26081,8 @@ pub struct AstRepairTable {
 pub struct AstCreateExternalTable {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
-    /// Optional `OR REPLACE` span.
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// Span covering 'CREATE [OR REPLACE] EXTERNAL TABLE' keywords (includes optional IF NOT EXISTS)
     pub keyword_span: Span,
     /// Span covering the table name (possibly qualified: project.dataset.table)
@@ -21297,7 +26164,7 @@ pub struct AstCreateExternalTable {
     /// with the full statement; on an
     /// unparseable body, `Some(Err(span))` so the external-table head is still
     /// recognized (mirrors `ctas_query`).
-    pub as_query: Option<Result<Box<AstStmt>, Span>>,
+    pub as_query: Option<Result<Box<AstStmt>, UnreadText>>,
 }
 
 /// CREATE EXTERNAL SCHEMA (Redshift Spectrum / federated query).
@@ -21396,6 +26263,9 @@ pub struct AstCreateCatalog {
     pub default_collation_span: Option<Span>,
     /// Span of OPTIONS (...) clause
     pub options_span: Option<Span>,
+    /// The number of days of `RETAIN DROPPED FOR <n> DAYS`: how long a
+    /// dropped object can be brought back.
+    pub retain_dropped_days: Option<Span>,
 }
 
 /// The kind of ALTER CATALOG action.
@@ -21417,6 +26287,8 @@ pub enum AlterCatalogActionKind {
     DefaultCollation,
     /// OPTIONS (key value, ...)
     Options,
+    /// `RETAIN DROPPED { TO | FOR } <n> DAYS`: the number of days.
+    RetainDropped { days: Span },
 }
 
 /// Databricks `ALTER CATALOG [catalog_name] { action }`
@@ -21469,8 +26341,8 @@ pub struct AstCreateVolume {
     pub is_external: bool,
     /// True when IF NOT EXISTS is specified
     pub if_not_exists: bool,
-    /// Optional `OR REPLACE` span (Snowflake).
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// Span of the volume name (possibly qualified: catalog.schema.volume)
     pub volume_name_span: Span,
     /// Span of LOCATION 'path' clause (Databricks; keyword + string literal)
@@ -21518,7 +26390,7 @@ pub enum AlterVolumeActionKind {
     /// RENAME TO new_name
     RenameTo,
     /// `[SET] OWNER TO principal`
-    OwnerTo,
+    OwnerTo { principal: Span },
     /// SET TAGS ('tag' = 'val', ...)
     SetTags,
     /// UNSET TAGS ('tag', ...)
@@ -21690,8 +26562,9 @@ pub struct AstCreateStorageCredential {
 pub struct AstStorageCredentialProvider {
     pub variant: AstStorageCredentialProviderVariant,
     /// All string-literal arguments of the provider in source order,
-    /// with quotes stripped and `''` escapes folded.
-    pub all_literal_values: Vec<String>,
+    /// with quotes stripped and `''` escapes folded, each with where it is
+    /// written.
+    pub all_literal_values: Vec<(String, Span)>,
 }
 
 #[derive(Debug, Clone)]
@@ -21732,13 +26605,6 @@ pub enum AstStorageCredentialProviderVariant {
         secret_access_key_span: Span,
         secret_access_key_text: Option<String>,
     },
-    /// Provider keyword recognized but body could not be lifted into a
-    /// typed shape (e.g. parameterized arguments, future provider
-    /// variants we don't recognize yet). Defensive zero-loss escape.
-    Unparsed {
-        keyword_span: Option<Span>,
-        body_span: Option<Span>,
-    },
 }
 
 // ─── ALTER STORAGE CREDENTIAL (Databricks Unity Catalog) ────────────────────────
@@ -21760,8 +26626,8 @@ pub enum AlterStorageCredentialAction {
         owner_name_span: Span,
     },
     /// Replace the provider clause: `AWS_IAM_ROLE '...'`,
-    /// `AZURE_SERVICE_PRINCIPAL '...', '...', '...'`, etc. Span ends
-    /// where the provider's last argument ends.
+    /// `AZURE_SERVICE_PRINCIPAL '...', '...', '...'`, etc. `end_span` is
+    /// the clause as written, a closing parenthesis included.
     SetProvider {
         end_span: Span,
         provider: AstStorageCredentialProvider,
@@ -21794,6 +26660,8 @@ pub struct AstDropStorageCredential {
     pub if_exists: bool,
     /// Span of the credential name being dropped
     pub credential_name_span: Span,
+    /// `FORCE`: dropped whatever depends on it.
+    pub force_span: Option<Span>,
 }
 
 // ─── CREATE CONNECTION (Databricks Unity Catalog) ───────────────────────────────
@@ -21807,14 +26675,17 @@ pub struct AstCreateConnection {
     pub span: Span,
     /// True when IF NOT EXISTS is specified
     pub if_not_exists: bool,
-    /// Optional `OR REPLACE` span (Snowflake).
-    pub or_replace_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// Span of the connection name identifier
     pub connection_name_span: Span,
     /// Span covering TYPE and its value (e.g., `TYPE POSTGRESQL`)
     pub type_span: Option<Span>,
     /// Span covering OPTIONS (...) including parens and all key/value pairs
     pub options_span: Option<Span>,
+    /// The entries of `OPTIONS (…)`, each a key and its value (`host`,
+    /// `port`, `user`, `password`).
+    pub options: Vec<AstTableProperty>,
     /// Span of the COMMENT keyword (if present)
     pub comment_keyword_span: Option<Span>,
     /// Span of the comment string literal value (if present)
@@ -21843,8 +26714,12 @@ pub enum AlterConnectionAction {
         to_span: Span,
         new_name_span: Span,
     },
-    /// `OPTIONS (...)`
-    Options { options_span: Span },
+    /// `OPTIONS (...)`: the span of the clause, and each entry of the
+    /// list, read as `CREATE CONNECTION`'s are.
+    Options {
+        options_span: Span,
+        options: Vec<AstTableProperty>,
+    },
     /// Snowflake `ENABLE FAILOVER TO ACCOUNTS <list>` — opens cross-account
     /// failover for this connection. `failover_span` covers the FAILOVER
     /// keyword; `accounts_span` covers the account list when present.
@@ -21968,6 +26843,45 @@ pub enum AstMssqlAuditState {
     Off,
 }
 
+/// T-SQL event DDL: `{ CREATE | ALTER } EVENT SESSION <name> ON { SERVER |
+/// DATABASE } …` (an Extended Events session) and `CREATE EVENT
+/// NOTIFICATION <name> ON { SERVER | DATABASE | QUEUE <queue> } …`.
+#[derive(Debug, Clone)]
+pub struct AstMssqlEventDdl {
+    pub node_id: crate::ast::NodeId,
+    pub span: Span,
+    /// Span covering the verb and `EVENT SESSION` / `EVENT NOTIFICATION`.
+    pub keyword_span: Span,
+    pub kind: AstMssqlEventDdlKind,
+    pub name_span: Span,
+    pub scope: AstMssqlEventScope,
+    /// The clauses after the scope (`ADD EVENT …`, `ADD TARGET …`,
+    /// `WITH (…)`, `STATE = …`; `FOR … TO SERVICE …`), span-only.
+    pub trailing_span: Option<Span>,
+}
+
+/// What a T-SQL event DDL statement does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstMssqlEventDdlKind {
+    /// `CREATE EVENT SESSION <name>`: a new Extended Events session.
+    CreateSession,
+    /// `ALTER EVENT SESSION <name>`: its events, targets, options or state.
+    AlterSession,
+    /// `CREATE EVENT NOTIFICATION <name>`.
+    CreateNotification,
+}
+
+/// What an event session or notification is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstMssqlEventScope {
+    /// `ON SERVER`.
+    Server,
+    /// `ON DATABASE`.
+    Database,
+    /// `ON QUEUE <queue>` (a notification).
+    Queue { name_span: Span },
+}
+
 /// T-SQL security-object DDL: `{ CREATE | ALTER | DROP } { MASTER KEY |
 /// SYMMETRIC KEY | ASYMMETRIC KEY | CERTIFICATE | [DATABASE SCOPED]
 /// CREDENTIAL } [<name>] …`.
@@ -22017,13 +26931,15 @@ pub enum AstMssqlSecurityObjectKind {
 /// Three main forms:
 ///   1. Procedure call: `EXEC[UTE] [schema.]proc_name [@p1 = val1, ...]`
 ///   2. Return capture: `EXEC[UTE] @ret = [schema.]proc_name [args]`
-///   3. Dynamic SQL:    `EXEC[UTE] (string_expression)`
+///   3. Dynamic SQL:    `EXEC[UTE] (string_expression [, value | @var [OUTPUT] ...])
+///      [AS { LOGIN | USER } = 'name'] [AT linked_server] [AT DATA_SOURCE name]`
 #[derive(Debug, Clone)]
 pub struct AstMssqlExec {
     pub node_id: crate::ast::NodeId,
     pub span: Span,
-    /// Span covering the EXEC or EXECUTE keyword/identifier
-    pub exec_keyword_span: Span,
+    /// Span covering the EXEC or EXECUTE keyword/identifier; `None` for a
+    /// procedure the first statement of a batch calls by its name alone.
+    pub exec_keyword_span: Option<Span>,
     /// Optional return-value variable (e.g., `@ret` in `EXEC @ret = sp_name`)
     pub return_var_span: Option<Span>,
     /// Procedure name span (qualified: `schema.proc` or just `proc`).
@@ -22042,11 +26958,32 @@ pub struct AstMssqlExec {
     /// linked-server name. `None` when no `AT` clause is present. The
     /// dynamic SQL runs on the remote linked server rather than locally.
     pub at_linked_server_span: Option<Span>,
-    /// Typed argument list. Populated by `crate::parser::call_args`
-    /// when the parser can recognize the shape; empty when the
-    /// arguments are too dialect-specific to lift cleanly. Consumers
-    /// read this typed slice rather than re-tokenizing `args_span`.
-    pub args: Vec<AstCallArg>,
+    /// The dynamic SQL form's `AT DATA_SOURCE <name>`: the span of the
+    /// name. The text runs on that external data source.
+    pub at_data_source_span: Option<Span>,
+    /// The dynamic SQL form's `AS { LOGIN | USER } = 'name'`: the principal
+    /// the text runs as.
+    pub run_as: Option<AstMssqlExecRunAs>,
+    /// Typed argument list. A procedure call's holds the arguments read
+    /// up to the first that does not parse; the text from there on is
+    /// read as the statement after it. The dynamic SQL form's holds the
+    /// expression whose text runs, then each value or `@variable [OUTPUT]`
+    /// written after it, bound in order to the text's `?` markers. It is
+    /// `Err` where the text inside the parentheses is not that list: that
+    /// text, unread. Consumers read it rather than re-tokenizing
+    /// `args_span`.
+    pub args: Result<Vec<AstCallArg>, UnreadText>,
+}
+
+/// The `AS { LOGIN | USER } = 'name'` of T-SQL's dynamic `EXEC (…)`: the
+/// principal its text runs as.
+#[derive(Debug, Clone, Copy)]
+pub struct AstMssqlExecRunAs {
+    /// From `AS` through the name.
+    pub span: Span,
+    pub principal_kind: AstImpersonationPrincipalKind,
+    /// The name, a string literal.
+    pub principal_span: Span,
 }
 
 /// Typed call-site argument. Covers both positional (`@v`,
@@ -22529,8 +27466,8 @@ pub struct AstCreateMssqlTrigger {
     /// Which statement defines the trigger: `CREATE`, `ALTER` or `CREATE
     /// OR ALTER`.
     pub verb: AstDefinitionVerb,
-    /// Span of OR ALTER if present
-    pub or_alter_span: Option<Span>,
+    /// The `OR <word>` clause, where written.
+    pub or_clause: Option<AstOrClause>,
     /// Span of the trigger name (possibly schema-qualified)
     pub name_span: Span,
     /// Span of the ON target (table/view/DATABASE/ALL SERVER)

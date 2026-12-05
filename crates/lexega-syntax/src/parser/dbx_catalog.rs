@@ -54,23 +54,6 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["CREATE".to_string()])?;
 
-        // Skip optional OR REPLACE
-        if let Some(tok) = self.peek_non_trivia() {
-            if tok.lexeme(self.source).eq_ignore_ascii_case("OR") {
-                let or_idx = self.idx;
-                self.advance(); // OR
-                if let Some(rep_tok) = self.peek_non_trivia() {
-                    if rep_tok.lexeme(self.source).eq_ignore_ascii_case("REPLACE") {
-                        self.advance(); // REPLACE
-                    } else {
-                        self.idx = or_idx;
-                    }
-                } else {
-                    self.idx = or_idx;
-                }
-            }
-        }
-
         // Check for optional FOREIGN
         let mut is_foreign = false;
         if let Some(tok) = self.peek_non_trivia() {
@@ -112,6 +95,7 @@ impl<'a> Parser<'a> {
         let mut using_connection_span = None;
         let mut default_collation_span = None;
         let mut options_span = None;
+        let mut retain_dropped_days: Option<Span> = None;
 
         while let Some(tok) = self.peek_non_trivia() {
             // Check for statement terminators
@@ -166,9 +150,11 @@ impl<'a> Parser<'a> {
                         end,
                     });
                 }
-                // USING SHARE provider.share  OR  USING CONNECTION name
+                // USING SHARE provider.share (a catalog shared with this
+                // one; never a FOREIGN catalog)  OR  USING CONNECTION name
                 "USING" => {
                     let clause_start = tok.span.start;
+                    let before_using = self.idx;
                     self.advance(); // USING
                     let next_tok = self.peek_non_trivia().ok_or_else(|| {
                         ParseError::new(
@@ -180,7 +166,7 @@ impl<'a> Parser<'a> {
                     })?;
                     let next_upper = next_tok.lexeme(self.source).to_uppercase();
 
-                    if next_upper == "SHARE" {
+                    if next_upper == "SHARE" && !is_foreign {
                         self.advance(); // SHARE
                                         // provider.share (qualified name)
                         let name_span = self.parse_qualified_name_span()?;
@@ -198,7 +184,9 @@ impl<'a> Parser<'a> {
                             end,
                         });
                     } else {
-                        // Unknown USING clause — stop
+                        // A USING clause this catalog does not take: the
+                        // statement ends before it, its tail unread.
+                        self.idx = before_using;
                         break;
                     }
                 }
@@ -233,6 +221,12 @@ impl<'a> Parser<'a> {
                         end,
                     });
                 }
+                // RETAIN DROPPED FOR <n> DAYS
+                "RETAIN" => {
+                    let (days, past) = self.retain_dropped_clause()?;
+                    end = past;
+                    retain_dropped_days = Some(days);
+                }
                 // OPTIONS (key = value, ...)
                 "OPTIONS" => {
                     let clause_start = tok.span.start;
@@ -264,6 +258,7 @@ impl<'a> Parser<'a> {
             using_connection_span,
             default_collation_span,
             options_span,
+            retain_dropped_days,
         };
         Ok(AstStmt::CreateCatalog(Box::new(stmt)))
     }
@@ -333,7 +328,7 @@ impl<'a> Parser<'a> {
                     .ok_or_eof(self.current_span(), vec!["TO".to_string()])?;
                 let _ = to_tok;
                 // principal (qualified name — may be backtick-quoted)
-                let principal_span = self.parse_qualified_name_span()?;
+                let principal_span = self.parse_principal_span()?;
                 end = principal_span.end;
                 action_kind = AlterCatalogActionKind::OwnerTo {
                     principal: principal_span,
@@ -363,14 +358,16 @@ impl<'a> Parser<'a> {
                         .advance()
                         .ok_or_eof(self.current_span(), vec!["TO".to_string()])?;
                     let _ = to_tok;
-                    let principal_span = self.parse_qualified_name_span()?;
+                    let principal_span = self.parse_principal_span()?;
                     end = principal_span.end;
                     action_kind = AlterCatalogActionKind::OwnerTo {
                         principal: principal_span,
                     };
                 } else {
                     // Unknown SET action - consume to end of statement
-                    end = self.consume_until_semi_or_eof()?;
+                    end = self
+                        .record_unparsed_secrets_of(|p| p.consume_statement_text())
+                        .end;
                     action_kind = AlterCatalogActionKind::Options; // fallback
                 }
             }
@@ -440,6 +437,11 @@ impl<'a> Parser<'a> {
                 let paren_span = self.consume_balanced_parens()?;
                 end = paren_span.end;
                 action_kind = AlterCatalogActionKind::Options;
+            }
+            "RETAIN" => {
+                let (days, past) = self.retain_dropped_clause()?;
+                end = past;
+                action_kind = AlterCatalogActionKind::RetainDropped { days };
             }
             _ => {
                 return Err(ParseError::new(
@@ -557,5 +559,46 @@ impl<'a> Parser<'a> {
             restrict,
         };
         Ok(AstStmt::DropCatalog(Box::new(stmt)))
+    }
+}
+
+impl Parser<'_> {
+    /// `RETAIN DROPPED { TO | FOR } <n> DAYS` at the current token,
+    /// consumed: the number's span and the end of the clause.
+    fn retain_dropped_clause(&mut self) -> ParseResult<(Span, u32)> {
+        let past = self
+            .any_words_end(
+                self.idx,
+                &[&["RETAIN", "DROPPED", "TO"], &["RETAIN", "DROPPED", "FOR"]],
+            )
+            .ok_or_else(|| {
+                ParseError::new(
+                    self.current_span(),
+                    ParseErrorKind::InvalidStatement {
+                        message: "Expected RETAIN DROPPED { TO | FOR } <n> DAYS".to_string(),
+                    },
+                )
+            })?;
+        let number = self
+            .tokens
+            .get(past)
+            .filter(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Literal(crate::lexer::LiteralKind::Number)
+                )
+            })
+            .map(|t| t.span);
+        let (Some(days), true) = (number, self.word_at(past + 1, "DAYS")) else {
+            return Err(ParseError::new(
+                self.current_span(),
+                ParseErrorKind::InvalidStatement {
+                    message: "Expected a number of DAYS after RETAIN DROPPED".to_string(),
+                },
+            ));
+        };
+        let end = self.tokens[past + 1].span.end;
+        self.idx = past + 2;
+        Ok((days, end))
     }
 }

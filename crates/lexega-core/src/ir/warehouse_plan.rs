@@ -20,6 +20,7 @@
 //! the span of the property clause; the IR-lowering layer converts that span
 //! into a typed boolean so the public facts surface stays text-free.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::{
     AstAlterWarehouse, AstAlterWarehouseActionKind, AstCreateWarehouse, AstDropWarehouse, NodeId,
 };
@@ -53,8 +54,8 @@ pub struct WarehouseTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct WarehouseOptions {
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     pub if_exists: bool,
 }
 
@@ -140,8 +141,7 @@ pub fn lower_create_warehouse_to_warehouse_plan(
         action: WarehouseAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: WarehouseOptions {
-            or_replace: s.or_replace_span.is_some(),
-            if_not_exists: s.if_not_exists_span.is_some(),
+            disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
             if_exists: false,
         },
         create_flags,
@@ -167,8 +167,7 @@ pub fn lower_alter_warehouse_to_warehouse_plan(
         action: WarehouseAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: WarehouseOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         create_flags: WarehouseCreateFlags::default(),
@@ -184,8 +183,7 @@ pub fn lower_drop_warehouse_to_warehouse_plan(s: &AstDropWarehouse, source: &str
         action: WarehouseAction::Drop,
         target: Some(target_from_span(source, s.name_span)),
         options: WarehouseOptions {
-            or_replace: false,
-            if_not_exists: false,
+            disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
         },
         create_flags: WarehouseCreateFlags::default(),
@@ -217,6 +215,8 @@ fn classify_alter_action(
         }
         K::SetTag { .. } => flags.tag_set = true,
         K::UnsetTag { .. } => flags.tag_unset = true,
+        // An action the parser did not read sets no flag.
+        K::Unknown { .. } => {}
     }
 }
 

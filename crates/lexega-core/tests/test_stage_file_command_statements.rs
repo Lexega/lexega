@@ -1,18 +1,22 @@
 // Copyright (c) 2025-2026 Lexega LLC
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Tests for the Snowflake client file commands PUT / GET / REMOVE / LIST.
+//! Tests for the client file commands PUT / GET / REMOVE / LIST (Snowflake
+//! stages, Databricks volumes).
 //! These are top-level statements (not CREATE/ALTER/DROP). The operation kind
 //! is the governance surface (GET = data-egress-to-client). Also covers
 //! unquoted `file://` URIs, which `//` line-comment lexing must not swallow.
 
-use lexega_core::api::analyze_risk;
+use lexega_core::api::{analyze_risk, analyze_risk_with_policy_config};
 use lexega_core::ast::types::AstStageFileCommandKind;
 use lexega_core::ast::AstStmt;
+use lexega_core::rules::canonical_rule_id;
+use lexega_core::{analyzer::AnalysisConfig, DatabricksDialect};
 use lexega_core::{
     analyzer::RuleMatch, format_sql_with_config, parse_sql, verify_formatting_safe, FormatterConfig,
 };
 use std::collections::HashSet;
+use std::sync::Arc;
 
 fn extract_rule_ids<'a>(findings: impl IntoIterator<Item = &'a RuleMatch>) -> HashSet<String> {
     findings
@@ -45,25 +49,61 @@ fn first_kind(sql: &str) -> AstStageFileCommandKind {
 #[test]
 fn test_get_fires_exfil() {
     let rules = analyze_and_get_rules("GET @my_stage/path file:///tmp/out/;");
-    assert!(rules.contains("SNW-STAGE-GET"), "got {rules:?}");
+    assert!(rules.contains("STAGE-GET"), "got {rules:?}");
 }
 
 #[test]
 fn test_put_fires_info() {
     let rules = analyze_and_get_rules("PUT file:///tmp/data.csv @my_stage/path;");
-    assert!(rules.contains("INFO-SNW-STAGE-PUT"), "got {rules:?}");
+    assert!(rules.contains("INFO-STAGE-PUT"), "got {rules:?}");
 }
 
 #[test]
 fn test_remove_fires() {
     let rules = analyze_and_get_rules("REMOVE @my_stage/path PATTERN='.*.tmp';");
-    assert!(rules.contains("SNW-STAGE-REMOVE"), "got {rules:?}");
+    assert!(rules.contains("STAGE-REMOVE"), "got {rules:?}");
 }
 
 #[test]
 fn test_list_fires() {
     let rules = analyze_and_get_rules("LIST @my_stage/path;");
-    assert!(rules.contains("INFO-SNW-STAGE-LIST"), "got {rules:?}");
+    assert!(rules.contains("INFO-STAGE-LIST"), "got {rules:?}");
+}
+
+#[test]
+fn test_databricks_volume_commands_fire_the_same_rules() {
+    let config = AnalysisConfig {
+        dialect: Some(Arc::new(DatabricksDialect)),
+        ..Default::default()
+    };
+    for (sql, rule) in [
+        (
+            "PUT '/tmp/a.csv' INTO '/Volumes/main/raw/landing/a.csv' OVERWRITE;",
+            "INFO-STAGE-PUT",
+        ),
+        (
+            "GET '/Volumes/main/raw/landing/a.csv' TO '/tmp/a.csv';",
+            "STAGE-GET",
+        ),
+        ("REMOVE '/Volumes/main/raw/landing/a.csv';", "STAGE-REMOVE"),
+        ("LIST '/Volumes/main/raw/landing';", "INFO-STAGE-LIST"),
+    ] {
+        let report = analyze_risk_with_policy_config(sql, &config).expect("should analyze");
+        let rules = extract_rule_ids(report.entries());
+        assert!(rules.contains(rule), "{sql}: got {rules:?}");
+    }
+}
+
+#[test]
+fn test_published_ids_still_resolve() {
+    for (former, current) in [
+        ("SNW-STAGE-GET", "STAGE-GET"),
+        ("SNW-STAGE-REMOVE", "STAGE-REMOVE"),
+        ("INFO-SNW-STAGE-PUT", "INFO-STAGE-PUT"),
+        ("INFO-SNW-STAGE-LIST", "INFO-STAGE-LIST"),
+    ] {
+        assert_eq!(canonical_rule_id(former), current);
+    }
 }
 
 #[test]

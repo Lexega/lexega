@@ -3,7 +3,7 @@
 
 //! Tests for Snowflake `ALTER SESSION { SET | UNSET }` statements.
 //!
-//! Covers parsing/formatting round-trips and the INFO-SNW-SESSION-PARAM-* /
+//! Covers parsing/formatting round-trips and the SESSION-PARAM-* /
 //! SNW-SESSION-* governance rules, plus the disambiguation from the
 //! `ALTER SESSION POLICY` sibling (SESSION lexes as an identifier, so the
 //! ALTER dispatcher peeks past it for SET/UNSET).
@@ -12,7 +12,9 @@ use lexega_core::{
     analyzer::RuleMatch, format_sql_with_config, verify_formatting_safe, FormatterConfig,
 };
 
-use lexega_core::api::analyze_risk;
+use lexega_core::analyzer::AnalysisConfig;
+use lexega_core::api::{analyze_risk, analyze_risk_with_policy_config};
+use lexega_core::rules::{build_v1_rule_corpus, load_v1_rules};
 use std::collections::HashSet;
 
 fn extract_rule_ids<'a>(findings: impl IntoIterator<Item = &'a RuleMatch>) -> HashSet<String> {
@@ -80,8 +82,8 @@ fn test_alter_session_multi_statement() {
 fn test_alter_session_set_info_finding() {
     let rules = analyze_and_get_rules("ALTER SESSION SET TIMEZONE = 'UTC';");
     assert!(
-        rules.contains("INFO-SNW-SESSION-PARAM-SET"),
-        "ALTER SESSION SET should fire INFO-SNW-SESSION-PARAM-SET, got {rules:?}"
+        rules.contains("SESSION-PARAM-SET"),
+        "ALTER SESSION SET should fire SESSION-PARAM-SET, got {rules:?}"
     );
 }
 
@@ -89,8 +91,8 @@ fn test_alter_session_set_info_finding() {
 fn test_alter_session_unset_info_finding() {
     let rules = analyze_and_get_rules("ALTER SESSION UNSET QUERY_TAG, TIMEZONE;");
     assert!(
-        rules.contains("INFO-SNW-SESSION-PARAM-UNSET"),
-        "ALTER SESSION UNSET should fire INFO-SNW-SESSION-PARAM-UNSET, got {rules:?}"
+        rules.contains("SESSION-PARAM-RESET"),
+        "ALTER SESSION UNSET should fire SESSION-PARAM-RESET, got {rules:?}"
     );
 }
 
@@ -114,7 +116,7 @@ fn test_alter_session_stmt_timeout_nonzero_negative() {
         "non-zero timeout must NOT fire SNW-SESSION-STMT-TIMEOUT-OFF, got {rules:?}"
     );
     assert!(
-        rules.contains("INFO-SNW-SESSION-PARAM-SET"),
+        rules.contains("SESSION-PARAM-SET"),
         "non-zero timeout SET should still fire the info finding, got {rules:?}"
     );
 }
@@ -189,7 +191,7 @@ fn test_alter_session_set_does_not_fire_session_policy_rules() {
         "ALTER SESSION SET must not fire session-policy rules, got {rules:?}"
     );
     assert!(
-        rules.contains("INFO-SNW-SESSION-PARAM-SET"),
+        rules.contains("SESSION-PARAM-SET"),
         "ALTER SESSION SET should still fire its own info finding, got {rules:?}"
     );
 }
@@ -205,7 +207,7 @@ fn test_alter_session_policy_still_fires_after_collision_split() {
         "ALTER SESSION POLICY must still fire SNW-SESSPOL-IDLE-CHG, got {rules:?}"
     );
     assert!(
-        !rules.contains("INFO-SNW-SESSION-PARAM-SET"),
+        !rules.contains("SESSION-PARAM-SET"),
         "ALTER SESSION POLICY must not fire session-parameter rules, got {rules:?}"
     );
 }
@@ -216,4 +218,51 @@ fn test_alter_session_and_policy_format_safe_together() {
         "ALTER SESSION SET TIMEZONE = 'UTC';\n\
          ALTER SESSION POLICY mypol SET SESSION_IDLE_TIMEOUT_MINS = 30;",
     );
+}
+
+// ───────────────── one shape with SET and RESET ─────────────────
+
+/// `SEARCH_PATH` is compared as Snowflake compares a name, so the rule on
+/// `search_path` fires as it does on PostgreSQL's `SET search_path`.
+#[test]
+fn search_path_set_fires_the_search_path_rule() {
+    let rules = analyze_and_get_rules("ALTER SESSION SET SEARCH_PATH = 'db.s1';");
+    assert!(rules.contains("PG-SESSION-CHG"), "{rules:?}");
+    assert!(!rules.contains("SESSION-PARAM-SET"), "{rules:?}");
+    let rules = analyze_and_get_rules("ALTER SESSION UNSET SEARCH_PATH;");
+    assert!(rules.contains("PG-SESSION-CHG"), "{rules:?}");
+    assert!(!rules.contains("SESSION-PARAM-RESET"), "{rules:?}");
+}
+
+/// A rule may name `alter_session` or `pg_set`, which cover the session
+/// statements; a rule on a path the session statements do not have is
+/// refused when it loads.
+#[test]
+fn session_kind_aliases_load_and_unknown_session_paths_are_refused() {
+    let rule = |triggers: &str| {
+        format!(
+            "rules:\n  - id: ORG-S\n    risk_level: low\n    message: s\n    triggers:\n{triggers}"
+        )
+    };
+    for (alias, sql) in [
+        ("alter_session", "ALTER SESSION UNSET QUERY_TAG;"),
+        ("pg_set", "ALTER SESSION SET QUERY_TAG = 'x';"),
+    ] {
+        let custom = load_v1_rules(&rule(&format!("      kind: {alias}\n"))).expect("alias loads");
+        let config = AnalysisConfig {
+            custom_rules: Some(build_v1_rule_corpus(custom, true).expect("merges").into()),
+            ..Default::default()
+        };
+        let report = analyze_risk_with_policy_config(sql, &config).expect("analyzes");
+        assert!(
+            extract_rule_ids(report.entries()).contains("ORG-S"),
+            "{alias}"
+        );
+    }
+    for path in [
+        "      ddl.session.set_params: { exists: true }\n",
+        "      ddl.pg_session.action.kind: set_role\n",
+    ] {
+        assert!(load_v1_rules(&rule(path)).is_err(), "{path}");
+    }
 }

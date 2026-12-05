@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "lexega-cli"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "dunce",
  "glob",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "lexega-core"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "chrono",
  "dirs",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "lexega-syntax"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "criterion",
  "phf",
@@ -1829,7 +1829,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

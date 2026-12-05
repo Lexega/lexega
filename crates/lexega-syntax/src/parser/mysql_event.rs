@@ -219,10 +219,12 @@ impl<'a> Parser<'a> {
         scan
     }
 
-    /// Sub-parse the `DO` body statement, extending `*end`. Returns `None`
-    /// when the body is unparseable (its bytes remain covered by the
-    /// statement span); scans to the depth-0 terminator in that case.
+    /// Sub-parse the `DO` body statement, extending `*end`. A body that does
+    /// not parse is one statement not parsed, to the statement's end; `None`
+    /// where no body is written.
     pub(crate) fn parse_routine_body(&mut self, end: &mut u32) -> Option<Box<AstStmt>> {
+        self.skip_trivia();
+        let first = self.idx;
         // The body is a routine body, not a standalone statement: a bare
         // `BEGIN` here means a compound block, not `START TRANSACTION`. Mirror
         // the proc/dollar-body dispatch — BEGIN → block, DECLARE → scripting
@@ -248,33 +250,10 @@ impl<'a> Parser<'a> {
                 Some(Box::new(stmt))
             }
             None => {
-                let mut depth: u32 = 0;
-                loop {
-                    let (stop, is_lparen, is_rparen) = match self.peek_non_trivia() {
-                        None => break,
-                        Some(t) => (
-                            depth == 0
-                                && matches!(
-                                    t.kind,
-                                    TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
-                                ),
-                            matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)),
-                            matches!(t.kind, TokenKind::Punctuation(Punctuation::RParen)),
-                        ),
-                    };
-                    if stop {
-                        break;
-                    }
-                    if is_lparen {
-                        depth += 1;
-                    } else if is_rparen {
-                        depth = depth.saturating_sub(1);
-                    }
-                    if let Some(tok) = self.advance() {
-                        *end = tok.span.end;
-                    }
-                }
-                None
+                self.idx = first;
+                let body = self.unparsed_statement_rest()?;
+                *end = body.span().end;
+                Some(Box::new(body))
             }
         }
     }

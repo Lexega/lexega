@@ -57,6 +57,11 @@ pub fn walk_plan_predicates(plan: &RelPlan, visit: &mut dyn FnMut(&ScalarExpr)) 
                 walk_plan_predicates(inner, visit);
             }
         }
+        RelPlan::Lockstep { functions, .. } => {
+            for function in functions {
+                walk_plan_predicates(function, visit);
+            }
+        }
         RelPlan::WithScope { ctes, body, .. } => {
             for cte in ctes {
                 match &cte.body {
@@ -283,6 +288,9 @@ fn walk_expr_for_gating(
                     for i in items {
                         walk_expr_for_gating(i, func_catalog, is_temporal_column, out);
                     }
+                }
+                QuantifiedRhs::Array(array) => {
+                    walk_expr_for_gating(array, func_catalog, is_temporal_column, out);
                 }
                 // A subquery RHS is its own scope and is not walked.
                 QuantifiedRhs::Subquery(_, _) => {}

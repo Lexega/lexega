@@ -14,6 +14,7 @@
 //! The raw LOCATION literal is dropped at the AST→IR boundary because
 //! PolyBase connection strings can embed credentials.
 
+use super::ddl_plan::CreateDisposition;
 use crate::ast::types::{
     AstExternalDataSourceType, AstMssqlAlterExternalDataSource, AstMssqlCreateExternalDataSource,
 };
@@ -32,10 +33,8 @@ pub struct ExternalDataSourcePlan {
     pub action: ExternalDataSourceAction,
     pub name: String,
     pub name_span: Span,
-    /// `CREATE OR { REPLACE | ALTER }` modifier present.
-    pub or_replace: bool,
-    /// `IF NOT EXISTS` present.
-    pub if_not_exists: bool,
+    /// What the statement does where the object exists.
+    pub disposition: CreateDisposition,
     /// True when a LOCATION clause is present.
     pub location_present: bool,
     /// Lowercased URI scheme of the LOCATION value (`hdfs`, `wasbs`, …).
@@ -60,6 +59,12 @@ pub enum ExternalDataSourceTypeKind {
     ShardMapManager,
 }
 
+/// The lower-cased scheme of the LOCATION literal at `span`.
+fn location_scheme(span: Option<Span>, source: &str) -> Option<String> {
+    let literal = source.get(span?.start as usize..span?.end as usize)?;
+    crate::facts::url::url_parts(&crate::ir::span_extract::literal_value_or_text(literal)).scheme
+}
+
 pub fn lower_create_external_data_source_to_plan(
     s: &AstMssqlCreateExternalDataSource,
     source: &str,
@@ -73,10 +78,9 @@ pub fn lower_create_external_data_source_to_plan(
         action: ExternalDataSourceAction::Create,
         name,
         name_span: s.name_span,
-        or_replace: s.or_replace,
-        if_not_exists: s.if_not_exists,
-        location_present: s.location_present,
-        location_scheme: s.location_scheme.clone(),
+        disposition: CreateDisposition::of(s.or_clause, s.if_not_exists),
+        location_present: s.location.is_some(),
+        location_scheme: location_scheme(s.location, source),
         source_type: s.source_type.map(lower_source_type),
         credential_present: s.credential_present,
         pushdown: s.pushdown,
@@ -99,10 +103,9 @@ pub fn lower_alter_external_data_source_to_plan(
         name,
         name_span: s.name_span,
         // ALTER carries neither modifier.
-        or_replace: false,
-        if_not_exists: false,
-        location_present: s.location_present,
-        location_scheme: s.location_scheme.clone(),
+        disposition: CreateDisposition::Create,
+        location_present: s.location.is_some(),
+        location_scheme: location_scheme(s.location, source),
         source_type: s.source_type.map(lower_source_type),
         credential_present: s.credential_present,
         pushdown: s.pushdown,
