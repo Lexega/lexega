@@ -100,6 +100,10 @@ pub enum ClauseSite {
     MergeWhen,
     /// An `ASOF` join's `MATCH_CONDITION`.
     AsofMatch,
+    /// A multi-table insert's `WHEN` condition.
+    MultiInsertWhen,
+    /// An insert's `ON CONFLICT … DO UPDATE … WHERE`.
+    ConflictUpdateWhere,
 }
 
 impl From<&PredicateKind> for ClauseSite {
@@ -114,6 +118,8 @@ impl From<&PredicateKind> for ClauseSite {
             PredicateKind::MergeOn => Self::MergeOn,
             PredicateKind::MergeWhen { .. } => Self::MergeWhen,
             PredicateKind::AsofMatch => Self::AsofMatch,
+            PredicateKind::MultiInsertWhen => Self::MultiInsertWhen,
+            PredicateKind::ConflictUpdateWhere => Self::ConflictUpdateWhere,
         }
     }
 }
@@ -202,6 +208,23 @@ pub struct QueryFacts {
     /// export target (the grammar allows at most one).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_exports: Vec<FileExportFacts>,
+    /// The variables `SELECT … INTO` assigns the row to, in written order,
+    /// each by its name without a `:` reference mark (`INTO :v` assigns
+    /// `v`; MySQL's `INTO @v` assigns the user variable `@v`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assigns_variables: Vec<IdentName>,
+    /// T-SQL `OPTION ( … )`: each hint the statement gives the optimizer,
+    /// in written order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_hints: Vec<QueryHintEvent>,
+    /// The optimizer hints a `/*+ … */` after a `SELECT` gives (MySQL
+    /// `/*+ MAX_EXECUTION_TIME(1000) */`, Databricks `/*+ BROADCAST(c) */`),
+    /// in written order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<OptimizerHintEvent>,
+    /// The XML namespaces a T-SQL `WITH XMLNAMESPACES ( … )` declares.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub xml_namespaces: Vec<XmlNamespaceEvent>,
 
     /// The statement's outer query has a `WHERE`: an `UPDATE` or `DELETE`
     /// its own, an `INSERT … SELECT` or `CREATE … AS SELECT` its query's.
@@ -321,10 +344,11 @@ pub struct QueryFacts {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references_column: Vec<ColumnReferenceEvent>,
 
-    /// Each column an `UPDATE … SET` assignment, a `MERGE` branch or the
-    /// update action of an upsert (`ON CONFLICT … DO UPDATE`, `ON
-    /// DUPLICATE KEY UPDATE`) writes to a table the attached catalog
-    /// knows, with the classification tags the column carries and those
+    /// Each column an `INSERT` (its column list, or every column where it
+    /// lists none, a multi-table `INTO` too), an `UPDATE … SET` assignment,
+    /// a `MERGE` branch or the update action of an upsert (`ON CONFLICT …
+    /// DO UPDATE`, `ON DUPLICATE KEY UPDATE`) writes to a table the
+    /// attached catalog knows, with the classification tags the column carries and those
     /// of the value written. A column the catalog lists the table without
     /// is not listed. Empty when no catalog is attached.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -365,12 +389,24 @@ pub struct QueryFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub insert_columns: Option<InsertColumnsFacts>,
 
-    /// T-SQL table hints applied to a table reference or INSERT target
-    /// in this statement. One entry per `WITH (...)` hint occurrence.
+    /// Whether an insert may add the columns its source returns that its
+    /// target lacks: Databricks `INSERT WITH SCHEMA EVOLUTION INTO t …`, or
+    /// a `COPY INTO` whose copy options set `'mergeSchema' = 'true'`. False
+    /// for any other statement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub insert_schema_evolution: bool,
+
+    /// T-SQL table hints applied to a table reference or to the target of
+    /// an INSERT, UPDATE, DELETE or MERGE in this statement. One entry per
+    /// hint.
     /// Empty when no hint was present or when the statement is not
     /// T-SQL.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub table_hints: Vec<TableHintFact>,
+    /// Each MySQL index hint (`USE INDEX (…)`, `FORCE KEY FOR JOIN (…)`,
+    /// `IGNORE INDEX FOR ORDER BY (…)`) on a table the statement reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub index_hints: Vec<IndexHintFact>,
 
     /// The columns of the relation the statement returns, or that its
     /// view, materialized view, dynamic table or `CREATE TABLE … AS`
@@ -381,9 +417,109 @@ pub struct QueryFacts {
     /// none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output_columns: Vec<super::diff::OutputColumnFact>,
+
+    /// What a write does with a row that duplicates an existing row's
+    /// unique key, or whose write raises an error the statement ignores:
+    /// MySQL `INSERT` / `UPDATE` / `DELETE IGNORE` and `CREATE TABLE …
+    /// IGNORE AS`, PostgreSQL `ON CONFLICT … DO NOTHING` skip the row;
+    /// `ON CONFLICT … DO UPDATE` and MySQL `ON DUPLICATE KEY UPDATE`
+    /// update the existing row; MySQL `REPLACE` and `CREATE TABLE …
+    /// REPLACE AS` replace it. Absent where the statement says none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<ConflictFacts>,
+
+    /// The statement returns the rows it writes to its caller: PostgreSQL
+    /// `RETURNING`, T-SQL `OUTPUT` with no `INTO`, or the `OUTPUT` after
+    /// one. False for any other statement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub returns_rows: bool,
+
+    /// A multi-table insert's branches (Snowflake `INSERT ALL` / `INSERT
+    /// FIRST`). Absent for any other statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_insert: Option<MultiInsertFacts>,
     /// Where each condition of the query and of its subqueries is written.
     #[serde(skip)]
     pub(crate) clauses: Vec<(Span, ClauseSite)>,
+}
+
+/// A multi-table insert ([`QueryFacts::multi_insert`]): which of its
+/// branches write a row of its source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct MultiInsertFacts {
+    /// `all`: every branch whose condition a row meets writes it; `first`:
+    /// only the first such branch does.
+    pub mode: MultiInsertMode,
+    /// The branches, in order.
+    pub branches: Vec<MultiInsertBranchFacts>,
+}
+
+/// Which branches of a multi-table insert write a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MultiInsertMode {
+    All,
+    First,
+}
+
+/// One branch of a multi-table insert.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct MultiInsertBranchFacts {
+    pub kind: MultiInsertBranchKind,
+    /// The tables its `INTO` clauses write, in order.
+    pub targets: Vec<TableRef>,
+}
+
+/// What decides whether a branch of a multi-table insert writes a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MultiInsertBranchKind {
+    /// `WHEN condition THEN INTO …`: the rows that meet its condition
+    /// (a predicate at site `multi_insert_when`).
+    When,
+    /// `ELSE INTO …`: the rows no `WHEN` condition holds for.
+    Else,
+    /// The `INTO` clauses of an `INSERT ALL` with no `WHEN`: every row.
+    Unconditional,
+}
+
+/// What a write does with a row that duplicates an existing row's unique
+/// key ([`QueryFacts::conflict`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct ConflictFacts {
+    pub action: ConflictHandling,
+    /// The name MySQL's `INSERT … AS new` gives the row the statement
+    /// proposes, which `ON DUPLICATE KEY UPDATE` reads (`new.amount`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_alias: Option<super::identity::IdentName>,
+    /// The constraint PostgreSQL's `ON CONFLICT ON CONSTRAINT name` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_constraint: Option<super::identity::IdentName>,
+    /// The columns PostgreSQL's `ON CONFLICT (…)` names: the unique key
+    /// that decides a conflict. Empty where none is named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_columns: Vec<super::identity::IdentName>,
+}
+
+/// What happens to a conflicting row (`query.conflict.action`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictHandling {
+    /// The row is not written.
+    SkipRow,
+    /// The existing row is updated.
+    UpdateRow,
+    /// The existing row is deleted and the new one written.
+    ReplaceRow,
 }
 
 impl QueryFacts {
@@ -400,6 +536,10 @@ impl QueryFacts {
             opendatasource_calls,
             function_calls,
             file_exports,
+            assigns_variables,
+            query_hints,
+            hints,
+            xml_namespaces,
             has_where,
             has_tautology_where,
             has_non_null_tautology_where,
@@ -426,8 +566,13 @@ impl QueryFacts {
             target_rows,
             overwrite,
             insert_columns,
+            insert_schema_evolution,
             table_hints,
+            index_hints,
             output_columns,
+            conflict,
+            returns_rows,
+            multi_insert,
             clauses: _,
         } = self;
         scopes.iter().all(ScopeFacts::holds_nothing)
@@ -439,6 +584,10 @@ impl QueryFacts {
             && opendatasource_calls.is_empty()
             && function_calls.is_empty()
             && file_exports.is_empty()
+            && assigns_variables.is_empty()
+            && query_hints.is_empty()
+            && hints.is_empty()
+            && xml_namespaces.is_empty()
             && !(*has_where
                 || *has_tautology_where
                 || *has_non_null_tautology_where
@@ -459,13 +608,18 @@ impl QueryFacts {
             && repeated_subqueries.is_empty()
             && stale_table_refs.is_empty()
             && stale_column_refs.is_empty()
+            && conflict.is_none()
+            && !*returns_rows
+            && multi_insert.is_none()
             && references_column.is_empty()
             && written_columns.is_empty()
             && merge.is_none()
             && target_rows.is_none()
             && overwrite.is_none()
             && insert_columns.is_none()
+            && !insert_schema_evolution
             && table_hints.is_empty()
+            && index_hints.is_empty()
             && output_columns.is_empty()
     }
 }
@@ -485,6 +639,17 @@ impl ScopeFacts {
             predicates,
             projections,
             group_by,
+            grouping_sets,
+            pivots,
+            unpivots,
+            match_recognize,
+            select_as,
+            locking,
+            result_format,
+            partitioning,
+            modifiers,
+            privacy,
+            connect_by,
             order_by,
             limit,
             qualify,
@@ -507,6 +672,17 @@ impl ScopeFacts {
             && predicates.is_empty()
             && projections.is_empty()
             && group_by.is_empty()
+            && grouping_sets.is_none()
+            && pivots.is_empty()
+            && unpivots.is_empty()
+            && match_recognize.is_empty()
+            && select_as.is_none()
+            && locking.is_empty()
+            && result_format.is_none()
+            && partitioning.is_none()
+            && modifiers.is_empty()
+            && privacy.is_none()
+            && connect_by.is_none()
             && order_by.is_empty()
             && limit.is_none()
             && qualify.is_none()
@@ -519,6 +695,239 @@ impl ScopeFacts {
             && !(*has_distinct || *has_multiple_partition_schemes || *has_high_cardinality_group_by)
             && high_cardinality_group_by_columns.is_empty()
     }
+}
+
+/// A MySQL select option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SelectModifier {
+    HighPriority,
+    /// The tables are joined in the order written.
+    StraightJoin,
+    SqlSmallResult,
+    SqlBigResult,
+    SqlBufferResult,
+    SqlNoCache,
+    SqlCalcFoundRows,
+}
+
+/// A BigQuery privacy clause.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(rename = "Privacy"))]
+pub struct PrivacyEvent {
+    pub kind: PrivacyKind,
+    /// The column that names who each row is about, where an option gives
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_unit_column: Option<IdentName>,
+    /// Each `key = value` of its `OPTIONS ( … )`, the key lowercase
+    /// (`epsilon`, `delta`, `threshold`, `max_groups_contributed`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<PrivacyOption>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyKind {
+    /// Noise is added to each aggregate.
+    DifferentialPrivacy,
+    /// Groups of fewer privacy units than the threshold are dropped.
+    AggregationThreshold,
+}
+
+/// One option of a privacy clause.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct PrivacyOption {
+    pub key: String,
+    pub value: Expr,
+}
+
+/// `[START WITH …] CONNECT BY [NOCYCLE] …`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(rename = "ConnectBy"))]
+pub struct ConnectByEvent {
+    /// Which rows the walk starts from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_with: Option<Expr>,
+    /// How a row is joined to its parent: `PRIOR` marks the parent's value.
+    pub connect: Expr,
+    /// The columns read of the parent row, under `PRIOR`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_columns: Vec<IdentName>,
+    /// `NOCYCLE`: a cycle ends the walk instead of failing it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nocycle: bool,
+}
+
+/// Snowflake `RESAMPLE ( … )` on a read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(rename = "Resample"))]
+pub struct ResampleFact {
+    /// The time-series column rows are spaced along.
+    pub using: IdentName,
+    /// The step between rows.
+    pub increment: Expr,
+    /// The columns each series is kept apart by.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partition_by: Vec<IdentName>,
+}
+
+/// BigQuery `SELECT AS STRUCT | AS VALUE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SelectAsKind {
+    /// Each row is one value of a struct of the select list.
+    Struct,
+    /// Each row is the one value the select list gives.
+    Value,
+}
+
+/// One row-locking clause.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(rename = "Locking"))]
+pub struct LockingEvent {
+    pub strength: LockStrength,
+    /// The tables `OF` names, as written; empty where it names none (every
+    /// table of the query is locked).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub of: Vec<IdentName>,
+    /// What the lock does when a row is locked already.
+    pub wait: LockWait,
+    /// Oracle-style `WAIT n`: how long the lock waits, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_seconds: Option<Expr>,
+    pub source_span: Option<Span>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LockStrength {
+    /// `FOR UPDATE`.
+    Update,
+    /// `FOR NO KEY UPDATE`.
+    NoKeyUpdate,
+    /// `FOR SHARE`, `LOCK IN SHARE MODE`.
+    Share,
+    /// `FOR KEY SHARE`.
+    KeyShare,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LockWait {
+    /// The lock waits for the row: no wait clause, or `WAIT n`.
+    Wait,
+    /// `NOWAIT`: the statement fails.
+    Nowait,
+    /// `SKIP LOCKED`: the row is left out.
+    SkipLocked,
+}
+
+/// T-SQL `FOR JSON | XML | BROWSE`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(rename = "ResultFormat"))]
+pub struct ResultFormatEvent {
+    pub format: ResultFormat,
+    /// The mode written after `JSON` or `XML`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ResultMode>,
+    pub source_span: Option<Span>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ResultFormat {
+    Json,
+    Xml,
+    /// `FOR BROWSE`: rows are returned with the keys to update them by.
+    Browse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ResultMode {
+    Raw,
+    Auto,
+    Explicit,
+    Path,
+}
+
+/// Databricks `DISTRIBUTE BY | SORT BY | CLUSTER BY` keys, each in written
+/// order.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(rename = "Partitioning"))]
+pub struct PartitioningEvent {
+    /// Rows of one key value go to one partition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub distribute_by: Vec<OrderByEvent>,
+    /// Rows are sorted within each partition, not across them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sort_by: Vec<OrderByEvent>,
+    /// `DISTRIBUTE BY` and `SORT BY` the same keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_by: Vec<OrderByEvent>,
+}
+
+/// One T-SQL query hint (`OPTION (RECOMPILE, MAXDOP 1)`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(rename = "QueryHint"))]
+pub struct QueryHintEvent {
+    /// The hint's words, lowercased and joined by `_` (`recompile`,
+    /// `maxdop`, `hash_join`, `optimize_for`).
+    pub kind: String,
+    /// The number the hint writes (`MAXDOP 1`, `MAXRECURSION 10`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<u64>,
+    pub source_span: Option<Span>,
+}
+
+/// One optimizer hint of a `/*+ … */`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(rename = "OptimizerHint"))]
+pub struct OptimizerHintEvent {
+    /// The hint's name, lowercase (`broadcast`, `max_execution_time`).
+    pub name: String,
+    /// Each argument between its parentheses, as written (`c`, `1000`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<String>,
+    pub source_span: Option<Span>,
+}
+
+/// One namespace `WITH XMLNAMESPACES` declares.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(rename = "XmlNamespace"))]
+pub struct XmlNamespaceEvent {
+    /// The prefix; absent for the `DEFAULT` namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<IdentName>,
+    pub uri: String,
 }
 
 /// One T-SQL table hint occurrence.
@@ -535,6 +944,49 @@ pub struct TableHintFact {
     /// Source span of this individual hint (e.g. `NOLOCK` or
     /// `INDEX(idx1)`).
     pub source_span: Span,
+    /// The hint's keyword, uppercase (`READPAST`, `UPDLOCK`, `INDEX`):
+    /// `kind` names the common ones, this every one.
+    pub keyword: String,
+}
+
+/// One MySQL index hint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(rename = "IndexHint"))]
+pub struct IndexHintFact {
+    pub kind: IndexHintKind,
+    /// `FOR JOIN | ORDER BY | GROUP BY`; absent where the hint applies to
+    /// every part of the query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<IndexHintScope>,
+    /// The indexes named; empty for `USE INDEX ()`, which uses none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indexes: Vec<IdentName>,
+    /// The table the hint is written on.
+    pub table: TableRef,
+    pub source_span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum IndexHintKind {
+    /// Only these indexes are considered.
+    Use,
+    /// One of these is used; a table scan only where none can be.
+    Force,
+    /// These are not used.
+    Ignore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum IndexHintScope {
+    Join,
+    OrderBy,
+    GroupBy,
 }
 
 /// SQL keyword of a T-SQL table hint. Common hint keywords have a
@@ -550,6 +1002,10 @@ pub enum MssqlTableHintKind {
     /// `READUNCOMMITTED` — reads uncommitted data.
     #[serde(rename = "read_uncommitted")]
     ReadUncommitted,
+    /// `TABLOCK` — table-level lock (shared; exclusive on an `INSERT`'s
+    /// target under some conditions, which the keyword alone does not state).
+    #[serde(rename = "tablock")]
+    TabLock,
     /// `TABLOCKX` — exclusive table-level lock.
     #[serde(rename = "tablockx")]
     TabLockX,
@@ -588,7 +1044,7 @@ pub struct TargetRowsFacts {
 }
 
 /// How an insert matches its source's columns to its target's
-/// ([`QueryFacts::insert_columns`]).
+/// (`query.insert_columns`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -601,7 +1057,7 @@ pub enum InsertColumnsFacts {
     ByName,
 }
 
-/// What an insert replaces ([`QueryFacts::overwrite`]).
+/// What an insert replaces (`query.overwrite`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -653,7 +1109,7 @@ pub struct RowCapFacts {
 }
 
 /// How a write's `FROM` / `USING` list joins the rows of a table it writes
-/// ([`WrittenRowsFacts::join`]).
+/// (`query.target_rows.written[].join`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -706,13 +1162,18 @@ pub struct MergeFacts {
     /// columns.
     #[serde(default)]
     pub with_schema_evolution: bool,
+    /// Redshift `REMOVE DUPLICATES`, written in place of the branches:
+    /// matched target rows are updated from the source, unmatched source
+    /// rows inserted, and duplicate matched target rows deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove_duplicates: bool,
     /// The statement's `WHEN …` branches, in source order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<MergeBranchFacts>,
 }
 
-/// A column an `UPDATE … SET` assignment, a `MERGE` branch or an
-/// upsert's update action writes.
+/// A column an `INSERT`, an `UPDATE … SET` assignment, a `MERGE` branch or
+/// an upsert's update action writes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -996,6 +1457,46 @@ pub struct ScopeFacts {
 
     pub projections: Vec<ProjectionEvent>,
     pub group_by: Vec<Expr>,
+    /// What the `GROUP BY` says beyond its keys: `ROLLUP`, `CUBE`,
+    /// `GROUPING SETS`, `DISTINCT`, T-SQL's `ALL`. Omitted for keys alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouping_sets: Option<GroupingEvent>,
+    /// Each `PIVOT` over a FROM item of the scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pivots: Vec<PivotEvent>,
+    /// Each `UNPIVOT` over a FROM item of the scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpivots: Vec<UnpivotEvent>,
+    /// Each `MATCH_RECOGNIZE` over a FROM item of the scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_recognize: Vec<MatchRecognizeEvent>,
+    /// BigQuery `SELECT AS STRUCT | AS VALUE`: the shape of each row the
+    /// scope returns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select_as: Option<SelectAsKind>,
+    /// Each row lock the scope's query takes (`FOR UPDATE`, `FOR SHARE OF o
+    /// SKIP LOCKED`, MySQL `LOCK IN SHARE MODE`), in written order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locking: Vec<LockingEvent>,
+    /// The form a T-SQL `FOR JSON | XML | BROWSE` returns the scope's rows
+    /// in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_format: Option<ResultFormatEvent>,
+    /// Databricks `DISTRIBUTE BY`, `SORT BY` and `CLUSTER BY`: how the
+    /// scope's rows are spread over partitions and sorted in each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partitioning: Option<PartitioningEvent>,
+    /// MySQL's select options (`HIGH_PRIORITY`, `STRAIGHT_JOIN`, …), in
+    /// written order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<SelectModifier>,
+    /// BigQuery `WITH DIFFERENTIAL_PRIVACY | AGGREGATION_THRESHOLD OPTIONS (
+    /// … )`: how the scope's aggregates protect who the rows are about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy: Option<PrivacyEvent>,
+    /// `START WITH … CONNECT BY …`: the scope's rows walked as a hierarchy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_by: Option<ConnectByEvent>,
     pub order_by: Vec<OrderByEvent>,
     pub limit: Option<LimitEvent>,
     pub qualify: Option<Expr>,
@@ -1065,7 +1566,25 @@ pub enum ScopeKind {
     /// Top-level SELECT or DML scope.
     Outer,
     /// `WITH name AS (...)` CTE body.
-    Cte { name: IdentName, recursive: bool },
+    Cte {
+        name: IdentName,
+        recursive: bool,
+        /// The column list's names, as written.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        columns: Vec<IdentName>,
+        /// `AS MATERIALIZED` (`true`) or `AS NOT MATERIALIZED` (`false`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        materialized: Option<bool>,
+        /// `SEARCH { DEPTH | BREADTH } FIRST BY … SET …`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search: Option<CteSearchEvent>,
+        /// `CYCLE … SET … USING …`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cycle: Option<CteCycleEvent>,
+        /// `MAX RECURSION LEVEL <n>`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_recursion: Option<Expr>,
+    },
     /// Derived-table subquery in FROM (`FROM (SELECT ...) alias`).
     DerivedTable { alias: IdentName },
     /// Scalar subquery in projection / WHERE / HAVING.
@@ -1076,6 +1595,11 @@ pub enum ScopeKind {
     ExistsSubquery,
     /// `LATERAL (SELECT ...)` subquery.
     LateralSubquery,
+    /// The subquery of a comparison with `ANY`, `SOME` or `ALL` (`x > ALL
+    /// (SELECT …)`).
+    QuantifiedSubquery,
+    /// A query a function takes as its argument (`ARRAY(SELECT …)`).
+    FunctionInputSubquery,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1084,6 +1608,12 @@ pub enum ScopeKind {
 #[cfg_attr(feature = "schema", schemars(rename = "TableUsage"))]
 pub struct TableEvent {
     pub table: TableRef,
+    /// The alias the statement gives the table where it names it
+    /// (`FROM orders AS o`, `UPDATE orders o`, `MERGE INTO orders AS t`),
+    /// compared as the dialect compares a name a query gives a table.
+    /// Omitted where none is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<super::identity::IdentName>,
     pub scope_id: ScopeIdentity,
     pub source_span: Option<Span>,
     pub catalog_tags: Vec<CatalogTag>,
@@ -1126,6 +1656,369 @@ pub struct TableEvent {
     /// delta.`s3://…` WITH (CREDENTIAL my_cred)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<IdentName>,
+    /// The point or period of the table's history the read reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_travel: Option<super::ddl::TimeTravelClause>,
+    /// Snowflake `CHANGES ( … )`: the read gives the changes made to the
+    /// table over an interval instead of its rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<ChangesRead>,
+    /// Snowflake `SEMANTIC_VIEW( … )`: what the read asks of the semantic
+    /// view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<SemanticRead>,
+    /// `SAMPLE | TABLESAMPLE …`: the read takes a sample of the table's
+    /// rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample: Option<SampleRead>,
+    /// PostgreSQL `ONLY`: the table's descendant tables are not read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only: bool,
+    /// MySQL `PARTITION ( … )`: the partitions read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partitions: Vec<IdentName>,
+    /// The options the read passes its data source (Databricks `WITH ( … )`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ReadOptionFact>,
+    /// Databricks `STREAM`: the table is read as a stream.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub streaming: bool,
+    /// What a Snowflake stage read writes against the stage: `@stage/path
+    /// (FILE_FORMAT => …, PATTERN => …)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<StageReadFact>,
+    /// Snowflake `RESAMPLE ( … )`: rows added for the time points the table
+    /// has none for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resample: Option<ResampleFact>,
+}
+
+/// The path and options of a stage read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(rename = "StageRead"))]
+pub struct StageReadFact {
+    /// The path within the stage, as written after its `/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The named file format the files are read with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_format: Option<IdentName>,
+    /// The regular expression the names of the files read match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+}
+
+/// An option a read passes its data source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct ReadOptionFact {
+    /// The key, lowercased: option keys are compared without case.
+    pub key: String,
+    /// The value where written as one literal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_literal: Option<WrittenText>,
+}
+
+/// A `PIVOT`: the values of one column turned into columns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct PivotEvent {
+    /// The aggregate each new column holds.
+    pub aggregates: Vec<PivotAggregate>,
+    /// The column whose values become columns (`FOR <column>`).
+    pub for_column: Expr,
+    /// The values listed in `IN ( … )`; empty for `ANY` and a query.
+    pub values: Vec<Expr>,
+    /// `IN (ANY …)`: every value the column holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub values_any: bool,
+    /// `IN ( <query> )`: the values a query returns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub values_query: bool,
+    /// `DEFAULT ON NULL ( <value> )`: what a new column holds where no row
+    /// has the value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_on_null: Option<Expr>,
+}
+
+/// An aggregate a `PIVOT` computes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct PivotAggregate {
+    pub function: AggregateFunction,
+    pub args: Vec<Expr>,
+}
+
+/// An `UNPIVOT`: columns turned into rows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct UnpivotEvent {
+    /// The column that holds each folded column's value; the first where
+    /// several are written.
+    pub value_column: Expr,
+    /// Every value column, in order.
+    pub value_columns: Vec<Expr>,
+    /// The column that holds each folded column's name.
+    pub name_column: Expr,
+    /// The columns folded into rows, in order.
+    pub columns: Vec<Expr>,
+    /// `INCLUDE NULLS`: a row is kept where the value is NULL.
+    pub include_nulls: bool,
+}
+
+/// A `MATCH_RECOGNIZE`: rows matched against a pattern.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct MatchRecognizeEvent {
+    pub partition_by: Vec<Expr>,
+    pub order_by: Vec<OrderByEvent>,
+    /// Each `MEASURES` entry's output column.
+    pub measures: Vec<Expr>,
+    /// The pattern, written canonically (`up+`, `a b* (c | d)`).
+    pub pattern: String,
+    pub rows_per_match: RowsPerMatchKind,
+    pub after_match_skip: AfterMatchSkipKind,
+}
+
+/// `ONE ROW PER MATCH` or `ALL ROWS PER MATCH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RowsPerMatchKind {
+    One,
+    All,
+}
+
+/// Where matching starts again after a match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AfterMatchSkipKind {
+    PastLastRow,
+    ToNextRow,
+    ToFirst,
+    ToLast,
+}
+
+/// The order a recursive CTE's rows are produced in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct CteSearchEvent {
+    pub order: CteSearchOrder,
+    /// The columns the order goes by.
+    pub by: Vec<IdentName>,
+    /// The column the order is kept in.
+    pub set: IdentName,
+}
+
+/// `DEPTH FIRST` or `BREADTH FIRST`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CteSearchOrder {
+    Depth,
+    Breadth,
+}
+
+/// How a recursive CTE stops at a cycle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct CteCycleEvent {
+    /// The columns whose repeat ends the recursion.
+    pub columns: Vec<IdentName>,
+    /// The column marking a row that closes a cycle.
+    pub mark: IdentName,
+    /// The column holding the path to a row.
+    pub path: IdentName,
+}
+
+/// A side of a join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum JoinSideFact {
+    Left,
+    Right,
+}
+
+/// How a join hint asks the server to run a join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum JoinHintKind {
+    Loop,
+    Hash,
+    Merge,
+    Remote,
+}
+
+/// A NEAREST join's search.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct NearestEvent {
+    /// `APPROX` (the default): the nearest rows may be approximate.
+    pub approximate: bool,
+    /// How many right rows each left row is joined with; one where none is
+    /// written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results: Option<Expr>,
+    pub by: NearestBy,
+    /// The distance or similarity compared.
+    pub expr: Expr,
+}
+
+/// What a NEAREST join compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum NearestBy {
+    /// The smallest values are nearest.
+    Distance,
+    /// The largest values are nearest.
+    Similarity,
+}
+
+/// What a `GROUP BY` says beyond its keys.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct GroupingEvent {
+    /// The first `ROLLUP`, `CUBE` or `GROUPING SETS` written (`WITH
+    /// ROLLUP` and `WITH CUBE` included). Omitted for keys alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<GroupingKind>,
+    /// How many grouping sets the clause denotes, a duplicate counted each
+    /// time it is written. Omitted where too many to count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_count: Option<u64>,
+    /// `GROUP BY DISTINCT`: duplicate grouping sets are dropped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub distinct: bool,
+    /// T-SQL `GROUP BY ALL`: every group is kept, those no row of the
+    /// WHERE reaches included.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_groups: bool,
+}
+
+/// A grouping operator a `GROUP BY` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GroupingKind {
+    Rollup,
+    Cube,
+    GroupingSets,
+}
+
+/// How a read samples a table's rows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct SampleRead {
+    /// How rows are picked; omitted where no method is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<SampleMethod>,
+    /// How much is taken, as written: a percentage, a row count, or the
+    /// bucket taken.
+    pub size: Expr,
+    pub unit: SampleUnit,
+    /// `BUCKET x OUT OF y`: how many buckets the rows are hashed into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckets: Option<Expr>,
+    /// `SEED ( … )` / `REPEATABLE ( … )`: the same sample each time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<Expr>,
+}
+
+/// How a sample picks rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SampleMethod {
+    /// Each row on its own (`BERNOULLI`, `ROW`).
+    Bernoulli,
+    /// Blocks of rows (`SYSTEM`, `BLOCK`).
+    System,
+}
+
+/// What a sample's size counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SampleUnit {
+    Percent,
+    Rows,
+    Bucket,
+}
+
+/// What a query of a semantic view asks of it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct SemanticRead {
+    /// `METRICS …`, in order.
+    pub metrics: Vec<SemanticMember>,
+    /// `FACTS …`, in order.
+    pub facts: Vec<SemanticMember>,
+    /// `DIMENSIONS …`, in order.
+    pub dimensions: Vec<SemanticMember>,
+    /// `WHERE …` written: the view's rows are filtered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub filtered: bool,
+    /// The variables `VARIABLES …` gives values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variables: Vec<IdentName>,
+}
+
+/// A metric, fact or dimension a query of a semantic view asks for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct SemanticMember {
+    /// Its own name, where the item names one: `total_amount` in
+    /// `order_sv.total_amount`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<IdentName>,
+    /// The item as written.
+    pub written: WrittenText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<IdentName>,
+}
+
+/// A read of the changes made to a table: Snowflake `CHANGES (INFORMATION
+/// => …) AT | BEFORE ( … ) [ END ( … ) ]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct ChangesRead {
+    /// Which changes the read gives.
+    pub information: ChangesInformation,
+    /// Where the interval starts.
+    pub at: super::ddl::TimeTravelClause,
+    /// Where the interval ends; omitted where it runs to now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<super::ddl::TimeTravelClause>,
+}
+
+/// Which changes a `CHANGES` read gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ChangesInformation {
+    /// `DEFAULT`: inserts, updates and deletes.
+    Default,
+    /// `APPEND_ONLY`: inserted rows only.
+    AppendOnly,
 }
 
 /// The catalog-declared kind of a database object.
@@ -1182,6 +2075,25 @@ pub struct JoinEvent {
     /// against `kind: cross` AND `implicit: <bool>` together.
     #[serde(default)]
     pub implicit: bool,
+    /// The join keeps the left rows the right side matches none of (a left
+    /// or full outer join, `OUTER APPLY`, `LATERAL VIEW OUTER`).
+    pub keeps_unmatched_left: bool,
+    /// Snowflake `DIRECTED`: the join order is the one written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directed: bool,
+    /// `FIRST | LAST ( alias )`: the side read first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_first: Option<JoinSideFact>,
+    /// T-SQL `LOOP | HASH | MERGE | REMOTE`: how the server runs the join.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<JoinHintKind>,
+    /// Databricks `NEAREST … BY …`: each left row joined with the right rows
+    /// nearest it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest: Option<NearestEvent>,
+    /// `USING ( … ) AS <alias>`: the name the merged columns take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub using_alias: Option<IdentName>,
 
     /// Catalog row-count estimate for the left operand's principal
     /// base table. Omitted when no catalog is attached or the catalog
@@ -1224,6 +2136,8 @@ pub enum JoinSource {
     /// FLATTEN(input => t.c)`, `CROSS APPLY OPENJSON(t.c)`, `,
     /// UNNEST(t.c)`).
     CorrelatedTableFunction,
+    /// Rows a `VALUES` list writes (`JOIN (VALUES (7, 'vip')) AS v (id, tier)`).
+    Values,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1301,8 +2215,7 @@ pub enum FkRelationshipStatus {
     Unknown,
 }
 
-/// Which `WHEN` clause of a `MERGE` statement a [`PredicateKind::MergeWhen`]
-/// originated from. Rules can target a specific branch
+/// Which `WHEN` clause of a `MERGE` statement a predicate comes from. Rules can target a specific branch
 /// (e.g. `WHEN NOT MATCHED BY SOURCE` only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -1347,6 +2260,12 @@ pub enum PredicateKind {
     /// from the join's `ON` clause (which surfaces as `JoinOn { join_kind:
     /// AsOf }`); MATCH_CONDITION is the temporal-ordering predicate.
     AsofMatch,
+    /// `WHEN p THEN INTO …` condition of a multi-table insert: the rows
+    /// the branch writes.
+    MultiInsertWhen,
+    /// `ON CONFLICT … DO UPDATE … WHERE p` of an insert: the condition an
+    /// existing conflicting row must meet to be updated.
+    ConflictUpdateWhere,
 }
 
 /// One predicate, tagged by its originating clause (`kind:`). Every
@@ -1603,7 +2522,7 @@ pub enum ProjectionKind {
         table_alias: IdentName,
     },
     StarReplace {
-        replacements: Vec<super::expr::StarRename>,
+        replacements: Vec<super::expr::StarReplacement>,
     },
     StarExclude {
         excluded: Vec<IdentName>,
@@ -1627,6 +2546,28 @@ pub struct AggregateEvent {
     pub source_span: Option<Span>,
     pub on_nullable_argument: bool,
     pub deterministic: bool,
+    /// The order the call reads its input rows in: `string_agg(x, ',' ORDER
+    /// BY y)`, `GROUP_CONCAT(x ORDER BY y)`. `within_group` is an
+    /// ordered-set aggregate's ordering instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order_by: Vec<OrderByEvent>,
+    /// BigQuery `LIMIT n` inside the call: at most `n` input rows, in
+    /// `order_by`'s order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Expr>,
+    /// `IGNORE NULLS`: the call skips NULL inputs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_nulls: bool,
+    /// BigQuery `HAVING MAX expr`: only the input rows where `expr` is the
+    /// group's maximum are read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub having_max: Option<Expr>,
+    /// BigQuery `HAVING MIN expr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub having_min: Option<Expr>,
+    /// Redshift `APPROXIMATE`: the result is an estimate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approximate: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1727,6 +2668,10 @@ pub struct OrderByEvent {
     pub expr: Expr,
     pub direction: OrderDirection,
     pub nulls: NullsOrdering,
+    /// The collation the rows sort under, where a `COLLATE` is written over
+    /// the key (`ORDER BY s COLLATE Latin1_General_CS_AS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collation: Option<WrittenText>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1756,6 +2701,13 @@ pub struct LimitEvent {
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
     pub source_span: Option<Span>,
+    /// The count is a percentage of the rows (`TOP (10) PERCENT`, `FETCH
+    /// FIRST 10 PERCENT ROWS ONLY`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub percent: bool,
+    /// Rows tied with the last one kept are kept too (`WITH TIES`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_ties: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1763,9 +2715,24 @@ pub struct LimitEvent {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", schemars(rename = "StarProjection"))]
 pub struct StarProjectionEvent {
+    /// Where the star has modifiers, the first one written.
     pub kind: ProjectionKind,
+    /// How many columns the star yields, where the plan knows them all.
     pub expanded_count: Option<u32>,
     pub source_span: Option<Span>,
+    /// `* EXCLUDE (…)` / `* EXCEPT (…)`: the columns the star leaves out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded: Vec<IdentName>,
+    /// `* REPLACE (… AS <column>)`: the columns it gives another value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replacements: Vec<super::expr::StarReplacement>,
+    /// `* RENAME (<from> AS <to>)`: the columns it yields under another name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renames: Vec<super::expr::StarRename>,
+    /// `* ILIKE '<pattern>'`: the pattern the names of the columns it
+    /// yields match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ilike: Option<String>,
 }
 
 /// Reference to a subquery in a scope. The full subquery facts live on
@@ -1835,6 +2802,20 @@ pub struct TableFunctionEvent {
     /// Written after `LATERAL`.
     pub lateral: bool,
     pub source_span: Option<Span>,
+    /// `WITH ORDINALITY`: a row number is added to the function's rows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_ordinality: bool,
+    /// The names its column list writes (`AS r (id, tier)`, `AS r (id INT,
+    /// tier TEXT)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<IdentName>,
+    /// BigQuery `WITH OFFSET [AS] name`: the column numbering the rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with_offset: Option<IdentName>,
+    /// One of the functions of a `ROWS FROM ( … )`, whose rows are paired
+    /// by position.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rows_from: bool,
 }
 
 /// A table function a statement reads rows from.
@@ -1967,6 +2948,26 @@ pub struct SetOpEvent {
     pub kind: SetOpKind,
     pub branch_count: u32,
     pub source_span: Option<Span>,
+    /// The branches' columns are paired by name (`BY NAME`,
+    /// `CORRESPONDING`), not by position.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_name: bool,
+    /// BigQuery `INNER | FULL [OUTER] | LEFT [OUTER]` before the operator:
+    /// which columns it keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_mode: Option<SetColumnModeKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SetColumnModeKind {
+    /// The columns every branch has.
+    Inner,
+    /// Every branch's columns, NULL where a branch lacks one.
+    Full,
+    /// The first branch's columns, NULL where another lacks one.
+    Left,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

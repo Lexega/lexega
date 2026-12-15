@@ -618,8 +618,12 @@ impl<'a> Parser<'a> {
         let keyword_span = assert_tok.span;
         let start = keyword_span.start;
 
-        // Parse the expression
-        let expression = self.parse_expr()?;
+        // The condition; PL/pgSQL evaluates it as a query, with the clauses
+        // written after it.
+        let expression = match self.dialect.expressions_run_as_queries() {
+            true => crate::parser::scripting::try_parse_value_scripting(self)?,
+            false => self.parse_expr()?,
+        };
         let mut end = expression.span().end;
 
         // Optional `, message` (PL/pgSQL).

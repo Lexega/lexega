@@ -27,6 +27,8 @@ struct SelectHead {
     set_quantifier: Option<Box<crate::ast::AstSetQuantifier>>,
     set_quantifier_span: Option<Span>,
     select_options: Vec<Span>,
+    optimizer_hints: Vec<crate::ast::AstOptimizerHint>,
+    privacy: Option<crate::ast::AstSelectPrivacy>,
     top: Option<crate::ast::AstTop>,
     projection: crate::ast::AstProjection,
     into_target: Option<Box<crate::ast::AstSelectIntoTarget>>,
@@ -39,6 +41,9 @@ enum SelectLead {
     Select,
     /// PL/pgSQL's `PERFORM`, written for `SELECT`.
     Perform,
+    /// No word: an expression written with a query's clauses after it,
+    /// which runs as `SELECT <expression> …` (PL/pgSQL `x := y FROM t`).
+    Value,
 }
 
 /// Check if a lexeme matches a clause keyword that terminates SELECT list parsing.
@@ -146,6 +151,20 @@ impl<'a> Parser<'a> {
             _ => return Ok(None),
         };
         let _ = tok; // consumed via advance below
+
+        // `TOP` takes a count: a number, a parameter or `(…)`. Without one
+        // it is a name (Snowflake's `SELECT top FROM t`).
+        let counted = self.peek_ahead(1).is_some_and(|next| {
+            matches!(
+                next.kind,
+                TokenKind::Literal(
+                    crate::lexer::LiteralKind::Number | crate::lexer::LiteralKind::Parameter
+                ) | TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+            )
+        });
+        if !counted {
+            return Ok(None);
+        }
 
         let top_kw = self
             .advance()
@@ -961,6 +980,7 @@ impl<'a> Parser<'a> {
                         let like_start = tok.span.start;
                         let like_kind_span = tok.span;
                         self.advance(); // Consume LIKE/ILIKE/RLIKE
+                        let quantifier = self.like_quantifier();
 
                         // Parse pattern expression
                         let pattern = match self.parse_expr() {
@@ -994,6 +1014,7 @@ impl<'a> Parser<'a> {
                             }),
                             not_span: None,
                             like_kind_span,
+                            quantifier,
                             pattern: Box::new(pattern),
                             escape_clause,
                             odbc_escape_span,
@@ -1150,6 +1171,27 @@ impl<'a> Parser<'a> {
 
     /// Parse AT/BEFORE time-travel clause
     /// Syntax: {AT | BEFORE} (TIMESTAMP => expr | OFFSET => expr | STATEMENT => expr | STREAM => expr)
+    /// Redshift `AS OF TIMESTAMP { '<literal>' | ( <expr> ) }`, between a
+    /// table's name and its alias.
+    pub(crate) fn try_parse_as_of_timestamp(
+        &mut self,
+    ) -> ParseResult<Option<Box<crate::ast::AstTimeTravelClause>>> {
+        let Some(past) = self.words_end(self.idx, &["AS", "OF", "TIMESTAMP"]) else {
+            return Ok(None);
+        };
+        let start = self.tokens[self.idx].span.start;
+        self.idx = past;
+        let expr = self.parse_primary_expr_in_mode()?;
+        let end = expr.span().end;
+        Ok(Some(Box::new(
+            crate::ast::AstTimeTravelClause::AsOfTimestamp(crate::ast::AstAsOfTimestamp {
+                node_id: self.id_gen.next(),
+                expr: Box::new(expr),
+                span: Span { start, end },
+            }),
+        )))
+    }
+
     pub(crate) fn parse_time_travel(&mut self) -> ParseResult<Option<crate::ast::AstTimeTravel>> {
         // Check for AT or BEFORE keyword (they are parsed as identifiers)
         let first_tok = match self.peek() {
@@ -1260,6 +1302,12 @@ impl<'a> Parser<'a> {
             crate::ast::AstTimeTravelKind::Statement(expr)
         } else if param_lexeme.eq_ignore_ascii_case("STREAM") {
             crate::ast::AstTimeTravelKind::Stream(expr)
+        } else if param_lexeme.eq_ignore_ascii_case("VERSION") {
+            crate::ast::AstTimeTravelKind::Version(expr)
+        } else if param_lexeme.eq_ignore_ascii_case("VERSION_TAG") {
+            crate::ast::AstTimeTravelKind::VersionTag(expr)
+        } else if param_lexeme.eq_ignore_ascii_case("VERSION_REF") {
+            crate::ast::AstTimeTravelKind::VersionRef(expr)
         } else {
             return Err(ParseError::new(
                 param_span,
@@ -1344,7 +1392,7 @@ impl<'a> Parser<'a> {
             let end = expr.span().end;
             return Ok(Some(crate::ast::AstForSystemTime {
                 node_id: self.id_gen.next(),
-                expr: Some(Box::new(expr)),
+                range: crate::ast::AstSystemTimeRange::AsOf(Box::new(expr)),
                 span: Span { start, end },
             }));
         }
@@ -1354,7 +1402,7 @@ impl<'a> Parser<'a> {
             let all_tok = self.advance().expect_invariant("ALL peeked above");
             return Ok(Some(crate::ast::AstForSystemTime {
                 node_id: self.id_gen.next(),
-                expr: None,
+                range: crate::ast::AstSystemTimeRange::All,
                 span: Span {
                     start,
                     end: all_tok.span.end,
@@ -1366,7 +1414,7 @@ impl<'a> Parser<'a> {
         if matches!(next.kind, TokenKind::Keyword(Keyword::From)) {
             self.advance(); // FROM
                             // Use primary expr to avoid consuming TO as a binary operator
-            let _from_expr = self.parse_primary_expr_in_mode()?;
+            let from_expr = self.parse_primary_expr_in_mode()?;
             match self.peek() {
                 Some(tok) if matches!(tok.kind, TokenKind::Keyword(Keyword::To)) => {
                     self.advance(); // TO
@@ -1380,7 +1428,10 @@ impl<'a> Parser<'a> {
             let end = to_expr.span().end;
             return Ok(Some(crate::ast::AstForSystemTime {
                 node_id: self.id_gen.next(),
-                expr: None,
+                range: crate::ast::AstSystemTimeRange::FromTo(
+                    Box::new(from_expr),
+                    Box::new(to_expr),
+                ),
                 span: Span { start, end },
             }));
         }
@@ -1389,7 +1440,7 @@ impl<'a> Parser<'a> {
         if matches!(next.kind, TokenKind::Keyword(Keyword::Between)) {
             self.advance(); // BETWEEN
                             // Use primary expr to avoid consuming AND as a binary operator
-            let _from_expr = self.parse_primary_expr_in_mode()?;
+            let from_expr = self.parse_primary_expr_in_mode()?;
             match self.peek() {
                 Some(tok) if matches!(tok.kind, TokenKind::Keyword(Keyword::And)) => {
                     self.advance(); // AND
@@ -1403,7 +1454,10 @@ impl<'a> Parser<'a> {
             let end = to_expr.span().end;
             return Ok(Some(crate::ast::AstForSystemTime {
                 node_id: self.id_gen.next(),
-                expr: None,
+                range: crate::ast::AstSystemTimeRange::Between(
+                    Box::new(from_expr),
+                    Box::new(to_expr),
+                ),
                 span: Span { start, end },
             }));
         }
@@ -1436,7 +1490,7 @@ impl<'a> Parser<'a> {
                     return Ok(None);
                 }
             }
-            let _from_expr = self.parse_expr()?;
+            let from_expr = self.parse_expr()?;
             // expect comma
             match self.peek() {
                 Some(tok)
@@ -1452,7 +1506,7 @@ impl<'a> Parser<'a> {
                     return Ok(None);
                 }
             }
-            let _to_expr = self.parse_expr()?;
+            let to_expr = self.parse_expr()?;
             // expect )
             let rparen = match self.peek() {
                 Some(tok)
@@ -1470,7 +1524,10 @@ impl<'a> Parser<'a> {
             };
             return Ok(Some(crate::ast::AstForSystemTime {
                 node_id: self.id_gen.next(),
-                expr: None,
+                range: crate::ast::AstSystemTimeRange::ContainedIn(
+                    Box::new(from_expr),
+                    Box::new(to_expr),
+                ),
                 span: Span {
                     start,
                     end: rparen.span.end,
@@ -1541,20 +1598,26 @@ impl<'a> Parser<'a> {
             }));
         }
 
-        // Check for TIMESTAMP or VERSION identifier
-        let lexeme = first_tok.lexeme(self.source);
-        let kind = if lexeme.eq_ignore_ascii_case("TIMESTAMP") {
+        // `[FOR] { SYSTEM_TIMESTAMP | TIMESTAMP } AS OF` or
+        // `[FOR] { SYSTEM_VERSION | VERSION } AS OF`.
+        let saved_idx = self.idx;
+        let start = first_tok.span.start;
+        let word = if self.word_at(self.idx, "FOR") {
+            self.idx + 1
+        } else {
+            self.idx
+        };
+        let kind = if self.word_at(word, "TIMESTAMP") || self.word_at(word, "SYSTEM_TIMESTAMP") {
             crate::ast::DatabricksTimeTravelKind::Timestamp
-        } else if lexeme.eq_ignore_ascii_case("VERSION") {
+        } else if self.word_at(word, "VERSION") || self.word_at(word, "SYSTEM_VERSION") {
             crate::ast::DatabricksTimeTravelKind::Version
         } else {
             return Ok(None);
         };
-
-        // Save position for backtracking
-        let saved_idx = self.idx;
-        let start = first_tok.span.start;
-        self.advance(); // consume TIMESTAMP or VERSION
+        if word > self.idx {
+            self.advance(); // consume FOR
+        }
+        self.advance(); // consume the kind's word
 
         // Expect AS keyword
         match self.peek() {
@@ -2914,6 +2977,8 @@ impl<'a> Parser<'a> {
                 start: input_span.start,
                 end,
             },
+            paren_syntax_id: None,
+            paren_span: None,
         })))
     }
 
@@ -3248,10 +3313,24 @@ impl<'a> Parser<'a> {
             })
         } else if at(Keyword::Call) {
             self.advance(); // CALL
-            let call = self.parse_expr()?;
-            if !matches!(call, AstExpr::FunctionCall { .. }) {
+                            // A table function's call, its arguments read as FROM reads them
+                            // (`TABLE <name>` among them).
+            let node_id = self.id_gen.next();
+            let Some((next, name)) = self.object_ref_at(self.idx, node_id) else {
+                return Err(missing("a table function call"));
+            };
+            let opens = self.tokens.get(next).is_some_and(|tok| {
+                tok.kind == TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+            });
+            if !opens {
                 return Err(missing("a table function call"));
             }
+            self.idx = next;
+            let call = self.parse_function_call_from_lparen(
+                name.span,
+                None,
+                crate::parser::expr_functions::CallSite::TableFunction,
+            )?;
             Ok(AstPipeOperatorKind::Call {
                 call_span: first.span,
                 call: Box::new(call),
@@ -3746,6 +3825,18 @@ impl<'a> Parser<'a> {
         self.try_parse_select_in_mode_impl_boxed(SelectLead::Perform)
     }
 
+    /// Parse an expression written with a query's clauses after it, as the
+    /// query `SELECT <expression> …` it runs as: a SELECT with no word before
+    /// its select list, which starts at the cursor. Its `select_span` is
+    /// empty, where the list starts.
+    pub(crate) fn try_parse_value_query_boxed(
+        &mut self,
+    ) -> crate::error::ParseResult<Box<AstSelect>> {
+        let _depth = self.track_depth("select")?;
+
+        self.try_parse_select_in_mode_impl_boxed(SelectLead::Value)
+    }
+
     fn try_parse_select_in_mode_impl_boxed(
         &mut self,
         lead: SelectLead,
@@ -3755,18 +3846,161 @@ impl<'a> Parser<'a> {
         // finish_select), so only this slim frame is held across the recursion.
         let mut head = self.parse_select_head(lead)?;
         let select_options = std::mem::take(&mut head.select_options);
+        let optimizer_hints = std::mem::take(&mut head.optimizer_hints);
+        let privacy = head.privacy.take();
         let mut select = self
             .parse_select_from_clause(head.select_span)
             .and_then(|from| self.finish_select(head, from))?;
         select.select_options = select_options;
+        select.optimizer_hints = optimizer_hints;
+        select.privacy = privacy;
         Ok(select)
+    }
+
+    /// The hints of a `/*+ … */` comment written right after the select's
+    /// word, which ends at `lead`: each `name [ ( arguments ) ]`, commas
+    /// between them optional, read by lexing the comment's text.
+    fn optimizer_hints_after(&self, lead: Span) -> Vec<crate::ast::AstOptimizerHint> {
+        use crate::lexer::{Punctuation, TriviaKind};
+        let trivia = self
+            .tokens
+            .iter()
+            .take(self.idx)
+            .rev()
+            .find(|tok| tok.span.end == lead.end)
+            .into_iter()
+            .flat_map(|tok| &tok.trailing_trivia)
+            .chain(
+                self.tokens
+                    .get(self.idx)
+                    .into_iter()
+                    .flat_map(|tok| &tok.leading_trivia),
+            );
+        let mut hints = Vec::new();
+        for comment in trivia.filter(|t| t.kind == TriviaKind::BlockComment) {
+            let text = &self.source[comment.span.start as usize..comment.span.end as usize];
+            let Some(body) = text
+                .strip_prefix("/*+")
+                .and_then(|rest| rest.strip_suffix("*/"))
+            else {
+                continue;
+            };
+            let at = comment.span.start + 3;
+            let lexed = crate::lexer::tokenize_with_dialect(body, self.dialect);
+            let tokens = &lexed.tokens;
+            let shifted = |span: Span| Span {
+                start: span.start + at,
+                end: span.end + at,
+            };
+            let is = |i: usize, p: Punctuation| {
+                tokens
+                    .get(i)
+                    .is_some_and(|tok| tok.kind == TokenKind::Punctuation(p))
+            };
+            let mut i = 0;
+            while let Some(tok) = tokens.get(i) {
+                let named = matches!(
+                    tok.kind,
+                    TokenKind::Identifier { .. } | TokenKind::Keyword(_)
+                );
+                if !named {
+                    i += 1;
+                    continue;
+                }
+                let name = shifted(tok.span);
+                let mut end = name.end;
+                let mut arguments = Vec::new();
+                i += 1;
+                if is(i, Punctuation::LParen) {
+                    i += 1;
+                    let mut depth = 0usize;
+                    let mut from: Option<Span> = None;
+                    while let Some(arg) = tokens.get(i) {
+                        let closes = depth == 0 && is(i, Punctuation::RParen);
+                        let splits = depth == 0 && is(i, Punctuation::Comma);
+                        if closes || splits {
+                            arguments.extend(from.take());
+                            if closes {
+                                end = shifted(arg.span).end;
+                                i += 1;
+                                break;
+                            }
+                        } else {
+                            if is(i, Punctuation::LParen) {
+                                depth += 1;
+                            } else if is(i, Punctuation::RParen) {
+                                depth = depth.saturating_sub(1);
+                            }
+                            let span = shifted(arg.span);
+                            from = Some(match from {
+                                Some(open) => Span {
+                                    start: open.start,
+                                    end: span.end,
+                                },
+                                None => span,
+                            });
+                        }
+                        i += 1;
+                    }
+                }
+                hints.push(crate::ast::AstOptimizerHint {
+                    name,
+                    arguments,
+                    span: Span {
+                        start: name.start,
+                        end,
+                    },
+                });
+            }
+        }
+        hints
+    }
+
+    /// The word a select list follows, taken: its span. `SelectLead::Value`
+    /// takes none, and gives the empty span where the list starts.
+    fn take_select_lead(&mut self, lead: SelectLead) -> crate::error::ParseResult<Span> {
+        use crate::error::{ParseError, ParseResultExt};
+
+        // The word, and whether it is the keyword `SELECT` (else a word
+        // the dialect writes for it).
+        let (lead_word, keyword) = match lead {
+            SelectLead::Select => ("SELECT", true),
+            SelectLead::Perform => ("PERFORM", false),
+            SelectLead::Value => {
+                let at = self
+                    .peek_non_trivia()
+                    .ok_or_eof(self.current_span(), vec!["expression".to_string()])?
+                    .span
+                    .start;
+                return Ok(Span { start: at, end: at });
+            }
+        };
+        let select_tok = self
+            .advance()
+            .ok_or_eof(self.current_span(), vec![lead_word.to_string()])?;
+        let led = if keyword {
+            matches!(select_tok.kind, TokenKind::Keyword(Keyword::Select))
+        } else {
+            matches!(select_tok.kind, TokenKind::Identifier { .. })
+                && select_tok
+                    .lexeme(self.source)
+                    .eq_ignore_ascii_case(lead_word)
+        };
+        if !led {
+            return Err(ParseError::unexpected_token(
+                select_tok.span,
+                vec![lead_word.to_string()],
+                Self::token_description(select_tok, self.source),
+            ));
+        }
+        Ok(select_tok.span)
     }
 
     /// Parse a SELECT up to (not including) its FROM clause: leading Jinja
     /// comments, SELECT keyword, BigQuery AS STRUCT/VALUE qualifier, set
     /// quantifier (incl. DISTINCT ON), TOP, projection, and optional INTO.
     fn parse_select_head(&mut self, lead: SelectLead) -> crate::error::ParseResult<SelectHead> {
-        use crate::error::{ExpectInvariant, ParseError, ParseResultExt};
+        use crate::error::{ExpectInvariant, ParseError};
 
         // Skip any leading Jinja comments {# ... #} before SELECT
         // Common in dbt: {# comment #} SELECT ...
@@ -3779,35 +4013,86 @@ impl<'a> Parser<'a> {
         }
 
         // Parse SELECT keyword (or the word written for it)
-        let lead_word = match lead {
-            SelectLead::Select => "SELECT",
-            SelectLead::Perform => "PERFORM",
+        let select_span = self.take_select_lead(lead)?;
+        let optimizer_hints = if self.dialect.reads_optimizer_hints() {
+            self.optimizer_hints_after(select_span)
+        } else {
+            Vec::new()
         };
-        let select_tok = self
-            .advance()
-            .ok_or_eof(self.current_span(), vec![lead_word.to_string()])?;
 
-        let led = match lead {
-            SelectLead::Select => matches!(select_tok.kind, TokenKind::Keyword(Keyword::Select)),
-            SelectLead::Perform => {
-                matches!(select_tok.kind, TokenKind::Identifier { .. })
-                    && select_tok
-                        .lexeme(self.source)
-                        .eq_ignore_ascii_case(lead_word)
+        // BigQuery `WITH { DIFFERENTIAL_PRIVACY | AGGREGATION_THRESHOLD } OPTIONS (…)`.
+        let privacy_kind = if self
+            .words_end(self.idx, &["WITH", "DIFFERENTIAL_PRIVACY", "OPTIONS"])
+            .is_some()
+        {
+            Some(crate::ast::AstSelectPrivacyKind::DifferentialPrivacy)
+        } else if self
+            .words_end(self.idx, &["WITH", "AGGREGATION_THRESHOLD", "OPTIONS"])
+            .is_some()
+        {
+            Some(crate::ast::AstSelectPrivacyKind::AggregationThreshold)
+        } else {
+            None
+        };
+        let privacy = match privacy_kind {
+            Some(kind) => {
+                use crate::lexer::Punctuation;
+                let start = self.tokens[self.idx].span.start;
+                self.idx += 3; // WITH … OPTIONS
+                let is = |parser: &Self, punctuation: Punctuation| {
+                    parser.peek().is_some_and(
+                        |t| matches!(t.kind, TokenKind::Punctuation(p) if p == punctuation),
+                    )
+                };
+                let unexpected = |parser: &Self, expected: &str| {
+                    ParseError::unexpected_token(
+                        parser.current_span(),
+                        vec![expected.to_string()],
+                        parser.peek().map_or_else(String::new, |tok| {
+                            crate::parser::Parser::token_description(tok, parser.source)
+                        }),
+                    )
+                };
+                if !is(self, Punctuation::LParen) {
+                    return Err(unexpected(self, "("));
+                }
+                self.advance();
+                let mut options = Vec::new();
+                while !is(self, Punctuation::RParen) {
+                    let key = self
+                        .peek()
+                        .filter(|key| self.can_be_identifier_token(key))
+                        .filter(|_| {
+                            self.peek_ahead(1).is_some_and(|eq| {
+                                matches!(eq.kind, TokenKind::Operator(crate::lexer::Operator::Eq))
+                            })
+                        })
+                        .map(|key| key.span)
+                        .ok_or_else(|| unexpected(self, "<parameter> = <value>"))?;
+                    self.idx += 2; // key =
+                    let value = self.parse_add_expr_in_mode()?;
+                    options.push(crate::ast::AstPrivacyOption { key, value });
+                    if is(self, Punctuation::Comma) {
+                        self.advance();
+                    } else if !is(self, Punctuation::RParen) {
+                        return Err(unexpected(self, ")"));
+                    }
+                }
+                let close = self.advance().expect_invariant(") checked above").span;
+                Some(crate::ast::AstSelectPrivacy {
+                    kind,
+                    options,
+                    span: Span {
+                        start,
+                        end: close.end,
+                    },
+                })
             }
+            None => None,
         };
-        if !led {
-            return Err(ParseError::unexpected_token(
-                select_tok.span,
-                vec![lead_word.to_string()],
-                Self::token_description(select_tok, self.source),
-            ));
-        }
-        let select_span = select_tok.span;
 
-        // Parse BigQuery SELECT AS STRUCT / SELECT AS VALUE qualifier
-        // Must be checked BEFORE set quantifier (ALL/DISTINCT) since AS is consumed first
-        let select_as_qualifier = self.take_select_as_qualifier();
+        // BigQuery `AS STRUCT` / `AS VALUE`, before or after ALL / DISTINCT.
+        let mut select_as_qualifier = self.take_select_as_qualifier();
 
         // Parse [ALL|DISTINCT [ON (expr_list)]]
         let mut set_quantifier: Option<Box<crate::ast::AstSetQuantifier>> = None;
@@ -3945,6 +4230,9 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        if select_as_qualifier.is_none() && set_quantifier.is_some() {
+            select_as_qualifier = self.take_select_as_qualifier();
+        }
 
         // MySQL's select options, in any order with ALL / DISTINCT /
         // DISTINCTROW. A word a `,`, FROM, AS or `)` follows, or the first
@@ -4020,6 +4308,23 @@ impl<'a> Parser<'a> {
 
         // Parse [TOP <number|expr> [PERCENT] [WITH TIES]]
         let top = self.try_parse_top_clause()?;
+        // Redshift writes ALL | DISTINCT after TOP: `SELECT TOP 10 DISTINCT …`.
+        if top.is_some() && set_quantifier.is_none() {
+            if let Some(tok) = self.peek() {
+                let quantifier = if tok.kind == TokenKind::Keyword(Keyword::All) {
+                    Some(crate::parser::sql_stmt::build_set_quantifier_all())
+                } else if tok.kind == TokenKind::Keyword(Keyword::Distinct) {
+                    Some(crate::parser::sql_stmt::build_set_quantifier_distinct())
+                } else {
+                    None
+                };
+                if let Some(quantifier) = quantifier {
+                    set_quantifier_span = Some(tok.span);
+                    set_quantifier = Some(Box::new(quantifier));
+                    self.advance();
+                }
+            }
+        }
 
         // Parse projection (column list or *)
         let projection = self.parse_select_projection()?.ok_or_else(|| {
@@ -4097,6 +4402,20 @@ impl<'a> Parser<'a> {
                         } else {
                             (None, AstSelectIntoTempKind::None)
                         };
+                    // PostgreSQL / Redshift `INTO [TEMP] TABLE new_table`.
+                    let temp_keyword_span = match self.peek() {
+                        Some(t)
+                            if self.dialect.select_into_uses_temp_keyword()
+                                && t.kind == TokenKind::Keyword(Keyword::Table) =>
+                        {
+                            let table = self.advance().expect_invariant("TABLE peeked");
+                            Some(temp_keyword_span.map_or(table.span, |span| Span {
+                                start: span.start,
+                                end: table.span.end,
+                            }))
+                        }
+                        Some(_) | None => temp_keyword_span,
+                    };
 
                     // MSSQL: peek the first identifier token; `#tmp`/`##tmp`
                     // is a single Identifier{kind:TempTable} token.
@@ -4121,19 +4440,12 @@ impl<'a> Parser<'a> {
                         }
                     }
 
-                    // A name a template writes some of: `#t_{{ s }}`.
+                    // A name a template writes some of: `#t_{{ s }}`; else the
+                    // name with its parts, a T-SQL temporary table's the
+                    // session's.
                     let name = match self.parse_templated_object_ref() {
                         Some(name) => name,
-                        None => {
-                            let name_span = self.parse_qualified_name_span()?;
-                            crate::ast::AstObjectRef {
-                                name_kind: crate::ast::AstTableNameKind::Catalog,
-                                node_id: self.id_gen.next(),
-                                span: name_span,
-                                parts: None,
-                                identifier: None,
-                            }
-                        }
+                        None => self.parse_object_ref()?,
                     };
 
                     // MSSQL: optional `ON [PRIMARY]` filegroup clause.
@@ -4193,6 +4505,8 @@ impl<'a> Parser<'a> {
             set_quantifier,
             set_quantifier_span,
             select_options,
+            optimizer_hints,
+            privacy,
             top,
             projection,
             into_target,
@@ -4217,6 +4531,8 @@ impl<'a> Parser<'a> {
             set_quantifier_span,
             // Set on the SELECT by the caller.
             select_options: _,
+            optimizer_hints: _,
+            privacy: _,
             top,
             projection,
             mut into_target,
@@ -4227,11 +4543,13 @@ impl<'a> Parser<'a> {
         if from.is_empty() {
             if let Some(tok) = self.peek() {
                 let stop = self.should_stop_scan_at_statement_start(tok);
-                // Don't early-terminate if this is FOR XML/JSON (MSSQL clause, not a new statement)
+                // Don't early-terminate if this is FOR XML/JSON/BROWSE (MSSQL clause, not a new statement)
                 let is_for_xml_json = matches!(tok.kind, TokenKind::Keyword(Keyword::For))
                     && self.peek_ahead(1).is_some_and(|next| {
                         let lex = next.lexeme(self.source);
-                        lex.eq_ignore_ascii_case("XML") || lex.eq_ignore_ascii_case("JSON")
+                        lex.eq_ignore_ascii_case("XML")
+                            || lex.eq_ignore_ascii_case("JSON")
+                            || lex.eq_ignore_ascii_case("BROWSE")
                     });
                 if stop && !is_for_xml_json {
                     let span = crate::parser::sql_stmt::build_select_span(
@@ -4575,28 +4893,19 @@ impl<'a> Parser<'a> {
         let offset_keyword_span = limit_offset.offset_keyword_span;
 
         // Trailing INTO (MySQL): `SELECT ... FROM ... [LIMIT ...] INTO
-        // OUTFILE 'f' | DUMPFILE 'f' | @var, ...` — between LIMIT and the
+        // OUTFILE 'f' | DUMPFILE 'f' | @var, ...`, before or after the
         // locking clause (dialect-gated).
-        if self.dialect.supports_trailing_select_into() && into_target.is_none() {
-            if let Some(tok) = self.peek() {
-                if matches!(tok.kind, TokenKind::Keyword(Keyword::Into)) {
-                    let into_kw = self
-                        .advance()
-                        .expect_invariant("INTO keyword confirmed by peek");
-                    if let Some(outfile) = self.try_parse_into_outfile(into_kw.span)? {
-                        into_target =
-                            Some(Box::new(crate::ast::AstSelectIntoTarget::OutFile(outfile)));
-                    } else {
-                        into_target = self.parse_into_variable_target();
-                        self.record_into_target_secrets(into_target.as_deref(), &projection);
-                    }
-                }
-            }
+        if into_target.is_none() {
+            into_target = self.parse_trailing_select_into(&projection)?;
         }
 
         // Parse FOR UPDATE/SHARE locking clauses
         // Must be last clause in SELECT: SELECT ... ORDER BY ... LIMIT ... FOR UPDATE
         let for_locking = self.parse_for_locking_clauses()?;
+        let into_after_locking = into_target.is_none() && !for_locking.is_empty();
+        if into_after_locking {
+            into_target = self.parse_trailing_select_into(&projection)?;
+        }
 
         // Parse MSSQL FOR JSON / FOR XML clause (must come after FOR locking check,
         // since parse_for_locking_clauses peeks ahead and yields if it sees JSON/XML).
@@ -4623,10 +4932,14 @@ impl<'a> Parser<'a> {
         let last_span_end = if let Some(last_ext) = post_locking_extension_clauses.last() {
             last_ext.span.end
         } else if let Some(ref fjx) = for_json_xml {
-            fjx.end
+            fjx.span.end
         } else if let Some(last_lock) = for_locking.last() {
-            // FOR locking is the absolute last clause
-            last_lock.span.end
+            // The locking clause ends the statement, or MySQL's INTO after it.
+            let into_end = into_target
+                .as_deref()
+                .and_then(|into| into.end_pos())
+                .filter(|_| into_after_locking);
+            last_lock.span.end.max(into_end.unwrap_or(0))
         } else if let Some(into_end) = trailing_into_end {
             into_end
         } else if let Some(off_expr) = &offset {
@@ -4709,7 +5022,7 @@ impl<'a> Parser<'a> {
                 end = end.max(ob.span.end);
             }
             if let Some(last_ext) = pre_limit_extension_clauses.last() {
-                end = end.max(last_ext.end);
+                end = end.max(last_ext.span.end);
             }
             if let Some(hav_clause) = &having {
                 end = end.max(hav_clause.span.end);
@@ -4808,6 +5121,7 @@ impl<'a> Parser<'a> {
         select.post_locking_extension_clauses = Box::new(post_locking_extension_clauses);
         select.for_json_xml = for_json_xml;
         select.limit_offset_comma_span = limit_offset.limit_comma_span;
+        select.limit_all_span = limit_offset.limit_all_span;
         select.fetch_with_ties_span = limit_offset.fetch_with_ties_span;
 
         Ok(Box::new(select))
@@ -4816,6 +5130,32 @@ impl<'a> Parser<'a> {
     /// Records the secret each item of `projection` assigns to the variable
     /// in its place among the `INTO` targets (`SELECT '…' INTO v, w`)
     /// ([`Self::record_assigned_secret`]).
+    /// MySQL's `INTO OUTFILE 'f' | DUMPFILE 'f' | @var, …` after the
+    /// clauses of a SELECT.
+    fn parse_trailing_select_into(
+        &mut self,
+        projection: &crate::ast::AstProjection,
+    ) -> crate::error::ParseResult<Option<Box<crate::ast::AstSelectIntoTarget>>> {
+        if !self.dialect.supports_trailing_select_into()
+            || !self
+                .peek()
+                .is_some_and(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::Into)))
+        {
+            return Ok(None);
+        }
+        let into_kw = self
+            .advance()
+            .expect_invariant("INTO keyword confirmed by peek");
+        if let Some(outfile) = self.try_parse_into_outfile(into_kw.span)? {
+            return Ok(Some(Box::new(crate::ast::AstSelectIntoTarget::OutFile(
+                outfile,
+            ))));
+        }
+        let into_target = self.parse_into_variable_target();
+        self.record_into_target_secrets(into_target.as_deref(), projection);
+        Ok(into_target)
+    }
+
     fn record_into_target_secrets(
         &mut self,
         into_target: Option<&crate::ast::AstSelectIntoTarget>,
@@ -4848,7 +5188,9 @@ impl<'a> Parser<'a> {
     /// Parse the variable target after INTO: `[STRICT] targets` (`STRICT`
     /// where [`Self::reads_plpgsql_into`] holds and a target follows it).
     /// `None` when no target follows.
-    fn parse_into_variable_target(&mut self) -> Option<Box<crate::ast::AstSelectIntoTarget>> {
+    pub(crate) fn parse_into_variable_target(
+        &mut self,
+    ) -> Option<Box<crate::ast::AstSelectIntoTarget>> {
         let strict_span = match self.peek() {
             Some(tok)
                 if self.reads_plpgsql_into()
@@ -5065,95 +5407,66 @@ impl<'a> Parser<'a> {
         })))
     }
 
-    fn parse_pre_limit_extension_clauses(&mut self) -> crate::error::ParseResult<Vec<Span>> {
-        let mut spans = Vec::new();
+    /// Databricks `DISTRIBUTE BY | SORT BY | CLUSTER BY <items>` clauses,
+    /// each read whole.
+    fn parse_pre_limit_extension_clauses(
+        &mut self,
+    ) -> crate::error::ParseResult<Vec<crate::ast::AstPartitionClause>> {
+        use crate::ast::{AstPartitionClause, AstPartitionKind};
+        let mut clauses = Vec::new();
         if !self.dialect.supports_distribute_sort_clauses() {
-            return Ok(spans);
+            return Ok(clauses);
         }
-
-        loop {
-            let head = match self.peek() {
-                Some(tok) if self.can_be_identifier_token(tok) => tok,
-                _ => break,
+        while let Some(head) = self.peek().filter(|tok| self.can_be_identifier_token(tok)) {
+            let word = head.lexeme(self.source);
+            let kind = if word.eq_ignore_ascii_case("DISTRIBUTE") {
+                AstPartitionKind::Distribute
+            } else if word.eq_ignore_ascii_case("SORT") {
+                AstPartitionKind::Sort
+            } else if word.eq_ignore_ascii_case("CLUSTER") {
+                AstPartitionKind::Cluster
+            } else {
+                break;
             };
-
-            let head_lexeme = head.lexeme(self.source);
-            let is_clause_head = head_lexeme.eq_ignore_ascii_case("DISTRIBUTE")
-                || head_lexeme.eq_ignore_ascii_case("SORT")
-                || head_lexeme.eq_ignore_ascii_case("CLUSTER");
-            if !is_clause_head {
+            if !self
+                .peek_ahead(1)
+                .is_some_and(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::By)))
+            {
                 break;
             }
-
-            let by_span = match self.peek_ahead(1) {
-                Some(tok) if matches!(tok.kind, TokenKind::Keyword(Keyword::By)) => tok.span,
-                _ => break,
-            };
-
-            let head_tok = self
-                .advance()
-                .expect_invariant("extension clause head after peek");
-            self.advance(); // consume BY
-
-            let mut end = by_span.end;
-            let mut paren_depth: usize = 0;
-
-            while let Some(tok) = self.peek() {
-                if paren_depth == 0 {
-                    if matches!(
+            let start = head.span.start;
+            self.advance(); // DISTRIBUTE / SORT / CLUSTER
+            let by = self.advance().expect_invariant("BY peeked above").span;
+            let mut items = Vec::new();
+            loop {
+                let Some(item) = self.parse_order_by_item()? else {
+                    return Err(crate::error::ParseError::new(
+                        self.current_span(),
+                        crate::error::ParseErrorKind::InvalidSyntax {
+                            message: "Expected an expression after BY".to_string(),
+                        },
+                    ));
+                };
+                items.push(item);
+                let comma = self.peek().is_some_and(|tok| {
+                    matches!(
                         tok.kind,
-                        TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                    ) || matches!(
-                        tok.kind,
-                        TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-                    ) || matches!(tok.kind, TokenKind::Keyword(Keyword::Limit))
-                        || matches!(tok.kind, TokenKind::Keyword(Keyword::Offset))
-                        || matches!(tok.kind, TokenKind::Keyword(Keyword::Fetch))
-                        || matches!(tok.kind, TokenKind::Keyword(Keyword::For))
-                        || matches!(tok.kind, TokenKind::Keyword(Keyword::Union))
-                        || matches!(tok.kind, TokenKind::Keyword(Keyword::Intersect))
-                        || matches!(tok.kind, TokenKind::Keyword(Keyword::Except))
-                        || matches!(tok.kind, TokenKind::Keyword(Keyword::Minus))
-                    {
-                        break;
-                    }
-
-                    if self.named_window_clause_at(self.idx) {
-                        break;
-                    }
-
-                    if self.can_be_identifier_token(tok)
-                        && (tok.lexeme(self.source).eq_ignore_ascii_case("DISTRIBUTE")
-                            || tok.lexeme(self.source).eq_ignore_ascii_case("SORT")
-                            || tok.lexeme(self.source).eq_ignore_ascii_case("CLUSTER"))
-                        && self.peek_ahead(1).is_some_and(|next| {
-                            matches!(next.kind, TokenKind::Keyword(Keyword::By))
-                        })
-                    {
-                        break;
-                    }
+                        TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+                    )
+                });
+                if !comma {
+                    break;
                 }
-
-                let consumed = self
-                    .advance()
-                    .expect_invariant("peeked token in extension clause");
-                match consumed.kind {
-                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen) => paren_depth += 1,
-                    TokenKind::Punctuation(crate::lexer::Punctuation::RParen) => {
-                        paren_depth = paren_depth.saturating_sub(1);
-                    }
-                    _ => {}
-                }
-                end = consumed.span.end;
+                self.advance();
             }
-
-            spans.push(Span {
-                start: head_tok.span.start,
-                end,
+            let end = items.last().map_or(by.end, |item| item.span.end);
+            clauses.push(AstPartitionClause {
+                kind,
+                items,
+                span: Span { start, end },
             });
         }
-
-        Ok(spans)
+        Ok(clauses)
     }
 
     pub(crate) fn parse_post_locking_extension_clauses(
@@ -5253,6 +5566,30 @@ impl<'a> Parser<'a> {
     fn query_hint(&self, hint: &[&Token]) -> Option<crate::ast::AstQueryHint> {
         use crate::ast::{AstJoinHintKind, AstQueryHintKind};
         let (first, last) = (hint.first()?, hint.last()?);
+        // The hint's words, then a number right after them.
+        let words = hint
+            .iter()
+            .take_while(|tok| {
+                matches!(
+                    tok.kind,
+                    TokenKind::Identifier { .. } | TokenKind::Keyword(_)
+                )
+            })
+            .count()
+            .max(1);
+        let name = Span {
+            start: first.span.start,
+            end: hint[words - 1].span.end,
+        };
+        let value = hint
+            .get(words)
+            .filter(|tok| {
+                matches!(
+                    tok.kind,
+                    TokenKind::Literal(crate::lexer::LiteralKind::Number)
+                )
+            })
+            .map(|tok| tok.span);
         let kind = match hint {
             [word, join] if matches!(join.kind, TokenKind::Keyword(Keyword::Join)) => {
                 match self.join_hint_kind(word) {
@@ -5268,6 +5605,8 @@ impl<'a> Parser<'a> {
         };
         Some(crate::ast::AstQueryHint {
             kind,
+            name,
+            value,
             span: Span {
                 start: first.span.start,
                 end: last.span.end,
@@ -5340,15 +5679,21 @@ impl<'a> Parser<'a> {
                 Some(tok) if matches!(tok.kind, TokenKind::Keyword(Keyword::For)) => tok.clone(),
                 _ => break,
             };
+            // A dialect without row locking writes no locking clause: a `FOR
+            // UPDATE` after a T-SQL cursor's query is the cursor's own.
+            if !self.dialect.supports_for_update() {
+                break;
+            }
 
-            // Peek ahead: if the token after FOR is JSON, XML, or READ (Identifier),
-            // this is NOT a locking clause. JSON/XML = MSSQL FOR JSON/XML clause,
-            // READ = cursor sensitivity clause (FOR READ ONLY).
-            // Do NOT consume FOR — let the caller handle it.
+            // Peek ahead: if the token after FOR is JSON, XML, BROWSE or READ
+            // (Identifier), this is NOT a locking clause. JSON/XML/BROWSE = MSSQL
+            // FOR JSON/XML/BROWSE clause, READ = cursor sensitivity clause (FOR
+            // READ ONLY). Do NOT consume FOR — let the caller handle it.
             if let Some(after_for) = self.peek_ahead(1) {
                 let lex = after_for.lexeme(self.source);
                 if lex.eq_ignore_ascii_case("JSON")
                     || lex.eq_ignore_ascii_case("XML")
+                    || lex.eq_ignore_ascii_case("BROWSE")
                     || lex.eq_ignore_ascii_case("READ")
                 {
                     break;
@@ -5592,7 +5937,8 @@ impl<'a> Parser<'a> {
     /// We parse the entire clause as a raw span — preserving it verbatim for formatting.
     fn parse_for_json_xml_clause(
         &mut self,
-    ) -> crate::error::ParseResult<Option<crate::lexer::Span>> {
+    ) -> crate::error::ParseResult<Option<crate::ast::AstResultFormat>> {
+        use crate::ast::{AstResultFormat, AstResultFormatKind, AstResultMode};
         use crate::lexer::{Keyword, Punctuation, TokenKind};
 
         // Check for FOR keyword
@@ -5607,9 +5953,33 @@ impl<'a> Parser<'a> {
             None => return Ok(None),
         };
         let after_lex = after_for.lexeme(self.source);
-        if !after_lex.eq_ignore_ascii_case("JSON") && !after_lex.eq_ignore_ascii_case("XML") {
-            return Ok(None);
+        // `FOR BROWSE`: the result keeps its base tables' keys for a browse
+        // cursor.
+        if after_lex.eq_ignore_ascii_case("BROWSE") {
+            let start = self
+                .advance()
+                .expect_invariant("FOR checked above")
+                .span
+                .start;
+            let end = self
+                .advance()
+                .expect_invariant("BROWSE checked above")
+                .span
+                .end;
+            return Ok(Some(AstResultFormat {
+                kind: AstResultFormatKind::Browse,
+                mode: None,
+                span: crate::lexer::Span { start, end },
+            }));
         }
+        let kind = if after_lex.eq_ignore_ascii_case("JSON") {
+            AstResultFormatKind::Json
+        } else if after_lex.eq_ignore_ascii_case("XML") {
+            AstResultFormatKind::Xml
+        } else {
+            return Ok(None);
+        };
+        let mut mode = None;
 
         // Consume FOR
         let start = self
@@ -5634,6 +6004,15 @@ impl<'a> Parser<'a> {
                 || mode_lex.eq_ignore_ascii_case("RAW")
                 || mode_lex.eq_ignore_ascii_case("EXPLICIT");
             if is_mode {
+                mode = Some(if mode_lex.eq_ignore_ascii_case("PATH") {
+                    AstResultMode::Path
+                } else if mode_lex.eq_ignore_ascii_case("RAW") {
+                    AstResultMode::Raw
+                } else if mode_lex.eq_ignore_ascii_case("EXPLICIT") {
+                    AstResultMode::Explicit
+                } else {
+                    AstResultMode::Auto
+                });
                 let tok = self
                     .advance()
                     .expect_invariant("mode keyword checked above");
@@ -5736,7 +6115,11 @@ impl<'a> Parser<'a> {
             }
         }
 
-        Ok(Some(crate::lexer::Span { start, end }))
+        Ok(Some(AstResultFormat {
+            kind,
+            mode,
+            span: crate::lexer::Span { start, end },
+        }))
     }
 
     /// Parse a WINDOW clause: WINDOW w AS (...) [, w2 AS (...)]

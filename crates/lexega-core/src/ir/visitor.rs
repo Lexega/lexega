@@ -170,6 +170,7 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
             input,
             items,
             distinct_on,
+            tail,
             ..
         } => {
             v.visit_rel_plan(input);
@@ -185,6 +186,9 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
             // tables_read analyses.
             for expr in distinct_on {
                 v.visit_scalar_expr(expr);
+            }
+            if let Some(tail) = tail {
+                walk_block_tail(v, tail);
             }
         }
 
@@ -289,6 +293,7 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
             source,
             on_conflict,
             overwrite,
+            top,
             returning,
             output,
             ..
@@ -300,6 +305,9 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
             // so there is nothing for the visitor to recurse into.
             for expr in overwrite.iter().flat_map(|scope| scope.exprs()) {
                 v.visit_scalar_expr(expr);
+            }
+            if let Some(t) = top {
+                v.visit_scalar_expr(&t.count);
             }
             walk_insert_source(v, source);
             if let Some(oc) = on_conflict {
@@ -552,6 +560,11 @@ pub fn walk_scalar_expr<'a, V: RelPlanVisitor<'a>>(v: &mut V, expr: &'a ScalarEx
 
         ScalarExpr::UnaryOp { arg, .. } => v.visit_scalar_expr(arg),
 
+        ScalarExpr::Row { elements, .. } => {
+            for e in elements {
+                v.visit_scalar_expr(e);
+            }
+        }
         ScalarExpr::FuncCall {
             args, named_args, ..
         } => {
@@ -645,6 +658,11 @@ pub fn walk_scalar_expr<'a, V: RelPlanVisitor<'a>>(v: &mut V, expr: &'a ScalarEx
                 match step {
                     FieldStep::Field(_) | FieldStep::Index(_) => {}
                     FieldStep::IndexExpr(e) => v.visit_scalar_expr(e),
+                    FieldStep::Slice { lower, upper } => {
+                        for bound in lower.iter().chain(upper) {
+                            v.visit_scalar_expr(bound);
+                        }
+                    }
                 }
             }
         }
@@ -690,6 +708,11 @@ pub fn walk_scalar_expr_standalone<'a, V: ScalarExprVisitor<'a>>(v: &mut V, expr
 
         ScalarExpr::UnaryOp { arg, .. } => v.visit_scalar_expr(arg),
 
+        ScalarExpr::Row { elements, .. } => {
+            for e in elements {
+                v.visit_scalar_expr(e);
+            }
+        }
         ScalarExpr::FuncCall {
             args, named_args, ..
         } => {
@@ -783,6 +806,11 @@ pub fn walk_scalar_expr_standalone<'a, V: ScalarExprVisitor<'a>>(v: &mut V, expr
                 match step {
                     FieldStep::Field(_) | FieldStep::Index(_) => {}
                     FieldStep::IndexExpr(e) => v.visit_scalar_expr(e),
+                    FieldStep::Slice { lower, upper } => {
+                        for bound in lower.iter().chain(upper) {
+                            v.visit_scalar_expr(bound);
+                        }
+                    }
                 }
             }
         }
@@ -808,6 +836,7 @@ fn walk_project_star<'a, V: RelPlanVisitor<'a>>(v: &mut V, s: &'a ProjectStar) {
         complete: _,
         unordered: _,
         unplaced: _,
+        produced: _,
         span: _,
     } = s;
     match qualifier {
@@ -832,9 +861,22 @@ fn walk_scan_modifier<'a, V: RelPlanVisitor<'a>>(v: &mut V, modifier: &'a ScanMo
         table_hints: _,
         tvf_schema: _,
         credential: _,
+        // Names of the view's members, no expressions of the plan.
+        semantic: _,
+        column_list: _,
+        with_ordinality: _,
+        options: _,
+        partitions: _,
+        streaming: _,
+        index_hints: _,
+        stage_read: _,
+        resample,
     } = modifier;
     if let Some(c) = changes {
         walk_changes_clause(v, c);
+    }
+    if let Some(resample) = resample {
+        v.visit_scalar_expr(&resample.increment);
     }
     if let Some(tt) = time_travel {
         walk_time_travel(v, tt);
@@ -859,21 +901,47 @@ fn walk_changes_clause<'a, V: RelPlanVisitor<'a>>(v: &mut V, c: &'a ChangesClaus
     }
 }
 
+/// The expressions of a SELECT block's tail: a lock's wait, the
+/// partitioning keys.
+fn walk_block_tail<'a, V: RelPlanVisitor<'a>>(v: &mut V, tail: &'a crate::ir::plan::BlockTail) {
+    for lock in &tail.locking {
+        if let crate::ir::plan::RowLockWait::Seconds(seconds) = &lock.wait {
+            v.visit_scalar_expr(seconds);
+        }
+    }
+    for clause in &tail.partitioning {
+        for key in &clause.keys {
+            v.visit_scalar_expr(&key.expr);
+        }
+    }
+    for (_, value, _) in tail.privacy.iter().flat_map(|privacy| &privacy.options) {
+        v.visit_scalar_expr(value);
+    }
+}
+
+fn walk_block_tail_mut<M: RelPlanMutator>(m: &mut M, tail: &mut crate::ir::plan::BlockTail) {
+    for lock in &mut tail.locking {
+        if let crate::ir::plan::RowLockWait::Seconds(seconds) = &mut lock.wait {
+            m.visit_scalar_expr_mut(seconds);
+        }
+    }
+    for clause in &mut tail.partitioning {
+        for key in &mut clause.keys {
+            m.visit_scalar_expr_mut(&mut key.expr);
+        }
+    }
+    for (_, value, _) in tail
+        .privacy
+        .iter_mut()
+        .flat_map(|privacy| &mut privacy.options)
+    {
+        m.visit_scalar_expr_mut(value);
+    }
+}
+
 fn walk_time_travel<'a, V: RelPlanVisitor<'a>>(v: &mut V, tt: &'a TimeTravel) {
-    match tt {
-        TimeTravel::AtTimestamp(e)
-        | TimeTravel::AtOffset(e)
-        | TimeTravel::AtStatement(e)
-        | TimeTravel::AtStream(e)
-        | TimeTravel::BeforeTimestamp(e)
-        | TimeTravel::BeforeOffset(e)
-        | TimeTravel::BeforeStatement(e)
-        | TimeTravel::BeforeStream(e)
-        | TimeTravel::ForSystemTimeAsOf(e)
-        | TimeTravel::DatabricksTimestampAsOf(e)
-        | TimeTravel::DatabricksVersionAsOf(e)
-        | TimeTravel::DatabricksAtSign(e) => v.visit_scalar_expr(e),
-        TimeTravel::ForSystemTimeBare { .. } => {}
+    for value in &tt.values {
+        v.visit_scalar_expr(&value.expr);
     }
 }
 
@@ -910,8 +978,14 @@ fn walk_aggregate_call<'a, V: RelPlanVisitor<'a>>(v: &mut V, a: &'a AggregateCal
     if let Some(f) = &a.filter {
         v.visit_scalar_expr(f);
     }
-    for k in &a.within_group_order {
+    for k in a.arg_order.iter().chain(&a.within_group_order) {
         walk_sort_key(v, k);
+    }
+    if let Some(limit) = &a.limit {
+        v.visit_scalar_expr(limit);
+    }
+    if let Some(having) = &a.having {
+        v.visit_scalar_expr(&having.expr);
     }
 }
 
@@ -1039,7 +1113,7 @@ fn walk_insert_source<'a, V: RelPlanVisitor<'a>>(
     use crate::ir::plan::InsertSource;
     match src {
         InsertSource::Values(plan) | InsertSource::Query(plan) => v.visit_rel_plan(plan),
-        InsertSource::DefaultValues => {}
+        InsertSource::DefaultValues | InsertSource::FromClient => {}
     }
 }
 
@@ -1128,6 +1202,7 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
             input,
             items,
             distinct_on,
+            tail,
             ..
         } => {
             m.visit_rel_plan_mut(input);
@@ -1139,6 +1214,9 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
             }
             for expr in distinct_on {
                 m.visit_scalar_expr_mut(expr);
+            }
+            if let Some(tail) = tail {
+                walk_block_tail_mut(m, tail);
             }
         }
 
@@ -1240,6 +1318,7 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
             source,
             on_conflict,
             overwrite,
+            top,
             returning,
             output,
             ..
@@ -1250,6 +1329,9 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
             // same rationale).
             for expr in overwrite.iter_mut().flat_map(|scope| scope.exprs_mut()) {
                 m.visit_scalar_expr_mut(expr);
+            }
+            if let Some(t) = top {
+                m.visit_scalar_expr_mut(&mut t.count);
             }
             walk_insert_source_mut(m, source);
             if let Some(oc) = on_conflict {
@@ -1488,6 +1570,11 @@ pub fn walk_scalar_expr_mut<M: RelPlanMutator>(m: &mut M, expr: &mut ScalarExpr)
 
         ScalarExpr::UnaryOp { arg, .. } => m.visit_scalar_expr_mut(arg),
 
+        ScalarExpr::Row { elements, .. } => {
+            for e in elements {
+                m.visit_scalar_expr_mut(e);
+            }
+        }
         ScalarExpr::FuncCall {
             args, named_args, ..
         } => {
@@ -1581,6 +1668,11 @@ pub fn walk_scalar_expr_mut<M: RelPlanMutator>(m: &mut M, expr: &mut ScalarExpr)
                 match step {
                     FieldStep::Field(_) | FieldStep::Index(_) => {}
                     FieldStep::IndexExpr(e) => m.visit_scalar_expr_mut(e),
+                    FieldStep::Slice { lower, upper } => {
+                        for bound in lower.iter_mut().chain(upper) {
+                            m.visit_scalar_expr_mut(bound);
+                        }
+                    }
                 }
             }
         }
@@ -1624,6 +1716,11 @@ pub fn walk_scalar_expr_standalone_mut<M: ScalarExprMutator>(m: &mut M, expr: &m
 
         ScalarExpr::UnaryOp { arg, .. } => m.visit_scalar_expr_mut(arg),
 
+        ScalarExpr::Row { elements, .. } => {
+            for e in elements {
+                m.visit_scalar_expr_mut(e);
+            }
+        }
         ScalarExpr::FuncCall {
             args, named_args, ..
         } => {
@@ -1717,6 +1814,11 @@ pub fn walk_scalar_expr_standalone_mut<M: ScalarExprMutator>(m: &mut M, expr: &m
                 match step {
                     FieldStep::Field(_) | FieldStep::Index(_) => {}
                     FieldStep::IndexExpr(e) => m.visit_scalar_expr_mut(e),
+                    FieldStep::Slice { lower, upper } => {
+                        for bound in lower.iter_mut().chain(upper) {
+                            m.visit_scalar_expr_mut(bound);
+                        }
+                    }
                 }
             }
         }
@@ -1742,6 +1844,7 @@ fn walk_project_star_mut<M: RelPlanMutator>(m: &mut M, s: &mut ProjectStar) {
         complete: _,
         unordered: _,
         unplaced: _,
+        produced: _,
         span: _,
     } = s;
     match qualifier {
@@ -1766,9 +1869,22 @@ fn walk_scan_modifier_mut<M: RelPlanMutator>(m: &mut M, modifier: &mut ScanModif
         table_hints: _,
         tvf_schema: _,
         credential: _,
+        // Names of the view's members, no expressions of the plan.
+        semantic: _,
+        column_list: _,
+        with_ordinality: _,
+        options: _,
+        partitions: _,
+        streaming: _,
+        index_hints: _,
+        stage_read: _,
+        resample,
     } = modifier;
     if let Some(c) = changes {
         walk_changes_clause_mut(m, c);
+    }
+    if let Some(resample) = resample {
+        m.visit_scalar_expr_mut(&mut resample.increment);
     }
     if let Some(tt) = time_travel {
         walk_time_travel_mut(m, tt);
@@ -1830,20 +1946,8 @@ fn walk_pivot_values_mut<M: RelPlanMutator>(m: &mut M, pv: &mut super::plan::Piv
 }
 
 fn walk_time_travel_mut<M: RelPlanMutator>(m: &mut M, tt: &mut TimeTravel) {
-    match tt {
-        TimeTravel::AtTimestamp(e)
-        | TimeTravel::AtOffset(e)
-        | TimeTravel::AtStatement(e)
-        | TimeTravel::AtStream(e)
-        | TimeTravel::BeforeTimestamp(e)
-        | TimeTravel::BeforeOffset(e)
-        | TimeTravel::BeforeStatement(e)
-        | TimeTravel::BeforeStream(e)
-        | TimeTravel::ForSystemTimeAsOf(e)
-        | TimeTravel::DatabricksTimestampAsOf(e)
-        | TimeTravel::DatabricksVersionAsOf(e)
-        | TimeTravel::DatabricksAtSign(e) => m.visit_scalar_expr_mut(e),
-        TimeTravel::ForSystemTimeBare { .. } => {}
+    for value in &mut tt.values {
+        m.visit_scalar_expr_mut(&mut value.expr);
     }
 }
 
@@ -1876,8 +1980,14 @@ fn walk_aggregate_call_mut<M: RelPlanMutator>(m: &mut M, a: &mut AggregateCall) 
     if let Some(f) = &mut a.filter {
         m.visit_scalar_expr_mut(f);
     }
-    for k in &mut a.within_group_order {
+    for k in a.arg_order.iter_mut().chain(&mut a.within_group_order) {
         walk_sort_key_mut(m, k);
+    }
+    if let Some(limit) = &mut a.limit {
+        m.visit_scalar_expr_mut(limit);
+    }
+    if let Some(having) = &mut a.having {
+        m.visit_scalar_expr_mut(&mut having.expr);
     }
 }
 
@@ -1999,7 +2109,7 @@ fn walk_insert_source_mut<M: RelPlanMutator>(m: &mut M, src: &mut crate::ir::pla
     use crate::ir::plan::InsertSource;
     match src {
         InsertSource::Values(plan) | InsertSource::Query(plan) => m.visit_rel_plan_mut(plan),
-        InsertSource::DefaultValues => {}
+        InsertSource::DefaultValues | InsertSource::FromClient => {}
     }
 }
 
@@ -2153,6 +2263,8 @@ mod tests {
             select_span: sp(),
             span: sp(),
             hints: Vec::new(),
+            select_as: None,
+            tail: None,
         };
         (project, c0, c1)
     }
@@ -2365,6 +2477,7 @@ mod tests {
             span: sp(),
             clause_span: sp(),
             hints: Vec::new(),
+            written: None,
         };
         let agg = RelPlan::Aggregate {
             input: Box::new(join),
@@ -2386,6 +2499,8 @@ mod tests {
                 null_treatment: NullTreatment::Default,
                 output: agg_out,
                 span: sp(),
+                limit: None,
+                having: None,
             }],
             having: None,
             output_columns: vec![agg_out],
@@ -2393,6 +2508,7 @@ mod tests {
             node_id: nid(),
             span: sp(),
             hints: Vec::new(),
+            written_grouping: None,
         };
 
         let mut v = Counter::default();

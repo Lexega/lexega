@@ -29,14 +29,16 @@ pub use engine::{
     evaluate_rules, evaluate_rules_with_explain, rule_holds, MessageTemplate, Rule, TriggersDigest,
 };
 pub use finding::{
-    EmissionMode, FactWitness, Finding, FindingEvidence, FoldedMessage, RuleExplanation,
+    EmissionMode, FactWitness, Finding, FindingEvidence, FoldedMessage, RuleExplanation, RuleOrigin,
 };
 pub use lists::{ListChanges, ValueList, ValueLists};
 pub use loader::{
     load_v1_rules, load_v1_rules_from_json, load_v1_rules_from_toml, FormerIdOverride, ListField,
     ListShapeProblem, LoadError, LoadedEntry, LoadedRuleset, PartialRuleOverride,
 };
-pub use predicate::{parse_predicate, FieldName, FieldPath, ParseError, Predicate};
+pub use predicate::{
+    parse_predicate, FieldName, FieldPath, Glob, GlobError, ParseError, Predicate,
+};
 pub use schema::{MaskingPolicy, ShownColumnTag};
 
 /// Typed error for [`build_v1_rule_corpus`] failures.
@@ -336,6 +338,7 @@ pub fn corpus_sha256(rules: &[Rule]) -> String {
 fn apply_partial_overlay(base: Rule, overlay: PartialRuleOverride) -> Rule {
     let Rule {
         id,
+        origin: _,
         former_ids,
         description,
         risk_level,
@@ -353,6 +356,8 @@ fn apply_partial_overlay(base: Rule, overlay: PartialRuleOverride) -> Rule {
     };
     Rule {
         id,
+        // A rule the file touches is the file's.
+        origin: RuleOrigin::Custom,
         // A partial override inherits the canonical rule's aliases verbatim.
         former_ids,
         description: new_description,

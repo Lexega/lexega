@@ -42,6 +42,8 @@ pub struct ExternalLocationPlan {
     /// The principal `ALTER EXTERNAL LOCATION … [SET] OWNER TO <principal>`
     /// makes the location's owner; `None` for any other statement.
     pub(crate) new_owner: Option<super::privilege_plan::PrivilegeGrantee>,
+    /// The name `RENAME TO` gives the object.
+    pub renamed_to: Option<ExternalLocationTarget>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -80,6 +82,7 @@ pub fn lower_create_external_location_to_external_location_plan(
     source: &str,
 ) -> ExternalLocationPlan {
     ExternalLocationPlan {
+        renamed_to: None,
         action: ExternalLocationAction::Create,
         target: Some(target_from_span(source, s.location_name_span)),
         options: ExternalLocationOptions {
@@ -105,6 +108,14 @@ pub fn lower_alter_external_location_to_external_location_plan(
 ) -> ExternalLocationPlan {
     let action = classify_alter_action(&s.action);
     ExternalLocationPlan {
+        renamed_to: match &s.action {
+            AlterExternalLocationAction::RenameTo { new_name_span, .. } => {
+                Some(target_from_span(source, *new_name_span))
+            }
+            AlterExternalLocationAction::SetUrl { .. }
+            | AlterExternalLocationAction::SetStorageCredential { .. }
+            | AlterExternalLocationAction::OwnerTo { .. } => None,
+        },
         action: ExternalLocationAction::Alter,
         target: Some(target_from_span(source, s.location_name_span)),
         options: ExternalLocationOptions::default(),
@@ -136,6 +147,7 @@ pub fn lower_drop_external_location_to_external_location_plan(
     source: &str,
 ) -> ExternalLocationPlan {
     ExternalLocationPlan {
+        renamed_to: None,
         action: ExternalLocationAction::Drop,
         target: Some(target_from_span(source, s.location_name_span)),
         options: ExternalLocationOptions {

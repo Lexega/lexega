@@ -88,6 +88,75 @@ pub enum JinjaDelimiters {
     Text,
 }
 
+/// The `{% raw %}` blocks of `source`, each as the spans of its `{% raw %}`
+/// tag and of the first `{% endraw %}` after it, found as Jinja finds them:
+/// a `{% raw %}` inside another tag, an expression or a comment opens none,
+/// and one with no `{% endraw %}` after it is no block.
+pub(crate) fn raw_blocks(source: &str) -> Vec<(Span, Span)> {
+    let mut blocks = Vec::new();
+    let mut at = 0;
+    while let Some(open) = source
+        .get(at..)
+        .and_then(|rest| rest.find('{'))
+        .map(|i| at + i)
+    {
+        let closer = match source.as_bytes().get(open + 1) {
+            Some(b'{') => "}}",
+            Some(b'%') => "%}",
+            Some(b'#') => "#}",
+            Some(_) | None => {
+                at = open + 1;
+                continue;
+            }
+        };
+        let Some(close) = source
+            .get(open + 2..)
+            .and_then(|rest| rest.find(closer))
+            .map(|i| open + 2 + i + 2)
+        else {
+            break;
+        };
+        at = close;
+        if closer == "%}" && tag_word(source, open, close) == "raw" {
+            if let Some(end) = endraw_after(source, close) {
+                blocks.push((span_of(open, close), end));
+                at = end.end as usize;
+            }
+        }
+    }
+    blocks
+}
+
+/// The first `{% endraw %}` tag at or after `from` in `source`.
+fn endraw_after(source: &str, from: usize) -> Option<Span> {
+    let mut at = from;
+    loop {
+        let open = at + source.get(at..)?.find("{%")?;
+        let close = open + 2 + source.get(open + 2..)?.find("%}")? + 2;
+        if tag_word(source, open, close) == "endraw" {
+            return Some(span_of(open, close));
+        }
+        at = open + 2;
+    }
+}
+
+/// The text of the `{% … %}` tag at `open..close`, without its delimiters,
+/// their whitespace-control marks and the whitespace inside them.
+fn tag_word(source: &str, open: usize, close: usize) -> &str {
+    source
+        .get(open + 2..close - 2)
+        .unwrap_or_default()
+        .trim_matches(['-', '+'])
+        .trim()
+}
+
+fn span_of(start: usize, end: usize) -> Span {
+    Span {
+        start: start as u32,
+        end: end as u32,
+    }
+}
+
 /// Tokenize in `dialect`, reading `{{`, `{%` and `{#` as `jinja` says.
 pub fn tokenize_with_jinja(
     source: &str,
@@ -128,6 +197,7 @@ pub fn comment_spans(tokens: &[Token]) -> Vec<Span> {
             | TriviaKind::MysqlVersionComment => true,
             TriviaKind::Whitespace
             | TriviaKind::Newline
+            | TriviaKind::JinjaRawTag
             | TriviaKind::PsqlMetaCommand(_)
             | TriviaKind::ClientDelimiter
             | TriviaKind::CopyData => false,
@@ -247,7 +317,8 @@ pub struct DecodedString {
 ///   (`_utf8mb4'…'`) as a plain string, `R` (raw) or PostgreSQL's `U&` with
 ///   no backslash escape decoded. The literal is the whole text, closed
 ///   where the text ends with its quote; within it a doubled quote is one
-///   quote. A backslash
+///   quote. Where the dialect writes triple-quoted strings, three quotes
+///   open and close it and a quote inside is itself. A backslash
 ///   escape is decoded in an `E` string, and in a plain one where the
 ///   dialect reads them: `\b`, `\f`, `\n`, `\r`, `\t`, octal `\o`–`\ooo`,
 ///   `\xh`–`\xhh`, `\uXXXX`, `\UXXXXXXXX`; any other is the character after
@@ -308,11 +379,24 @@ pub fn decode_string_literal(
     } else {
         '\''
     };
-    let body = open + 1;
-    // The literal ends at the text's end: closed where its last character
-    // is the quote.
-    let closed = text.len() > body && text.ends_with(quote);
-    let body_end = if closed { text.len() - 1 } else { text.len() };
+    // A triple-quoted string, where the dialect writes them: no quote
+    // inside it is doubled.
+    let delimiter: String = std::iter::repeat_n(quote, 3).collect();
+    let tripled =
+        dialect.supports_triple_quoted_strings() && text[open..].starts_with(delimiter.as_str());
+    let width = if tripled { 3 } else { 1 };
+    let body = open + width;
+    // The literal ends at the text's end: closed where it ends with its
+    // closing delimiter.
+    let closed = match tripled {
+        true => text.len() >= body + width && text.ends_with(delimiter.as_str()),
+        false => text.len() > body && text.ends_with(quote),
+    };
+    let body_end = if closed {
+        text.len() - width
+    } else {
+        text.len()
+    };
     let mut value = String::with_capacity(body_end - body);
     let mut sources = Vec::with_capacity(body_end - body);
     let mut rest = text[body..body_end]
@@ -321,7 +405,7 @@ pub fn decode_string_literal(
         .peekable();
     while let Some((at, c)) = rest.next() {
         let mut end = at + c.len_utf8();
-        let decoded = if c == quote {
+        let decoded = if c == quote && !tripled {
             if !rest.peek().is_some_and(|&(_, n)| n == quote) {
                 return None;
             }

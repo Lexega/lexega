@@ -24,6 +24,7 @@ expr.rs::parse_star_exclude	expression grammar: qualified star and its column li
 expr_functions.rs::parse_function_arg	named argument: one part
 expr_functions.rs::parse_introduced_argument	character set or XML element name a keyword introduces: one part, no object
 expr_functions.rs::pass_call_argument_rest	expression grammar: a lookahead over an argument's tokens
+expr_functions.rs::take_outer_join_marked_column	column name before `(+)`: its parts, kept as the column reference's
 expr_operators.rs::operator_schema_end	expression grammar: an operator's schema lookahead
 expr_operators.rs::parse_mul_expr_in_mode	expression grammar: member access
 insert.rs::parse_insert_target_and_columns	the `.` after a rowset function's call; the name after it is read by the shared reader (object_name_end)
@@ -50,6 +51,7 @@ pg_prepare.rs::try_parse_pg_execute_stmt	prepared statement name: a session obje
 pg_prepare.rs::try_parse_pg_prepare_stmt	prepared statement name: a session object, one part
 pg_utility.rs::parse_prefixed_column	column name: one part
 pg_utility.rs::skip_index_key_modifiers	skips an index key's operator class and options
+pg_utility.rs::take_do_language	language name: a word, or a string (`LANGUAGE 'plpgsql'`), not an object name
 principal.rs::mysql_account_host_at	MySQL account host (`'u'@host.example`), not an object name
 principal.rs::names_routine_or_part	lookahead: a key after a `.` is a part of a dotted name, no key; no name is kept
 principal.rs::setting_name_end	setting key lookahead for secret recording
@@ -81,6 +83,7 @@ snowflake_account_ddl.rs::try_parse_alter_secret	property names: words, not obje
 snowflake_account_ddl.rs::walk_object_properties_until	property names: words, not object names
 sql_stmt.rs::describe_named_end	lookahead: where a name a SnowSQL variable writes part of (`&{db}.t`) ends; any other is read by the shared reader (object_name_end); no name is kept
 sql_stmt.rs::parse_delete_target	the qualified star after the shared reader's name
+sql_stmt.rs::parse_update_set_assignments	column name of a T-SQL mutator call (`col.Method(…)`, `col .WRITE (…)`): one part, the `.` before the method
 sql_stmt.rs::try_parse_merge_stmt_with_parser	the word NAME of UPDATE ALL BY NAME
 table_ref.rs::at_hint_list_without_with	lookahead: a table hint list written without WITH
 table_ref.rs::parse_table_factor_impl	the file path after a stage's name (`@d1.s1.stg/f.csv`), read after the shared reader's name

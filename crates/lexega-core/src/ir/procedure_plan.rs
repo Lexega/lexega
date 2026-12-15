@@ -57,6 +57,8 @@ pub struct ProcedurePlan {
     /// The principal `ALTER PROCEDURE … OWNER TO <principal>` makes the
     /// procedure's owner; `None` for any other statement.
     pub(crate) new_owner: Option<super::privilege_plan::PrivilegeGrantee>,
+    /// The name `ALTER PROCEDURE … RENAME TO` gives the procedure.
+    pub renamed_to: Option<ProcedureTarget>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -183,6 +185,7 @@ pub(crate) fn parsed_body(body: Option<&AstStmt>) -> Option<&AstStmt> {
 pub fn lower_create_procedure_to_procedure_plan(
     s: &AstCreateProcedureStmt,
     source: &str,
+    synonyms: &crate::ir::dynamic_sql::ScriptSynonyms,
     reasoning: &dyn crate::facts::reasoning::ScriptReasoning,
 ) -> ProcedurePlan {
     // Always materialize a body shape when *either* the body parsed
@@ -200,15 +203,27 @@ pub fn lower_create_procedure_to_procedure_plan(
     let create_body =
         if body_stmt.is_some() || !body_statements.is_empty() || s.execute_as_mode.is_some() {
             let mut shape = match body_stmt {
-                Some(b) => {
-                    project_create_body(b, std::slice::from_ref(b), source, reasoning, &parameters)
-                }
+                Some(b) => project_create_body(
+                    b,
+                    std::slice::from_ref(b),
+                    source,
+                    synonyms,
+                    reasoning,
+                    &parameters,
+                ),
                 None if body_statements.is_empty() => ProcedureBodyShape::default(),
                 None => {
                     // The body's classifier is seeded with the routine itself,
                     // whose body is the statement list.
                     let routine = AstStmt::CreateProcedure(Box::new(s.clone()));
-                    project_create_body(&routine, body_statements, source, reasoning, &parameters)
+                    project_create_body(
+                        &routine,
+                        body_statements,
+                        source,
+                        synonyms,
+                        reasoning,
+                        &parameters,
+                    )
                 }
             };
             shape.execute_as_mode = s.execute_as_mode;
@@ -218,6 +233,7 @@ pub fn lower_create_procedure_to_procedure_plan(
         };
 
     ProcedurePlan {
+        renamed_to: None,
         action: match s.verb {
             AstDefinitionVerb::Create | AstDefinitionVerb::CreateOrAlter => ProcedureAction::Create,
             AstDefinitionVerb::Alter => ProcedureAction::Alter,
@@ -254,6 +270,23 @@ pub fn lower_alter_procedure_to_procedure_plan(
     source: &str,
 ) -> ProcedurePlan {
     let action_shape = project_alter_action(&s.action.kind, source);
+    let renamed_to = match &s.action.kind {
+        AstAlterProcedureActionKind::RenameTo { new_name_span, .. } => {
+            Some(target_from_span(source, *new_name_span))
+        }
+        AstAlterProcedureActionKind::ExecuteAs { .. }
+        | AstAlterProcedureActionKind::Characteristics(_)
+        | AstAlterProcedureActionKind::OwnerTo { .. }
+        | AstAlterProcedureActionKind::SetSecure { .. }
+        | AstAlterProcedureActionKind::UnsetSecure { .. }
+        | AstAlterProcedureActionKind::SetProperties { .. }
+        | AstAlterProcedureActionKind::UnsetComment { .. }
+        | AstAlterProcedureActionKind::SetTag { .. }
+        | AstAlterProcedureActionKind::UnsetTag { .. }
+        | AstAlterProcedureActionKind::SetSchema { .. }
+        | AstAlterProcedureActionKind::DependsOnExtension { .. }
+        | AstAlterProcedureActionKind::Unknown { .. } => None,
+    };
     let (runs_as, new_owner) = match &s.action.kind {
         AstAlterProcedureActionKind::ExecuteAs { mode, .. } => (Some(*mode), None),
         AstAlterProcedureActionKind::Characteristics(alteration) => (alteration.security(), None),
@@ -274,6 +307,7 @@ pub fn lower_alter_procedure_to_procedure_plan(
     };
 
     ProcedurePlan {
+        renamed_to,
         action: ProcedureAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: ProcedureOptions {
@@ -303,6 +337,7 @@ pub fn lower_drop_procedure_to_procedure_plan(s: &AstDrop, source: &str) -> Proc
         .or(s.target_name.as_ref())
         .map(|name| target_from_name(source, name));
     ProcedurePlan {
+        renamed_to: None,
         action: ProcedureAction::Drop,
         target,
         options: ProcedureOptions {
@@ -445,6 +480,7 @@ fn project_properties_clause(source: &str, span: Span) -> ProcedurePropertiesSha
 pub(crate) fn project_mssql_trigger_body(
     s: &AstCreateMssqlTrigger,
     source: &str,
+    synonyms: &crate::ir::dynamic_sql::ScriptSynonyms,
     reasoning: &dyn crate::facts::reasoning::ScriptReasoning,
 ) -> Option<ProcedureBodyShape> {
     if s.body.is_empty() {
@@ -454,7 +490,7 @@ pub(crate) fn project_mssql_trigger_body(
     // statement list.
     let trigger = AstStmt::CreateMssqlTrigger(Box::new(s.clone()));
     // A trigger takes no parameters.
-    let mut shape = project_create_body(&trigger, &s.body, source, reasoning, &[]);
+    let mut shape = project_create_body(&trigger, &s.body, source, synonyms, reasoning, &[]);
     shape.execute_as_mode = s.execute_as_mode;
     Some(shape)
 }
@@ -464,6 +500,7 @@ pub(crate) fn project_mssql_trigger_body(
 pub(crate) fn project_mysql_trigger_body(
     s: &AstCreateMysqlTrigger,
     source: &str,
+    synonyms: &crate::ir::dynamic_sql::ScriptSynonyms,
     reasoning: &dyn crate::facts::reasoning::ScriptReasoning,
 ) -> Option<ProcedureBodyShape> {
     let body = parsed_body(s.body_stmt.as_deref())?;
@@ -472,6 +509,7 @@ pub(crate) fn project_mysql_trigger_body(
         body,
         std::slice::from_ref(body),
         source,
+        synonyms,
         reasoning,
         &[],
     ))
@@ -484,6 +522,7 @@ fn project_create_body(
     seed: &AstStmt,
     stmts: &[AstStmt],
     source: &str,
+    synonyms: &crate::ir::dynamic_sql::ScriptSynonyms,
     reasoning: &dyn crate::facts::reasoning::ScriptReasoning,
     parameters: &[IdentKey],
 ) -> ProcedureBodyShape {
@@ -503,6 +542,7 @@ fn project_create_body(
             &mut calls,
             classifier.as_ref(),
             source,
+            synonyms,
             parameters,
         );
     }
@@ -537,6 +577,7 @@ fn collect_body_statement_kinds(
     dynamic_sql_calls: &mut Vec<DynamicSqlCallIr>,
     taint: &dyn crate::facts::reasoning::DynamicSqlClassifier,
     source: &str,
+    synonyms: &crate::ir::dynamic_sql::ScriptSynonyms,
     parameters: &[IdentKey],
 ) {
     // A body nested deeper than the stack lets the analyzer walk is not read.
@@ -548,14 +589,14 @@ fn collect_body_statement_kinds(
         AstStmt::ExecuteImmediate { .. } => {
             push_kind(kinds, ProcedureBodyStatementKindIr::ExecuteImmediate);
             *count += 1;
-            push_sql_run(stmt, dynamic_sql_calls, taint, source, parameters);
+            push_sql_run(stmt, dynamic_sql_calls, taint, source, synonyms, parameters);
         }
         // MySQL's `PREPARE … FROM <expr>`, T-SQL's `EXEC (…)` and `EXEC
         // sp_executesql …` run SQL text; PostgreSQL's `PREPARE … AS` and an
         // `EXEC` of another procedure do not.
         AstStmt::PgPrepare(_) | AstStmt::MssqlExec(_) => {
             *count += 1;
-            push_sql_run(stmt, dynamic_sql_calls, taint, source, parameters);
+            push_sql_run(stmt, dynamic_sql_calls, taint, source, synonyms, parameters);
         }
         // ───────── Body-bearing scripting variants ─────────
         // Their bodies are read below; the statement itself does not count.
@@ -577,7 +618,9 @@ fn collect_body_statement_kinds(
         // `rs := (EXECUTE IMMEDIATE :stmt USING (a, b));`). Use the
         // shared expression descent in `dynamic_sql.rs` to collect any
         // inner statements, then recurse on each.
-        AstStmt::Assign { expr, .. } | AstStmt::Let { expr, .. } => {
+        AstStmt::Assign { expr, .. }
+        | AstStmt::Let { expr, .. }
+        | AstStmt::Async { job: expr, .. } => {
             for inner in collect_inner_stmts_from_expr(expr) {
                 collect_body_statement_kinds(
                     inner,
@@ -586,6 +629,7 @@ fn collect_body_statement_kinds(
                     dynamic_sql_calls,
                     taint,
                     source,
+                    synonyms,
                     parameters,
                 );
             }
@@ -606,6 +650,7 @@ fn collect_body_statement_kinds(
                         dynamic_sql_calls,
                         taint,
                         source,
+                        synonyms,
                         parameters,
                     );
                 }
@@ -621,7 +666,14 @@ fn collect_body_statement_kinds(
         // `DECLARE res RESULTSET DEFAULT (EXECUTE IMMEDIATE :q)`).
         AstStmt::Declare { .. } | AstStmt::SetVariable { .. } | AstStmt::MysqlSet(_) => {
             *count += 1;
-            push_sql_runs_held_in_values(stmt, dynamic_sql_calls, taint, source, parameters);
+            push_sql_runs_held_in_values(
+                stmt,
+                dynamic_sql_calls,
+                taint,
+                source,
+                synonyms,
+                parameters,
+            );
         }
 
         // ───────── Non-body-bearing leaves ─────────
@@ -705,6 +757,10 @@ fn collect_body_statement_kinds(
         | AstStmt::AlterVolume(_)
         | AstStmt::AlterWarehouse(_)
         | AstStmt::AnalyzeStmt(_)
+        | AstStmt::UpdateStatistics(_)
+        | AstStmt::CreateStatistics(_)
+        | AstStmt::DropStatistics(_)
+        | AstStmt::AlterStatistics(_)
         | AstStmt::Await { .. }
         | AstStmt::BeginTransaction { .. }
         | AstStmt::BqAlterModel(_)
@@ -773,6 +829,7 @@ fn collect_body_statement_kinds(
         | AstStmt::CreatePasswordPolicy(_)
         | AstStmt::CreatePgPolicy(_)
         | AstStmt::CreatePgTrigger(_)
+        | AstStmt::PgCreateEventTrigger(_)
         | AstStmt::CreatePipe(_)
         | AstStmt::CreateProcedure(_)
         | AstStmt::CreateProjectionPolicy(_)
@@ -853,6 +910,7 @@ fn collect_body_statement_kinds(
         | AstStmt::MysqlUnlockTables(_)
         | AstStmt::MssqlThrow(_)
         | AstStmt::MssqlWaitfor(_)
+        | AstStmt::MssqlReceive(_)
         | AstStmt::Null { .. }
         | AstStmt::OpenCursor { .. }
         | AstStmt::Optimize(_)
@@ -876,6 +934,7 @@ fn collect_body_statement_kinds(
         | AstStmt::PgDeallocate(_)
         | AstStmt::PgDiscard(_)
         | AstStmt::PgDropExtension(_)
+        | AstStmt::PgAlterExtension(_)
         | AstStmt::PgDropIndex(_)
         | AstStmt::PgDropOwned(_)
         | AstStmt::DropPrincipal(_)
@@ -998,6 +1057,7 @@ fn collect_body_statement_kinds(
                 dynamic_sql_calls,
                 taint,
                 source,
+                synonyms,
                 parameters,
             );
         }

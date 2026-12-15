@@ -6,15 +6,18 @@
 //!   - CREATE VECTOR INDEX (MSSQL variant with WITH options)
 //!   - CREATE LOGIN (with FROM EXTERNAL PROVIDER and OBJECT_ID)
 //!   - CREATE USER (with FROM EXTERNAL PROVIDER, FOR LOGIN, WITHOUT LOGIN)
+//!
+//! and T-SQL `RECEIVE`, alone or inside `WAITFOR ( … )`.
 
 use crate::ast::types::{
     AstMssqlAlterExternalModel, AstMssqlCreateExternalModel, AstMssqlCreateVectorIndex,
     AstMssqlDropExternalModel, AstMssqlPrincipalSource,
 };
-use crate::ast::AstStmt;
-use crate::error::{ParseError, ParseResult, ParseResultExt};
-use crate::lexer::{Keyword, Punctuation, Span, TokenKind};
+use crate::ast::{AstMssqlReceive, AstStmt};
+use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
+use crate::lexer::{Keyword, LiteralKind, Operator, Punctuation, Span, TokenKind};
 use crate::parser::core::Parser;
+use crate::parser::principal::next_non_trivia_idx;
 
 /// Peek the lexemes of up to two non-trivia tokens starting at the
 /// parser's current cursor without consuming. Returns `(first, second)`
@@ -458,4 +461,181 @@ impl<'a> Parser<'a> {
     // [`crate::parser::principal`] entry points. The MSSQL source-clause
     // classifier ([`Self::classify_mssql_principal_source`]) is the
     // shared building block called from there.
+}
+
+// ============================================================================
+// T-SQL RECEIVE, alone or inside `WAITFOR ( … )` ("RECEIVE (Transact-SQL)"):
+//
+//   [ WAITFOR ( ]
+//       RECEIVE [ TOP ( n ) ]
+//           <column_specifier> [ ,...n ]
+//           FROM <queue>
+//           [ INTO table_variable ]
+//           [ WHERE {  conversation_handle = conversation_handle
+//                    | conversation_group_id = conversation_group_id } ]
+//   [ ) ] [ , TIMEOUT timeout ]
+//
+// The column specifiers are read as a select list: `*`, `expression [ [ AS
+// ] column_alias ]`, and `@variable = expression` ("If the INTO clause is
+// not used, and column_specifier does not assign the values to local
+// variables, the statement returns a result set").
+// ============================================================================
+
+/// Whether the token at `at` starts a `RECEIVE`: the word, then `TOP`, `*`,
+/// or what starts a column specifier (a name, a variable, a literal).
+pub(crate) fn is_mssql_receive_at(p: &Parser<'_>, at: usize) -> bool {
+    let receive = p
+        .tokens
+        .get(at)
+        .is_some_and(|tok| tok.lexeme(p.source).eq_ignore_ascii_case("RECEIVE"));
+    let next = next_non_trivia_idx(p.tokens, at + 1).and_then(|next| p.tokens.get(next));
+    receive
+        && next.is_some_and(|tok| {
+            matches!(
+                tok.kind,
+                TokenKind::Keyword(Keyword::Top)
+                    | TokenKind::Operator(Operator::Star)
+                    | TokenKind::Identifier { .. }
+                    | TokenKind::Literal(LiteralKind::String | LiteralKind::Number)
+            )
+        })
+}
+
+/// The parts of a `RECEIVE` from its word to its last clause.
+struct ReceiveBody {
+    receive_span: Span,
+    top: Option<crate::ast::AstTop>,
+    columns: crate::ast::AstProjection,
+    queue: crate::ast::AstObjectRef,
+    into: Option<crate::ast::AstObjectRef>,
+    where_clause: Option<crate::ast::AstExpr>,
+    end: u32,
+}
+
+impl<'a> Parser<'a> {
+    /// `RECEIVE …` at the cursor ([`is_mssql_receive_at`]).
+    pub(crate) fn try_parse_mssql_receive(&mut self) -> ParseResult<AstStmt> {
+        let _depth = self.track_depth("mssql_receive")?;
+        let body = self.read_receive_body()?;
+        Ok(AstStmt::MssqlReceive(Box::new(AstMssqlReceive {
+            node_id: self.id_gen.next(),
+            span: Span {
+                start: body.receive_span.start,
+                end: body.end,
+            },
+            waitfor_span: None,
+            receive_span: body.receive_span,
+            top: body.top,
+            columns: body.columns,
+            queue: body.queue,
+            queue_written: self.id_gen.next(),
+            into: body.into,
+            where_clause: body.where_clause,
+            timeout: None,
+        })))
+    }
+
+    /// `WAITFOR ( RECEIVE … ) [ , TIMEOUT timeout ]`, the cursor at the `(`
+    /// after the `WAITFOR` at `waitfor`.
+    pub(crate) fn try_parse_mssql_waitfor_receive(
+        &mut self,
+        waitfor: Span,
+    ) -> ParseResult<AstStmt> {
+        let _depth = self.track_depth("mssql_waitfor_receive")?;
+        self.expect_punct(Punctuation::LParen, "(")?;
+        if !is_mssql_receive_at(self, self.idx) {
+            let found = self.current_span();
+            return Err(ParseError::new(
+                found,
+                ParseErrorKind::InvalidStatement {
+                    message: "Expected RECEIVE after WAITFOR (".to_string(),
+                },
+            ));
+        }
+        let body = self.read_receive_body()?;
+        let mut end = self.expect_punct(Punctuation::RParen, ")")?.end;
+        let timed = self
+            .peek()
+            .is_some_and(|tok| matches!(tok.kind, TokenKind::Punctuation(Punctuation::Comma)))
+            && self.peek_ahead(1).is_some_and(|tok| {
+                matches!(tok.kind, TokenKind::Identifier { .. })
+                    && tok.lexeme(self.source).eq_ignore_ascii_case("TIMEOUT")
+            });
+        let timeout = match timed {
+            true => {
+                self.advance()
+                    .expect_invariant("comma before TIMEOUT peeked above");
+                self.advance().expect_invariant("TIMEOUT peeked above");
+                let timeout = self.parse_expr()?;
+                end = timeout.span().end;
+                Some(timeout)
+            }
+            false => None,
+        };
+        Ok(AstStmt::MssqlReceive(Box::new(AstMssqlReceive {
+            node_id: self.id_gen.next(),
+            span: Span {
+                start: waitfor.start,
+                end,
+            },
+            waitfor_span: Some(waitfor),
+            receive_span: body.receive_span,
+            top: body.top,
+            columns: body.columns,
+            queue: body.queue,
+            queue_written: self.id_gen.next(),
+            into: body.into,
+            where_clause: body.where_clause,
+            timeout,
+        })))
+    }
+
+    /// `RECEIVE [ TOP ( n ) ] <column_specifier> [ ,...n ] FROM <queue> [
+    /// INTO table_variable ] [ WHERE … ]`, from its word.
+    fn read_receive_body(&mut self) -> ParseResult<ReceiveBody> {
+        let receive_span = self
+            .advance()
+            .expect_invariant("RECEIVE checked by is_mssql_receive_at")
+            .span;
+        let top = self.try_parse_top_clause()?;
+        let columns = self.parse_select_projection()?.ok_or_else(|| {
+            ParseError::unexpected_eof(self.current_span(), vec!["column specifier".to_string()])
+        })?;
+        self.expect_keyword(Keyword::From)?;
+        let queue = self.parse_object_ref()?;
+        let mut end = queue.span.end;
+        let into = match self
+            .peek()
+            .is_some_and(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::Into)))
+        {
+            true => {
+                self.advance().expect_invariant("INTO peeked above");
+                let into = self.parse_object_ref()?;
+                end = into.span.end;
+                Some(into)
+            }
+            false => None,
+        };
+        let where_clause = match self
+            .peek()
+            .is_some_and(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::Where)))
+        {
+            true => {
+                self.advance().expect_invariant("WHERE peeked above");
+                let condition = self.parse_expr()?;
+                end = condition.span().end;
+                Some(condition)
+            }
+            false => None,
+        };
+        Ok(ReceiveBody {
+            receive_span,
+            top,
+            columns,
+            queue,
+            into,
+            where_clause,
+            end,
+        })
+    }
 }

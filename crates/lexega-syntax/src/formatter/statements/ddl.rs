@@ -1087,21 +1087,52 @@ fn emit_table_options(
     .reduce(cover);
 
     // The whole options region, which holds clauses no option span holds
-    // (`LOCATION '…'`, `USING …`, `COPY source`). Under LIKE and CLONE it
-    // also covers the source the variant writes, so there it is written only
-    // where no option has its own span.
-    let region = match table.variant {
-        AstCreateTableVariant::Like | AstCreateTableVariant::Clone => match individual {
-            Some(_) => None,
-            None => table.table_options_span,
-        },
+    // (`LOCATION '…'`, `TBLPROPERTIES (…)`, `USING …`, `COPY source`). Under
+    // LIKE and CLONE it also covers the source the variant writes: there it
+    // is written from the first token past what the variant wrote.
+    let written = match table.variant {
+        AstCreateTableVariant::Like => table.like_source_span.map(|span| span.end),
+        AstCreateTableVariant::Clone => [
+            table.clone_source_span,
+            table
+                .time_travel
+                .as_ref()
+                .map(|time_travel| match time_travel.as_ref() {
+                    crate::ast::AstTimeTravelClause::SnowflakeAtBefore(tt) => tt.span,
+                    crate::ast::AstTimeTravelClause::ForSystemTime(fst) => fst.span,
+                    crate::ast::AstTimeTravelClause::DatabricksAsOf(dbx) => dbx.span,
+                    crate::ast::AstTimeTravelClause::AsOfTimestamp(as_of) => as_of.span,
+                }),
+            table.clone_temporal_span,
+            table.clone_tblproperties_span,
+            table.clone_location_span,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|span| span.end)
+        .max(),
         AstCreateTableVariant::Plain
         | AstCreateTableVariant::Copy
         | AstCreateTableVariant::Ctas
         | AstCreateTableVariant::UsingTemplate
         | AstCreateTableVariant::FromArchive
-        | AstCreateTableVariant::FromSnapshotSet => table.table_options_span,
+        | AstCreateTableVariant::FromSnapshotSet => None,
     };
+    let region = table.table_options_span.and_then(|region| {
+        let Some(written) = written else {
+            return Some(region);
+        };
+        let from = region.start.max(written);
+        let rest = printer
+            .source()
+            .get(from as usize..region.end as usize)
+            .unwrap_or_default();
+        let start = from + (rest.len() - rest.trim_start().len()) as u32;
+        (start < region.end).then_some(Span {
+            start,
+            end: region.end,
+        })
+    });
 
     let Some(combined_span) = [individual, region].into_iter().flatten().reduce(cover) else {
         return Ok(false);
@@ -1271,16 +1302,22 @@ pub fn format_create_table(
                 // The span already includes the CLONE keyword, so just emit the span
                 printer.push_span(clone_span);
 
-                // Time travel (AT/BEFORE for Snowflake)
+                // Time travel (Snowflake's AT/BEFORE), where neither the
+                // source's span (BigQuery's `FOR SYSTEM_TIME AS OF`,
+                // Databricks' `@`) nor the temporal clause's holds it.
                 if let Some(time_travel) = &table.time_travel {
                     let tt_span = match time_travel.as_ref() {
                         crate::ast::AstTimeTravelClause::SnowflakeAtBefore(tt) => tt.span,
                         crate::ast::AstTimeTravelClause::ForSystemTime(fst) => fst.span,
                         crate::ast::AstTimeTravelClause::DatabricksAsOf(dbx) => dbx.span,
+                        crate::ast::AstTimeTravelClause::AsOfTimestamp(as_of) => as_of.span,
                     };
-                    printer.emit_comments_before(tt_span.start);
-                    printer.space();
-                    printer.push_span(tt_span);
+                    let held = |span: Span| span.start <= tt_span.start && tt_span.end <= span.end;
+                    if !held(clone_span) && !table.clone_temporal_span.is_some_and(held) {
+                        printer.emit_comments_before(tt_span.start);
+                        printer.space();
+                        printer.push_span(tt_span);
+                    }
                 }
             }
 
@@ -1595,17 +1632,24 @@ fn format_table_constraint(
 enum TableItem<'t> {
     Column(&'t AstCreateTableColumn),
     Constraint(&'t AstCreateTableConstraint),
-    /// `LIKE table [INCLUDING …]`.
-    Like(Span),
+    /// `LIKE table [INCLUDING …]`, `PERIOD FOR …`: written as they are.
+    Written(Span),
 }
 
 /// Format the items of a table's parenthesised list, columns, keys,
 /// index definitions, other constraints and `LIKE` items, in the order
 /// written.
 fn format_table_items(printer: &mut Printer, table: &AstCreateTable) -> Result<(), FormatterError> {
+    // The columns the list writes; a `PARTITIONED BY` writes the others.
+    let in_list = |span: Span| {
+        table
+            .columns_span
+            .is_some_and(|list| list.start <= span.start && span.end <= list.end)
+    };
     let mut items: Vec<(u32, TableItem<'_>)> = table
         .columns
         .iter()
+        .filter(|column| in_list(column.full_span))
         .map(|column| (column.full_span.start, TableItem::Column(column)))
         .chain(table.constraints.iter().map(|constraint| {
             (
@@ -1617,7 +1661,13 @@ fn format_table_items(printer: &mut Printer, table: &AstCreateTable) -> Result<(
             table
                 .like_elements
                 .iter()
-                .map(|like| (like.span.start, TableItem::Like(like.span))),
+                .map(|like| (like.span.start, TableItem::Written(like.span))),
+        )
+        .chain(
+            table
+                .periods
+                .iter()
+                .map(|period| (period.span.start, TableItem::Written(period.span))),
         )
         .collect();
     items.sort_by_key(|(start, _)| *start);
@@ -1628,7 +1678,7 @@ fn format_table_items(printer: &mut Printer, table: &AstCreateTable) -> Result<(
             TableItem::Constraint(constraint) => {
                 format_table_constraint(printer, constraint, needs_comma)?
             }
-            TableItem::Like(span) => {
+            TableItem::Written(span) => {
                 if needs_comma {
                     printer.push_char(',');
                     printer.newline();
@@ -1755,6 +1805,7 @@ pub fn format_create_view(
                         (c.comment_keyword, c.string_literal)
                     });
 
+                    let mask_data = (col.mask, col.options);
                     let masking_data = col.masking_policy_id.map(|id| {
                         let m = syntax_arena.get_view_column_masking_policy(id);
                         (
@@ -1790,6 +1841,7 @@ pub fn format_create_view(
                         masking_data,
                         projection_data,
                         tag_data,
+                        mask_data,
                     )
                 })
                 .collect();
@@ -1814,6 +1866,7 @@ pub fn format_create_view(
                     masking_data,
                     projection_data,
                     tag_data,
+                    mask_data,
                 ),
             ) in columns_data.iter().enumerate()
             {
@@ -1825,6 +1878,11 @@ pub fn format_create_view(
                 if let Some(data_type) = data_type {
                     printer.space();
                     printer.push_span(*data_type);
+                }
+                // Databricks' MASK and BigQuery's OPTIONS, written before COMMENT
+                for written in [mask_data.0, mask_data.1].into_iter().flatten() {
+                    printer.space();
+                    printer.push_span(written);
                 }
 
                 // Emit column attributes using extracted TokenId data
@@ -2000,6 +2058,10 @@ pub fn format_create_view(
         // AS REPLICA OF source_view
         printer.space();
         printer.push_span(replica_span);
+    } else if let Some(body) = view.metrics.and_then(|metrics| metrics.body) {
+        // A metric view's document, as written.
+        printer.space();
+        printer.push_span(body);
     } else {
         printer.newline();
 

@@ -52,13 +52,13 @@ pub struct ScriptInputs<'a> {
     pub script: &'a AstScript,
     pub source: &'a str,
     pub dialect_name: &'a str,
-    pub fold: &'a crate::ScriptContextFold,
+    pub fold: &'a crate::context_fold::ScriptContextFold,
     pub catalog: Option<&'a crate::catalog::CatalogIndex>,
     pub model_catalog: Option<&'a ModelCatalog>,
     /// The SQL text the script runs, as the engine read it for the run:
     /// the texts the script builds are parsed through it, each parse shared
-    /// by the readers that hold it ([`crate::DynamicBodies::built`]).
-    pub bodies: &'a crate::DynamicBodies,
+    /// by the readers that hold it ([`crate::dynamic_bodies::DynamicBodies::built`]).
+    pub bodies: &'a crate::dynamic_bodies::DynamicBodies,
     /// The function catalog in force at each statement of the script, as
     /// the engine lowers it.
     pub functions: &'a crate::ir::ScriptFunctions,
@@ -87,9 +87,9 @@ impl TableIdentity {
     /// The identity of the parts written, each normalized.
     pub fn from_components(database: Option<&str>, schema: Option<&str>, name: &str) -> Self {
         Self {
-            database: database.map(IdentKey::new),
-            schema: schema.map(IdentKey::new),
-            name: IdentKey::new(name),
+            database: database.map(|s| IdentKey::new_as(s, crate::dialect::NameKind::Relation)),
+            schema: schema.map(|s| IdentKey::new_as(s, crate::dialect::NameKind::Relation)),
+            name: IdentKey::new_as(name, crate::dialect::NameKind::Relation),
         }
     }
 
@@ -128,17 +128,6 @@ pub trait TablePlaces {
 pub struct EarlierRemovals {
     pub tables: Vec<RemovedTable>,
     pub columns: Vec<RemovedColumn>,
-}
-
-impl EarlierRemovals {
-    /// Nothing removed.
-    pub fn none() -> &'static Self {
-        static NONE: EarlierRemovals = EarlierRemovals {
-            tables: Vec::new(),
-            columns: Vec::new(),
-        };
-        &NONE
-    }
 }
 
 /// A table or view a script run before dropped or renamed away.
@@ -203,7 +192,7 @@ pub struct CallSite<'a> {
 pub struct RoutineRun {
     pub parameters: Vec<ParameterRun>,
     /// Whether what it runs is not established
-    /// ([`crate::definition_unread`]): it may run any argument it is called
+    /// ([`crate::dynamic_bodies::definition_unread`]): it may run any argument it is called
     /// with.
     pub unread: bool,
 }
@@ -221,10 +210,13 @@ pub struct ParameterRun {
     /// secret's value goes, by the evidence a reading of its own script
     /// finds: an argument bound to it is a secret.
     pub secret: bool,
+    /// How its mode takes a call's argument in the dialect
+    /// ([`crate::dialect::Dialect::parameter_binding`]).
+    pub binding: crate::dialect::ParameterBinding,
 }
 
 /// A column whose values a script reads back and runs as SQL text
-/// ([`crate::columns_run`]): the table it is of, as the script names it,
+/// ([`crate::run_scripts::columns_run`]): the table it is of, as the script names it,
 /// and its name as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunColumn {
@@ -299,28 +291,31 @@ pub struct GrantImpacts {
     pub object: Option<ObjectGrantImpactFacts>,
 }
 
-/// Findings produced by analysing the SQL inside dynamic-SQL string
-/// literals, remapped onto the enclosing script.
-pub struct DynamicBodyOutcome {
+/// What analysing the SQL text a script runs gave, placed in the script
+/// ([`crate::run_bodies::analyze_run_bodies`]).
+pub(crate) struct DynamicBodyOutcome {
     /// Each finding, with the span of the statement that runs the body.
-    pub findings: Vec<(crate::lexer::token::Span, crate::analyzer::RuleMatch)>,
-    pub tables_read: std::collections::HashSet<String>,
-    pub tables_written: std::collections::HashSet<String>,
+    pub(crate) findings: Vec<(crate::lexer::token::Span, crate::analyzer::RuleMatch)>,
+    pub(crate) tables_read: std::collections::HashSet<String>,
+    pub(crate) tables_written: std::collections::HashSet<String>,
     /// What each statement of a body acts on, with the span of the
     /// statement that runs the body.
-    pub subjects: Vec<(crate::lexer::token::Span, crate::analyzer::StatementSubject)>,
+    pub(crate) subjects: Vec<(crate::lexer::token::Span, crate::analyzer::StatementSubject)>,
     /// The span in the script's text of each secret a body's analysis found
     /// in the text the script writes it from: every report of the script
     /// masks it (`crate::facts::secrets::Secrets`).
-    pub secrets: Vec<crate::lexer::token::Span>,
+    pub(crate) secrets: Vec<crate::lexer::token::Span>,
     /// The span in the script's text of each variable or parameter whose
     /// value a body's text takes where one of its statements takes a
     /// secret: what it holds is the secret.
-    pub secret_references: Vec<crate::lexer::token::Span>,
+    pub(crate) secret_references: Vec<crate::lexer::token::Span>,
+    /// Why SQL each statement runs was not read, by the statement's span.
+    pub(crate) runs_not_read:
+        std::collections::BTreeMap<(u32, u32), Vec<crate::analyzer::RunUnread>>,
 }
 
 impl DynamicBodyOutcome {
-    pub fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             findings: Vec::new(),
             tables_read: std::collections::HashSet::new(),
@@ -328,6 +323,7 @@ impl DynamicBodyOutcome {
             subjects: Vec::new(),
             secrets: Vec::new(),
             secret_references: Vec::new(),
+            runs_not_read: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -340,6 +336,8 @@ impl DynamicBodyOutcome {
 /// Under [`RecognitionOnly`] each of these holds its default, so a rule
 /// that reads one sees less than a provider would show it.
 pub const REASONING_FIELDS: &[(&str, &str)] = &[
+    // How the run read a routine call: its body run where it is called.
+    ("routine_calls", "reading"),
     // Nullability of a column at its use site.
     ("*", "nullability"),
     ("aggregates", "on_nullable_argument"),
@@ -447,6 +445,10 @@ pub trait Reasoning {
 
     fn for_script<'a>(&'a self, inputs: ScriptInputs<'a>) -> Box<dyn ScriptReasoning + 'a>;
 
+    /// The reasoning the SQL text a script runs is analysed with: a body is
+    /// analysed as a script of its own.
+    fn for_body(&self) -> Box<dyn Reasoning>;
+
     /// Reach of a privilege grant through the attached catalog's role
     /// hierarchy.
     fn grant_impacts(&self, plan: &crate::ir::PrivilegePlan, source: &str) -> GrantImpacts;
@@ -461,12 +463,17 @@ pub trait Reasoning {
 
     /// Render a Jinja / dbt template to the SQL to analyse, with the
     /// provenance the report needs. `file_path` locates the project the
-    /// template belongs to. A source that could not be rendered comes
-    /// back as its template text, marked not rendered.
+    /// template belongs to, the working directory's where it is `None`;
+    /// `dialect` (Snowflake where `None`) reads a source outside any
+    /// project, which is a template only where it holds a Jinja delimiter
+    /// outside its SQL comments ([`crate::parser::jinja_expr::writes_jinja`]). A
+    /// source that could not be rendered comes back as its template text,
+    /// marked not rendered.
     fn render_template(
         &self,
         source: &str,
         file_path: Option<&std::path::Path>,
+        dialect: Option<&crate::dialect::DialectRef>,
     ) -> crate::template::RenderArtifacts;
 
     /// Each definition another script of the run holds of the routine whose
@@ -593,15 +600,25 @@ pub trait ScriptReasoning {
     /// until the body assigns it.
     fn dynamic_sql_for_body<'b>(&'b self, body: &'b AstStmt) -> Box<dyn DynamicSqlClassifier + 'b>;
 
-    /// Analyse the SQL `script` (the script this reasoning reads) runs: the
-    /// text the engine's reading of its string literals and of the text it
-    /// builds gives each run, as the run's variables hold it there. Each
-    /// finding is placed at its line and column in the script's text.
-    fn dynamic_sql_literal_bodies(
+    /// Every text that may reach the text of `run` where it runs: each
+    /// string literal, for the engine to read; each text built from pieces,
+    /// for [`Self::read_relay`]; and why any other value that may is not
+    /// read. Asked only of a run whose text a variable holds or pieces
+    /// build: a literal the run writes itself is the engine's to read.
+    fn run_answer(
         &self,
-        script: &AstScript,
+        run: &crate::run_bodies::RunAt<'_>,
         config: &crate::analyzer::AnalysisConfig,
-    ) -> DynamicBodyOutcome;
+    ) -> crate::run_bodies::RunAnswer;
+
+    /// The text `relay` names ([`Self::run_answer`]), analysed under
+    /// `config` and placed in the script's text at the statement that runs
+    /// it; why not, where it was not read.
+    fn read_relay(
+        &self,
+        relay: crate::run_bodies::RelayHandle,
+        config: &crate::analyzer::AnalysisConfig,
+    ) -> Result<crate::run_bodies::BodyRead, crate::dynamic_bodies::BodyNotRead>;
 
     /// Dynamic-SQL sinks reached inside routines that `body` calls, each
     /// argument read as [`Self::dynamic_sql_for_body`] reads it.
@@ -613,7 +630,7 @@ pub trait ScriptReasoning {
 
     /// Attach references to tables and columns that DDL which may run
     /// before the statement dropped or renamed. `position` is the
-    /// statement's index in the order [`crate::flatten_stmts_for_rules`]
+    /// statement's index in the order [`crate::flatten::flatten_stmts_for_rules`]
     /// gives the script's statements: every statement at every depth.
     /// `places` says where each table the statement names is.
     fn attach_stale_references(
@@ -703,6 +720,10 @@ impl Reasoning for RecognitionOnly {
         Box::new(NoScriptReasoning)
     }
 
+    fn for_body(&self) -> Box<dyn Reasoning> {
+        Box::new(RecognitionOnly)
+    }
+
     fn grant_impacts(&self, _plan: &crate::ir::PrivilegePlan, _source: &str) -> GrantImpacts {
         GrantImpacts::default()
     }
@@ -717,8 +738,23 @@ impl Reasoning for RecognitionOnly {
     fn render_template(
         &self,
         source: &str,
-        _file_path: Option<&std::path::Path>,
+        file_path: Option<&std::path::Path>,
+        dialect: Option<&crate::dialect::DialectRef>,
     ) -> crate::template::RenderArtifacts {
+        // In a dbt project, the file's or else the working directory's,
+        // every Jinja delimiter makes a template, one in a SQL comment too.
+        let start = file_path
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok());
+        let in_project = start.is_some_and(|start| {
+            crate::template::project_root_above(&start, &crate::template::ProjectsOnDisk::default())
+                .is_some()
+        });
+        let reading = dialect.cloned().unwrap_or_else(crate::dialect::snowflake);
+        if !in_project && !crate::parser::jinja_expr::writes_jinja(source, reading.as_ref()) {
+            return crate::template::RenderArtifacts::raw(source.to_string());
+        }
         crate::template::RenderArtifacts::not_rendered(
             source.to_string(),
             "template rendering is not available in this build".to_string(),
@@ -852,12 +888,26 @@ impl ScriptReasoning for NoScriptReasoning {
         Vec::new()
     }
 
-    fn dynamic_sql_literal_bodies(
+    fn run_answer(
         &self,
-        _script: &AstScript,
+        run: &crate::run_bodies::RunAt<'_>,
         _config: &crate::analyzer::AnalysisConfig,
-    ) -> DynamicBodyOutcome {
-        DynamicBodyOutcome::empty()
+    ) -> crate::run_bodies::RunAnswer {
+        // Text a variable holds, or pieces build, is not followed.
+        crate::run_bodies::RunAnswer {
+            literals: Vec::new(),
+            relays: Vec::new(),
+            rest: Some(crate::run_bodies::not_followed(run.pieces)),
+        }
+    }
+
+    fn read_relay(
+        &self,
+        _relay: crate::run_bodies::RelayHandle,
+        _config: &crate::analyzer::AnalysisConfig,
+    ) -> Result<crate::run_bodies::BodyRead, crate::dynamic_bodies::BodyNotRead> {
+        // It gives no relay to read.
+        Err(crate::dynamic_bodies::BodyNotRead::NotMet)
     }
 
     fn attach_stale_references(

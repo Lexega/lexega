@@ -47,6 +47,11 @@ pub struct DatabasePlan {
     /// The properties a `CREATE DATABASE` sets. `None` for ALTER / DROP
     /// and for a CREATE that sets none.
     pub(crate) properties: Option<IrDatabaseProperties>,
+    /// The name `ALTER DATABASE … RENAME TO` (or `MODIFY NAME =`) gives the
+    /// database.
+    pub renamed_to: Option<DatabaseTarget>,
+    /// The database `ALTER DATABASE … SWAP WITH` exchanges this one with.
+    pub swapped_with: Option<DatabaseTarget>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -242,6 +247,8 @@ pub fn lower_create_database_to_database_plan(s: &AstCreateDatabase, source: &st
             }
             properties
         }),
+        renamed_to: None,
+        swapped_with: None,
         node_id: s.node_id,
         span: s.span,
     }
@@ -254,6 +261,28 @@ pub fn lower_create_database_to_database_plan(s: &AstCreateDatabase, source: &st
 /// every [`AstAlterDatabaseActionKind`] variant is enumerated.
 pub fn lower_alter_database_to_database_plan(s: &AstAlterDatabase, source: &str) -> DatabasePlan {
     let detail = classify_alter_action(&s.action.kind, source);
+    let (renamed_to, swapped_with) = match &s.action.kind {
+        AstAlterDatabaseActionKind::RenameTo { new_name_span, .. }
+        | AstAlterDatabaseActionKind::ModifyName { new_name_span, .. } => {
+            (Some(target_from_span(source, *new_name_span)), None)
+        }
+        AstAlterDatabaseActionKind::SwapWith { other_db_span, .. } => {
+            (None, Some(target_from_span(source, *other_db_span)))
+        }
+        AstAlterDatabaseActionKind::SetProperties { .. }
+        | AstAlterDatabaseActionKind::UnsetProperties { .. }
+        | AstAlterDatabaseActionKind::SetTag { .. }
+        | AstAlterDatabaseActionKind::UnsetTag { .. }
+        | AstAlterDatabaseActionKind::SetComment { .. }
+        | AstAlterDatabaseActionKind::UnsetComment { .. }
+        | AstAlterDatabaseActionKind::EnableReplication { .. }
+        | AstAlterDatabaseActionKind::DisableReplication { .. }
+        | AstAlterDatabaseActionKind::EnableFailover { .. }
+        | AstAlterDatabaseActionKind::DisableFailover { .. }
+        | AstAlterDatabaseActionKind::Primary { .. }
+        | AstAlterDatabaseActionKind::Refresh { .. }
+        | AstAlterDatabaseActionKind::Unknown(_) => (None, None),
+    };
 
     DatabasePlan {
         clone_origin: None,
@@ -267,6 +296,8 @@ pub fn lower_alter_database_to_database_plan(s: &AstAlterDatabase, source: &str)
         create_origin: None,
         actions: vec![detail],
         properties: None,
+        renamed_to,
+        swapped_with,
         node_id: s.node_id,
         span: s.span,
     }
@@ -286,6 +317,8 @@ pub fn lower_drop_database_to_database_plan(s: &AstDropDatabase, source: &str) -
         create_origin: None,
         actions: Vec::new(),
         properties: None,
+        renamed_to: None,
+        swapped_with: None,
         node_id: s.node_id,
         span: s.span,
     }

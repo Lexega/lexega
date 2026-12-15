@@ -4,8 +4,8 @@
 //! Finding output type.
 //!
 //! Every finding has the uniform shape
-//! `{ rule_id, evidence, source_span, risk_level, message }`; `rule_id` is
-//! the sole rule-level identifier.
+//! `{ rule_id, rule_origin, evidence, source_span, risk_level, message }`;
+//! `rule_id` is the sole rule-level identifier.
 
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +23,8 @@ use crate::lexer::token::Span;
 #[serde(rename_all = "snake_case")]
 pub struct Finding {
     pub rule_id: String,
+    /// Where the rule was defined.
+    pub rule_origin: RuleOrigin,
     pub evidence: FindingEvidence,
     pub source_span: Option<Span>,
     pub risk_level: RiskLevel,
@@ -43,6 +45,7 @@ impl PartialEq for Finding {
     fn eq(&self, other: &Self) -> bool {
         let Finding {
             rule_id,
+            rule_origin,
             evidence,
             source_span,
             risk_level,
@@ -51,12 +54,26 @@ impl PartialEq for Finding {
             folded_message: _,
         } = self;
         *rule_id == other.rule_id
+            && *rule_origin == other.rule_origin
             && *evidence == other.evidence
             && *source_span == other.source_span
             && *risk_level == other.risk_level
             && *message == other.message
             && *explanation == other.explanation
     }
+}
+
+/// Where a rule was defined: the built-in corpus, or a rule file the user
+/// gives. A rule the file touches is the file's: one it defines, one it
+/// redefines under a built-in's id, and a built-in whose level, message or
+/// `enabled` it overrides. A built-in rule that only reads a list the file
+/// extends or replaces stays built-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RuleOrigin {
+    BuiltIn,
+    Custom,
 }
 
 /// A finding's message rendered by the same template with every name in

@@ -8,9 +8,9 @@
 
 use crate::ast::AstOrWord;
 use crate::ast::{
-    AstAlterDatabase, AstAlterDatabaseAction, AstAlterDatabaseActionKind, AstCreateDatabase,
-    AstCreateDatabaseVariant, AstDatabaseFiles, AstDatabaseFilesOf, AstDropDatabase, AstStmt,
-    AstTagRef, AstUndropDatabase, AstUnknownClause, UnknownKind,
+    AstAlterDatabase, AstAlterDatabaseAction, AstAlterDatabaseActionKind, AstCascadeMode,
+    AstCreateDatabase, AstCreateDatabaseVariant, AstDatabaseFiles, AstDatabaseFilesOf,
+    AstDropDatabase, AstStmt, AstTagRef, AstUndropDatabase, AstUnknownClause, UnknownKind,
 };
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Operator, Punctuation, Span, TokenKind};
@@ -169,6 +169,7 @@ impl<'a> Parser<'a> {
                         crate::ast::AstTimeTravelClause::SnowflakeAtBefore(at) => at.span.end,
                         crate::ast::AstTimeTravelClause::ForSystemTime(fst) => fst.span.end,
                         crate::ast::AstTimeTravelClause::DatabricksAsOf(dbx) => dbx.span.end,
+                        crate::ast::AstTimeTravelClause::AsOfTimestamp(as_of) => as_of.span.end,
                     };
                     span_end = span_end.max(tt_end);
                 }
@@ -733,19 +734,24 @@ impl<'a> Parser<'a> {
         let name_span = self.parse_qualified_name_span()?;
 
         // Optional CASCADE or RESTRICT
-        let cascade_restrict_span = if let Some(tok) = self.peek_non_trivia() {
-            if tok.lexeme(self.source).eq_ignore_ascii_case("CASCADE")
-                || tok.lexeme(self.source).eq_ignore_ascii_case("RESTRICT")
-            {
+        let mode = self.peek_non_trivia().and_then(|tok| {
+            let word = tok.lexeme(self.source);
+            if word.eq_ignore_ascii_case("CASCADE") {
+                Some(AstCascadeMode::Cascade)
+            } else if word.eq_ignore_ascii_case("RESTRICT") {
+                Some(AstCascadeMode::Restrict)
+            } else {
+                None
+            }
+        });
+        let cascade_restrict_span = match mode {
+            Some(_) => {
                 let t = self
                     .advance()
                     .expect_invariant("CASCADE/RESTRICT consumed after lexeme match");
                 Some(t.span)
-            } else {
-                None
             }
-        } else {
-            None
+            None => None,
         };
 
         let mut span_end = name_span.end;
@@ -766,6 +772,7 @@ impl<'a> Parser<'a> {
             if_exists_span,
             name_span,
             cascade_restrict_span,
+            cascade: mode,
         })))
     }
 

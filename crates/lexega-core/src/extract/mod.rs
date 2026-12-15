@@ -68,6 +68,14 @@ pub struct ExtractedSql {
     /// Whether the SQL contains interpolation placeholders
     /// (f-strings, s-strings) that couldn't be resolved statically.
     pub has_interpolation: bool,
+    /// Each run of `sql` written for text the host wrote in its place, with
+    /// that text (a driver's `%s` read as ` ?`), in order: a report quotes
+    /// the host's text.
+    pub stand_ins: Vec<(crate::lexer::token::Span, String)>,
+    /// Each run of `sql` standing for a value the host fills when it runs
+    /// (an f-string's `{a}`, a field `spark.sql` formats): the analysis
+    /// reads none of it as written.
+    pub placeholders: Vec<crate::lexer::token::Span>,
 }
 
 /// What an extractor read from a file: the SQL it found, and each place
@@ -125,6 +133,12 @@ pub enum UnreadCause {
     /// the file: built while the program runs, a parameter, another call's
     /// result.
     SqlNotWritten { call: String },
+    /// A SQL call, `call` as written, whose SQL is in arguments unpacked
+    /// from a sequence or a mapping (`*args`, `**kwargs`).
+    SqlUnpacked { call: String },
+    /// A SQL call, `call` as written, that passes its SQL by a keyword the
+    /// extractor does not read.
+    SqlKeywordNotKnown { call: String },
 }
 
 impl std::fmt::Display for UnreadCause {
@@ -137,6 +151,14 @@ impl std::fmt::Display for UnreadCause {
             UnreadCause::SqlNotWritten { call } => write!(
                 f,
                 "`{call}(…)` runs SQL that is not a string written in the file"
+            ),
+            UnreadCause::SqlUnpacked { call } => write!(
+                f,
+                "`{call}(…)` takes its SQL from unpacked arguments (`*args`, `**kwargs`)"
+            ),
+            UnreadCause::SqlKeywordNotKnown { call } => write!(
+                f,
+                "`{call}(…)` passes its SQL by a keyword argument Lexega does not read"
             ),
         }
     }
@@ -183,6 +205,8 @@ impl ExtractedSql {
             placed,
             embedding,
             has_interpolation,
+            stand_ins: Vec::new(),
+            placeholders: Vec::new(),
         }
     }
 
@@ -268,8 +292,8 @@ pub struct SqlCallPattern {
     pub method_name: String,
     /// Which positional argument holds the SQL (0-based).
     pub sql_arg_position: usize,
-    /// Optional: keyword argument name for the SQL (e.g., "statement").
-    pub sql_kwarg_name: Option<String>,
+    /// The keyword arguments that pass the SQL (e.g., "sqlQuery").
+    pub sql_kwarg_names: Vec<String>,
     /// What kind of embedding this represents.
     pub embedding: SqlEmbedding,
 }
@@ -282,14 +306,15 @@ impl SqlCallPattern {
             SqlCallPattern {
                 method_name: "sql".to_string(),
                 sql_arg_position: 0,
-                sql_kwarg_name: Some("sqlQuery".to_string()),
+                sql_kwarg_names: vec!["sqlQuery".to_string()],
                 embedding: SqlEmbedding::SparkSqlCall,
             },
-            // cursor.execute("...")
+            // cursor.execute("...") or cursor.execute(operation="..."), the
+            // name PEP 249 gives the argument.
             SqlCallPattern {
                 method_name: "execute".to_string(),
                 sql_arg_position: 0,
-                sql_kwarg_name: None,
+                sql_kwarg_names: vec!["operation".to_string()],
                 embedding: SqlEmbedding::ExecuteCall,
             },
         ]

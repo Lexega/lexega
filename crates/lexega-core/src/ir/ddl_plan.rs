@@ -65,6 +65,9 @@ pub struct DdlPlan {
     /// one. `None` for verbs that don't reference a named object
     /// (e.g. `BEGIN TRANSACTION`).
     pub target: Option<DdlTarget>,
+    /// Each storage path the statement names, its string quotes included,
+    /// and what the statement does with it.
+    pub locations: Vec<(Span, crate::facts::LocationAccess)>,
     /// Inner statement plans for statements that nest other
     /// statements (`CREATE VIEW v AS <query>`, `CREATE PROCEDURE p
     /// AS <body>`, `BEGIN .. END`, `IF ... THEN ... ELSE ...`,
@@ -95,6 +98,9 @@ pub struct DdlPlan {
     /// track schema state across statements read this directly rather
     /// than re-walking the AST.
     pub schema_mutations: Vec<DdlSchemaMutation>,
+    /// The name a `RENAME TO` gives the object the statement alters; `None`
+    /// for any other statement.
+    pub renamed_to: Option<DdlTarget>,
     /// MSSQL `SET <option> <value>`-specific typed identity. Populated
     /// only when this `DdlPlan` originated from
     /// [`crate::ast::AstStmt::MssqlSetOption`]; `None` for every other
@@ -127,6 +133,9 @@ pub struct DdlPlan {
     /// [`crate::facts::ddl::DomainAlterAction`] vocabulary without
     /// re-walking the AST.
     pub domain: Option<IrDomainDetail>,
+    /// What a `CREATE TYPE` defines: a PostgreSQL base type's settings.
+    /// `None` for every other statement, and where none are written.
+    pub type_definition: Option<IrTypeDefinition>,
     /// `ALTER INDEX` typed action identity. Populated only when this
     /// `DdlPlan` originated from [`crate::ast::AstStmt::AlterIndex`];
     /// `None` for every other AST kind (including `CREATE INDEX`,
@@ -164,6 +173,10 @@ pub struct DdlPlan {
     /// [`crate::facts::ddl::DdlFacts::trigger_state`] split for the
     /// same reason.
     pub pg_trigger_state: Option<IrTriggerStateDetail>,
+    /// The tables a statistics object is on (`CREATE STATISTICS … ON t`,
+    /// T-SQL `DROP STATISTICS t.s, …`) and the owner `ALTER STATISTICS …
+    /// OWNER TO` gives it; `None` for every other statement.
+    pub statistics: Option<IrStatisticsDetail>,
     /// BigQuery `ASSERT expr [AS description]` typed identity.
     /// Populated only when this `DdlPlan` originated from
     /// [`crate::ast::AstStmt::BqAssert`]; `None` for every other AST
@@ -873,6 +886,10 @@ pub enum DdlAction {
     /// `SHOW` / `DESCRIBE` — read the definition or metadata of the
     /// target.
     Inspect,
+    /// `REINDEX` — rebuild the target's indexes.
+    Maintenance,
+    /// `LOCK TABLE` — lock each table listed.
+    Lock,
     /// Procedural control flow: `BEGIN .. END` blocks, `IF`,
     /// `WHILE`, `FOR`, `RETURN`, `RAISE` / `SIGNAL` / `RESIGNAL`.
     ControlFlow,
@@ -881,6 +898,10 @@ pub enum DdlAction {
     Transaction,
     /// Bulk data-loading statements (`COPY`, `BULK INSERT`).
     BulkLoad,
+    /// A statement that writes files from rows it reads (`COPY INTO
+    /// <location>`, `UNLOAD`, `EXPORT DATA`, `COPY t TO`): it changes no
+    /// relation; a target is the object it reads.
+    Export,
     /// `BACKUP DATABASE` / `BACKUP LOG` — data-protection export.
     Backup,
     /// `RESTORE DATABASE` / `RESTORE LOG` — data-protection import.
@@ -905,6 +926,31 @@ pub struct DdlTarget {
     pub db: Option<String>,
     /// Source span of the (qualified) name in the original SQL.
     pub span: Span,
+    /// Where the object the name names is found.
+    pub scope: NameScope,
+}
+
+/// Where the object a name names is found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NameScope {
+    /// The catalog: a part the name leaves out is the session's database
+    /// or schema.
+    #[default]
+    Catalog,
+    /// The session itself: a T-SQL temporary table (`#t`, `##t`, kept in
+    /// `tempdb`) or table variable (`@t`, which takes no prefix), the same
+    /// object whatever database, user or schema is in force.
+    Session,
+}
+
+impl NameScope {
+    /// The scope of a name of `kind`.
+    pub(crate) fn of(kind: crate::ast::AstTableNameKind) -> Self {
+        match crate::ir::lower::names_a_session_table(kind) {
+            true => NameScope::Session,
+            false => NameScope::Catalog,
+        }
+    }
 }
 
 /// What a CREATE does where its object exists.
@@ -1002,6 +1048,9 @@ pub struct DdlOptions {
     pub if_exists: bool,
     /// `CREATE TEMPORARY …` / `CREATE TEMP …`.
     pub temporary: bool,
+    /// Snowflake `VOLATILE`: temporary, written with its own keyword (also
+    /// `temporary`).
+    pub volatile: bool,
     /// `CREATE TRANSIENT …` (Snowflake).
     pub transient: bool,
     /// `CREATE … RECURSIVE` (PG / standard SQL).
@@ -1030,6 +1079,13 @@ pub struct DdlOptions {
     /// Databricks `PRIVATE`: a pipeline's materialized view or streaming
     /// table kept out of the catalog.
     pub private: bool,
+}
+
+/// The settings a PostgreSQL base type is defined with (`CREATE TYPE t
+/// (INPUT = t_in, OUTPUT = t_out)`), in order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrTypeDefinition {
+    pub(crate) properties: Vec<crate::ir::table_plan::IrTableProperty>,
 }
 
 /// Typed sibling carrier for `ALTER DOMAIN`. Lives on
@@ -1148,6 +1204,26 @@ pub struct IrTriggerStateDetail {
     pub action: IrTriggerStateAction,
 }
 
+/// What a statistics statement names besides the statistics object
+/// ([`DdlPlan::statistics`]).
+#[derive(Debug, Clone)]
+pub struct IrStatisticsDetail {
+    /// Each statistics object the statement names, in its order.
+    pub objects: Vec<IrStatisticsObject>,
+    /// The principal `OWNER TO` names.
+    pub new_owner: Option<Span>,
+}
+
+/// One statistics object of a statement ([`IrStatisticsDetail`]).
+#[derive(Debug, Clone)]
+pub struct IrStatisticsObject {
+    /// The statistics object, where it is named (PostgreSQL's `CREATE
+    /// STATISTICS` may leave it unnamed).
+    pub statistics: Option<DdlTarget>,
+    /// The table or view it is on, where the statement names it.
+    pub on: Option<DdlTarget>,
+}
+
 /// IR-side typed identity of a single `ALTER TABLE … TRIGGER state`
 /// action. 1:1 mirror of
 /// [`crate::ast::PgAlterTableTriggerStateAction`] variants; the facts
@@ -1178,21 +1254,11 @@ pub struct CloneOrigin {
 /// or `FOR SYSTEM_TIME AS OF …`.
 #[derive(Debug, Clone)]
 pub struct IrTimeTravel {
-    /// `BEFORE` rather than `AT` (or `AS OF`).
-    pub before: bool,
-    pub point: IrTimeTravelPoint,
-    /// The point's value, where it is written as one literal, and where.
-    pub value_literal: Option<(String, Span)>,
-}
-
-/// What a time travel clause's value gives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IrTimeTravelPoint {
-    Timestamp,
-    Offset,
-    Statement,
-    Stream,
-    Version,
+    pub position: Option<super::plan::TimePosition>,
+    pub point: Option<super::plan::TimePoint>,
+    pub range: Option<super::plan::TimeRange>,
+    /// Each value's literal (`written_literal`), in the order written.
+    pub literals: Vec<Option<(String, Span)>>,
 }
 
 impl CloneOrigin {
@@ -1209,58 +1275,136 @@ impl CloneOrigin {
     }
 }
 
+/// A value written as one literal, decoded, and where;
+/// a typed literal's (`TIMESTAMP '…'`) is its string's. `None` for any
+/// other expression.
+pub(crate) fn written_literal(expr: &crate::ast::AstExpr, text: &str) -> Option<(String, Span)> {
+    let span = if let crate::ast::AstExpr::TypedStringLiteral { value_span, .. } = expr {
+        *value_span
+    } else if matches!(expr, crate::ast::AstExpr::Literal { .. }) {
+        expr.span()
+    } else {
+        return None;
+    };
+    crate::ir::utils::slice_span(text, span).map(|written| {
+        (
+            crate::ir::span_extract::literal_value_or_name(written.trim()),
+            span,
+        )
+    })
+}
+
 fn time_travel_of(clause: &crate::ast::AstTimeTravelClause, text: &str) -> IrTimeTravel {
-    use crate::ast::{AstTimeTravelClause as C, AstTimeTravelKind as K, DatabricksTimeTravelKind};
-    let literal = |expr: &crate::ast::AstExpr| {
-        let span = expr.span();
-        matches!(expr, crate::ast::AstExpr::Literal { .. })
-            .then(|| crate::ir::utils::slice_span(text, span))
-            .flatten()
-            .map(|written| {
-                (
-                    crate::ir::span_extract::literal_value_or_name(written.trim()),
-                    span,
-                )
-            })
+    let form = time_travel_form(clause, text);
+    IrTimeTravel {
+        position: form.position,
+        point: form.point,
+        range: form.range,
+        literals: form
+            .values
+            .into_iter()
+            .map(|value| written_literal(value, text))
+            .collect(),
+    }
+}
+
+/// A time-travel clause's position, point, range and values, as written.
+pub(crate) struct TimeTravelForm<'a> {
+    pub(crate) position: Option<super::plan::TimePosition>,
+    pub(crate) point: Option<super::plan::TimePoint>,
+    pub(crate) range: Option<super::plan::TimeRange>,
+    pub(crate) values: Vec<&'a crate::ast::AstExpr>,
+    pub(crate) span: Span,
+}
+
+/// The form of a time-travel clause in any dialect's spelling.
+pub(crate) fn time_travel_form<'a>(
+    clause: &'a crate::ast::AstTimeTravelClause,
+    text: &str,
+) -> TimeTravelForm<'a> {
+    use super::plan::{TimePoint, TimePosition, TimeRange};
+    use crate::ast::{AstSystemTimeRange, AstTimeTravelClause as C, DatabricksTimeTravelKind};
+    let at = |point: TimePoint, value: &'a crate::ast::AstExpr, span: Span| TimeTravelForm {
+        position: Some(TimePosition::At),
+        point: Some(point),
+        range: None,
+        values: vec![value],
+        span,
     };
     match clause {
-        C::SnowflakeAtBefore(at) => {
-            let (point, expr) = match &at.kind {
-                K::Timestamp(expr) => (IrTimeTravelPoint::Timestamp, expr),
-                K::Offset(expr) => (IrTimeTravelPoint::Offset, expr),
-                K::Statement(expr) => (IrTimeTravelPoint::Statement, expr),
-                K::Stream(expr) => (IrTimeTravelPoint::Stream, expr),
+        C::SnowflakeAtBefore(at_before) => {
+            at_before_form(&at_before.kind, at_before.is_before, at_before.span)
+        }
+        C::ForSystemTime(system_time) => {
+            let (range, values) = match &system_time.range {
+                AstSystemTimeRange::AsOf(value) => (TimeRange::AsOf, vec![value.as_ref()]),
+                AstSystemTimeRange::FromTo(start, end) => {
+                    (TimeRange::FromTo, vec![start.as_ref(), end.as_ref()])
+                }
+                AstSystemTimeRange::Between(start, end) => {
+                    (TimeRange::Between, vec![start.as_ref(), end.as_ref()])
+                }
+                AstSystemTimeRange::ContainedIn(start, end) => {
+                    (TimeRange::ContainedIn, vec![start.as_ref(), end.as_ref()])
+                }
+                AstSystemTimeRange::All => (TimeRange::All, Vec::new()),
             };
-            IrTimeTravel {
-                before: at.is_before,
-                point,
-                value_literal: literal(expr),
+            // `AS OF` is a point in time; the others are periods.
+            TimeTravelForm {
+                position: (range == TimeRange::AsOf).then_some(TimePosition::At),
+                point: (range != TimeRange::All).then_some(TimePoint::Timestamp),
+                range: Some(range),
+                values,
+                span: system_time.span,
             }
         }
-        C::ForSystemTime(system_time) => IrTimeTravel {
-            before: false,
-            point: IrTimeTravelPoint::Timestamp,
-            value_literal: system_time.expr.as_deref().and_then(literal),
-        },
         C::DatabricksAsOf(as_of) => {
             let point = match as_of.kind {
-                DatabricksTimeTravelKind::Timestamp => IrTimeTravelPoint::Timestamp,
-                DatabricksTimeTravelKind::Version => IrTimeTravelPoint::Version,
+                DatabricksTimeTravelKind::Timestamp => TimePoint::Timestamp,
+                DatabricksTimeTravelKind::Version => TimePoint::Version,
                 // `table@v<n>` names a version; `table@<yyyyMMddHHmmssSSS>` a time.
                 DatabricksTimeTravelKind::AtSign => {
                     match crate::ir::utils::slice_span(text, as_of.expr.span()) {
                         Some(written) if written.trim_start().starts_with(['v', 'V']) => {
-                            IrTimeTravelPoint::Version
+                            TimePoint::Version
                         }
-                        Some(_) | None => IrTimeTravelPoint::Timestamp,
+                        Some(_) | None => TimePoint::Timestamp,
                     }
                 }
             };
-            IrTimeTravel {
-                before: false,
-                point,
-                value_literal: literal(&as_of.expr),
-            }
+            at(point, &as_of.expr, as_of.span)
         }
+        C::AsOfTimestamp(as_of) => at(TimePoint::Timestamp, &as_of.expr, as_of.span),
+    }
+}
+
+/// Snowflake `AT | BEFORE ( <point> => <value> )`, before where `before`;
+/// also a `CHANGES` clause's `END ( … )`.
+pub(crate) fn at_before_form(
+    kind: &crate::ast::AstTimeTravelKind,
+    before: bool,
+    span: Span,
+) -> TimeTravelForm<'_> {
+    use super::plan::{TimePoint, TimePosition};
+    use crate::ast::AstTimeTravelKind as K;
+    let (point, value) = match kind {
+        K::Timestamp(value) => (TimePoint::Timestamp, value),
+        K::Offset(value) => (TimePoint::Offset, value),
+        K::Statement(value) => (TimePoint::Statement, value),
+        K::Stream(value) => (TimePoint::Stream, value),
+        K::Version(value) => (TimePoint::Version, value),
+        K::VersionTag(value) => (TimePoint::VersionTag, value),
+        K::VersionRef(value) => (TimePoint::VersionRef, value),
+    };
+    TimeTravelForm {
+        position: Some(if before {
+            TimePosition::Before
+        } else {
+            TimePosition::At
+        }),
+        point: Some(point),
+        range: None,
+        values: vec![value],
+        span,
     }
 }

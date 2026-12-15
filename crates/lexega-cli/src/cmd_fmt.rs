@@ -19,12 +19,12 @@ use lexega_core::formatter::config::{FormatterConfig, LineBreak};
 use lexega_core::formatter::Formatter;
 #[cfg(debug_assertions)]
 use lexega_core::lexer;
-use lexega_core::parse_sql_with_dialect;
+use lexega_core::parse_sql_with_jinja;
 
 use super::extension::{Capability, Extension, FormatRenderOptions, FormatRenderer};
 
 use super::cmd_analyze::DIALECT;
-use super::io::{collect_sql_files, has_jinja_syntax, resolve_dialect, strip_bom};
+use super::io::{collect_sql_files, is_jinja_template, resolve_dialect, strip_bom};
 #[cfg(debug_assertions)]
 use super::options::Table;
 use super::options::{
@@ -108,7 +108,7 @@ pub fn format_batch(
         let input = source.text.as_str();
 
         // Template/rendering path
-        let has_jinja = enable_jinja || has_jinja_syntax(input);
+        let has_jinja = enable_jinja || is_jinja_template(input, config.dialect.as_ref());
         let should_render_jinja = !jinja_preserve
             && has_jinja
             && (force_render_jinja || !jinja_vars.is_empty() || !jinja_var_files.is_empty());
@@ -136,25 +136,41 @@ pub fn format_batch(
         };
 
         let input_for_parse = input_for_formatting.as_str();
+        // A template kept as written reads its delimiters as Jinja; any other
+        // text, rendered SQL included, reads them as text.
+        let config = &FormatterConfig {
+            jinja: template_reading(has_jinja && !should_render_jinja),
+            ..config.clone()
+        };
 
         // Parse (use dialect from config)
-        let script = match parse_sql_with_dialect(input_for_parse, config.dialect.as_ref()) {
-            Ok(script) => script,
-            Err(e) => {
-                let (start, _end) = lexega_core::span_to_line_col(input, e.span);
-                let error_msg = if start.line == 1 && start.col <= 3 {
-                    let first_chars: String = input.chars().take(3).collect();
-                    if first_chars
-                        .chars()
-                        .any(|c| !c.is_ascii() && c != '\u{FEFF}')
-                    {
-                        format!(
-                            "{}:{}:{}: {} (possible encoding/BOM issue)",
-                            path_str,
-                            start.line,
-                            start.col,
-                            e.kind.message()
-                        )
+        let script =
+            match parse_sql_with_jinja(input_for_parse, config.dialect.as_ref(), config.jinja) {
+                Ok(script) => script,
+                Err(e) => {
+                    let (start, _end) = lexega_core::span_to_line_col(input, e.span);
+                    let error_msg = if start.line == 1 && start.col <= 3 {
+                        let first_chars: String = input.chars().take(3).collect();
+                        if first_chars
+                            .chars()
+                            .any(|c| !c.is_ascii() && c != '\u{FEFF}')
+                        {
+                            format!(
+                                "{}:{}:{}: {} (possible encoding/BOM issue)",
+                                path_str,
+                                start.line,
+                                start.col,
+                                e.kind.message()
+                            )
+                        } else {
+                            format!(
+                                "{}:{}:{}: {}",
+                                path_str,
+                                start.line,
+                                start.col,
+                                e.kind.message()
+                            )
+                        }
                     } else {
                         format!(
                             "{}:{}:{}: {}",
@@ -163,22 +179,13 @@ pub fn format_batch(
                             start.col,
                             e.kind.message()
                         )
-                    }
-                } else {
-                    format!(
-                        "{}:{}:{}: {}",
-                        path_str,
-                        start.line,
-                        start.col,
-                        e.kind.message()
-                    )
-                };
-                eprintln!();
-                eprintln!("ERROR {}", error_msg);
-                error_count += 1;
-                continue;
-            }
-        };
+                    };
+                    eprintln!();
+                    eprintln!("ERROR {}", error_msg);
+                    error_count += 1;
+                    continue;
+                }
+            };
 
         // Format
         let mut fmt_ctx = RenderContext::from_source(input_for_parse);
@@ -211,10 +218,11 @@ pub fn format_batch(
         // written byte for byte, before it is checked, counted as verified or
         // written.
         if !config.skip_verification {
-            let verified = lexega_core::verify_formatting_safe_with_dialect(
+            let verified = lexega_core::verify_formatting_safe_reading(
                 input_for_parse,
                 &formatted,
                 config.dialect.as_ref(),
+                config.jinja,
             )
             .and_then(|()| {
                 lexega_core::verify_copied_spans(
@@ -233,7 +241,9 @@ pub fn format_batch(
         }
 
         // Verify if requested
-        if verify_mode && parse_sql_with_dialect(&formatted, config.dialect.as_ref()).is_err() {
+        if verify_mode
+            && parse_sql_with_jinja(&formatted, config.dialect.as_ref(), config.jinja).is_err()
+        {
             eprintln!();
             eprintln!(
                 "ERROR {}: Verification failed - formatted output doesn't parse!",
@@ -322,7 +332,8 @@ impl LineEnding {
     /// The ending the formatter writes `text` with under `config`.
     fn of(text: &str, config: &FormatterConfig) -> Self {
         let tokens =
-            lexega_core::lexer::tokenize_with_dialect(text, config.dialect.as_ref()).tokens;
+            lexega_core::lexer::tokenize_with_jinja(text, config.dialect.as_ref(), config.jinja)
+                .tokens;
         match config.newline_style.resolve(text, &tokens) {
             LineBreak::Crlf => Self::Crlf,
             LineBreak::Lf => Self::Lf,
@@ -1154,7 +1165,7 @@ pub fn handle_fmt_command(args: &[String], ext: &dyn Extension) {
     // Strip UTF-8 BOM if present
     let input = strip_bom(&input);
 
-    let has_jinja_in_input = enable_jinja || has_jinja_syntax(input);
+    let has_jinja_in_input = enable_jinja || is_jinja_template(input, config.dialect.as_ref());
 
     // Determine if we should render Jinja or format as-is
     // By default, only render if user explicitly provided variables (--var or --var-file).
@@ -1225,6 +1236,9 @@ pub fn handle_fmt_command(args: &[String], ext: &dyn Extension) {
 
     // Use the prepared input for formatting
     let input = formatted_input.as_str();
+    // A template kept as written reads its delimiters as Jinja; any other
+    // text, rendered SQL included, reads them as text.
+    config.jinja = template_reading(has_jinja);
 
     // Determine output path
     let output_path = output_file.clone();
@@ -1232,7 +1246,8 @@ pub fn handle_fmt_command(args: &[String], ext: &dyn Extension) {
     // If requested, dump tokens/trivia for debugging and exit (debug builds only)
     #[cfg(debug_assertions)]
     if debug_tokens {
-        let tokens = lexer::tokenize_with_dialect(input, config.dialect.as_ref()).tokens;
+        let tokens =
+            lexer::tokenize_with_jinja(input, config.dialect.as_ref(), config.jinja).tokens;
         for (idx, tok) in tokens.iter().enumerate() {
             eprintln!(
                 "{}: {:?} '{}' [{}..{}]",
@@ -1278,7 +1293,7 @@ pub fn handle_fmt_command(args: &[String], ext: &dyn Extension) {
     // If requested, dump parsed statements for debugging and exit (debug builds only)
     #[cfg(debug_assertions)]
     if debug_stmts {
-        match parse_sql_with_dialect(input, config.dialect.as_ref()) {
+        match parse_sql_with_jinja(input, config.dialect.as_ref(), config.jinja) {
             Ok(script) => {
                 eprintln!("=== Parsed {} statement(s) ===", script.stmts.len());
                 eprintln!();
@@ -1360,7 +1375,11 @@ pub fn handle_fmt_command(args: &[String], ext: &dyn Extension) {
     let ending = LineEnding::of(input, &config);
 
     // Try to parse as a script (multiple statements) first using Result-based API
-    let (formatted, copied) = match parse_sql_with_dialect(input, config.dialect.as_ref()) {
+    let (formatted, copied) = match parse_sql_with_jinja(
+        input,
+        config.dialect.as_ref(),
+        config.jinja,
+    ) {
         Ok(script) => {
             // Format
             let mut fmt_ctx = RenderContext::from_source(input);
@@ -1416,10 +1435,11 @@ pub fn handle_fmt_command(args: &[String], ext: &dyn Extension) {
     if verification_needed {
         // The text to be written must read as the input, every span copied as
         // written byte for byte.
-        let verified = lexega_core::verify_formatting_safe_with_dialect(
+        let verified = lexega_core::verify_formatting_safe_reading(
             input,
             &formatted,
             config.dialect.as_ref(),
+            config.jinja,
         )
         .and_then(|()| lexega_core::verify_copied_spans(input, &formatted, &copied));
         match verified {
@@ -1773,5 +1793,14 @@ pub(crate) mod settings {
                 };
             }
         }
+    }
+}
+
+/// How a text reads its `{{`, `{%` and `{#`: as Jinja in a template kept
+/// as written, as text in any other.
+fn template_reading(template: bool) -> lexega_core::lexer::JinjaDelimiters {
+    match template {
+        true => lexega_core::lexer::JinjaDelimiters::Blocks,
+        false => lexega_core::lexer::JinjaDelimiters::Text,
     }
 }

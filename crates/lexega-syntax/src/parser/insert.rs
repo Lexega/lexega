@@ -45,6 +45,17 @@ struct InsertTargetParsed {
     table_hints: Option<Box<crate::ast::AstTableHintClause>>,
     /// `ONCE` after `INTO` (Databricks, in a flow: `INSERT INTO ONCE t`).
     once_span: Option<Span>,
+    /// Snowflake's `[USING …] DELETING WHERE …`, written before the column
+    /// list.
+    deleting: Option<crate::ast::AstInsertReplace>,
+}
+
+/// Whether a DML target's grammar lets PostgreSQL's `*` follow its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DescendantsStar {
+    /// `name *`: the table and those that inherit from it.
+    Read,
+    No,
 }
 
 /// Whether a DML target's grammar lets its alias follow the name without `AS`.
@@ -92,24 +103,74 @@ impl<'a> Parser<'a> {
         form: DmlTargetAlias,
         node_id: NodeId,
     ) -> (crate::ast::AstObjectRef, Option<Span>) {
+        let (target, alias, _) =
+            self.dml_target_read(start, end, form, DescendantsStar::No, node_id);
+        (target, alias)
+    }
+
+    /// [`Self::dml_target`], and PostgreSQL's `*` after the name where
+    /// `star` lets the grammar write one.
+    pub(crate) fn dml_target_read(
+        &mut self,
+        start: usize,
+        end: usize,
+        form: DmlTargetAlias,
+        star: DescendantsStar,
+        node_id: NodeId,
+    ) -> (crate::ast::AstObjectRef, Option<Span>, Option<Span>) {
         let read = self
             .object_ref_at(start, node_id)
             .filter(|(name_end, _)| *name_end <= end)
             .and_then(|(name_end, name)| {
-                let alias = self.dml_target_alias_after(name_end, end, form)?;
-                Some((name, alias))
+                let descendants = match star {
+                    DescendantsStar::Read => self
+                        .tokens
+                        .get(name_end)
+                        .filter(|_| name_end < end)
+                        .filter(|t| {
+                            matches!(t.kind, TokenKind::Operator(crate::lexer::Operator::Star))
+                        })
+                        .map(|t| t.span),
+                    DescendantsStar::No => None,
+                };
+                let alias_at = name_end + usize::from(descendants.is_some());
+                let alias = self.dml_target_alias_after(alias_at, end, form)?;
+                Some((name, alias, descendants))
             });
         match read {
-            Some((mut target, alias)) => {
+            Some((mut target, alias, descendants)) => {
                 // The argument of a first part `IDENTIFIER(…)`.
                 if let Some((_, arguments)) = self.identifier_arguments_at(start) {
                     target.set_identifier_args(arguments);
                 }
-                (target, alias)
+                (target, alias, descendants)
             }
             // Not a name with an alias: the range is not one name either.
-            None => (self.object_ref_of_range(start, end, node_id), None),
+            None => (self.object_ref_of_range(start, end, node_id), None, None),
         }
+    }
+
+    /// The table hints written on the DML target whose tokens are
+    /// `self.tokens[start..end]`, after its name: `name WITH (hints) …`
+    /// ([`Self::try_parse_table_hint_clause`]). The parser is left where it
+    /// was.
+    pub(crate) fn dml_target_hints(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> crate::error::ParseResult<Option<Box<crate::ast::AstTableHintClause>>> {
+        let Some(name_end) = self
+            .object_name_end(start)
+            .filter(|&name_end| name_end < end)
+        else {
+            return Ok(None);
+        };
+        let resume = self.idx;
+        self.idx = name_end;
+        let hints =
+            self.try_parse_table_hint_clause(crate::parser::table_ref::HintIntroducer::With);
+        self.idx = resume;
+        Ok(hints?.filter(|clause| clause.span.end <= self.tokens[end - 1].span.end))
     }
 
     /// What follows a DML target's name in `self.tokens[i..end]`: nothing or
@@ -225,6 +286,7 @@ impl<'a> Parser<'a> {
                                     kind: crate::ast::AstIdentifierKind::Name,
                                     templated: None,
                                 },
+                                outer_join_marker: None,
                             },
                         }
                     }
@@ -298,6 +360,87 @@ impl<'a> Parser<'a> {
 
     /// Whether a Databricks `REPLACE WHERE`, `REPLACE USING (…)` or
     /// `REPLACE ON` clause of an INSERT starts at `i`.
+    /// Whether Snowflake's `[USING (<query>) [AS] <name>] DELETING WHERE`
+    /// starts at `i`.
+    fn insert_deleting_at(&self, i: usize) -> bool {
+        if self.words_end(i, &["DELETING", "WHERE"]).is_some() {
+            return true;
+        }
+        if !self.word_at(i, "USING") || !crate::parser::set_operations::query_starts_at(self, i + 2)
+        {
+            return false;
+        }
+        let Some(close) = self.parens_end(i + 1) else {
+            return false;
+        };
+        let name = self.words_end(close, &["AS"]).unwrap_or(close);
+        self.is_word_at(name) && self.words_end(name + 1, &["DELETING", "WHERE"]).is_some()
+    }
+
+    /// Snowflake's `[USING (<query>) [AS] <name>] DELETING WHERE
+    /// (<condition>)` at the current token, consumed.
+    fn parse_insert_deleting(
+        &mut self,
+    ) -> crate::error::ParseResult<Option<crate::ast::AstInsertReplace>> {
+        if !self.insert_deleting_at(self.idx) {
+            return Ok(None);
+        }
+        let start = self.tokens[self.idx].span.start;
+        let using = if self.word_at(self.idx, "USING") {
+            // `USING (`, then the query and its `)`.
+            self.idx += 2;
+            let query = self.parse_statement()?;
+            let closes = self.tokens.get(self.idx).is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
+                )
+            });
+            if !closes {
+                return Err(ParseError::new(
+                    self.current_span(),
+                    crate::error::ParseErrorKind::InvalidSyntax {
+                        message: "Expected ) after the USING query".to_string(),
+                    },
+                ));
+            }
+            self.idx += 1;
+            if self.word_at(self.idx, "AS") {
+                self.idx += 1;
+            }
+            let tok = &self.tokens[self.idx];
+            let name = crate::ast::AstIdentifier {
+                node_id: self.id_gen.next(),
+                span: tok.span,
+                kind: crate::ast::AstIdentifierKind::of(&tok.kind),
+                templated: None,
+            };
+            self.idx += 1;
+            Some(crate::ast::AstInsertUsingQuery {
+                node_id: self.id_gen.next(),
+                span: Span {
+                    start,
+                    end: name.span.end,
+                },
+                name,
+                query: Box::new(query),
+            })
+        } else {
+            None
+        };
+        // `DELETING WHERE`, then the condition.
+        self.idx += 2;
+        let condition = self.parse_expr()?;
+        Ok(Some(crate::ast::AstInsertReplace::Deleting {
+            span: Span {
+                start,
+                end: condition.span().end,
+            },
+            using,
+            condition: Box::new(condition),
+        }))
+    }
+
     fn insert_replace_at(&self, i: usize) -> bool {
         self.word_at(i, "REPLACE")
             && (self.word_at(i + 1, "WHERE")
@@ -390,12 +533,14 @@ impl<'a> Parser<'a> {
     /// secrets.
     pub(crate) fn take_sequence_by(&mut self, past: usize) -> Option<crate::ast::AstExpr> {
         let first = self.words_end(self.idx, &["SEQUENCE", "BY"])?;
-        let (all, at) = (self.tokens, self.idx);
-        self.tokens = all.get(..past)?;
+        if past > self.tokens.len() {
+            return None;
+        }
+        let at = self.idx;
         self.idx = first;
-        let expr =
-            self.without_recording_secrets(|p| p.try_read(|p| p.parse_expr_without_recovery()));
-        self.tokens = all;
+        let expr = self.with_hard_limit(past, |p| {
+            p.without_recording_secrets(|p| p.try_read(|p| p.parse_expr_without_recovery()))
+        });
         if expr.is_none() {
             self.idx = at;
         }
@@ -594,6 +739,7 @@ impl<'a> Parser<'a> {
                 // A `REPLACE WHERE | USING | ON` clause, or `BY NAME`,
                 // follows the target.
                 if self.insert_replace_at(self.idx)
+                    || self.insert_deleting_at(self.idx)
                     || self.words_end(self.idx, &["BY", "NAME"]).is_some()
                 {
                     break;
@@ -679,6 +825,12 @@ impl<'a> Parser<'a> {
                 target_table = Some(target);
                 target_alias_span = alias;
             }
+        }
+
+        // Snowflake: `[USING …] DELETING WHERE (…)`, before the column list.
+        let deleting = self.parse_insert_deleting()?;
+        if let Some(clause) = &deleting {
+            updated_end = clause.span().end;
         }
 
         // MySQL: PARTITION (p, ...) selection between target and column list.
@@ -821,6 +973,7 @@ impl<'a> Parser<'a> {
             table_keyword_span,
             table_hints,
             once_span,
+            deleting,
         })
     }
 
@@ -1355,6 +1508,9 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["INSERT".to_string()])?; // INSERT
         let keyword_span = kw.span;
+        if self.dialect.insert_takes_bulk() && self.word_at(self.idx, "BULK") {
+            return self.parse_insert_bulk(keyword_span);
+        }
         let mut span = keyword_span;
         let mut overwrite_span: Option<Span> = None;
         let mut replace_span: Option<Span> = None;
@@ -1369,6 +1525,13 @@ impl<'a> Parser<'a> {
         } else {
             (None, None)
         };
+        let top = match self.dialect.insert_takes_top() {
+            true => self.try_parse_top_clause()?,
+            false => None,
+        };
+        if let Some(top) = &top {
+            span.end = top.span.end;
+        }
 
         // Databricks: WITH SCHEMA EVOLUTION, before INTO or OVERWRITE.
         let with_schema_evolution_span = self
@@ -1444,6 +1607,7 @@ impl<'a> Parser<'a> {
             table_keyword_span,
             table_hints,
             once_span: once_after_into,
+            deleting,
         } = target;
         span.end = updated_end;
 
@@ -1458,9 +1622,12 @@ impl<'a> Parser<'a> {
         }
 
         // Databricks: REPLACE WHERE | USING | ON before the source.
-        let replace = self.parse_insert_replace()?;
+        let replace = match deleting {
+            Some(clause) => Some(clause),
+            None => self.parse_insert_replace()?,
+        };
         if let Some(clause) = &replace {
-            span.end = clause.span().end;
+            span.end = span.end.max(clause.span().end);
         }
 
         // PostgreSQL: Parse optional OVERRIDING { SYSTEM | USER } VALUE
@@ -1656,6 +1823,7 @@ impl<'a> Parser<'a> {
         stmt.table_hints = table_hints;
         stmt.priority = priority;
         stmt.ignore_span = ignore_span;
+        stmt.top = top;
         stmt.partition_span = partition_span;
         stmt.row_alias_span = row_alias_span;
         stmt.row_alias = row_alias;
@@ -1686,6 +1854,85 @@ impl<'a> Parser<'a> {
             }
         }
         stmt.replace = replace;
+        Ok(AstStmt::Insert(Box::new(stmt)))
+    }
+
+    /// `BULK name (column_definition, …) [WITH (option, …)]` after T-SQL's
+    /// `INSERT`. A definition list that holds anything but columns does not
+    /// parse.
+    fn parse_insert_bulk(&mut self, keyword_span: Span) -> crate::error::ParseResult<AstStmt> {
+        use crate::error::{ExpectInvariant, ParseError, ParseErrorKind};
+        let invalid = |at: Span, message: &str| {
+            ParseError::new(
+                at,
+                ParseErrorKind::InvalidSyntax {
+                    message: message.to_string(),
+                },
+            )
+        };
+        let bulk_span = self.advance().expect_invariant("BULK after word_at").span;
+        let target_node_id = self.id_gen.next();
+        let target = self.parse_object_ref()?;
+        let open = self.idx;
+        let close = self
+            .parens_end(open)
+            .ok_or_else(|| invalid(self.current_span(), "Expected ( column definitions )"))?;
+        let elements = self.parse_create_table_columns_and_constraints(open + 1, close - 1);
+        let columns_span = self
+            .tokens_span(open, close)
+            .expect_invariant("the definitions' parentheses");
+        let only_columns = elements.constraints.is_empty()
+            && elements.like_elements.is_empty()
+            && elements.periods.is_empty()
+            && !elements.columns.is_empty();
+        if !only_columns {
+            return Err(invalid(columns_span, "Expected column definitions only"));
+        }
+        self.idx = close;
+        let mut span = Span {
+            start: keyword_span.start,
+            end: columns_span.end,
+        };
+        let options = self
+            .words_end(self.idx, &["WITH"])
+            .and_then(|open| Some((open, self.parens_end(open)?)));
+        let (options, options_span) = match options {
+            Some((open, past)) => {
+                let entries = self.property_list_entries(open);
+                let options_span = self.tokens_span(self.idx, past);
+                self.idx = past;
+                (entries, options_span)
+            }
+            None => (Vec::new(), None),
+        };
+        if let Some(options) = options_span {
+            span.end = options.end;
+        }
+        let mut stmt = crate::parser::sql_stmt::build_insert(
+            self.id_gen.next(),
+            span,
+            keyword_span,
+            None,
+            Some(target),
+            target_node_id,
+            None,
+            None,
+            None,
+            AstInsertSourceKind::Bulk,
+            self.id_gen.next(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+        );
+        stmt.bulk = Some(Box::new(crate::ast::AstInsertBulk {
+            bulk_span,
+            columns: elements.columns,
+            columns_span,
+            options,
+            options_span,
+        }));
         Ok(AstStmt::Insert(Box::new(stmt)))
     }
 
@@ -1773,6 +2020,7 @@ impl<'a> Parser<'a> {
             table_keyword_span: _table_keyword_span,
             table_hints: _table_hints,
             once_span: _,
+            deleting: _,
         } = target;
         span.end = updated_end;
 
@@ -1946,7 +2194,7 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["ALL or FIRST".to_string()])?;
         let mode_span = mode_tok.span;
-        let _mode = match &mode_tok.kind {
+        let written_mode = match &mode_tok.kind {
             TokenKind::Keyword(Keyword::All) => AstMultiInsertMode::UnconditionalAll,
             TokenKind::Keyword(Keyword::First) => AstMultiInsertMode::ConditionalFirst,
             _ => {
@@ -2008,8 +2256,17 @@ impl<'a> Parser<'a> {
             span,
             keyword_span,
             overwrite_span,
-            mode: crate::ast::AstMultiInsertMode::UnconditionalAll,
-            mode_span: keyword_span,
+            // `ALL` with `WHEN` branches writes each row to every branch
+            // whose condition holds; with none, to every `INTO`.
+            mode: match (written_mode, when_clauses.is_empty()) {
+                (AstMultiInsertMode::UnconditionalAll, true) => {
+                    AstMultiInsertMode::UnconditionalAll
+                }
+                (AstMultiInsertMode::UnconditionalAll, false)
+                | (AstMultiInsertMode::ConditionalAll, _) => AstMultiInsertMode::ConditionalAll,
+                (AstMultiInsertMode::ConditionalFirst, _) => AstMultiInsertMode::ConditionalFirst,
+            },
+            mode_span,
             into_clauses,
             when_clauses,
             else_into_clauses,
@@ -2126,7 +2383,7 @@ impl<'a> Parser<'a> {
     /// whose `)` is the token at `close`, each read as a MERGE insert's
     /// column is. Empty where an entry is not one expression. The parser is
     /// left where it was.
-    fn insert_column_entries(&mut self, open: usize, close: usize) -> Vec<AstExpr> {
+    pub(crate) fn insert_column_entries(&mut self, open: usize, close: usize) -> Vec<AstExpr> {
         let resume = self.idx;
         self.idx = open + 1;
         let mut entries = Vec::new();

@@ -179,6 +179,23 @@ fn statements_and_names(
                 "TRUNCATE".to_string(),
                 text(t.target_table.as_ref().map(|n| n.span)),
             ),
+            // `DROP STATISTICS`: from the first name, its table where
+            // written (T-SQL's `table.name`), to the last.
+            AstStmt::DropStatistics(d) => (
+                "DROP".to_string(),
+                text(
+                    d.statistics
+                        .first()
+                        .zip(d.statistics.last())
+                        .map(|(first, last)| lexega_syntax::lexer::Span {
+                            start: first
+                                .table
+                                .as_ref()
+                                .map_or(first.name.start, |table| table.span.start),
+                            end: last.name.end,
+                        }),
+                ),
+            ),
             AstStmt::Select(_) => ("SELECT".to_string(), None),
             AstStmt::Update(_) => ("UPDATE".to_string(), None),
             AstStmt::CreateTable(_) => ("CREATE TABLE".to_string(), None),
@@ -5350,7 +5367,7 @@ fn a_drop_reads_the_kind_its_object_words_name() {
         (
             lexega_syntax::dialect::mssql(),
             "DROP SYNONYM dbo.s",
-            other(&["SYNONYM"]),
+            lexega_syntax::ast::AstObjectKind::Synonym,
             false,
             "SYNONYM",
         ),

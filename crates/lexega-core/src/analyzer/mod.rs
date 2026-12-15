@@ -14,6 +14,8 @@ mod metrics;
 pub mod placeholder_classifier;
 pub mod sarif;
 
+pub(crate) use metrics::facts_tableref_to_metadata;
+
 pub use config::{AnalysisConfig, BoundParameter};
 pub use coverage::{
     statement_gaps, At, Coverage, CoverageEntry, CoverageLedger, MacroOwner, PartGap, Side,
@@ -28,7 +30,6 @@ pub use placeholder_classifier::{
 };
 pub use sarif::{to_sarif, SarifReport, ToolRun};
 
-use crate::error::ExpectInvariant;
 use chrono::Utc;
 
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,15 @@ pub enum FindingSource {
     BuiltIn,
     /// Custom user-defined rule
     Custom,
+}
+
+impl From<crate::rules::RuleOrigin> for FindingSource {
+    fn from(origin: crate::rules::RuleOrigin) -> Self {
+        match origin {
+            crate::rules::RuleOrigin::BuiltIn => FindingSource::BuiltIn,
+            crate::rules::RuleOrigin::Custom => FindingSource::Custom,
+        }
+    }
 }
 
 /// Current schema version for risk artifacts
@@ -122,6 +132,188 @@ pub struct IncompleteStatement {
     pub statement_prefix: String,
     /// How much of it the analysis read.
     pub extent: IncompleteExtent,
+    /// Why, strongest first, each once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causes: Vec<IncompleteCause>,
+}
+
+/// Why the analysis did not read all of a statement. Declared strongest
+/// first: the order a statement's causes are listed in.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IncompleteCause {
+    /// SQL it runs was not read.
+    RunNotRead { run: RunUnread },
+    /// A template choice in it rests on a value the run does not know.
+    TemplateChoice { condition: String },
+    /// It holds text a template macro gives that the render did not
+    /// resolve.
+    UnresolvedMacro,
+    /// It names an object with a value the run does not know
+    /// (`IDENTIFIER(…)`).
+    NameNotKnown,
+    /// Part of its own text was kept as written: the parser, or the
+    /// analysis of its kind, did not read it.
+    OwnTextKept,
+}
+
+/// Why SQL a statement runs was not read. Declared strongest first: the
+/// causes the text decides, alike for every analysis, then those that
+/// depend on how far the analysis follows the text.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunUnread {
+    /// A staged file (`EXECUTE IMMEDIATE FROM`).
+    StagedFile,
+    /// The rows a query returns (`\gexec`).
+    QueryRows,
+    /// Its argument was not read (`EXEC (…)` that is not one expression).
+    ArgumentNotRead,
+    /// The routine it runs is named by a value not known
+    /// (`EXEC @proc`, `CALL IDENTIFIER(…)`).
+    TargetNotKnown,
+    /// The routine it calls is one of several the name may mean.
+    RoutineNotKnown,
+    /// A routine another file defines runs the text it passes.
+    RoutineElsewhere,
+    /// A routine it calls, or one it creates that no call reaches, runs SQL
+    /// text that is not read where the routine runs it.
+    RoutineRunsUnread,
+    /// Its text is a value read from data or a function's result.
+    ValueNotKnown,
+    /// A variable holds its text, and this analysis does not follow it.
+    HeldTextNotFollowed,
+    /// Its text is built from pieces, and this analysis does not build it.
+    BuiltTextNotFollowed,
+    /// A value that may reach it is neither a literal nor text the
+    /// analysis built.
+    UnknownBranch,
+    /// Text the analysis named and never read.
+    NotMet,
+    /// Its text does not parse.
+    NotParsed,
+    /// A literal whose content does not decode.
+    NotDecoded,
+    /// It parsed, and its analysis failed.
+    AnalysisFailed,
+    /// It runs inside SQL text at the deepest level read.
+    PastDepth,
+    /// The run's budget for SQL text it runs is spent.
+    PastBudget,
+    /// It was read, and a statement of it was not read whole.
+    BodyReadInPart,
+    /// What a statement of the SQL text it runs does to tables is not
+    /// followed by this analysis.
+    RelationsNotFollowed,
+    /// What a statement of a routine it runs (one it calls, or a trigger
+    /// its write fires) does to tables is not followed by this analysis.
+    RoutineRelationsNotFollowed,
+}
+
+impl std::fmt::Display for RunUnread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            RunUnread::StagedFile => "a staged file it runs is not read",
+            RunUnread::QueryRows => "the rows of the query it runs are not read",
+            RunUnread::ArgumentNotRead => {
+                "the text it runs is not one expression the analysis reads"
+            }
+            RunUnread::TargetNotKnown => "the routine it runs is named by a value not known",
+            RunUnread::RoutineNotKnown => {
+                "the routine it calls is one of several the name may mean"
+            }
+            RunUnread::RoutineElsewhere => "a routine another file defines runs the text it passes",
+            RunUnread::RoutineRunsUnread => {
+                "a routine it calls or creates runs SQL text that is not read where the routine runs it"
+            }
+            RunUnread::ValueNotKnown => {
+                "the text it runs is a value read from data or a function's result"
+            }
+            RunUnread::HeldTextNotFollowed => {
+                "a variable holds the text it runs, and this analysis does not follow it"
+            }
+            RunUnread::BuiltTextNotFollowed => {
+                "the text it runs is built from pieces, and this analysis does not build it"
+            }
+            RunUnread::UnknownBranch => "a value that may reach the text it runs is not known",
+            RunUnread::NotMet => "the text it runs was not read",
+            RunUnread::NotParsed => "the text it runs does not parse",
+            RunUnread::NotDecoded => "the literal it runs does not decode",
+            RunUnread::AnalysisFailed => "the analysis of the text it runs failed",
+            RunUnread::PastDepth => "it runs SQL nested deeper than the analysis reads",
+            RunUnread::PastBudget => "the analysis's budget for SQL that statements run is spent",
+            RunUnread::BodyReadInPart => "a statement of the text it runs was not read whole",
+            RunUnread::RelationsNotFollowed => {
+                "what the SQL text it runs does to tables is not followed"
+            }
+            RunUnread::RoutineRelationsNotFollowed => {
+                "what a routine it runs does to tables is not followed"
+            }
+        })
+    }
+}
+
+impl std::fmt::Display for IncompleteCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IncompleteCause::RunNotRead { run } => run.fmt(f),
+            IncompleteCause::TemplateChoice { condition } => {
+                write!(f, "a template choice in it rests on `{condition}`")
+            }
+            IncompleteCause::UnresolvedMacro => {
+                f.write_str("it holds text a template macro gives that the render did not resolve")
+            }
+            IncompleteCause::NameNotKnown => {
+                f.write_str("it names an object with a value not known")
+            }
+            IncompleteCause::OwnTextKept => f.write_str("part of its text was kept as written"),
+        }
+    }
+}
+
+impl IncompleteStatement {
+    /// Its causes as a report says them, `; `-separated; `None` with none.
+    pub fn causes_said(&self) -> Option<String> {
+        (!self.causes.is_empty()).then(|| {
+            self.causes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+    }
+}
+
+impl RunUnread {
+    /// Whether another reading of the same text may read it: the budget
+    /// spent before it, and which routines the files beside it define,
+    /// differ from one reading to the next.
+    pub fn depends_on_context(self) -> bool {
+        match self {
+            RunUnread::PastBudget
+            | RunUnread::RoutineElsewhere
+            | RunUnread::RoutineRunsUnread
+            | RunUnread::RoutineNotKnown
+            | RunUnread::RoutineRelationsNotFollowed => true,
+            RunUnread::StagedFile
+            | RunUnread::QueryRows
+            | RunUnread::ArgumentNotRead
+            | RunUnread::TargetNotKnown
+            | RunUnread::ValueNotKnown
+            | RunUnread::HeldTextNotFollowed
+            | RunUnread::BuiltTextNotFollowed
+            | RunUnread::UnknownBranch
+            | RunUnread::NotMet
+            | RunUnread::NotParsed
+            | RunUnread::NotDecoded
+            | RunUnread::AnalysisFailed
+            | RunUnread::PastDepth
+            | RunUnread::BodyReadInPart
+            | RunUnread::RelationsNotFollowed => false,
+        }
+    }
 }
 
 /// How much of a statement that parsed the analysis read.
@@ -690,9 +882,8 @@ pub enum RunScope {
     Runtime,
 }
 
-/// The kind of a [`RunScope`], without its payload. Policy entries use
-/// lists of these (`run_scopes:`) to state which kinds of runs they
-/// apply to.
+/// The kind of a run, without its details. Policy entries use lists of
+/// these (`run_scopes:`) to state which kinds of runs they apply to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(rename = "RunScopeKind"))]
@@ -914,6 +1105,13 @@ pub struct AnalysisReport {
     #[serde(skip)]
     pub namespace_left: NamespaceLeft,
 
+    /// Where the config gives the relations the texts before it leave
+    /// (`AnalysisConfig::relations_before`) and a statement of this text
+    /// changed a relation: those it leaves for the text after it. `None`
+    /// where those it found stand.
+    #[serde(skip)]
+    pub relations_left: Option<crate::run_scripts::CarriedRelations>,
+
     /// The dialect the SQL was analyzed in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialect: Option<String>,
@@ -923,10 +1121,30 @@ pub struct AnalysisReport {
     pub subjects: Vec<StatementSubject>,
 
     /// The statements the analysis did not read whole, and each statement
-    /// holding one: a finding of another analysis raised on a statement of
-    /// the same text is not compared with this report's. Not written.
+    /// holding one, with how much of each is not read: a finding of another
+    /// analysis raised on a statement of the same text is not compared with
+    /// this report's where it is not read. Not written.
     #[serde(skip)]
-    pub unread_statements: Vec<StatementAt>,
+    pub unread_statements: Vec<UnreadStatement>,
+}
+
+/// A statement the analysis did not read whole ([`AnalysisReport::unread_statements`]).
+#[derive(Debug, Clone)]
+pub struct UnreadStatement {
+    pub at: StatementAt,
+    pub extent: UnreadExtent,
+}
+
+/// What of a statement was not read, as another analysis of the same text
+/// would compare its findings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadExtent {
+    /// Its own text, or a statement it holds: none of its findings compare.
+    OwnText,
+    /// Only SQL it runs, not read for a reason another reading of the same
+    /// text may not share (the budget spent before it, the batch the run
+    /// reads beside it): the findings of SQL it runs do not compare.
+    RunOnly,
 }
 
 /// What the statements of a text leave the session's database and schema
@@ -1058,6 +1276,7 @@ impl AnalysisReport {
             catalog_info: CatalogInfo::default(),
             assumed_role: None,
             namespace_left: NamespaceLeft::default(),
+            relations_left: None,
             dialect: None,
             subjects: Vec::new(),
             unread_statements: Vec::new(),
@@ -1103,6 +1322,71 @@ impl AnalysisReport {
         self.findings = findings;
         self.context.extend(context);
         self.recount();
+    }
+
+    /// Record what a policy did at each place `places` names: an entry by its
+    /// index among the findings, then the context entries past the last
+    /// finding (as a decision counts them), and the place by its index among
+    /// the entry's evidence. A place the report does not hold is passed over.
+    pub fn set_place_actions<'p>(
+        &mut self,
+        places: impl IntoIterator<Item = (usize, usize, &'p PlaceAction)>,
+    ) {
+        let findings = self.findings.len();
+        for (entry, at, action) in places {
+            let entry = match entry.checked_sub(findings) {
+                None => self.findings.get_mut(entry),
+                Some(context) => self.context.get_mut(context),
+            };
+            let Some(RuleMatch::Analysis(finding)) = entry else {
+                continue;
+            };
+            if let Some(RiskEvidence::RuleMatch { policy_action, .. }) =
+                finding.evidence.get_mut(at)
+            {
+                *policy_action = Some(action.clone());
+            }
+        }
+    }
+
+    /// Give each place its `within` and `identity` from the report's
+    /// `subjects`: `statement_text` quotes a statement's whole text as the
+    /// report quotes it.
+    pub fn identify_places(
+        &mut self,
+        statement_text: impl Fn(crate::lexer::token::Span) -> Option<String>,
+    ) {
+        let subjects = &self.subjects;
+        for entry in self.findings.iter_mut().chain(self.context.iter_mut()) {
+            let RuleMatch::Analysis(finding) = entry;
+            for evidence in &mut finding.evidence {
+                match evidence {
+                    RiskEvidence::RuleMatch {
+                        subject,
+                        within,
+                        identity,
+                        ..
+                    } => {
+                        let Some(statement) = subject.and_then(|at| subjects.get(at)) else {
+                            continue;
+                        };
+                        *within = within_of(subjects, statement);
+                        let Some(text) = statement_text(statement.span) else {
+                            continue;
+                        };
+                        let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+                        sha2::Digest::update(
+                            &mut hasher,
+                            within.as_ref().map_or("", |object| object.name.as_str()),
+                        );
+                        sha2::Digest::update(&mut hasher, [0u8]);
+                        sha2::Digest::update(&mut hasher, text.as_bytes());
+                        *identity = Some(format!("{:x}", sha2::Digest::finalize(hasher)));
+                    }
+                    RiskEvidence::TableReference { .. } | RiskEvidence::PredicateInfo { .. } => {}
+                }
+            }
+        }
     }
 
     /// Keep the findings and context entries at `threshold` or above, then
@@ -1158,98 +1442,6 @@ impl AnalysisReport {
         if self.summary.analysis_depth.is_none() {
             self.summary.analysis_depth = other.summary.analysis_depth;
         }
-    }
-
-    /// Deduplicate policy findings by topic_key with custom > built-in precedence
-    ///
-    /// Groups findings by topic_key (if present). When multiple findings share a topic:
-    /// - If any custom finding exists, suppress all built-in findings for that topic
-    /// - Keep the custom finding and add all rule IDs to contributors
-    /// - If only built-in findings exist, keep them as-is
-    pub fn deduplicate_by_topic(&mut self) {
-        use std::collections::{HashMap, HashSet};
-
-        // Build index of statement lines covered by custom rules
-        let mut custom_rule_lines: HashSet<usize> = HashSet::new();
-        for finding in &self.findings {
-            let RuleMatch::Analysis(pf) = finding;
-            if matches!(pf.source, Some(FindingSource::Custom)) {
-                if let Some(line) = pf.statement_line_number {
-                    custom_rule_lines.insert(line);
-                }
-            }
-        }
-
-        // Separate policy findings with topic_key from others
-        let mut topic_groups: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut keep_as_is = Vec::new();
-
-        for (idx, finding) in self.findings.iter().enumerate() {
-            match finding {
-                RuleMatch::Analysis(pf) if pf.topic_key.is_some() => {
-                    let topic = pf
-                        .topic_key
-                        .as_ref()
-                        .expect_invariant("topic_key checked in the match guard")
-                        .clone();
-                    topic_groups.entry(topic).or_default().push(idx);
-                }
-                _ => {
-                    keep_as_is.push(idx);
-                }
-            }
-        }
-
-        let mut deduped_findings = Vec::new();
-
-        // Keep non-topic findings as-is
-        for idx in keep_as_is {
-            deduped_findings.push(self.findings[idx].clone());
-        }
-
-        // Process each topic group
-        for (_topic, indices) in topic_groups {
-            let findings_in_group: Vec<_> =
-                indices.iter().map(|&idx| &self.findings[idx]).collect();
-
-            // Check if any custom findings exist in this group
-            let has_custom = findings_in_group.iter().any(|f| {
-                let RuleMatch::Analysis(pf) = f;
-                matches!(pf.source, Some(FindingSource::Custom))
-            });
-
-            if has_custom {
-                // Keep only custom findings, collect all rule IDs as contributors
-                let mut contributors = Vec::new();
-                let mut representative: Option<AnalysisFinding> = None;
-
-                for &idx in &indices {
-                    let RuleMatch::Analysis(pf) = &self.findings[idx];
-                    contributors.push(pf.matched_rule.clone());
-
-                    // Use first custom finding as representative
-                    if representative.is_none() && matches!(pf.source, Some(FindingSource::Custom))
-                    {
-                        let mut merged = pf.clone();
-                        merged.contributors = Some(contributors.clone());
-                        representative = Some(merged);
-                    }
-                }
-
-                // Update contributors on representative
-                if let Some(mut rep) = representative {
-                    rep.contributors = Some(contributors);
-                    deduped_findings.push(RuleMatch::Analysis(rep));
-                }
-            } else {
-                // No custom findings - keep all built-in findings
-                for &idx in &indices {
-                    deduped_findings.push(self.findings[idx].clone());
-                }
-            }
-        }
-
-        self.findings = deduped_findings;
     }
 
     /// Validate report invariants and evidence correctness
@@ -1512,6 +1704,93 @@ impl StatementPairs {
     }
 }
 
+impl StatementPairs {
+    /// These pairs, and for each statement of `head` they leave unpaired
+    /// the statement of `base` its structure pairs it with
+    /// ([`Self::structural`]), where these pair no head statement with that
+    /// base statement.
+    pub fn or_structural(mut self, base: &AnalysisReport, head: &AnalysisReport) -> Self {
+        let taken: std::collections::HashSet<StatementKey> = self.0.values().copied().collect();
+        for (head_key, base_key) in Self::structural(base, head).0 {
+            if !self.0.contains_key(&head_key) && !taken.contains(&base_key) {
+                self.0.insert(head_key, base_key);
+            }
+        }
+        self
+    }
+
+    /// Each statement of `head` paired with the statement of `base` it
+    /// stands for, from structure alone: the statements of each side
+    /// grouped by kind and by the objects they act on, in written order;
+    /// where a group holds as many statements on both sides, the n-th of
+    /// the head's is paired with the n-th of the base's. A group of unequal
+    /// counts pairs none: those statements stay compared by their text.
+    /// Only statements a finding is raised on are paired, by their text.
+    pub fn structural(base: &AnalysisReport, head: &AnalysisReport) -> Self {
+        type Group = (
+            crate::facts::StatementKind,
+            Vec<(crate::facts::ObjectKind, String)>,
+        );
+        let groups = |report: &AnalysisReport| {
+            let mut subjects: Vec<&StatementSubject> = report.subjects.iter().collect();
+            subjects.sort_by_key(|subject| (subject.span.start, subject.span.end));
+            let mut groups: std::collections::HashMap<Group, Vec<(u32, u32)>> =
+                std::collections::HashMap::new();
+            for subject in subjects {
+                let objects = subject
+                    .objects
+                    .iter()
+                    .map(|object| (object.kind, object.name.clone()))
+                    .collect();
+                groups
+                    .entry((subject.kind, objects))
+                    .or_default()
+                    .push((subject.span.start, subject.span.end));
+            }
+            groups
+        };
+        // The text of each statement a finding of `report` is raised on.
+        let texts = |report: &AnalysisReport| {
+            let mut texts: std::collections::HashMap<(u32, u32), String> =
+                std::collections::HashMap::new();
+            for entry in report.findings.iter().chain(&report.context) {
+                let RuleMatch::Analysis(entry) = entry;
+                for finding in raised_findings(entry) {
+                    for statement in finding.statements.iter().flatten() {
+                        if let Some(text) = statement.text() {
+                            texts
+                                .entry((statement.start, statement.end))
+                                .or_insert_with(|| text.to_string());
+                        }
+                    }
+                }
+            }
+            texts
+        };
+        let (base_texts, head_texts) = (texts(base), texts(head));
+        let base_groups = groups(base);
+        let mut pairs = Self::default();
+        for (group, head_spans) in groups(head) {
+            let Some(base_spans) = base_groups.get(&group) else {
+                continue;
+            };
+            if base_spans.len() != head_spans.len() {
+                continue;
+            }
+            for (head_at, base_at) in head_spans.iter().zip(base_spans) {
+                if let (Some(head_text), Some(base_text)) =
+                    (head_texts.get(head_at), base_texts.get(base_at))
+                {
+                    if head_text != base_text {
+                        pairs.pair(head_text, base_text);
+                    }
+                }
+            }
+        }
+        pairs
+    }
+}
+
 /// What identifies `finding`, as raised, across two analyses, its
 /// statements' keys made by `keys`, each mapped by `pairs` where it is
 /// paired; `None` where the analysis did not record its statements.
@@ -1526,16 +1805,20 @@ fn raised(
         .iter()
         .map(|statement| keys.key(statement))
         .collect::<Option<Vec<StatementKey>>>()?;
-    let statements = written.iter().map(|key| pairs.compared_as(*key)).collect();
+    let statements: Vec<StatementKey> = written.iter().map(|key| pairs.compared_as(*key)).collect();
     let message = finding.folded_message.as_ref().map_or(
         finding.message.as_str(),
         crate::rules::FoldedMessage::as_str,
     );
-    // Where the rule flagged no part of its statements, the whole of each
-    // is what it flags: any edit to them is an edit to it.
+    // A part of its statements is compared by its text. Where the rule
+    // flagged none, or the whole of one, it flags each as compared: on a
+    // statement paired with its base, the base statement.
+    let raised_on = finding.statements.as_deref().unwrap_or_default();
     let flagged = match &finding.flagged {
-        Some(part) => vec![keys.key(part)?],
-        None => written,
+        Some(part) if !raised_on.iter().any(|at| at.place() == part.place()) => {
+            vec![keys.key(part)?]
+        }
+        Some(_) | None => statements.clone(),
     };
     Some((
         finding.matched_rule.clone(),
@@ -1588,22 +1871,35 @@ impl AnalysisReport {
     ) -> Result<AlreadyAtBase, BaseNotCompared> {
         let compared = |entry: &&RuleMatch| !entry.is_change();
         let mut keys = StatementKeys::default();
-        let base_unread: std::collections::HashSet<StatementKey> = base
-            .unread_statements
-            .iter()
-            .filter_map(|statement| keys.key(statement))
-            .collect();
+        let mut base_unread: std::collections::HashMap<StatementKey, UnreadExtent> =
+            std::collections::HashMap::new();
+        for statement in &base.unread_statements {
+            if let Some(key) = keys.key(&statement.at) {
+                // Its own text not read outweighs its runs alone.
+                let kept = base_unread.entry(key).or_insert(statement.extent);
+                if statement.extent == UnreadExtent::OwnText {
+                    *kept = UnreadExtent::OwnText;
+                }
+            }
+        }
         for entry in self.findings.iter().chain(&self.context).filter(compared) {
             let RuleMatch::Analysis(entry) = entry;
             for finding in raised_findings(entry) {
-                let unread = finding.statements.iter().flatten().any(|statement| {
+                let unread = finding.statements.iter().flatten().filter_map(|statement| {
                     keys.key(statement)
-                        .is_some_and(|key| base_unread.contains(&pairs.compared_as(key)))
+                        .and_then(|key| base_unread.get(&pairs.compared_as(key)).copied())
                 });
-                if unread {
-                    return Err(BaseNotCompared::ReadInPart {
-                        line: finding.statement_line_number,
-                    });
+                for extent in unread {
+                    let line = finding.statement_line_number;
+                    match (extent, finding.origin) {
+                        (UnreadExtent::OwnText, _) => {
+                            return Err(BaseNotCompared::ReadInPart { line })
+                        }
+                        (UnreadExtent::RunOnly, FindingOrigin::Body) => {
+                            return Err(BaseNotCompared::RunNotRead { line })
+                        }
+                        (UnreadExtent::RunOnly, FindingOrigin::Source | FindingOrigin::Change) => {}
+                    }
                 }
             }
         }
@@ -1654,7 +1950,7 @@ impl AnalysisReport {
                     kept.push(RuleMatch::Analysis(merged));
                 }
             }
-            kept.sort_by(crate::finding_order);
+            kept.sort_by(crate::pipeline::report::finding_order);
             kept
         };
         let findings = std::mem::take(&mut self.findings);
@@ -1850,7 +2146,7 @@ impl RuleMatch {
     pub fn is_change(&self) -> bool {
         match self {
             RuleMatch::Analysis(f) => match f.origin {
-                FindingOrigin::Source => false,
+                FindingOrigin::Source | FindingOrigin::Body => false,
                 FindingOrigin::Change => true,
             },
         }
@@ -1874,6 +2170,30 @@ impl RuleMatch {
         match self {
             RuleMatch::Analysis(f) => &f.evidence,
         }
+    }
+
+    /// How many places a report lists the entry at: one per rule-match
+    /// evidence, and one for an entry with none.
+    /// Whether a policy blocks it at one of its places
+    /// ([`AnalysisReport::set_place_actions`]).
+    pub fn policy_blocks(&self) -> bool {
+        self.evidence().iter().any(|evidence| match evidence {
+            RiskEvidence::RuleMatch { policy_action, .. } => {
+                matches!(policy_action, Some(PlaceAction::Blocked))
+            }
+            RiskEvidence::TableReference { .. } | RiskEvidence::PredicateInfo { .. } => false,
+        })
+    }
+
+    pub fn place_count(&self) -> usize {
+        self.evidence()
+            .iter()
+            .filter(|evidence| match evidence {
+                RiskEvidence::RuleMatch { .. } => true,
+                RiskEvidence::TableReference { .. } | RiskEvidence::PredicateInfo { .. } => false,
+            })
+            .count()
+            .max(1)
     }
 
     /// Get the finding type as a string (for diff output)
@@ -1964,23 +2284,16 @@ pub struct AnalysisFinding {
     /// Scope of this finding: "statement" for single occurrence, "multi_statement" for aggregated
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
-    /// Line number for single-statement findings (used for deduplication and custom rule suppression)
-    /// Note: This field is actively used in deduplicate_by_topic() to track which lines
-    /// have custom rules. Evidence line numbers serve a different purpose (display).
+    /// The line of the statement a single-statement finding was raised on.
+    /// Not serialized: the evidence carries the lines a report shows.
     #[serde(skip_serializing)]
     pub statement_line_number: Option<usize>,
     /// Line numbers for multi-statement aggregated findings
     #[serde(skip_serializing_if = "Option::is_none")]
     pub statement_lines: Option<Vec<usize>>,
-    /// Topic key for deduplication (e.g., "governance.row_policy_removed")
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub topic_key: Option<String>,
     /// Source of this finding (BuiltIn or Custom)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<FindingSource>,
-    /// Rule IDs that contributed to this finding (for merged findings)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub contributors: Option<Vec<String>>,
     /// Parent context if this finding is from a nested statement (e.g., "PROCEDURE my_proc")
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_context: Option<String>,
@@ -2137,6 +2450,9 @@ pub enum BaseNotCompared {
     /// A finding sits on a statement the base's analysis did not read whole:
     /// the line of that statement in the head, where the finding gives one.
     ReadInPart { line: Option<usize> },
+    /// A finding of SQL a statement runs sits on a statement whose SQL the
+    /// base's analysis did not read, where the head's did.
+    RunNotRead { line: Option<usize> },
 }
 
 impl std::fmt::Display for BaseNotCompared {
@@ -2152,6 +2468,14 @@ impl std::fmt::Display for BaseNotCompared {
                     "a finding is on a statement that was not read whole at the base"
                 )
             }
+            BaseNotCompared::RunNotRead { line: Some(line) } => write!(
+                f,
+                "a finding at line {line} is in SQL its statement runs, which was not read at the base"
+            ),
+            BaseNotCompared::RunNotRead { line: None } => write!(
+                f,
+                "a finding is in SQL a statement runs, which was not read at the base"
+            ),
         }
     }
 }
@@ -2164,6 +2488,9 @@ pub enum FindingOrigin {
     Source,
     /// The comparison of a change with its base.
     Change,
+    /// The analysis of SQL text a statement of the source runs, placed at
+    /// that statement.
+    Body,
 }
 
 /// Supporting evidence for findings
@@ -2243,6 +2570,70 @@ pub enum RiskEvidence {
         /// message the finding gives.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        /// What the run's policy did at this place, where a policy decided
+        /// it. Not written: the decision record says it.
+        #[serde(skip)]
+        policy_action: Option<PlaceAction>,
+        /// The routine whose body holds the place's statement, where one
+        /// does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        within: Option<WithinObject>,
+        /// The place's identity beside its rule and file: a digest of
+        /// `within` and the statement's whole text as the report quotes it
+        /// (masked, comments left out, whitespace collapsed). A
+        /// fingerprint reads it with the rule and the file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<String>,
+    },
+}
+
+/// The routine whose body holds `statement`, one of `subjects`, where it is
+/// a statement of a body: the first object of the innermost other statement
+/// holding it that names one (the statement that defines the body, not a
+/// block or a branch within it).
+fn within_of(subjects: &[StatementSubject], statement: &StatementSubject) -> Option<WithinObject> {
+    if !statement.defined {
+        return None;
+    }
+    let holds = |holder: &StatementSubject| {
+        holder.span.start <= statement.span.start
+            && statement.span.end <= holder.span.end
+            && holder.span != statement.span
+            && !holder.objects.is_empty()
+    };
+    let holder = subjects
+        .iter()
+        .filter(|holder| holds(holder))
+        .min_by_key(|holder| holder.span.end - holder.span.start)?;
+    holder.objects.first().map(|object| WithinObject {
+        kind: object.kind,
+        name: object.name.clone(),
+    })
+}
+
+/// The routine whose body holds a statement: the object the statement
+/// that defines it creates.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WithinObject {
+    pub kind: crate::facts::ObjectKind,
+    pub name: String,
+}
+
+/// What a policy did at a place of a finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaceAction {
+    /// A blocking entry blocks there, no exception covering it.
+    Blocked,
+    /// An entry warns there and none blocks.
+    Warned,
+    /// An entry allows it and none warns or blocks.
+    Allowed,
+    /// Every blocking entry there is lifted by an exception: the first.
+    Excepted {
+        exception_id: String,
+        /// The exception's reason, as its grant gives it.
+        reason: Option<String>,
     },
 }
 
@@ -2294,6 +2685,9 @@ impl PartialEq for EvidenceKey<'_> {
                     assumed_role: assumed_role_a,
                     subject: _,
                     message: _,
+                    policy_action: _,
+                    within: within_a,
+                    identity: _,
                 },
                 RiskEvidence::RuleMatch {
                     finding_type: finding_type_b,
@@ -2313,6 +2707,9 @@ impl PartialEq for EvidenceKey<'_> {
                     assumed_role: assumed_role_b,
                     subject: _,
                     message: _,
+                    policy_action: _,
+                    within: within_b,
+                    identity: _,
                 },
             ) => {
                 finding_type_a == finding_type_b
@@ -2330,6 +2727,7 @@ impl PartialEq for EvidenceKey<'_> {
                     && location_a == location_b
                     && position_a == position_b
                     && assumed_role_a == assumed_role_b
+                    && within_a == within_b
             }
             (RiskEvidence::TableReference { .. }, _)
             | (RiskEvidence::PredicateInfo { .. }, _)
@@ -2396,6 +2794,23 @@ impl RiskEvidence {
     pub fn line_number(&self) -> Option<usize> {
         match self {
             RiskEvidence::RuleMatch { line_number, .. } => *line_number,
+            RiskEvidence::TableReference { .. } | RiskEvidence::PredicateInfo { .. } => None,
+        }
+    }
+
+    /// The place's identity beside its rule and file, where analysis gave
+    /// it one.
+    pub fn identity(&self) -> Option<&str> {
+        match self {
+            RiskEvidence::RuleMatch { identity, .. } => identity.as_deref(),
+            RiskEvidence::TableReference { .. } | RiskEvidence::PredicateInfo { .. } => None,
+        }
+    }
+
+    /// The column (1-based) of the place, where the evidence names one.
+    pub fn column_number(&self) -> Option<usize> {
+        match self {
+            RiskEvidence::RuleMatch { column_number, .. } => *column_number,
             RiskEvidence::TableReference { .. } | RiskEvidence::PredicateInfo { .. } => None,
         }
     }

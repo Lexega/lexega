@@ -2226,22 +2226,21 @@ impl<'a> Parser<'a> {
     /// `unread`. A flow's options record no secrets.
     fn flow_cdc_options(&mut self, past: usize, unread: &mut Vec<UnreadText>) -> AstFlowCdcOptions {
         let mut options = AstFlowCdcOptions::default();
-        let all = self.tokens;
-        let Some(region) = all.get(..past) else {
+        if past > self.tokens.len() {
             return options;
-        };
-        self.tokens = region;
-        self.without_recording_secrets(|p| {
-            while p.idx < past {
-                let at = p.idx;
-                if p.flow_cdc_clause(&mut options) {
-                    continue;
+        }
+        self.with_hard_limit(past, |p| {
+            p.without_recording_secrets(|p| {
+                while p.idx < past {
+                    let at = p.idx;
+                    if p.flow_cdc_clause(&mut options) {
+                        continue;
+                    }
+                    p.idx = p.next_flow_clause(p.parens_end(at).unwrap_or(at + 1), past);
+                    unread.extend(p.tokens_span(at, p.idx).map(|span| UnreadText { span }));
                 }
-                p.idx = p.next_flow_clause(p.parens_end(at).unwrap_or(at + 1), past);
-                unread.extend(p.tokens_span(at, p.idx).map(|span| UnreadText { span }));
-            }
+            })
         });
-        self.tokens = all;
         options
     }
 

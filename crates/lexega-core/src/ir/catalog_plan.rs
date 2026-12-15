@@ -38,6 +38,9 @@ pub struct CatalogPlan {
     pub(crate) actions: Vec<IrCatalogAlterAction>,
     /// `RETAIN DROPPED { TO | FOR } <n> DAYS`: the number of days.
     pub retain_dropped_days: Option<u32>,
+    /// The path string of a CREATE's `MANAGED LOCATION '<path>'`, quotes
+    /// included: where the catalog's managed tables' files go.
+    pub managed_location: Option<Span>,
     /// The principal `ALTER CATALOG … [SET] OWNER TO <principal>` makes the
     /// catalog's owner; `None` for any other statement.
     pub(crate) new_owner: Option<super::privilege_plan::PrivilegeGrantee>,
@@ -103,6 +106,7 @@ pub fn lower_create_catalog_to_catalog_plan(s: &AstCreateCatalog, source: &str) 
         foreign: s.is_foreign,
         actions: Vec::new(),
         retain_dropped_days: s.retain_dropped_days.and_then(|span| days_at(source, span)),
+        managed_location: s.managed_location_string,
         new_owner: None,
         node_id: s.node_id,
         span: s.span,
@@ -124,6 +128,7 @@ pub fn lower_alter_catalog_to_catalog_plan(s: &AstAlterCatalog, source: &str) ->
         options: CatalogOptions::default(),
         foreign: false,
         actions: vec![action],
+        managed_location: None,
         retain_dropped_days: match &s.action_kind {
             AlterCatalogActionKind::RetainDropped { days } => days_at(source, *days),
             AlterCatalogActionKind::OwnerTo { .. }
@@ -167,6 +172,7 @@ pub fn lower_drop_catalog_to_catalog_plan(s: &AstDropCatalog, source: &str) -> C
         foreign: false,
         actions: Vec::new(),
         retain_dropped_days: None,
+        managed_location: None,
         new_owner: None,
         node_id: s.node_id,
         span: s.span,

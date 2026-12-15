@@ -1573,7 +1573,8 @@ fn an_overwrite_naming_its_table_and_an_insert_of_the_source_row_parse() {
             | ast::AstMergeActionKind::Delete { .. }
             | ast::AstMergeActionKind::InsertAllByName { .. }
             | ast::AstMergeActionKind::InsertStar { .. }
-            | ast::AstMergeActionKind::InsertValues { .. } => None,
+            | ast::AstMergeActionKind::InsertValues { .. }
+            | ast::AstMergeActionKind::InsertDefaultValues { .. } => None,
         });
         let row = row.map(|s| &src[s.start as usize..s.end as usize]);
         assert_eq!(row, Some("INSERT ROW"), "{src}");

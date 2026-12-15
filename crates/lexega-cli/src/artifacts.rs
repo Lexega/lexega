@@ -249,6 +249,12 @@ fn write_serialized<T: serde::Serialize>(
         return "-".to_string();
     }
 
+    // A location with another scheme (`ftp://…`) is no local path.
+    if let Err(e) = super::io::listed_or_written(base) {
+        eprintln!("Error writing artifact to '{}': {}", base, e);
+        process::exit(1);
+    }
+
     // For cloud URIs, use write_uri directly
     if is_cloud_uri(base) {
         // Cloud URIs must be full paths (can't join default_name)

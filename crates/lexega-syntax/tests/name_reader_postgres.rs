@@ -810,7 +810,7 @@ fn a_set_names_its_parameter_in_every_form() {
     };
     assert_eq!(
         set.value.map(|given| given.kind),
-        Some(lexega_syntax::ast::AstSettingValueKind::Boolean)
+        Some(lexega_syntax::ast::AstSettingValueKind::Boolean(false))
     );
 }
 

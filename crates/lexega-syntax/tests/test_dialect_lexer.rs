@@ -2032,11 +2032,13 @@ fn a_word_operator_is_a_label_where_the_dialect_does_not_reserve_it() {
         assert!(reads_as(&sql, &postgres(), "Select"), "{sql}");
         let sql = table_alias.replace("{w}", word);
         assert!(!reads_as(&sql, &postgres(), "Select"), "{sql}");
-        // Redshift reserves both.
-        for site in [column_label, table_alias] {
-            let sql = site.replace("{w}", word);
-            assert!(!reads_as(&sql, &redshift(), "Select"), "{sql}");
-        }
+        // Redshift reserves both: neither aliases a table, and, as in the
+        // PostgreSQL grammar Redshift's is, either labels a column after AS
+        // (AWS's own admin views write `AS TABLE` and `AS USER`).
+        let sql = column_label.replace("{w}", word);
+        assert!(reads_as(&sql, &redshift(), "Select"), "{sql}");
+        let sql = table_alias.replace("{w}", word);
+        assert!(!reads_as(&sql, &redshift(), "Select"), "{sql}");
     }
 }
 

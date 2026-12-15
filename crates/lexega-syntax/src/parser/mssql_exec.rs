@@ -137,6 +137,24 @@ impl<'a> Parser<'a> {
             .flatten()
             .last()
             .map_or(name.span, crate::ast::AstNamePart::span);
+        // A variable alone names the procedure by its value.
+        let variable = procedure_name_span == proc_first.span
+            && matches!(
+                &proc_first.kind,
+                TokenKind::Identifier {
+                    kind: crate::lexer::token::IdentifierKind::AtVariable,
+                    ..
+                }
+            );
+        let target = match variable {
+            true => crate::ast::AstExecTarget::Variable {
+                span: procedure_name_span,
+            },
+            false => crate::ast::AstExecTarget::Procedure {
+                name_span: procedure_name_span,
+                base_name_span,
+            },
+        };
 
         // Parse arguments (everything until ; or EOF or statement boundary)
         let (args_span, mut args) = self.parse_mssql_exec_args()?;
@@ -194,8 +212,7 @@ impl<'a> Parser<'a> {
             },
             exec_keyword_span,
             return_var_span,
-            procedure_name_span: Some(procedure_name_span),
-            procedure_base_name_span: Some(base_name_span),
+            target,
             args_span,
             at_linked_server_span: None,
             at_data_source_span: None,
@@ -314,8 +331,7 @@ impl<'a> Parser<'a> {
             },
             exec_keyword_span: Some(exec_keyword_span),
             return_var_span: None,
-            procedure_name_span: None,
-            procedure_base_name_span: None,
+            target: crate::ast::AstExecTarget::Text,
             args_span: Some(args_span),
             at_linked_server_span,
             at_data_source_span,

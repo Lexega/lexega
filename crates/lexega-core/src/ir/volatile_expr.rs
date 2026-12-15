@@ -83,6 +83,7 @@ fn reaches(
 ) -> bool {
     let walk = |e: &ScalarExpr| reaches(e, columns, called);
     match expr {
+        ScalarExpr::Row { elements, .. } => elements.iter().any(walk),
         ScalarExpr::FuncCall {
             func,
             args,

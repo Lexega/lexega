@@ -18,8 +18,8 @@ use lexega_syntax::ast::{
     AstAlterTableActionKind, AstAlterTaskActionKind, AstAlterViewActionKind,
     AstAlterWarehouseActionKind, AstColumnPolicyUnset, AstCreateFlow, AstCreateTable,
     AstCreateView, AstDescribeKind, AstFlowChanges, AstFlowMode, AstFlowSource, AstObjectRef,
-    AstShareObjectKind, AstSnowflakeUserOptions, AstStageRef, AstTableNameKind, AstTagRef,
-    FromItemKind,
+    AstShareObjectKind, AstSnowflakeUserOptions, AstStageFiles, AstStageRef, AstTableNameKind,
+    AstTagRef, FromItemKind,
 };
 use lexega_syntax::dialect;
 use lexega_syntax::{
@@ -2108,8 +2108,10 @@ fn snowflake_stage_file_command_stage_name() {
                 let AstStmt::StageFileCommand(command) = one_statement(&sql, &sf) else {
                     panic!("{sql}: not a stage file command");
                 };
-                assert_stage(&sql, command.stage.as_ref(), name, path);
-                assert!(command.stage_ref_span.is_some(), "{sql}");
+                let Some(AstStageFiles::Stage { stage, .. }) = &command.files else {
+                    panic!("{sql}: no stage");
+                };
+                assert_stage(&sql, stage.as_ref(), name, path);
                 formats_without_loss(&sql, &sf);
             }
         }
@@ -2122,13 +2124,18 @@ fn snowflake_stage_file_command_stage_name() {
     let AstStmt::StageFileCommand(command) = &script.stmts[0] else {
         panic!("{sql}: not LIST");
     };
-    assert_stage(sql, command.stage.as_ref(), "stg_raw", Some("/p"));
+    let Some(AstStageFiles::Stage { stage, .. }) = &command.files else {
+        panic!("{sql}: no stage");
+    };
+    assert_stage(sql, stage.as_ref(), "stg_raw", Some("/p"));
     for sql in ["LIST @~/p;", "REMOVE @%orders;"] {
         let AstStmt::StageFileCommand(command) = one_statement(sql, &sf) else {
             panic!("{sql}: not a stage file command");
         };
-        assert!(command.stage.is_none(), "{sql}");
-        assert!(command.stage_ref_span.is_some(), "{sql}");
+        let Some(AstStageFiles::Stage { stage, .. }) = &command.files else {
+            panic!("{sql}: no stage");
+        };
+        assert!(stage.is_none(), "{sql}");
         formats_without_loss(sql, &sf);
     }
 }

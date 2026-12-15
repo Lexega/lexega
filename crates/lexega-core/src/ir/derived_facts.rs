@@ -47,7 +47,7 @@ use crate::context::node_metadata::{
 };
 use crate::ir::column::{BindingTable, ColumnId};
 use crate::ir::expression_fact::{build_scan_index, scalar_to_expression_fact, ScanIndex};
-use crate::ir::normalize_identifier;
+use crate::ir::normalize_identifier_as;
 use crate::ir::plan::{
     AggregateCall, AssignedValue, Assignment, ChangesClause, ChangesInformation,
     CreateTableFormKind, CteBody, FilterKind, FrameBound, FrameMode, GeneratedColumn, GroupKey,
@@ -92,7 +92,8 @@ pub struct TableFunctionRead {
     /// Its name: as written for a function the catalog does not hold, the
     /// catalog's name for one it holds.
     pub name: String,
-    /// The function catalog holds it.
+    /// The dialect defines it: the function catalog holds its signature, or
+    /// knows it by name alone.
     pub in_catalog: bool,
     /// Where the call is.
     pub span: Span,
@@ -113,7 +114,14 @@ impl TableFunctionRead {
                     .map_or_else(|| format!("{id}"), |sig| sig.display_name.clone()),
                 true,
             ),
-            ResolvedFunc::Unresolved { raw_name, .. } => (raw_name.clone(), false),
+            ResolvedFunc::Unresolved { raw_name, .. } => (
+                raw_name.clone(),
+                crate::context_fold::text_effects::names_builtin_function_in(
+                    &crate::ir::lower::routine_name(raw_name),
+                    &*crate::ir::normalize::dialect_in_force(),
+                    functions,
+                ),
+            ),
         };
         Some(Self {
             name,
@@ -991,7 +999,7 @@ fn project_star_info(s: &ProjectStar, source: &str, scope_input: &RelPlan) -> St
 
     let resolved_table = qualifier_text
         .as_ref()
-        .map(|q| IdentKey::new(q))
+        .map(|q| IdentKey::new_as(q, crate::dialect::NameKind::TableAlias))
         .and_then(|q_key| resolve_alias_to_table_ref(scope_input, &q_key));
 
     StarProjectionInfo {
@@ -1022,7 +1030,7 @@ fn resolve_alias_to_table_ref(plan: &RelPlan, qual: &IdentKey) -> Option<TableRe
             // "users" → TableRef) resolve.
             let local: IdentKey = match alias {
                 Some(a) => a.clone(),
-                None => IdentKey::new(&table.name),
+                None => IdentKey::new_as(&table.name, crate::dialect::NameKind::TableAlias),
             };
             if &local == qual {
                 Some(table.clone())
@@ -1093,7 +1101,7 @@ fn collect_outer_scan_aliases(plan: &RelPlan, out: &mut HashMap<IdentKey, TableR
         RelPlan::Scan { table, alias, .. } => {
             let key = match alias {
                 Some(a) => a.clone(),
-                None => IdentKey::new(&table.name),
+                None => IdentKey::new_as(&table.name, crate::dialect::NameKind::TableAlias),
             };
             out.insert(key, table.clone());
         }
@@ -1176,25 +1184,20 @@ fn compute_combined_post_walk_facts(
                 right,
                 kind,
                 origin,
-                lateral,
                 on,
                 ..
             } = plan
             {
-                // Implicit cross (comma-FROM cartesian) hazard exists
-                // regardless of what RelPlan variant wraps the right
-                // source — CteRef, Project, DerivedTable, SetOp, and
-                // raw Scan all carry the same `|left| × |right|` cost.
-                // Restricting to a Scan RHS would silently FN on
-                // `FROM cte_a, cte_b` (CteRef RHS), DT-wrapped
-                // `FROM a, (SELECT ...) b`, and any post-staging
-                // implicit cross. The `lateral` discriminator already
-                // separates `FROM a, LATERAL (...)` (which is
-                // correlated, not cartesian) from true comma-FROM, so
-                // honoring it here is sufficient.
+                // A comma item that reads no column of the items before it
+                // pairs each of their rows with each of its own: a
+                // cartesian product, whatever the item is (a table, a CTE,
+                // a derived table, a function's rows). One that reads them
+                // (`, UNNEST(o.arr)`, `, LATERAL (… WHERE c.id = o.id)`)
+                // gives each row its own rows, written `LATERAL` or not.
                 if matches!(kind, JoinKind::Cross)
                     && matches!(origin, crate::ir::JoinOrigin::Comma)
-                    && !*lateral
+                    && crate::ir::correlation::plan_referenced_columns(right)
+                        .is_disjoint(&crate::ir::correlation::produced_columns(left))
                 {
                     self.has_implicit_cross_join = true;
                 }
@@ -1314,6 +1317,7 @@ fn scalar_has_filter_predicate(expr: &ScalarExpr) -> bool {
         | ScalarExpr::Lit { .. }
         | ScalarExpr::UnaryOp { .. }
         | ScalarExpr::FuncCall { .. }
+        | ScalarExpr::Row { .. }
         | ScalarExpr::Case { .. }
         | ScalarExpr::Cast { .. }
         | ScalarExpr::InList { .. }
@@ -1361,6 +1365,7 @@ fn is_literal_scalar(expr: &ScalarExpr) -> bool {
         | ScalarExpr::LogicalChain { .. }
         | ScalarExpr::OperatorChain { .. }
         | ScalarExpr::FuncCall { .. }
+        | ScalarExpr::Row { .. }
         | ScalarExpr::Case { .. }
         | ScalarExpr::Cast { .. }
         | ScalarExpr::InList { .. }
@@ -1518,6 +1523,7 @@ fn is_synthesized_column_ref(expr: &ScalarExpr, synthesized: &HashSet<ColumnId>)
         | ScalarExpr::UnaryOp { .. }
         | ScalarExpr::Cast { .. }
         | ScalarExpr::FuncCall { .. }
+        | ScalarExpr::Row { .. }
         | ScalarExpr::Case { .. }
         | ScalarExpr::InList { .. }
         | ScalarExpr::Between { .. }
@@ -1714,6 +1720,10 @@ pub(crate) struct Synthesized<'p> {
     /// its own rather than passing its input column on. A select item
     /// that is a bare read of such an output has that expression's value.
     pub(crate) key_exprs: HashMap<ColumnId, &'p ScalarExpr>,
+    /// The output of each aggregate call.
+    pub(crate) aggregate_outputs: HashSet<ColumnId>,
+    /// The output of each window call.
+    pub(crate) window_outputs: HashSet<ColumnId>,
 }
 
 fn walk_collect_synthesized<'p>(plan: &'p RelPlan, out: &mut Synthesized<'p>) {
@@ -1725,17 +1735,21 @@ fn walk_collect_synthesized<'p>(plan: &'p RelPlan, out: &mut Synthesized<'p>) {
             ..
         } => {
             out.outputs.extend(window_outputs.iter().copied());
+            out.window_outputs.extend(window_outputs.iter().copied());
             out.outputs.extend(computed.iter().map(|item| item.output));
             walk_collect_synthesized(input, out);
         }
         RelPlan::Aggregate {
             input,
             grouping,
+            aggregates,
             output_columns,
             computed,
             ..
         } => {
             out.outputs.extend(output_columns.iter().copied());
+            out.aggregate_outputs
+                .extend(aggregates.iter().map(|call| call.output));
             out.outputs.extend(computed.iter().map(|item| item.output));
             for_each_grouping_key(grouping, |gk| {
                 let passes_input =
@@ -2166,7 +2180,7 @@ fn column_refs_in_plan(
                 InsertSource::Values(rows_plan) | InsertSource::Query(rows_plan) => {
                     column_refs_in_plan(rows_plan, written, bindings, scan_index, acc);
                 }
-                InsertSource::DefaultValues => {}
+                InsertSource::DefaultValues | InsertSource::FromClient => {}
             }
             if let Some(oc) = on_conflict {
                 if let Some(p) = &oc.where_clause {
@@ -2365,6 +2379,11 @@ fn collect_column_refs_in_scalar(
         ScalarExpr::Cast { expr, .. } => {
             collect_column_refs_in_scalar(expr, bindings, scan_index, acc);
         }
+        ScalarExpr::Row { elements, .. } => {
+            for e in elements {
+                collect_column_refs_in_scalar(e, bindings, scan_index, acc);
+            }
+        }
         ScalarExpr::FuncCall {
             args, named_args, ..
         } => {
@@ -2464,6 +2483,13 @@ fn collect_column_refs_in_aggregate_call(
     }
     for sk in &call.within_group_order {
         collect_column_refs_in_scalar(&sk.expr, bindings, scan_index, acc);
+    }
+    for e in call
+        .limit
+        .iter()
+        .chain(call.having.as_ref().map(|h| &h.expr))
+    {
+        collect_column_refs_in_scalar(e, bindings, scan_index, acc);
     }
 }
 
@@ -2573,7 +2599,7 @@ fn make_star_marker(s: &ProjectStar, scope_input: &RelPlan) -> ColumnRef {
     };
     let resolved_table = qualifier_text
         .as_ref()
-        .map(|q| IdentKey::new(q))
+        .map(|q| IdentKey::new_as(q, crate::dialect::NameKind::TableAlias))
         .and_then(|q_key| resolve_alias_to_table_ref(scope_input, &q_key));
     let mut col = ColumnRef::new("*".to_string());
     if let Some(q) = qualifier_text {
@@ -2596,7 +2622,9 @@ fn expand_star_for_output(
     out: &mut Vec<ColumnRef>,
 ) {
     let qualifier_norm = match &star.qualifier {
-        StarQualifier::Named(path) => path.first().map(|p| normalize_identifier(p.name.as_str())),
+        StarQualifier::Named(path) => path.first().map(|p| {
+            normalize_identifier_as(p.name.as_str(), crate::dialect::NameKind::TableAlias)
+        }),
         _ => None,
     };
     let mut visited: HashSet<usize> = HashSet::new();
@@ -2635,8 +2663,12 @@ fn expand_star_visit(
             // Match qualifier against the alias / CTE name.
             if let Some(qn) = qualifier_norm {
                 let local_norm = match alias {
-                    Some(a) => normalize_identifier(a.as_str()),
-                    None => normalize_identifier(name.as_str()),
+                    Some(a) => {
+                        normalize_identifier_as(a.as_str(), crate::dialect::NameKind::TableAlias)
+                    }
+                    None => {
+                        normalize_identifier_as(name.as_str(), crate::dialect::NameKind::TableAlias)
+                    }
                 };
                 if local_norm != qn {
                     return;
@@ -2656,7 +2688,9 @@ fn expand_star_visit(
                 let Some(a) = alias else {
                     return;
                 };
-                if normalize_identifier(a.name.as_str()) != qn {
+                if normalize_identifier_as(a.name.as_str(), crate::dialect::NameKind::TableAlias)
+                    != qn
+                {
                     return;
                 }
             }
@@ -3124,6 +3158,11 @@ fn collect_agg_call_function_facts(
 ) {
     use crate::context::node_metadata::FunctionCallFact;
     match expr {
+        ScalarExpr::Row { elements, .. } => {
+            for e in elements {
+                collect_agg_call_function_facts(source, e, out);
+            }
+        }
         ScalarExpr::FuncCall {
             func,
             args,
@@ -3296,7 +3335,7 @@ fn collect_aliases(plan: &RelPlan, map: &mut HashMap<ColumnId, Option<String>>) 
         }
         RelPlan::Insert { source, .. } => match source {
             InsertSource::Values(p) | InsertSource::Query(p) => collect_aliases(p, map),
-            InsertSource::DefaultValues => {}
+            InsertSource::DefaultValues | InsertSource::FromClient => {}
         },
         RelPlan::Update { from, .. } => {
             if let Some(f) = from {
@@ -3520,6 +3559,7 @@ fn project_group_by(
             | ScalarExpr::OperatorChain { span, .. }
             | ScalarExpr::UnaryOp { span, .. }
             | ScalarExpr::FuncCall { span, .. }
+            | ScalarExpr::Row { span, .. }
             | ScalarExpr::Case { span, .. }
             | ScalarExpr::Cast { span, .. }
             | ScalarExpr::InList { span, .. }
@@ -3597,6 +3637,11 @@ fn collect_column_ids(expr: &ScalarExpr, out: &mut Vec<ColumnId>) {
             }
         }
         ScalarExpr::UnaryOp { arg, .. } => collect_column_ids(arg, out),
+        ScalarExpr::Row { elements, .. } => {
+            for e in elements {
+                collect_column_ids(e, out);
+            }
+        }
         ScalarExpr::FuncCall {
             args, named_args, ..
         } => {
@@ -3750,7 +3795,8 @@ fn walk(
             distinct_on,
             ..
         } => {
-            if *distinct {
+            // `DISTINCT ON` keeps a row per key: a grouping, not DISTINCT.
+            if *distinct && distinct_on.is_empty() {
                 facts.has_distinct = true;
             }
             // Descend into each projection expression so scalar
@@ -4081,7 +4127,10 @@ fn walk(
             kind,
             ..
         } => {
-            facts.has_limit = true;
+            // An `OFFSET` alone caps no rows.
+            if limit.is_some() {
+                facts.has_limit = true;
+            }
             // Extract the literal value when the limit is a bare
             // non-negative integer literal. Anything else
             // (parameters, expressions, function calls) leaves
@@ -4138,6 +4187,8 @@ fn walk(
             replace_into: _,
             by_name: _,
             overriding: _,
+            with_schema_evolution: _,
+            top,
             returning,
             returned_merges: _,
             output,
@@ -4151,6 +4202,9 @@ fn walk(
             // A `REPLACE WHERE` condition may hold a subquery.
             for expr in overwrite.iter().flat_map(|scope| scope.exprs()) {
                 walk_scalar(expr, tables, tables_written, cte_refs, ctx);
+            }
+            if let Some(t) = top {
+                walk_scalar(&t.count, tables, tables_written, cte_refs, ctx);
             }
             // INSERT is a DML root whose source is a sub-source
             // scope. Outer-only flat fields (`immediate_join_count`,
@@ -4181,7 +4235,7 @@ fn walk(
                         facts.has_where = true;
                     }
                 }
-                InsertSource::DefaultValues => {}
+                InsertSource::DefaultValues | InsertSource::FromClient => {}
             }
             // ON CONFLICT clause: scalar-bearing fields (target
             // expression list, action assignments / where, outer
@@ -4218,6 +4272,7 @@ fn walk(
             node_id: _,
             span: _,
             hints: _,
+            target_hints: _,
         } => {
             // The tables its assignments write: in a multi-table UPDATE,
             // any table listed before `SET`.
@@ -4287,6 +4342,7 @@ fn walk(
             node_id: _,
             span: _,
             hints: _,
+            target_hints: _,
         } => {
             // The target's table, and those of the further sources a
             // multi-table DELETE names.
@@ -4343,12 +4399,14 @@ fn walk(
             on,
             branches,
             with_schema_evolution: _,
+            remove_duplicates: _,
             output,
             returning,
             returned_merges: _,
             node_id: _,
             span: _,
             hints: _,
+            target_hints: _,
         } => {
             tables_written.insert(target, target.span);
             // `has_where` is set unconditionally: a MERGE always has
@@ -4777,6 +4835,24 @@ fn walk(
             // inside their scope. Nested Opaque is rare (all current
             // rejections bubble to the top-level plan).
         }
+        // A pipe query's earlier operators are the statement's own: their
+        // flags are the statement's.
+        RelPlan::DerivedTable {
+            input, piped: true, ..
+        } => {
+            walk(
+                input,
+                facts,
+                tables,
+                tables_written,
+                cte_refs,
+                cte_names,
+                set_operations,
+                join_edges,
+                containing_cte,
+                ctx,
+            );
+        }
         RelPlan::DerivedTable { input, .. } => {
             // Derived tables are scope boundaries: the outer plan
             // sees them as a table reference, not as an inlined
@@ -4933,6 +5009,11 @@ fn walk_scalar(
         ScalarExpr::UnaryOp { arg, .. } => {
             walk_scalar(arg, tables, tables_written, cte_refs, ctx);
         }
+        ScalarExpr::Row { elements, .. } => {
+            for e in elements {
+                walk_scalar(e, tables, tables_written, cte_refs, ctx);
+            }
+        }
         ScalarExpr::FuncCall {
             args, named_args, ..
         } => {
@@ -5039,6 +5120,11 @@ fn walk_scalar(
                     FieldStep::IndexExpr(e) => {
                         walk_scalar(e, tables, tables_written, cte_refs, ctx);
                     }
+                    FieldStep::Slice { lower, upper } => {
+                        for bound in lower.iter().chain(upper) {
+                            walk_scalar(bound, tables, tables_written, cte_refs, ctx);
+                        }
+                    }
                 }
             }
         }
@@ -5089,6 +5175,13 @@ fn walk_aggregate_call(
     }
     for k in &call.within_group_order {
         walk_scalar(&k.expr, tables, tables_written, cte_refs, ctx);
+    }
+    for e in call
+        .limit
+        .iter()
+        .chain(call.having.as_ref().map(|h| &h.expr))
+    {
+        walk_scalar(e, tables, tables_written, cte_refs, ctx);
     }
 }
 
@@ -5238,25 +5331,12 @@ pub struct ScanModifierFact {
     pub span: Span,
 }
 
-/// Closed-enum projection of [`crate::ir::plan::TimeTravel`].
-///
-/// Mirrors the source enum 1-to-1. Adding a `TimeTravel` variant
-/// requires a corresponding tag here.
+/// Projection of [`crate::ir::plan::TimeTravel`] without its values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TimeTravelTag {
-    AtTimestamp,
-    AtOffset,
-    AtStatement,
-    AtStream,
-    BeforeTimestamp,
-    BeforeOffset,
-    BeforeStatement,
-    BeforeStream,
-    ForSystemTimeAsOf,
-    ForSystemTimeBare,
-    DatabricksTimestampAsOf,
-    DatabricksVersionAsOf,
-    DatabricksAtSign,
+pub struct TimeTravelTag {
+    pub position: Option<crate::ir::plan::TimePosition>,
+    pub point: Option<crate::ir::plan::TimePoint>,
+    pub range: Option<crate::ir::plan::TimeRange>,
 }
 
 /// Closed-struct projection of [`crate::ir::plan::ChangesClause`].
@@ -5277,20 +5357,10 @@ pub enum OriginTag {
 }
 
 fn project_time_travel(tt: &TimeTravel) -> TimeTravelTag {
-    match tt {
-        TimeTravel::AtTimestamp(_) => TimeTravelTag::AtTimestamp,
-        TimeTravel::AtOffset(_) => TimeTravelTag::AtOffset,
-        TimeTravel::AtStatement(_) => TimeTravelTag::AtStatement,
-        TimeTravel::AtStream(_) => TimeTravelTag::AtStream,
-        TimeTravel::BeforeTimestamp(_) => TimeTravelTag::BeforeTimestamp,
-        TimeTravel::BeforeOffset(_) => TimeTravelTag::BeforeOffset,
-        TimeTravel::BeforeStatement(_) => TimeTravelTag::BeforeStatement,
-        TimeTravel::BeforeStream(_) => TimeTravelTag::BeforeStream,
-        TimeTravel::ForSystemTimeAsOf(_) => TimeTravelTag::ForSystemTimeAsOf,
-        TimeTravel::ForSystemTimeBare { .. } => TimeTravelTag::ForSystemTimeBare,
-        TimeTravel::DatabricksTimestampAsOf(_) => TimeTravelTag::DatabricksTimestampAsOf,
-        TimeTravel::DatabricksVersionAsOf(_) => TimeTravelTag::DatabricksVersionAsOf,
-        TimeTravel::DatabricksAtSign(_) => TimeTravelTag::DatabricksAtSign,
+    TimeTravelTag {
+        position: tt.position,
+        point: tt.point,
+        range: tt.range,
     }
 }
 
@@ -5336,6 +5406,15 @@ fn project_scan_modifier_fact(
         table_hints: _,
         tvf_schema: _,
         credential: _,
+        semantic: _,
+        column_list: _,
+        with_ordinality: _,
+        options: _,
+        partitions: _,
+        streaming: _,
+        index_hints: _,
+        stage_read: _,
+        resample: _,
     } = modifier;
     ScanModifierFact {
         table: table.clone(),
@@ -5434,7 +5513,7 @@ fn walk_for_scan_modifiers(plan: &RelPlan, out: &mut Vec<ScanModifierFact>) {
             InsertSource::Values(p) | InsertSource::Query(p) => {
                 walk_for_scan_modifiers(p, out);
             }
-            InsertSource::DefaultValues => {}
+            InsertSource::DefaultValues | InsertSource::FromClient => {}
         },
         RelPlan::Update { from, .. } => {
             if let Some(f) = from {
@@ -5464,7 +5543,7 @@ fn relplan_source_identifier(plan: &RelPlan) -> Option<String> {
     match plan {
         RelPlan::Scan { table, alias, .. } => Some(match alias {
             Some(a) => a.as_str().to_string(),
-            None => normalize_identifier(&table.name),
+            None => normalize_identifier_as(&table.name, crate::dialect::NameKind::TableAlias),
         }),
         RelPlan::CteRef { name, alias, .. } => Some(match alias {
             Some(a) => a.as_str().to_string(),
@@ -5472,7 +5551,7 @@ fn relplan_source_identifier(plan: &RelPlan) -> Option<String> {
         }),
         RelPlan::ModelRef { model, alias, .. } => Some(match alias {
             Some(a) => a.as_str().to_string(),
-            None => normalize_identifier(&model.name),
+            None => normalize_identifier_as(&model.name, crate::dialect::NameKind::TableAlias),
         }),
         RelPlan::DerivedTable { alias, .. } => alias.as_ref().map(|a| a.name.as_str().to_string()),
         RelPlan::TableFunction { alias, .. } => alias.as_ref().map(|a| a.name.as_str().to_string()),
@@ -5586,7 +5665,8 @@ fn collect_column_names_in_isnull_arg(
             let Some(binding) = bindings.get(*column) else {
                 return;
             };
-            let name_norm = normalize_identifier(&binding.display_name);
+            let name_norm =
+                normalize_identifier_as(&binding.display_name, crate::dialect::NameKind::Column);
             out.insert(name_norm.clone());
             if let Some(qual) = qualifier_from_span(source, *span) {
                 out.insert(format!("{}.{}", qual, name_norm));
@@ -5636,7 +5716,10 @@ fn qualifier_from_span(source: &str, span: crate::lexer::Span) -> Option<String>
     if qual_text.is_empty() {
         return None;
     }
-    Some(normalize_identifier(qual_text))
+    Some(normalize_identifier_as(
+        qual_text,
+        crate::dialect::NameKind::TableAlias,
+    ))
 }
 
 /// Find the byte index of the last `.` in `text` that is not inside
@@ -5748,7 +5831,8 @@ fn collect_qualified_refs_for_isnotnull(
             let Some(binding) = bindings.get(*column) else {
                 return;
             };
-            let name_norm = normalize_identifier(&binding.display_name);
+            let name_norm =
+                normalize_identifier_as(&binding.display_name, crate::dialect::NameKind::Column);
             let qual = qualifier_from_span(source, *span).unwrap_or_default();
             out.insert((qual, name_norm));
         }
@@ -5817,7 +5901,10 @@ pub fn visit_plan_for_scan_source(
                     .unwrap_or_default();
                 out.insert(
                     *cid,
-                    (table_name.clone(), normalize_identifier(&column_name)),
+                    (
+                        table_name.clone(),
+                        normalize_identifier_as(&column_name, crate::dialect::NameKind::Column),
+                    ),
                 );
             }
         }
@@ -5880,7 +5967,7 @@ pub fn visit_plan_for_scan_source(
             InsertSource::Values(p) | InsertSource::Query(p) => {
                 visit_plan_for_scan_source(p, bindings, out);
             }
-            InsertSource::DefaultValues => {}
+            InsertSource::DefaultValues | InsertSource::FromClient => {}
         },
         RelPlan::Update { from, .. } => {
             if let Some(f) = from {

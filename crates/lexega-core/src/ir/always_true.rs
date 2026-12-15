@@ -357,6 +357,7 @@ fn collect_or_leaves<'a>(expr: &'a ScalarExpr, out: &mut Vec<&'a ScalarExpr>) {
         | ScalarExpr::BinOp { .. }
         | ScalarExpr::UnaryOp { .. }
         | ScalarExpr::FuncCall { .. }
+        | ScalarExpr::Row { .. }
         | ScalarExpr::Case { .. }
         | ScalarExpr::Cast { .. }
         | ScalarExpr::InList { .. }
@@ -409,6 +410,10 @@ fn or_chain_domain_exhaustion(
         if let Some((_, mut fact)) = expr_to_simple_fact(leaf, bindings, false) {
             fact.or_branch_id = branch as u32;
             fact.logical_operator = Some(LogicalOperator::Or);
+            fact.disjunct = Some(crate::context::node_metadata::OrOperand {
+                or: or_expr.span(),
+                standing: crate::context::node_metadata::OperandStanding::Whole,
+            });
             facts.push(fact);
         }
     }
@@ -614,6 +619,7 @@ fn constant_truth(
                 | ScalarExpr::BinOp { .. }
                 | ScalarExpr::UnaryOp { .. }
                 | ScalarExpr::FuncCall { .. }
+                | ScalarExpr::Row { .. }
                 | ScalarExpr::Case { .. }
                 | ScalarExpr::Cast { .. }
                 | ScalarExpr::InList { .. }
@@ -647,6 +653,7 @@ fn constant_truth(
                 | ScalarExpr::BinOp { .. }
                 | ScalarExpr::UnaryOp { .. }
                 | ScalarExpr::FuncCall { .. }
+                | ScalarExpr::Row { .. }
                 | ScalarExpr::Case { .. }
                 | ScalarExpr::Cast { .. }
                 | ScalarExpr::InList { .. }
@@ -749,6 +756,7 @@ fn constant_truth(
         } => in_list_static_truth(expr, list, *negated, source),
 
         ScalarExpr::Column { .. }
+        | ScalarExpr::Row { .. }
         | ScalarExpr::OuterRef { .. }
         | ScalarExpr::Cast { .. }
         | ScalarExpr::Between { .. }
@@ -1027,6 +1035,7 @@ fn fold(expr: &ScalarExpr, source: &str) -> Option<Const> {
         }
 
         ScalarExpr::Column { .. }
+        | ScalarExpr::Row { .. }
         | ScalarExpr::OuterRef { .. }
         | ScalarExpr::Exists { .. }
         | ScalarExpr::ScalarSubquery { .. }
@@ -1659,7 +1668,7 @@ pub(crate) struct ComparedOperand {
 /// What an operand of a self-referential `IN` reads: the compared name
 /// of a column, with the field path and cast of a field access over
 /// it. `None` for any other operand, and for a path with a computed
-/// index, which names no one field.
+/// index or a slice, which names no one field.
 fn compared_operand(expr: &ScalarExpr, bindings: &BindingTable) -> Option<ComparedOperand> {
     let (column, path, cast) = match expr {
         ScalarExpr::Column { column, .. } => (*column, FieldPath::empty(), None),
@@ -1669,10 +1678,11 @@ fn compared_operand(expr: &ScalarExpr, bindings: &BindingTable) -> Option<Compar
             let ScalarExpr::Column { column, .. } = base.as_ref() else {
                 return None;
             };
-            if path
-                .iter()
-                .any(|step| matches!(step, FieldStep::IndexExpr(_)))
-            {
+            let computed = |step: &FieldStep| match step {
+                FieldStep::IndexExpr(_) | FieldStep::Slice { .. } => true,
+                FieldStep::Field(_) | FieldStep::Index(_) => false,
+            };
+            if path.iter().any(computed) {
                 return None;
             }
             (*column, FieldPath::from_field_steps(path), cast.clone())
@@ -1684,6 +1694,7 @@ fn compared_operand(expr: &ScalarExpr, bindings: &BindingTable) -> Option<Compar
         | ScalarExpr::OperatorChain { .. }
         | ScalarExpr::UnaryOp { .. }
         | ScalarExpr::FuncCall { .. }
+        | ScalarExpr::Row { .. }
         | ScalarExpr::Case { .. }
         | ScalarExpr::Cast { .. }
         | ScalarExpr::InList { .. }

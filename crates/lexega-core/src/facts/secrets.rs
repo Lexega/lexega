@@ -159,6 +159,7 @@ fn columns_read(expr: &ScalarExpr) -> Vec<ColumnId> {
                 | ScalarExpr::OperatorChain { .. }
                 | ScalarExpr::UnaryOp { .. }
                 | ScalarExpr::FuncCall { .. }
+                | ScalarExpr::Row { .. }
                 | ScalarExpr::Case { .. }
                 | ScalarExpr::Cast { .. }
                 | ScalarExpr::InList { .. }
@@ -223,7 +224,7 @@ impl Places<'_> {
     fn columns(&self, table: &TableRef) -> Option<Vec<&str>> {
         // A table variable's are its declaration's.
         if table.db.is_none() && table.schema.is_none() {
-            let name = IdentKey::new(&table.name);
+            let name = IdentKey::new_as(&table.name, crate::dialect::NameKind::Relation);
             if let Some((_, columns)) = self.declared.iter().find(|(held, _)| *held == name) {
                 return Some(columns.iter().map(String::as_str).collect());
             }
@@ -646,7 +647,9 @@ fn script_values(stmt: &AstStmt) -> Vec<ScriptValue<'_>> {
         AstStmt::Repeat(s) => vec![ScriptValue::Alone(&s.until_condition)],
         AstStmt::MssqlIf(s) => vec![ScriptValue::Alone(&s.condition)],
         AstStmt::MssqlWhile(s) => vec![ScriptValue::Alone(&s.condition)],
-        AstStmt::Assign { expr, .. } | AstStmt::Let { expr, .. } => {
+        AstStmt::Assign { expr, .. }
+        | AstStmt::Let { expr, .. }
+        | AstStmt::Async { job: expr, .. } => {
             vec![ScriptValue::Alone(expr)]
         }
         AstStmt::Return { expr, .. } => expr
@@ -681,7 +684,7 @@ fn script_values(stmt: &AstStmt) -> Vec<ScriptValue<'_>> {
                 .map(|arg| (arg.name.as_ref().map(|name| name.span), &arg.value))
                 .collect(),
         }],
-        AstStmt::MssqlExec(exec) if exec.procedure_name_span.is_some() => {
+        AstStmt::MssqlExec(exec) if exec.called_name_span().is_some() => {
             vec![ScriptValue::Arguments {
                 arguments: exec
                     .args
@@ -783,6 +786,10 @@ fn script_values(stmt: &AstStmt) -> Vec<ScriptValue<'_>> {
         | AstStmt::AlterVolume(_)
         | AstStmt::AlterWarehouse(_)
         | AstStmt::AnalyzeStmt(_)
+        | AstStmt::UpdateStatistics(_)
+        | AstStmt::CreateStatistics(_)
+        | AstStmt::DropStatistics(_)
+        | AstStmt::AlterStatistics(_)
         | AstStmt::Await { .. }
         | AstStmt::BeginTransaction { .. }
         | AstStmt::BqAlterModel(_)
@@ -843,6 +850,7 @@ fn script_values(stmt: &AstStmt) -> Vec<ScriptValue<'_>> {
         | AstStmt::CreatePasswordPolicy(_)
         | AstStmt::CreatePgPolicy(_)
         | AstStmt::CreatePgTrigger(_)
+        | AstStmt::PgCreateEventTrigger(_)
         | AstStmt::CreatePipe(_)
         | AstStmt::CreateProjectionPolicy(_)
         | AstStmt::CreateJoinPolicy(_)
@@ -923,6 +931,7 @@ fn script_values(stmt: &AstStmt) -> Vec<ScriptValue<'_>> {
         | AstStmt::MysqlUnlockTables(_)
         | AstStmt::MssqlThrow(_)
         | AstStmt::MssqlWaitfor(_)
+        | AstStmt::MssqlReceive(_)
         | AstStmt::Null { .. }
         | AstStmt::OpenCursor { .. }
         | AstStmt::Optimize(_)
@@ -946,6 +955,7 @@ fn script_values(stmt: &AstStmt) -> Vec<ScriptValue<'_>> {
         | AstStmt::PgDeallocate(_)
         | AstStmt::PgDiscard(_)
         | AstStmt::PgDropExtension(_)
+        | AstStmt::PgAlterExtension(_)
         | AstStmt::PgDropIndex(_)
         | AstStmt::PgDropOwned(_)
         | AstStmt::DropPrincipal(_)
@@ -1225,7 +1235,7 @@ impl<'p> Gathered<'p> {
                         InsertSource::Values(query) | InsertSource::Query(query) => {
                             self.positional.push((target, Positional::Query(query)))
                         }
-                        InsertSource::DefaultValues => {}
+                        InsertSource::DefaultValues | InsertSource::FromClient => {}
                     }
                 }
                 self.written_into(target_columns, target);
@@ -1233,7 +1243,7 @@ impl<'p> Gathered<'p> {
                     InsertSource::Values(rows) | InsertSource::Query(rows) => {
                         self.write_query(target_columns.iter().map(|c| Target::Column(*c)), rows);
                     }
-                    InsertSource::DefaultValues => {}
+                    InsertSource::DefaultValues | InsertSource::FromClient => {}
                 }
                 if let Some(conflict) = on_conflict {
                     match &conflict.action {
@@ -1475,6 +1485,7 @@ fn equated_column(expr: &ScalarExpr) -> Option<ColumnId> {
         | ScalarExpr::OperatorChain { .. }
         | ScalarExpr::UnaryOp { .. }
         | ScalarExpr::FuncCall { .. }
+        | ScalarExpr::Row { .. }
         | ScalarExpr::Case { .. }
         | ScalarExpr::InList { .. }
         | ScalarExpr::Between { .. }
@@ -1796,7 +1807,8 @@ impl<'e> ScalarExprVisitor<'e> for ReadsOf<'_, '_> {
             ScalarExpr::FieldAccess { path, .. } => {
                 self.reads.direct |= path.iter().any(|step| match step {
                     FieldStep::Field(name) => names_a_secret(name),
-                    FieldStep::Index(_) => false,
+                    // A slice selects by position, never by key.
+                    FieldStep::Index(_) | FieldStep::Slice { .. } => false,
                     FieldStep::IndexExpr(key) => self.names_a_secret_key(key),
                 });
             }
@@ -1824,7 +1836,8 @@ impl<'e> ScalarExprVisitor<'e> for ReadsOf<'_, '_> {
                     .extend(subquery.positional_columns().at(0).column());
                 return;
             }
-            ScalarExpr::LogicalChain { .. }
+            ScalarExpr::Row { .. }
+            | ScalarExpr::LogicalChain { .. }
             | ScalarExpr::OperatorChain { .. }
             | ScalarExpr::UnaryOp { .. }
             | ScalarExpr::Case { .. }
@@ -1932,6 +1945,7 @@ fn text_literal_span(expr: &ScalarExpr) -> Option<Span> {
         | ScalarExpr::OperatorChain { .. }
         | ScalarExpr::UnaryOp { .. }
         | ScalarExpr::FuncCall { .. }
+        | ScalarExpr::Row { .. }
         | ScalarExpr::Case { .. }
         | ScalarExpr::Cast { .. }
         | ScalarExpr::InList { .. }
@@ -1977,6 +1991,7 @@ fn written_value(expr: &ScalarExpr) -> WrittenValue {
         | ScalarExpr::OperatorChain { .. }
         | ScalarExpr::UnaryOp { .. }
         | ScalarExpr::FuncCall { .. }
+        | ScalarExpr::Row { .. }
         | ScalarExpr::Case { .. }
         | ScalarExpr::Cast { .. }
         | ScalarExpr::InList { .. }
@@ -2492,6 +2507,9 @@ impl<'e> RelPlanVisitor<'e> for Evidence<'_, '_, '_> {
                 for (when, _) in branches {
                     self.compared(operand, when);
                 }
+            }
+            ScalarExpr::Row { elements, .. } => {
+                self.call(elements.iter().map(|expr| (None, expr)));
             }
             ScalarExpr::FuncCall {
                 func,

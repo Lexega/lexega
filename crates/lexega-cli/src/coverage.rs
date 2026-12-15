@@ -12,7 +12,7 @@ use lexega_core::analyzer::coverage::{
 };
 use lexega_core::analyzer::AnalysisReport;
 
-use crate::extension::ComparisonGaps;
+use crate::extension::{ComparisonGaps, Extension};
 use crate::io::{macro_owner, SkipReason, SkippedFile};
 
 /// What the paths of a run are, as its reports call them.
@@ -201,7 +201,7 @@ pub fn print_strict_refusals(refusals: &[StrictRefusal]) {
 
 /// The ledger as JSON reports give it: how many paths it did not fully
 /// check, how many it does not read as SQL, every entry, and the project
-/// files outside the run's paths it could not read.
+/// files whose gaps are the run's.
 pub fn json(ledger: &CoverageLedger) -> serde_json::Value {
     serde_json::json!({
         "gaps": ledger.gap_count(),
@@ -215,49 +215,96 @@ pub fn json(ledger: &CoverageLedger) -> serde_json::Value {
 /// check. `None` where it holds none.
 pub(crate) fn headline(ledger: &CoverageLedger, paths: RunPaths) -> Option<String> {
     let total = ledger.entries().len() - ledger.not_sql().count();
+    // A change's files the change renders otherwise are no changed files.
+    let files = match (paths, ledger.rendered_otherwise_count()) {
+        (RunPaths::Changed, 0) | (RunPaths::Found, _) => paths.files(total),
+        (RunPaths::Changed, otherwise) => format!(
+            "{total} files ({} changed, {otherwise} the change renders otherwise)",
+            total - otherwise
+        ),
+    };
     match (total, ledger.gap_count()) {
         (0, _) => None,
-        (1, 0) => Some(format!("{} fully checked", paths.files(1))),
-        (_, 0) => Some(format!("all {} fully checked", paths.files(total))),
-        (_, gaps) => Some(format!(
-            "{} of {} not fully checked",
-            gaps,
-            paths.files(total)
-        )),
+        (1, 0) => Some(format!("{files} fully checked")),
+        (_, 0) => Some(format!("all {files} fully checked")),
+        (_, gaps) => Some(format!("{gaps} of {files} not fully checked")),
     }
 }
 
-/// Each gap of `entries` as a report lists it: its path, then why.
+/// Each gap of `entries` as a report lists it: its path, then why, and
+/// what reads each run of it this build did not follow, as `ext` names it.
 pub(crate) fn gap_lines<'e>(
     entries: impl IntoIterator<Item = &'e CoverageEntry>,
+    ext: &dyn Extension,
 ) -> Vec<(String, String)> {
     entries
         .into_iter()
         .filter(|entry| entry.is_gap())
-        .map(|entry| (entry.path.clone(), entry.reasons().join("; ")))
+        .map(|entry| {
+            let mut reasons = entry.reasons();
+            for note in run_notes(entry, ext) {
+                reasons.push(note);
+            }
+            (entry.path.clone(), reasons.join("; "))
+        })
         .collect()
 }
 
-/// The headline of the project files a run could not read: they are no
-/// path of its own.
+/// What reads each run of `entry` not followed, as `ext` names it, each
+/// once.
+fn run_notes(entry: &CoverageEntry, ext: &dyn Extension) -> Vec<String> {
+    let gaps: &[PartGap] = match &entry.coverage {
+        Coverage::PartlyCovered { gaps } => gaps,
+        Coverage::Covered
+        | Coverage::NotCovered { .. }
+        | Coverage::Macros { .. }
+        | Coverage::NotSql => &[],
+    };
+    let mut notes: Vec<String> = Vec::new();
+    for gap in gaps {
+        let causes = match gap {
+            PartGap::Statement(gap) => gap.causes.as_slice(),
+            PartGap::EmbeddedNotRead { .. }
+            | PartGap::AnalyzedAsWritten { .. }
+            | PartGap::NotCompared { .. }
+            | PartGap::FindingsNotCompared { .. } => &[],
+        };
+        for cause in causes {
+            let run = match cause {
+                lexega_core::analyzer::IncompleteCause::RunNotRead { run } => *run,
+                lexega_core::analyzer::IncompleteCause::TemplateChoice { .. }
+                | lexega_core::analyzer::IncompleteCause::UnresolvedMacro
+                | lexega_core::analyzer::IncompleteCause::NameNotKnown
+                | lexega_core::analyzer::IncompleteCause::OwnTextKept => continue,
+            };
+            if let Some(note) = ext.held_text_note(run) {
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+        }
+    }
+    notes
+}
+
+/// The headline of the project files whose gaps are the run's: each says
+/// its own.
 fn project_files_headline(ledger: &CoverageLedger) -> Option<String> {
     match ledger.project_files().len() {
         0 => None,
-        1 => Some("1 project file not read, outside the run's paths".to_string()),
-        count => Some(format!(
-            "{count} project files not read, outside the run's paths"
-        )),
+        1 => Some("1 project file not fully checked".to_string()),
+        count => Some(format!("{count} project files not fully checked")),
     }
 }
 
 /// The ledger in a text report: its headline, each gap, how many paths it
-/// does not read as SQL, and each project file it could not read.
-pub fn text(ledger: &CoverageLedger, paths: RunPaths) -> String {
+/// does not read as SQL, and each project file whose gap is the run's.
+pub fn text(ledger: &CoverageLedger, paths: RunPaths, ext: &dyn Extension) -> String {
     let mut text = String::new();
     if let Some(headline) = headline(ledger, paths) {
         let _ = writeln!(text, "Coverage: {headline}");
     }
-    for (path, reasons) in gap_lines(ledger.entries()) {
+    for (path, reasons) in gap_lines(ledger.entries(), ext) {
         let _ = writeln!(text, "  - {path}: {reasons}");
     }
     let not_sql = ledger.not_sql().count();
@@ -270,7 +317,7 @@ pub fn text(ledger: &CoverageLedger, paths: RunPaths) -> String {
     }
     if let Some(headline) = project_files_headline(ledger) {
         let _ = writeln!(text, "Project files: {headline}");
-        for (path, reasons) in gap_lines(ledger.project_files()) {
+        for (path, reasons) in gap_lines(ledger.project_files(), ext) {
             let _ = writeln!(text, "  - {path}: {reasons}");
         }
     }
@@ -278,9 +325,9 @@ pub fn text(ledger: &CoverageLedger, paths: RunPaths) -> String {
 }
 
 /// The ledger in a Markdown report: its headline, each gap, the paths it
-/// does not read as SQL in a collapsed list, and each project file it could
-/// not read.
-pub fn markdown(ledger: &CoverageLedger, paths: RunPaths) -> String {
+/// does not read as SQL in a collapsed list, and each project file whose
+/// gap is the run's.
+pub fn markdown(ledger: &CoverageLedger, paths: RunPaths, ext: &dyn Extension) -> String {
     let mut md = String::new();
     if let Some(headline) = headline(ledger, paths) {
         let mark = if ledger.gap_count() > 0 {
@@ -290,7 +337,7 @@ pub fn markdown(ledger: &CoverageLedger, paths: RunPaths) -> String {
         };
         let _ = writeln!(md, "**{mark}Coverage: {headline}**\n");
     }
-    let gaps = gap_lines(ledger.entries());
+    let gaps = gap_lines(ledger.entries(), ext);
     for (path, reasons) in &gaps {
         let _ = writeln!(md, "- `{path}`: {reasons}");
     }
@@ -299,7 +346,7 @@ pub fn markdown(ledger: &CoverageLedger, paths: RunPaths) -> String {
     }
     if let Some(headline) = project_files_headline(ledger) {
         let _ = writeln!(md, "**⚠️ Project files: {headline}**\n");
-        for (path, reasons) in gap_lines(ledger.project_files()) {
+        for (path, reasons) in gap_lines(ledger.project_files(), ext) {
             let _ = writeln!(md, "- `{path}`: {reasons}");
         }
         md.push('\n');
@@ -320,11 +367,11 @@ pub fn markdown(ledger: &CoverageLedger, paths: RunPaths) -> String {
 }
 
 /// The run note SARIF and GitLab reports carry of the ledger: its headline
-/// and each gap, then each project file it could not read; `None` where it
+/// and each gap, then each project file whose gap is the run's; `None` where it
 /// has none.
-pub fn run_note(ledger: &CoverageLedger, paths: RunPaths) -> Option<String> {
+pub fn run_note(ledger: &CoverageLedger, paths: RunPaths, ext: &dyn Extension) -> Option<String> {
     let listed = |entries: &[CoverageEntry]| {
-        gap_lines(entries)
+        gap_lines(entries, ext)
             .into_iter()
             .map(|(path, reasons)| format!("{path} ({reasons})"))
             .collect::<Vec<_>>()

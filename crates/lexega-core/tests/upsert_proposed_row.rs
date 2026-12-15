@@ -142,10 +142,10 @@ fn the_column_an_upsert_assigns_is_named_by_its_column() {
         .find_map(|trace| trace.facts.as_ref())
         .expect("the statement's facts");
     let written = &facts.query.as_ref().expect("query facts").written_columns;
-    let [column] = written.as_slice() else {
-        panic!("expected one written column, got {written:#?}");
-    };
-    assert_eq!(column.column.raw, "email", "{written:#?}");
+    // The INSERT writes `id`; the action writes `email`.
+    let names: Vec<&str> = written.iter().map(|w| w.column.raw.as_str()).collect();
+    assert_eq!(names, ["id", "email"], "{written:#?}");
+    let column = &written[1];
     let span = column.source_span.expect("where the column is written");
     assert_eq!(
         &sql[span.start as usize..span.end as usize],
@@ -167,31 +167,33 @@ fn the_column_an_upsert_assigns_is_named_by_its_column() {
 
 #[test]
 fn a_mysql_proposed_row_is_checked_by_alias_and_by_values() {
+    // The catalog's tables as it declares them: MySQL and BigQuery compare
+    // a table's name as written, the other dialects fold either spelling.
     for sql in [
-        "INSERT INTO test_db.public.users (id, email) VALUES (1, 'a') AS new \
+        "INSERT INTO TEST_DB.PUBLIC.USERS (id, email) VALUES (1, 'a') AS new \
          ON DUPLICATE KEY UPDATE email = new.nope",
-        "INSERT INTO test_db.public.users (id, email) VALUES (1, 'a') \
+        "INSERT INTO TEST_DB.PUBLIC.USERS (id, email) VALUES (1, 'a') \
          ON DUPLICATE KEY UPDATE email = VALUES(nope)",
         // `VALUES` takes a column of the target, not a name of the list.
-        "INSERT INTO test_db.public.users (id, email) VALUES (1, 'a') AS new (m, n) \
+        "INSERT INTO TEST_DB.PUBLIC.USERS (id, email) VALUES (1, 'a') AS new (m, n) \
          ON DUPLICATE KEY UPDATE email = VALUES(m)",
     ] {
         let ids = mysql_rule_ids(sql);
         assert!(ids.iter().any(|id| id == UNKNOWN), "{sql}: {ids:?}");
     }
     for sql in [
-        "INSERT INTO test_db.public.users (id, email) VALUES (1, 'a') AS new \
+        "INSERT INTO TEST_DB.PUBLIC.USERS (id, email) VALUES (1, 'a') AS new \
          ON DUPLICATE KEY UPDATE email = new.email",
-        "INSERT INTO test_db.public.users (id, email) VALUES (1, 'a') \
+        "INSERT INTO TEST_DB.PUBLIC.USERS (id, email) VALUES (1, 'a') \
          ON DUPLICATE KEY UPDATE email = VALUES(email)",
         // A row alias's column list names the written columns, read
         // through the alias or bare.
-        "INSERT INTO test_db.public.users (id, email) VALUES (1, 'a') AS new (i, e) \
+        "INSERT INTO TEST_DB.PUBLIC.USERS (id, email) VALUES (1, 'a') AS new (i, e) \
          ON DUPLICATE KEY UPDATE email = new.e",
-        "INSERT INTO test_db.public.users (id, email) VALUES (1, 'a') AS new (m, n) \
+        "INSERT INTO TEST_DB.PUBLIC.USERS (id, email) VALUES (1, 'a') AS new (m, n) \
          ON DUPLICATE KEY UPDATE email = m + n",
         // With no column list the names are columns of no table.
-        "INSERT INTO test_db.public.users VALUES (1, 'a') AS new (m, n) \
+        "INSERT INTO TEST_DB.PUBLIC.USERS VALUES (1, 'a') AS new (m, n) \
          ON DUPLICATE KEY UPDATE email = n",
     ] {
         let ids = mysql_rule_ids(sql);

@@ -130,6 +130,7 @@ fn build_vulnerability(
     rule_id: &str,
     file: String,
     line: usize,
+    identity: Option<&str>,
     statement: Option<&str>,
 ) -> GlVulnerability {
     // The schema keeps finding-specific text out of `name`; the rule id is
@@ -137,7 +138,7 @@ fn build_vulnerability(
     let name: String = rule_id.chars().take(GL_NAME_MAX_CHARS).collect();
 
     GlVulnerability {
-        id: finding_fingerprint(rule_id, &file, statement, finding.message()),
+        id: finding_fingerprint(rule_id, &file, identity, statement, finding.message()),
         name,
         description: finding.message().to_string(),
         severity: risk_level_to_gl_severity(finding.risk_level()).to_string(),
@@ -167,6 +168,16 @@ pub fn to_gl_sast(report: &AnalysisReport, run: &ToolRun<'_>) -> GlSastReport {
         .to_string();
 
     let mut vulnerabilities: Vec<GlVulnerability> = Vec::new();
+    // A place an exception the run's policy granted lifts is no
+    // vulnerability: the decision record keeps it, and the scan counts it.
+    let mut excepted = 0usize;
+    let lifted = |action: Option<&super::PlaceAction>| match action {
+        Some(super::PlaceAction::Excepted { .. }) => true,
+        Some(
+            super::PlaceAction::Blocked | super::PlaceAction::Warned | super::PlaceAction::Allowed,
+        )
+        | None => false,
+    };
 
     for finding in &report.findings {
         let rule_id = get_rule_id(finding);
@@ -176,15 +187,24 @@ pub fn to_gl_sast(report: &AnalysisReport, run: &ToolRun<'_>) -> GlSastReport {
         let all_locations = get_all_locations_from_evidence(finding);
         if all_locations.len() > 1 {
             for place in all_locations {
+                if lifted(place.action.as_ref()) {
+                    excepted += 1;
+                    continue;
+                }
                 vulnerabilities.push(build_vulnerability(
                     finding,
                     &rule_id,
                     place.path,
                     place.line,
+                    place.identity.as_deref(),
                     place.preview.as_deref(),
                 ));
             }
         } else {
+            if lifted(super::sarif::first_action(finding).as_ref()) {
+                excepted += 1;
+                continue;
+            }
             let (path, line) = match get_location_from_evidence(finding) {
                 Some(place) => (place.path, place.line),
                 None => (
@@ -197,6 +217,7 @@ pub fn to_gl_sast(report: &AnalysisReport, run: &ToolRun<'_>) -> GlSastReport {
                 &rule_id,
                 path,
                 line,
+                super::sarif::get_identity(finding),
                 get_statement_preview(finding).as_deref(),
             ));
         }
@@ -265,6 +286,16 @@ pub fn to_gl_sast(report: &AnalysisReport, run: &ToolRun<'_>) -> GlSastReport {
                     level: "info".to_string(),
                     value: format!("{}: {}", path, note),
                 }))
+                .chain((excepted > 0).then(|| GlScanMessage {
+                    level: "info".to_string(),
+                    value: match excepted {
+                        1 => "1 finding place is left out: an exception the policy grants lifts it."
+                            .to_string(),
+                        n => format!(
+                            "{n} finding places are left out: an exception the policy grants lifts each."
+                        ),
+                    },
+                }))
                 .collect(),
         },
         vulnerabilities,
@@ -298,9 +329,7 @@ mod tests {
             scope: Some("statement".to_string()),
             statement_line_number: Some(line),
             statement_lines: None,
-            topic_key: None,
             source: None,
-            contributors: None,
             parent_context: None,
             evidence: vec![RiskEvidence::RuleMatch {
                 finding_type: "SelectStatement".to_string(),
@@ -320,6 +349,9 @@ mod tests {
                 subject: None,
                 assumed_role: None,
                 message: None,
+                policy_action: None,
+                within: None,
+                identity: None,
             }],
             scan_type: None,
             affected_tables: None,

@@ -313,7 +313,8 @@ mod expression_walk {
                     | AstMergeActionKind::Delete { .. }
                     | AstMergeActionKind::InsertAllByName { .. }
                     | AstMergeActionKind::InsertStar { .. }
-                    | AstMergeActionKind::InsertRow { .. } => {}
+                    | AstMergeActionKind::InsertRow { .. }
+                    | AstMergeActionKind::InsertDefaultValues { .. } => {}
                 }
             }
             returning_parts(merge.returning.as_ref(), out);
@@ -542,6 +543,22 @@ mod expression_walk {
                 }
             }
             AstTableSource::Joined(source) => table_ref_parts(&source.table, out),
+            AstTableSource::SemanticView(source) => {
+                let items = source
+                    .metrics
+                    .iter()
+                    .chain(&source.facts)
+                    .chain(&source.dimensions);
+                for item in items {
+                    root(&item.expr, out);
+                }
+                if let Some(filter) = &source.filter {
+                    root(filter, out);
+                }
+                for variable in &source.variables {
+                    root(&variable.value, out);
+                }
+            }
         }
         for join in table.joins.iter() {
             table_ref_parts(&join.right, out);
@@ -632,6 +649,7 @@ mod expression_walk {
         match expr {
             AstExpr::Ident { .. }
             | AstExpr::Literal { .. }
+            | AstExpr::NextValueFor { .. }
             | AstExpr::Placeholder { .. }
             | AstExpr::JinjaPlaceholder { .. }
             | AstExpr::DbtRef { .. }
@@ -774,6 +792,18 @@ mod expression_walk {
                 exprs.push(match_call);
                 exprs.push(search);
             }
+            AstExpr::FullTextPredicate {
+                columns,
+                search,
+                language,
+                ..
+            } => {
+                if let lexega_syntax::ast::AstFullTextColumns::Listed(listed) = columns {
+                    exprs.extend(listed);
+                }
+                exprs.push(search);
+                exprs.extend(language.as_deref());
+            }
             AstExpr::Trim { chars, source, .. } => {
                 exprs.extend(chars.as_deref());
                 exprs.push(source);
@@ -813,10 +843,17 @@ mod expression_walk {
                 exprs.push(base);
                 exprs.push(index);
             }
+            AstExpr::ArraySlice {
+                base, lower, upper, ..
+            } => {
+                exprs.push(base);
+                exprs.extend(lower.iter().chain(upper).map(|bound| &**bound));
+            }
             AstExpr::MethodCall { base, args, .. } => {
                 exprs.push(base);
                 exprs.extend(args);
             }
+            AstExpr::StaticMethodCall { args, .. } => exprs.extend(args),
             AstExpr::JinjaConditional {
                 then_body,
                 elif_branches,

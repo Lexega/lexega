@@ -648,7 +648,7 @@ fn a_reindented_long_statement_keeps_its_fingerprint() {
     let fingerprint = |sql: &str| -> String {
         let out = run(&["analyze", "--stdin", "--format", "sarif"], Some(sql));
         let sarif: serde_json::Value = serde_json::from_str(&out.stdout).expect("sarif");
-        sarif["runs"][0]["results"][0]["partialFingerprints"]["lexegaFinding/v1"]
+        sarif["runs"][0]["results"][0]["partialFingerprints"]["lexegaFinding/v2"]
             .as_str()
             .expect("a fingerprint")
             .to_string()
@@ -1492,12 +1492,14 @@ fn a_catalogued_table_is_found_by_a_quoted_name_as_the_dialect_reads_it() {
         ),
         ["analytics.public.\"mytable\""]
     );
+    // MySQL compares a database's name as written too: the query names the
+    // catalog's database and schema as it declares them.
     assert_eq!(
         missing_from_the_quoted_name_catalog(
             "mysql",
-            "SELECT id FROM analytics.public.`MyTable`; SELECT id FROM analytics.public.`mytable`;"
+            "SELECT id FROM ANALYTICS.PUBLIC.`MyTable`; SELECT id FROM ANALYTICS.PUBLIC.`mytable`;"
         ),
-        ["analytics.public.`mytable`"]
+        ["ANALYTICS.PUBLIC.`mytable`"]
     );
 }
 
@@ -3571,7 +3573,9 @@ fn an_embedded_place_whose_sql_is_not_read_is_not_analyzed() {
     let out = run_in(dir.path(), &args, None);
     let batch: serde_json::Value = serde_json::from_str(&out.stdout)
         .unwrap_or_else(|e| panic!("{e}\nstdout: {}\nstderr: {}", out.stdout, out.stderr));
-    let skipped = batch["skipped_files"].to_string();
+    // The places whose SQL was not read are fragments, listed apart from
+    // the files.
+    let skipped = batch["batch_summary"]["fragments"]["not_read"].to_string();
     assert!(skipped.contains("job.py:1:11"), "{skipped}");
     assert!(
         skipped.contains("`spark.sql(…)` runs SQL that is not a string written in the file"),
@@ -4492,11 +4496,16 @@ fn a_macro_path_never_takes_another_projects_files() {
 
     // A change that adds a project whose macro path is `..` (the
     // repository's root), changes a model of `shop` and adds a script in no
-    // project.
+    // project. The model keeps its delete and adds one of another table, so
+    // the unbounded delete it adds is the change's own.
     let added = root.join("tools/dbt_project.yml");
     std::fs::create_dir_all(added.parent().expect("parent")).expect("create dir");
     std::fs::write(&added, "name: 'tools'\nmacro-paths: [\"..\"]\n").expect("write project");
-    std::fs::write(root.join("shop/models/m.sql"), "DELETE FROM orders;\n").expect("write sql");
+    std::fs::write(
+        root.join("shop/models/m.sql"),
+        "DELETE FROM orders WHERE 2 = 2;\nDELETE FROM orders_archive;\n",
+    )
+    .expect("write sql");
     let script = root.join("scripts/load.sql");
     std::fs::create_dir_all(script.parent().expect("parent")).expect("create dir");
     std::fs::write(&script, "DELETE FROM app.orders;\n").expect("write sql");
@@ -7948,7 +7957,7 @@ fn a_file_of_a_project_inside_a_package_repository_is_named_from_the_runs_root()
         "transform/proj/dbt_packages/pkg/models/pm.sql",
         "transform/proj/models/m.sql",
     ];
-    let (by_format, text) = files_reported(&project, &[".", "-r"]);
+    let (by_format, text) = files_reported(&project, &[".", "-r", "--dialect", "snowflake"]);
     for (format, names) in by_format {
         assert_eq!(names, expected, "as {format}");
     }

@@ -136,6 +136,8 @@ pub enum PrivilegeObject {
         /// DATA METRIC FUNCTION and the source spelled an arg-type
         /// list (possibly empty `()`).
         function_signature_present: bool,
+        /// SQL Server's class written before `::` that no kind types.
+        class: Option<crate::ast::AstSecurableClass>,
     },
     /// `ON ALL <plural> IN { DATABASE <db> | SCHEMA <sch> }`: `kind` is the
     /// kind the plural names.
@@ -197,6 +199,56 @@ pub enum PrincipalNamespace {
     Server,
 }
 
+/// The level at which a T-SQL securable of a class no kind types holds its
+/// permissions, as "Securables" lists the scopes: the server's ("The
+/// **server** securable scope contains … Availability group, Endpoint, Login,
+/// Server role"), else a database's (its database and schema scopes: an
+/// application role, an assembly, an asymmetric key, a certificate, a
+/// contract, a full-text catalog or stoplist, a message type, a remote
+/// service binding, a route, a search property list, a service, a symmetric
+/// key, a type, an XML schema collection; and a database scoped
+/// credential).
+pub fn securable_level(class: crate::ast::AstSecurableClass) -> PrincipalNamespace {
+    use crate::ast::AstSecurableClass as C;
+    match class {
+        C::AvailabilityGroup | C::Endpoint | C::Login | C::ServerRole => PrincipalNamespace::Server,
+        C::ApplicationRole
+        | C::Assembly
+        | C::AsymmetricKey
+        | C::Certificate
+        | C::Contract
+        | C::DatabaseScopedCredential
+        | C::FulltextCatalog
+        | C::FulltextStoplist
+        | C::MessageType
+        | C::RemoteServiceBinding
+        | C::Route
+        | C::SearchPropertyList
+        | C::Service
+        | C::SymmetricKey
+        | C::Type
+        | C::XmlSchemaCollection => PrincipalNamespace::Database,
+    }
+}
+
+impl PrivilegeObject {
+    /// The level at which it holds its permissions, where its class is one
+    /// no kind types ([`securable_level`]); `None` for any other object.
+    pub fn class_level(&self) -> Option<PrincipalNamespace> {
+        match self {
+            PrivilegeObject::Single { class, .. } => class.map(securable_level),
+            PrivilegeObject::Account
+            | PrivilegeObject::Metastore
+            | PrivilegeObject::Nameless(_)
+            | PrivilegeObject::AllInScope { .. }
+            | PrivilegeObject::FutureInScope { .. }
+            | PrivilegeObject::All { .. }
+            | PrivilegeObject::Default { .. }
+            | PrivilegeObject::CurrentDatabase { .. } => None,
+        }
+    }
+}
+
 impl PrivilegePlan {
     /// Gives each grantee of unstated kind, and the principal `AS` names,
     /// the kind `created` answers for its name in the namespace the
@@ -212,14 +264,16 @@ impl PrivilegePlan {
         created: impl Fn(Span, PrincipalNamespace) -> Option<CreatedPrincipal>,
     ) {
         let in_database = |object: &PrivilegeObject| match object {
-            PrivilegeObject::Single { kind, .. } => matches!(
-                kind,
-                AstObjectKind::Schema
-                    | AstObjectKind::Database
-                    | AstObjectKind::User
-                    | AstObjectKind::Role
-                    | AstObjectKind::SchemaObject
-            ),
+            PrivilegeObject::Single { kind, .. } => {
+                matches!(
+                    kind,
+                    AstObjectKind::Schema
+                        | AstObjectKind::Database
+                        | AstObjectKind::User
+                        | AstObjectKind::Role
+                        | AstObjectKind::SchemaObject
+                ) || object.class_level() == Some(PrincipalNamespace::Database)
+            }
             PrivilegeObject::CurrentDatabase { .. } => true,
             PrivilegeObject::Account
             | PrivilegeObject::Metastore
@@ -239,6 +293,10 @@ impl PrivilegePlan {
                         Some(PrincipalNamespace::Database),
                         grantees.iter_mut().collect(),
                     ),
+                    [object] if object.class_level() == Some(PrincipalNamespace::Server) => (
+                        Some(PrincipalNamespace::Server),
+                        grantees.iter_mut().collect(),
+                    ),
                     [] => (
                         Some(PrincipalNamespace::Server),
                         grantees.iter_mut().collect(),
@@ -250,6 +308,10 @@ impl PrivilegePlan {
                 } => match object {
                     Some(object) if in_database(object) => (
                         Some(PrincipalNamespace::Database),
+                        grantees.iter_mut().collect(),
+                    ),
+                    Some(object) if object.class_level() == Some(PrincipalNamespace::Server) => (
+                        Some(PrincipalNamespace::Server),
                         grantees.iter_mut().collect(),
                     ),
                     None => (
@@ -290,19 +352,33 @@ impl PrivilegePlan {
             return;
         };
         let settle = |grantee: &mut PrivilegeGrantee| {
-            if let PrivilegeGrantee::Unstated { name_span } = *grantee {
-                *grantee = match created(name_span, namespace) {
-                    Some(CreatedPrincipal::User) => PrivilegeGrantee::User { name_span },
-                    Some(CreatedPrincipal::Role | CreatedPrincipal::ServerRole) => {
-                        PrivilegeGrantee::Role { name_span }
-                    }
-                    Some(CreatedPrincipal::ApplicationRole) => {
-                        PrivilegeGrantee::ApplicationRole { name_span }
-                    }
-                    Some(CreatedPrincipal::Login) => PrivilegeGrantee::Login { name_span },
-                    None => PrivilegeGrantee::Unstated { name_span },
-                };
-            }
+            let name_span = match *grantee {
+                PrivilegeGrantee::Unstated { name_span } => name_span,
+                // A grantee of a stated kind keeps it.
+                PrivilegeGrantee::Role { .. }
+                | PrivilegeGrantee::User { .. }
+                | PrivilegeGrantee::Share { .. }
+                | PrivilegeGrantee::DatabaseRole { .. }
+                | PrivilegeGrantee::Application { .. }
+                | PrivilegeGrantee::ApplicationRole { .. }
+                | PrivilegeGrantee::Recipient { .. }
+                | PrivilegeGrantee::Principal { .. }
+                | PrivilegeGrantee::Group { .. }
+                | PrivilegeGrantee::Login { .. }
+                | PrivilegeGrantee::Account { .. }
+                | PrivilegeGrantee::SchemaOwner { .. } => return,
+            };
+            *grantee = match created(name_span, namespace) {
+                Some(CreatedPrincipal::User) => PrivilegeGrantee::User { name_span },
+                Some(CreatedPrincipal::Role | CreatedPrincipal::ServerRole) => {
+                    PrivilegeGrantee::Role { name_span }
+                }
+                Some(CreatedPrincipal::ApplicationRole) => {
+                    PrivilegeGrantee::ApplicationRole { name_span }
+                }
+                Some(CreatedPrincipal::Login) => PrivilegeGrantee::Login { name_span },
+                None => PrivilegeGrantee::Unstated { name_span },
+            };
         };
         grantees.into_iter().for_each(&settle);
         if let Some(grantor) = self.options.grantor.as_mut() {
@@ -601,11 +677,13 @@ fn lower_grant_object(obj: &AstGrantObject) -> PrivilegeObject {
             object_kind,
             name_span,
             function_signature,
+            class,
             ..
         } => PrivilegeObject::Single {
             kind: object_kind.clone(),
             name_span: *name_span,
             function_signature_present: function_signature.is_some(),
+            class: *class,
         },
         AstGrantObject::AllInScope { kind, scope, .. } => PrivilegeObject::AllInScope {
             kind: kind.clone(),

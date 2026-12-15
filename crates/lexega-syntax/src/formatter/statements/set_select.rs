@@ -64,6 +64,7 @@ pub fn format_set_select(
         set_select.fetch_clause_span,
         set_select.offset_keyword_span,
         set_select.limit_offset_comma_span,
+        set_select.limit_all_span,
         limit_prev_end,
     )?;
 

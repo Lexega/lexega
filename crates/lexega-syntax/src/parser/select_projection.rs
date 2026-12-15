@@ -85,7 +85,10 @@ impl<'a> Parser<'a> {
     fn try_parse_tsql_assignment_target_lifted(
         &mut self,
         allow_eq: bool,
-    ) -> Option<crate::ast::AstSelectItemAssignTarget> {
+    ) -> Option<(
+        crate::ast::AstSelectItemAssignTarget,
+        Option<crate::parser::expr_operators::CompoundAssignment>,
+    )> {
         let saved_idx = self.idx;
         let first = self.peek()?;
         let first_span = first.span;
@@ -109,6 +112,28 @@ impl<'a> Parser<'a> {
             }
         };
         let eq_span = eq_tok.span;
+        // T-SQL's compound assignment, `@v += e`, where `=` assigns.
+        let compound = self.compound_assignment_at().filter(|_| allow_eq);
+        if let Some(compound) = compound {
+            for _ in 0..compound.tokens {
+                self.advance()
+                    .expect_invariant("compound assignment operator read above");
+            }
+            let target = crate::ast::AstIdentifier {
+                node_id: self.id_gen.next(),
+                span: first_span,
+                kind: crate::ast::AstIdentifierKind::Variable,
+                templated: None,
+            };
+            return Some((
+                crate::ast::AstSelectItemAssignTarget {
+                    target,
+                    assign_op_span: compound.span,
+                    compound_value: None,
+                },
+                Some(compound),
+            ));
+        }
         let is_eq =
             allow_eq && matches!(eq_tok.kind, TokenKind::Operator(crate::lexer::Operator::Eq));
         let is_colon_eq = matches!(
@@ -134,15 +159,19 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Some(crate::ast::AstSelectItemAssignTarget {
-            target: crate::ast::AstIdentifier {
-                node_id: self.id_gen.next(),
-                span: first_span,
-                kind: crate::ast::AstIdentifierKind::Variable,
-                templated: None,
+        Some((
+            crate::ast::AstSelectItemAssignTarget {
+                target: crate::ast::AstIdentifier {
+                    node_id: self.id_gen.next(),
+                    span: first_span,
+                    kind: crate::ast::AstIdentifierKind::Variable,
+                    templated: None,
+                },
+                assign_op_span: eq_span,
+                compound_value: None,
             },
-            assign_op_span: eq_span,
-        })
+            None,
+        ))
     }
 
     /// Parse a star projection: `*`, `t.*`, with optional ILIKE/EXCLUDE/REPLACE/RENAME modifiers.
@@ -352,6 +381,7 @@ impl<'a> Parser<'a> {
                                         kind: crate::ast::AstIdentifierKind::Name,
                                         templated: None,
                                     },
+                                    outer_join_marker: None,
                                 });
 
                                 if !has_parens {
@@ -495,6 +525,7 @@ impl<'a> Parser<'a> {
                                             kind: crate::ast::AstIdentifierKind::Name,
                                             templated: None,
                                         },
+                                        outer_join_marker: None,
                                     },
                                 });
 
@@ -631,6 +662,7 @@ impl<'a> Parser<'a> {
                                     kind: crate::ast::AstIdentifierKind::Name,
                                     templated: None,
                                 },
+                                outer_join_marker: None,
                             },
                             as_span: Some(as_tok.span),
                             alias: AstIdentifier {
@@ -965,10 +997,11 @@ impl<'a> Parser<'a> {
             // Assignment-projection peek-ahead (T-SQL `@v = expr`,
             // MySQL `@v := expr`) — see the block-context twin in
             // parse_single_projection_item_in_block.
-            let assign_target_lifted: Option<crate::ast::AstSelectItemAssignTarget> = self
+            let (mut assign_target_lifted, compound) = self
                 .try_parse_tsql_assignment_target_lifted(
                     self.dialect.supports_select_variable_assignment(),
-                );
+                )
+                .map_or((None, None), |(target, compound)| (Some(target), compound));
             let alias_first = match assign_target_lifted {
                 Some(_) => None,
                 None => self.try_parse_alias_first(),
@@ -977,6 +1010,14 @@ impl<'a> Parser<'a> {
             // Parse regular column expression with error recovery
             // This allows parsing to continue even if one projection item is invalid
             let expr = self.parse_expr_with_recovery()?;
+            let expr = match (compound, assign_target_lifted.as_mut()) {
+                (Some(compound), Some(assigned)) => {
+                    assigned.compound_value = Some(expr.span());
+                    let name = assigned.target.clone();
+                    self.compound_assigned_value(&compound, None, &name, expr)
+                }
+                (Some(_), None) | (None, _) => expr,
+            };
             if let Some(assigned) = &assign_target_lifted {
                 self.record_assigned_secret(assigned.target.span, &expr);
             }
@@ -1400,10 +1441,11 @@ impl<'a> Parser<'a> {
         // `BinaryOp(=, Variable, expr)` (or fails on `:=`) and the
         // assignment is invisible to dynamic-SQL tracking. The `=
         // form is dialect-gated; `:=` after `@var` is unambiguous.
-        let assign_target_lifted: Option<crate::ast::AstSelectItemAssignTarget> = self
+        let (mut assign_target_lifted, compound) = self
             .try_parse_tsql_assignment_target_lifted(
                 self.dialect.supports_select_variable_assignment(),
-            );
+            )
+            .map_or((None, None), |(target, compound)| (Some(target), compound));
         let alias_first = match assign_target_lifted {
             Some(_) => None,
             None => self.try_parse_alias_first(),
@@ -1411,6 +1453,14 @@ impl<'a> Parser<'a> {
 
         // Parse regular column expression with error recovery
         let expr = self.parse_expr_with_recovery()?;
+        let expr = match (compound, assign_target_lifted.as_mut()) {
+            (Some(compound), Some(assigned)) => {
+                assigned.compound_value = Some(expr.span());
+                let name = assigned.target.clone();
+                self.compound_assigned_value(&compound, None, &name, expr)
+            }
+            (Some(_), None) | (None, _) => expr,
+        };
         if let Some(assigned) = &assign_target_lifted {
             self.record_assigned_secret(assigned.target.span, &expr);
         }

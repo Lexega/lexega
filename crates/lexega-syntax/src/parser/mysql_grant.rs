@@ -457,6 +457,7 @@ fn parse_mysql_grant_object(p: &mut Parser<'_>, proxy: bool) -> ParseResult<AstG
             kind_span: None,
             name_span,
             function_signature: None,
+            class: None,
         });
     }
     // `[TABLE | FUNCTION | PROCEDURE] <priv_level>`; a table where no type
@@ -528,6 +529,7 @@ fn parse_mysql_grant_object(p: &mut Parser<'_>, proxy: bool) -> ParseResult<AstG
         kind_span,
         name_span,
         function_signature: None,
+        class: None,
     })
 }
 

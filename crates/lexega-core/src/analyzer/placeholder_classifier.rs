@@ -28,13 +28,12 @@ pub fn classify_placeholders(
     rendered_sql: &str,
     placeholders: &[PlaceholderRecord],
 ) -> Vec<ImpactZone> {
-    // A placeholder with no position (control flow, or one in a branch not
+    // A placeholder with no emission (control flow, or one in a branch not
     // rendered) is not in the SQL output. The stand-in of a macro call the
     // run could not resolve is SQL text of any shape: wherever it stands,
-    // what it does to the statement is not known.
-    let placed = |placeholder: &PlaceholderRecord| {
-        placeholder.render_start != 0 || placeholder.render_end != 0
-    };
+    // what it does to the statement is not known. One written more than
+    // once is in the worst zone of its copies.
+    let placed = |placeholder: &PlaceholderRecord| !placeholder.emissions.is_empty();
     let unresolved_macro = |placeholder: &PlaceholderRecord| {
         placeholder.kind == crate::template::records::PlaceholderKind::UnresolvedMacro
     };
@@ -51,8 +50,20 @@ pub fn classify_placeholders(
         .iter()
         .enumerate()
         .filter(|(_, placeholder)| placed(placeholder) && !unresolved_macro(placeholder))
-        .map(|(index, placeholder)| (placeholder.render_start, index))
+        .flat_map(|(index, placeholder)| {
+            placeholder
+                .emissions
+                .iter()
+                .map(move |span| (span.start as usize, index))
+        })
         .collect();
+    let mut classified = vec![false; placeholders.len()];
+    let mut place = |zones: &mut Vec<ImpactZone>, index: usize, zone: &ImpactZone| {
+        zones[index] = match std::mem::replace(&mut classified[index], true) {
+            true => worse(zones[index].clone(), zone.clone()),
+            false => zone.clone(),
+        };
+    };
     if positioned.is_empty() {
         return zones;
     }
@@ -84,7 +95,7 @@ pub fn classify_placeholders(
         // A placeholder this token holds, or one the scan has passed, is in
         // the current zone.
         while let Some((_, index)) = pending.next_if(|(at, _)| *at < token_end) {
-            zones[index] = current_zone.clone();
+            place(&mut zones, index, &current_zone);
         }
         if pending.peek().is_none() {
             return zones;
@@ -216,9 +227,19 @@ pub fn classify_placeholders(
 
     // The placeholders whose recorded position lies in no token.
     for (_, index) in pending {
-        zones[index] = current_zone.clone();
+        place(&mut zones, index, &current_zone);
     }
     zones
+}
+
+/// The worse of two zones a placeholder's copies stand in: one not known,
+/// else a high-impact one, else the first.
+fn worse(first: ImpactZone, second: ImpactZone) -> ImpactZone {
+    let rank = |zone: &ImpactZone| (zone.is_high_impact(), matches!(zone, ImpactZone::Unknown));
+    match rank(&second) > rank(&first) {
+        true => second,
+        false => first,
+    }
 }
 
 /// Statistics from placeholder classification
@@ -319,9 +340,12 @@ mod tests {
             kind: PlaceholderKind::Relation,
             origin: "ref".to_string(),
             source_position: 0,
-            render_start: start,
-            render_end: end,
-            placeholder_text: format!("__LEXEGA_PH_{:06X}__", id),
+            emissions: vec![crate::lexer::token::Span {
+                start: start as u32,
+                end: end as u32,
+            }],
+            stand_in: Some(format!("__LEXEGA_PH_{:06X}__", id)),
+            written: None,
         }
     }
 
@@ -402,7 +426,11 @@ mod tests {
                 at("__LEXEGA_PH_000003__"),
                 at("__LEXEGA_PH_000003__") + 18,
             ),
-            make_placeholder(4, 0, 0),
+            // Never written
+            PlaceholderRecord {
+                emissions: Vec::new(),
+                ..make_placeholder(4, 0, 0)
+            },
             make_placeholder(5, sql.len() + 4, sql.len() + 4),
         ];
         let alone: Vec<ImpactZone> = placeholders
@@ -431,9 +459,9 @@ mod tests {
             kind: PlaceholderKind::AdapterCall,
             origin: "adapter.get_relation".to_string(),
             source_position: 0,
-            render_start: 0,
-            render_end: 0,
-            placeholder_text: "[control-flow:adapter.get_relation]".to_string(),
+            emissions: Vec::new(),
+            stand_in: None,
+            written: None,
         };
 
         let zone = classify_placeholder(sql, &placeholder);

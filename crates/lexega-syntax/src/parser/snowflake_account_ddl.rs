@@ -38,8 +38,8 @@ use crate::ast::types::{
     AstImageRepositoryAction, AstListingAction, AstNamedObjectAlterAction, AstNotebookAction,
     AstObjectRef, AstReplicationFailoverGroupAction, AstReplicationFailoverGroupActionKind,
     AstResourceMonitorTrigger, AstSemanticViewAction, AstSemanticViewTable, AstServiceAction,
-    AstShareObjectKind, AstStageFileCommand, AstStageFileCommandKind, AstStmt, AstStreamlitAction,
-    AstUnknownClause, UnknownKind,
+    AstShareObjectKind, AstStageFileCommand, AstStageFileCommandKind, AstStageFiles, AstStmt,
+    AstStreamlitAction, AstUnknownClause, UnknownKind,
 };
 use crate::ast::AstOrWord;
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
@@ -2202,7 +2202,9 @@ impl<'a> Parser<'a> {
             }
             let new_name = self.parse_qualified_name_span()?;
             end = new_name.end;
-            AstSemanticViewAction::Rename
+            AstSemanticViewAction::Rename {
+                new_name_span: new_name,
+            }
         } else {
             return Err(ParseError::new(
                 self.current_span(),
@@ -2229,8 +2231,8 @@ impl<'a> Parser<'a> {
     /// The ON/ATTRIBUTES clauses and the property values are absorbed by the
     /// property walk (stopping at AS); the governable EMBEDDING_MODEL value is
     /// pulled out by name. The `AS <query>` body is consumed (captured as an
-    /// opaque span) so the inner SELECT is not fragmented into a standalone
-    /// statement.
+    /// query, its text where it is not one) so the inner SELECT is not
+    /// fragmented into a standalone statement.
     pub(crate) fn try_parse_create_cortex_search_service(&mut self) -> ParseResult<AstStmt> {
         let _depth = self.track_depth("create_cortex_search_service")?;
 
@@ -2252,8 +2254,8 @@ impl<'a> Parser<'a> {
             end = last.value_span.map(|v| v.end).unwrap_or(last.name_span.end);
         }
 
-        // `AS <query>` body — consume so the inner SELECT is not fragmented.
-        let mut source_query_span = None;
+        // `AS <query>`: the query the service indexes.
+        let mut query = None;
         let is_as = self
             .peek_non_trivia()
             .map(|t| t.lexeme(self.source).eq_ignore_ascii_case("AS"))
@@ -2261,15 +2263,8 @@ impl<'a> Parser<'a> {
         if is_as {
             self.advance().expect_invariant("AS consumed after peek");
             let body_start = self.peek_non_trivia().map(|t| t.span.start).unwrap_or(end);
-            let body_end = self
-                .record_unparsed_secrets_of(|p| p.consume_statement_text())
-                .end;
-            if body_end > body_start {
-                source_query_span = Some(Span {
-                    start: body_start,
-                    end: body_end,
-                });
-            }
+            let (read, body_end) = self.record_unparsed_secrets_of(|p| p.table_query(body_start));
+            query = Some(read);
             end = end.max(body_end);
         }
 
@@ -2280,7 +2275,7 @@ impl<'a> Parser<'a> {
             if_not_exists_span,
             name_span,
             embedding_model_span,
-            source_query_span,
+            query,
         };
         Ok(AstStmt::CreateCortexSearchService(Box::new(ast)))
     }
@@ -2833,12 +2828,13 @@ impl<'a> Parser<'a> {
         Ok(AstStmt::CreateAccount(Box::new(ast)))
     }
 
-    /// Parse a Snowflake client file command: `PUT file://<local> @<stage>`,
-    /// `GET @<stage> file://<local>`, `REMOVE @<stage>` (RM), `LIST @<stage>`
-    /// (LS). The caller has verified the leading verb. The verb determines the
-    /// operation; the `@<stage>` reference is captured (the first contiguous
-    /// run of tokens beginning with `@`); the remainder is consumed to the
-    /// terminator.
+    /// Parse a client file command ([`AstStageFileCommand`]): the verb, then
+    /// for `PUT` the client's path and the files (after `INTO` where
+    /// written), for `GET` the files and the client's path (after `TO`
+    /// where written), for `REMOVE` and `LIST` the files; then options
+    /// (`NAME = value`, `OVERWRITE`, `WITH (CREDENTIAL name)`, `LIMIT n`).
+    /// What follows is kept unread (T-SQL's `GET CONVERSATION GROUP …`,
+    /// which no reader takes). The caller has verified the verb.
     pub(crate) fn try_parse_stage_file_command(&mut self) -> ParseResult<AstStmt> {
         let _depth = self.track_depth("stage_file_command")?;
 
@@ -2846,7 +2842,6 @@ impl<'a> Parser<'a> {
             .advance()
             .ok_or_eof(self.current_span(), vec!["PUT/GET/REMOVE/LIST".to_string()])?;
         let start = verb_tok.span.start;
-        let mut end = verb_tok.span.end;
         let kind = match verb_tok.lexeme(self.source).to_ascii_uppercase().as_str() {
             "PUT" => AstStageFileCommandKind::Put,
             "GET" => AstStageFileCommandKind::Get,
@@ -2861,57 +2856,178 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
+        self.skip_trivia();
+        // Where statements need no terminator, the command ends at a token
+        // that starts one (`GO`, `DELETE`).
+        let terminated = self.statement_end(self.idx);
+        let end_at = (self.idx..terminated)
+            .find(|&at| self.should_stop_scan_at_statement_start(&self.tokens[at]))
+            .unwrap_or(terminated);
 
-        // Consume the rest of the statement, capturing the `@<stage>` reference
-        // (the first run of tokens beginning with `@`, extended while adjacent).
-        let mut stage_ref_span: Option<Span> = None;
-        let mut stage_at: Option<usize> = None;
+        let (files, local_path) = match kind {
+            AstStageFileCommandKind::Put => {
+                let local_path = self.file_command_local_path(end_at);
+                self.file_command_word(end_at, "INTO");
+                (self.file_command_files(end_at), local_path)
+            }
+            AstStageFileCommandKind::Get => {
+                let files = self.file_command_files(end_at);
+                self.file_command_word(end_at, "TO");
+                (files, self.file_command_local_path(end_at))
+            }
+            AstStageFileCommandKind::Remove | AstStageFileCommandKind::List => {
+                (self.file_command_files(end_at), None)
+            }
+        };
+
+        let mut options = Vec::new();
+        let mut overwrite_span = None;
+        let mut credential = None;
+        let mut limit_span = None;
         loop {
-            let (is_terminator, tok_start, tok_end, starts_with_at) = match self.peek_non_trivia() {
-                None => break,
-                Some(tok) => (
-                    matches!(
-                        tok.kind,
-                        TokenKind::Punctuation(Punctuation::Semi) | TokenKind::Eof
-                    ) || self.should_stop_scan_at_statement_start(tok),
-                    tok.span.start,
-                    tok.span.end,
-                    tok.lexeme(self.source).starts_with('@'),
-                ),
-            };
-            if is_terminator {
+            self.skip_trivia();
+            if self.idx >= end_at {
                 break;
             }
-            match stage_ref_span {
-                None if starts_with_at => {
-                    stage_at = Some(self.idx);
-                    stage_ref_span = Some(Span {
-                        start: tok_start,
-                        end: tok_end,
-                    });
-                }
-                Some(sp) if sp.end == tok_start => {
-                    // Adjacent (no whitespace) — extend the stage path.
-                    stage_ref_span = Some(Span {
-                        start: sp.start,
-                        end: tok_end,
-                    });
-                }
-                _ => {}
+            if let Some(option) = super::copy_into::try_parse_copy_option(self) {
+                options.push(option);
+            } else if let Some(word) = self.file_command_word(end_at, "OVERWRITE") {
+                overwrite_span = Some(word);
+            } else if let Some(name) = self.file_command_credential(end_at) {
+                credential = Some(name);
+            } else if let Some(limit) = self
+                .words_end(self.idx, &["LIMIT"])
+                .filter(|&value| value < end_at)
+            {
+                limit_span = Some(self.tokens[limit].span);
+                self.idx = limit + 1;
+            } else {
+                break;
             }
-            end = tok_end;
-            self.advance()
-                .expect_invariant("token consumed in stage file command");
         }
+        let unread = self
+            .record_unparsed_secrets_of(|p| p.consume_statement_rest_before(end_at))
+            .map(|span| crate::ast::UnreadText { span });
+        let end = self
+            .last_consumed_span()
+            .map_or(verb_tok.span.end, |last| last.end);
 
         let ast = AstStageFileCommand {
             node_id: self.id_gen.next(),
             span: Span { start, end },
             kind,
-            stage_ref_span,
-            stage: stage_at.and_then(|at| self.stage_ref_at(at)),
+            files,
+            local_path,
+            options,
+            overwrite_span,
+            credential,
+            limit_span,
+            unread,
         };
         Ok(AstStmt::StageFileCommand(Box::new(ast)))
+    }
+
+    /// The word `word` at the current token, before `end_at`: consumed, its
+    /// span returned.
+    fn file_command_word(&mut self, end_at: usize, word: &str) -> Option<Span> {
+        self.skip_trivia();
+        let past = self
+            .words_end(self.idx, &[word])
+            .filter(|&past| past <= end_at)?;
+        let span = self.tokens[self.idx].span;
+        self.idx = past;
+        Some(span)
+    }
+
+    /// The client's path at the current token, before `end_at`: a string, or
+    /// `file:` and what is written against it (`file:///tmp/a.csv`).
+    fn file_command_local_path(&mut self, end_at: usize) -> Option<Span> {
+        self.skip_trivia();
+        let at = self.idx;
+        let tok = self.tokens.get(at).filter(|_| at < end_at)?;
+        let past = if tok.kind == TokenKind::Literal(LiteralKind::String) {
+            at + 1
+        } else if tok.lexeme(self.source).eq_ignore_ascii_case("file")
+            && self.tokens.get(at + 1).is_some_and(|colon| {
+                colon.kind == TokenKind::Punctuation(Punctuation::Colon)
+                    && colon.span.start == tok.span.end
+            })
+        {
+            self.gapless_run_end(at + 1, tok.span.end).min(end_at)
+        } else {
+            return None;
+        };
+        self.idx = past;
+        self.tokens_span(at, past)
+    }
+
+    /// The files at the current token, before `end_at`: a stage written bare
+    /// (`@s/a`, `@~`, `@%t`), or a string, read in place as a stage where it
+    /// holds one (`'@"my stage"/a b'`) and as a path otherwise.
+    fn file_command_files(&mut self, end_at: usize) -> Option<AstStageFiles> {
+        self.skip_trivia();
+        let at = self.idx;
+        let tok = self.tokens.get(at).filter(|_| at < end_at)?;
+        if tok.kind == TokenKind::Literal(LiteralKind::String) {
+            self.idx = at + 1;
+            return Some(self.files_in_string(tok.span));
+        }
+        if tok.lexeme(self.source) != "@" {
+            return None;
+        }
+        let past = self.gapless_run_end(at + 1, tok.span.end).min(end_at);
+        let stage = self.stage_ref_at(at);
+        self.idx = past;
+        Some(AstStageFiles::Stage {
+            span: self.tokens_span(at, past)?,
+            stage,
+        })
+    }
+
+    /// The files the string at `literal` writes: a stage where its value
+    /// starts with `@`, its name read from tokens placed where their text is
+    /// written ([`super::unload::tokens_at_source`]) and its path the rest of
+    /// the string; a path otherwise.
+    fn files_in_string(&self, literal: Span) -> AstStageFiles {
+        let decoded = self
+            .source
+            .get(literal.start as usize..literal.end as usize)
+            .and_then(|raw| crate::lexer::decode_string_literal(raw, self.dialect))
+            .filter(|decoded| decoded.closed);
+        let Some(decoded) = decoded.filter(|decoded| decoded.value.starts_with('@')) else {
+            return AstStageFiles::Path { span: literal };
+        };
+        let stage = super::unload::tokens_at_source(self.source, literal, &decoded, self.dialect)
+            .filter(|(_, written)| written.iter().all(|&as_written| as_written))
+            .and_then(|(tokens, _)| {
+                let mut reader = Parser::with_dialect(self.source, &tokens, self.dialect);
+                reader.id_gen = std::rc::Rc::clone(&self.id_gen);
+                let (_, name) = reader.stage_name_at(0)?;
+                let content_end = literal.start + decoded.content.end;
+                let path = (content_end > name.span.end).then_some(Span {
+                    start: name.span.end,
+                    end: content_end,
+                });
+                Some(crate::ast::AstStageRef { name, path })
+            });
+        AstStageFiles::Stage {
+            span: literal,
+            stage,
+        }
+    }
+
+    /// `WITH (CREDENTIAL name)` at the current token, before `end_at`:
+    /// consumed, the name returned.
+    fn file_command_credential(&mut self, end_at: usize) -> Option<crate::ast::AstObjectRef> {
+        let open = self.words_end(self.idx, &["WITH"])?;
+        let close = self.parens_end(open).filter(|&past| past <= end_at)? - 1;
+        let name_at = self.words_end(open + 1, &["CREDENTIAL"])?;
+        let (past, name) = self.object_ref_at(name_at, self.id_gen.next())?;
+        if past != close {
+            return None;
+        }
+        self.idx = close + 1;
+        Some(name)
     }
 
     /// Parse the `TRIGGERS ON <pct> PERCENT DO <action> [...]` clause.
@@ -3130,9 +3246,13 @@ impl<'a> Parser<'a> {
             start: self.tokens[open].span.end,
             end: self.tokens[close].span.start,
         };
-        let statement = crate::parser::scripting::read_tokens_whole(self, open + 1, close, |r| {
-            r.parse_statement()
-        })
+        let statement = crate::parser::scripting::read_tokens_whole(
+            self,
+            open + 1,
+            close,
+            crate::parser::scripting::WholePart::AlertCondition,
+            |r| r.parse_statement(),
+        )
         .map(Box::new)
         .map_err(|_| crate::ast::UnreadText { span: inner });
         self.idx = close + 1;
@@ -4073,9 +4193,11 @@ fn share_add_clauses(parser: &mut Parser<'_>) -> ShareAddClauses {
             break;
         }
     }
-    let from = parser.idx;
-    parser.record_unparsed_secrets_of(|p| p.consume_statement_rest());
-    clauses.unread = parser.unread_between(from, parser.idx);
+    // What is left of the statement, none at its end (a `;`, or the end of
+    // the text)
+    clauses.unread = parser
+        .record_unparsed_secrets_of(|p| p.consume_statement_rest())
+        .map(|span| crate::ast::UnreadText { span });
     clauses
 }
 

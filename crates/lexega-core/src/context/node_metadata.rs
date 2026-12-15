@@ -21,10 +21,9 @@ use serde::{Deserialize, Serialize};
 pub struct IdentKey(String);
 
 impl IdentKey {
-    /// Create a new normalized identifier key for a relation's name, an
-    /// alias or a CTE's name: unquoted names fold as the dialect folds
-    /// them; a quoted name keeps its case where the dialect makes a quoted
-    /// relation name's case significant.
+    /// Create a new normalized identifier key for a part of a relation's
+    /// name, folded as the dialect folds one ([`NameKind::Relation`]); a
+    /// name of any other kind is keyed with [`Self::new_as`].
     #[inline]
     pub fn new(s: &str) -> Self {
         Self(normalize_identifier(s))
@@ -63,18 +62,21 @@ impl std::fmt::Display for IdentKey {
     }
 }
 
+/// A part of a relation's name ([`IdentKey::new`]).
 impl From<&str> for IdentKey {
     fn from(s: &str) -> Self {
         Self::new(s)
     }
 }
 
+/// A part of a relation's name ([`IdentKey::new`]).
 impl From<String> for IdentKey {
     fn from(s: String) -> Self {
         Self::new(&s)
     }
 }
 
+/// A part of a relation's name ([`IdentKey::new`]).
 impl From<&String> for IdentKey {
     fn from(s: &String) -> Self {
         Self::new(s)
@@ -140,6 +142,21 @@ pub enum UnknownName {
     /// `schema` is the format and `name` the path; no part comes from the
     /// session.
     FilePath,
+    /// The files of a named stage (Snowflake `@db.s.stg/path`), read as a
+    /// table: the parts are the stage's.
+    Stage,
+    /// The files of a table's own stage (Snowflake `@%t`, or a load with
+    /// no `FROM`): the parts are the table's.
+    TableStage,
+    /// The files of the user's own stage (Snowflake `@~`): `name` is the
+    /// reference as written.
+    UserStage,
+    /// The files at a storage location written as a string (`'s3://…'`):
+    /// `name` is the location; no part comes from the session.
+    Location,
+    /// The result of statement `position` of a Snowflake flow (`FROM $1`):
+    /// `name` is the `$n` as written.
+    StatementResult { position: u32 },
 }
 
 impl PartialEq for TableRef {
@@ -148,18 +165,25 @@ impl PartialEq for TableRef {
         let server_eq = self.same_server(other);
 
         let db_eq = match (&self.db, &other.db) {
-            (Some(a), Some(b)) => normalize_identifier(a) == normalize_identifier(b),
+            (Some(a), Some(b)) => {
+                normalize_identifier_as(a, crate::dialect::NameKind::Relation)
+                    == normalize_identifier_as(b, crate::dialect::NameKind::Relation)
+            }
             (None, None) => true,
             _ => false,
         };
 
         let schema_eq = match (&self.schema, &other.schema) {
-            (Some(a), Some(b)) => normalize_identifier(a) == normalize_identifier(b),
+            (Some(a), Some(b)) => {
+                normalize_identifier_as(a, crate::dialect::NameKind::Relation)
+                    == normalize_identifier_as(b, crate::dialect::NameKind::Relation)
+            }
             (None, None) => true,
             _ => false,
         };
 
-        let name_eq = normalize_identifier(&self.name) == normalize_identifier(&other.name);
+        let name_eq = normalize_identifier_as(&self.name, crate::dialect::NameKind::Relation)
+            == normalize_identifier_as(&other.name, crate::dialect::NameKind::Relation);
 
         server_eq && db_eq && schema_eq && name_eq
     }
@@ -171,21 +195,25 @@ impl std::hash::Hash for TableRef {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         // Hash normalized values for consistent hashing
         match &self.server {
-            Some(server) => normalize_identifier(server).hash(state),
+            Some(server) => {
+                normalize_identifier_as(server, crate::dialect::NameKind::Relation).hash(state)
+            }
             None => None::<String>.hash(state),
         }
 
         match &self.db {
-            Some(db) => normalize_identifier(db).hash(state),
+            Some(db) => normalize_identifier_as(db, crate::dialect::NameKind::Relation).hash(state),
             None => None::<String>.hash(state),
         }
 
         match &self.schema {
-            Some(schema) => normalize_identifier(schema).hash(state),
+            Some(schema) => {
+                normalize_identifier_as(schema, crate::dialect::NameKind::Relation).hash(state)
+            }
             None => None::<String>.hash(state),
         }
 
-        normalize_identifier(&self.name).hash(state);
+        normalize_identifier_as(&self.name, crate::dialect::NameKind::Relation).hash(state);
     }
 }
 
@@ -220,6 +248,15 @@ impl TableRef {
         }
     }
 
+    /// The files at the storage location `path`, written as a string at
+    /// `span` ([`UnknownName::Location`]).
+    pub fn location(path: String, span: crate::lexer::Span) -> Self {
+        Self {
+            unknown: Some(UnknownName::Location),
+            ..Self::written(path, span)
+        }
+    }
+
     /// Whether the reference names no table the check knows
     /// ([`Self::unknown`]).
     pub fn is_unknown(&self) -> bool {
@@ -248,14 +285,17 @@ impl TableRef {
 
     /// Get the normalized key for lookups (handles case sensitivity based on quotes).
     pub fn key(&self) -> String {
-        normalize_identifier(&self.name)
+        normalize_identifier_as(&self.name, crate::dialect::NameKind::Relation)
     }
 
     /// Whether `other` names an object of the same server: both carry
     /// the same server part, or neither carries one.
     pub(crate) fn same_server(&self, other: &Self) -> bool {
         match (&self.server, &other.server) {
-            (Some(a), Some(b)) => normalize_identifier(a) == normalize_identifier(b),
+            (Some(a), Some(b)) => {
+                normalize_identifier_as(a, crate::dialect::NameKind::Relation)
+                    == normalize_identifier_as(b, crate::dialect::NameKind::Relation)
+            }
             (None, None) => true,
             (Some(_), None) | (None, Some(_)) => false,
         }
@@ -328,11 +368,27 @@ impl TableKey {
     /// folds a relation's part. The parts are the reference's own, read from
     /// SQL text where it was built (`crate::ir::utils::relation_written_parts`).
     pub fn of(table: &TableRef) -> Self {
+        Self::of_object(table, crate::dialect::NameKind::Relation)
+    }
+
+    /// The key of the object `table` names whose own name is of `own`:
+    /// each qualifier folded as a relation's part, the last as a name of
+    /// `own`.
+    pub(crate) fn of_object(table: &TableRef, own: crate::dialect::NameKind) -> Self {
         Self {
-            server: table.server.as_deref().map(IdentKey::new),
-            db: table.db.as_deref().map(IdentKey::new),
-            schema: table.schema.as_deref().map(IdentKey::new),
-            name: IdentKey::new(&table.name),
+            server: table
+                .server
+                .as_deref()
+                .map(|s| IdentKey::new_as(s, crate::dialect::NameKind::Relation)),
+            db: table
+                .db
+                .as_deref()
+                .map(|s| IdentKey::new_as(s, crate::dialect::NameKind::Relation)),
+            schema: table
+                .schema
+                .as_deref()
+                .map(|s| IdentKey::new_as(s, crate::dialect::NameKind::Relation)),
+            name: IdentKey::new_as(&table.name, own),
         }
     }
 
@@ -595,7 +651,8 @@ pub struct ColumnRef {
 impl PartialEq for ColumnRef {
     fn eq(&self, other: &Self) -> bool {
         // Use normalize_identifier for case-insensitive comparison (respects quoted identifiers)
-        let name_eq = normalize_identifier(&self.name) == normalize_identifier(&other.name);
+        let name_eq = normalize_identifier_as(&self.name, crate::dialect::NameKind::Column)
+            == normalize_identifier_as(&other.name, crate::dialect::NameKind::Column);
 
         // Compare by resolved table if both have one (ignores alias differences)
         // This makes a.id == u.id when both resolve to the same table
@@ -604,7 +661,10 @@ impl PartialEq for ColumnRef {
             (None, None) => {
                 // Neither has resolved table - fall back to qualifier comparison
                 match (&self.qualifier, &other.qualifier) {
-                    (Some(a), Some(b)) => normalize_identifier(a) == normalize_identifier(b),
+                    (Some(a), Some(b)) => {
+                        normalize_identifier_as(a, crate::dialect::NameKind::TableAlias)
+                            == normalize_identifier_as(b, crate::dialect::NameKind::TableAlias)
+                    }
                     (None, None) => true,
                     _ => false,
                 }
@@ -625,7 +685,7 @@ impl Eq for ColumnRef {}
 impl std::hash::Hash for ColumnRef {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         // Use normalize_identifier for consistent hashing (must match PartialEq)
-        normalize_identifier(&self.name).hash(state);
+        normalize_identifier_as(&self.name, crate::dialect::NameKind::Column).hash(state);
 
         // Hash by resolved table if available, otherwise by qualifier
         match &self.resolved_table {
@@ -636,7 +696,9 @@ impl std::hash::Hash for ColumnRef {
             None => {
                 0u8.hash(state); // discriminant for "no table"
                 match &self.qualifier {
-                    Some(q) => normalize_identifier(q).hash(state),
+                    Some(q) => {
+                        normalize_identifier_as(q, crate::dialect::NameKind::TableAlias).hash(state)
+                    }
                     None => None::<String>.hash(state),
                 }
             }
@@ -662,7 +724,7 @@ impl ColumnRef {
 
     /// Get the normalized key for lookups (handles case sensitivity based on quotes).
     pub fn key(&self) -> String {
-        normalize_identifier(&self.name)
+        normalize_identifier_as(&self.name, crate::dialect::NameKind::Column)
     }
 
     pub fn with_qualifier(mut self, qualifier: String) -> Self {
@@ -1931,6 +1993,50 @@ pub struct BetweenBounds {
     pub high: String,
 }
 
+/// Where an atom stands in an `OR` ([`PredicateFact::disjunct`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrOperand {
+    /// The `OR`, by its span; `OR`s nested directly in one another are one,
+    /// by the outermost's.
+    pub or: crate::lexer::Span,
+    /// How the atom stands in the operand.
+    pub standing: OperandStanding,
+}
+
+/// How an atom stands in the `OR` operand that holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperandStanding {
+    /// It is the operand: a comparison, a null test, an `IN` list.
+    Whole,
+    /// It is one of the operand's `count` conjuncts. The two atoms a
+    /// `BETWEEN` is read as are an operand's two conjuncts where the
+    /// `BETWEEN` is the operand.
+    Conjunct { count: u32 },
+    /// It lies under a `NOT` inside the operand, or in a conjunct of it
+    /// that is no atom.
+    Within,
+}
+
+impl OrOperand {
+    /// Where an expression stands that is one of `count` conjuncts of an
+    /// expression standing here.
+    pub(crate) fn conjunct(self, count: u32) -> Self {
+        let standing = match self.standing {
+            OperandStanding::Whole => OperandStanding::Conjunct { count },
+            OperandStanding::Conjunct { .. } | OperandStanding::Within => OperandStanding::Within,
+        };
+        Self { standing, ..self }
+    }
+
+    /// Where an expression stands under a `NOT` standing here.
+    pub(crate) fn within(self) -> Self {
+        Self {
+            standing: OperandStanding::Within,
+            ..self
+        }
+    }
+}
+
 /// WHERE/HAVING predicate details (structured fact)
 ///
 /// `PartialEq` is a semantic comparison.  It
@@ -1971,10 +2077,18 @@ pub struct PredicateFact {
     pub context: PredicateContext,
     /// Logical operator connecting this predicate to siblings (AND/OR/None)
     pub logical_operator: Option<LogicalOperator>,
-    /// OR branch identifier - predicates in different OR branches have different IDs.
-    /// Predicates with the same or_branch_id are connected by AND and can be checked for contradictions.
-    /// Predicates with different or_branch_ids are in separate OR branches and cannot contradict.
+    /// The conjunction the atom stands in: each operand of an `OR` has an id
+    /// of its own, and the atoms outside every `OR` share their caller's.
+    /// Predicates with the same or_branch_id are connected by AND and can be
+    /// checked for contradictions. A `NOT` is read through De Morgan: the
+    /// operands of `NOT (a OR b)` share one id, those of `NOT (a AND b)`
+    /// have one each.
     pub or_branch_id: u32,
+    /// Where the atom stands in the operand of the innermost `OR` around it,
+    /// that operand being the one `or_branch_id` names; `None` outside
+    /// every `OR`. Never serialised, and not compared.
+    #[serde(skip)]
+    pub disjunct: Option<OrOperand>,
     /// NOT-subtree isolation depth. Zero for atoms emitted outside any
     /// NOT context; non-zero unique per NOT subtree so the constraint-
     /// detection algebra can treat each NOT as opaque (e.g. `NOT NOT X

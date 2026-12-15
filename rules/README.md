@@ -1,6 +1,6 @@
 # Lexega rule corpus
 
-The built-in rules of [Lexega](https://lexega.com): 1032 predicates over the
+The built-in rules of [Lexega](https://lexega.com): 1038 predicates over the
 facts [`lexega-core`](../crates/lexega-core) extracts from a SQL statement,
 written as data in [`builtin_rules.yaml`](builtin_rules.yaml).
 
@@ -111,7 +111,7 @@ text stays unrendered. A team that wants them reported replaces
 
 ## What is in it
 
-By severity: 102 critical, 99 high, 319 medium, 204 low, 308 info.
+By severity: 103 critical, 100 high, 322 medium, 204 low, 309 info.
 
 An identifier starts with what the rule looks at: a platform (`SNW-`
 Snowflake, `MSSQL-`, `PG-` PostgreSQL, `DBX-` Databricks, `BQ-` BigQuery,
@@ -125,7 +125,7 @@ a catalog snapshot (`--catalog`).
 Every rule is evaluated. What a rule can see depends on the facts the engine
 fills.
 
-- 57 rules read a fact that needs analysis across scopes, statements or
+- 56 rules read a fact that needs analysis across scopes, statements or
   scripts. `lexega-core` on its own leaves those facts at their defaults, so
   these rules stay silent or report less precisely, and every report says how
   many rules that affects. They are listed below.
@@ -134,7 +134,7 @@ fills.
   those facts, so these rules do not fire there.
 
 <details>
-<summary>The 57 rules that read a fact needing analysis</summary>
+<summary>The 56 rules that read a fact needing analysis</summary>
 
 - `DML-MERGE-DELETE`
 - `DML-MERGE-DELETE-BY-SOURCE`
@@ -172,7 +172,6 @@ fills.
 - `Q-JOIN-NULL-CENH`
 - `Q-JOIN-TEMPORAL-CENH`
 - `Q-MULTI-TEMPORAL-CENH`
-- `Q-NONDET`
 - `Q-NULL-COUNT-CENH`
 - `Q-NULL-EQ`
 - `Q-NULL-NEQ`

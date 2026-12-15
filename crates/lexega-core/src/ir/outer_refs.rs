@@ -206,6 +206,8 @@ mod tests {
             select_span: sp(),
             span: sp(),
             hints: Vec::new(),
+            select_as: None,
+            tail: None,
         };
         assert_eq!(plan.free_outer_refs().len(), 1);
     }
@@ -248,6 +250,8 @@ mod tests {
             select_span: sp(),
             span: sp(),
             hints: Vec::new(),
+            select_as: None,
+            tail: None,
         };
         let refs = plan.free_outer_refs();
         assert_eq!(refs.len(), 3);
@@ -291,6 +295,8 @@ mod tests {
             select_span: sp(),
             span: sp(),
             hints: Vec::new(),
+            select_as: None,
+            tail: None,
         };
         let refs: Vec<_> = plan.free_outer_refs().into_iter().collect();
         assert_eq!(

@@ -406,7 +406,7 @@ fn test_alter_bare_add_routes_to_add_column() {
     let cols = alter_add_columns(sql);
     assert_eq!(cols.len(), 1);
     assert_eq!(slice(sql, cols[0].name_span.expect("name")), "v2");
-    assert_eq!(slice(sql, cols[0].type_span.expect("type")), "INT ");
+    assert_eq!(slice(sql, cols[0].type_span.expect("type")), "INT");
 }
 
 fn alter_has_add_column_action(sql: &str) -> bool {

@@ -430,6 +430,69 @@ pub fn adapter_dialect(adapter_type: &str) -> Option<&'static str> {
         .map(|(_, dialect)| *dialect)
 }
 
+/// The dialect the SQL of a dbt project is read in: the one the run gives,
+/// else that of its profile's adapter, else the default.
+#[derive(Debug, Clone)]
+pub enum ProjectReading {
+    /// The run gives the dialect: the adapter's own, or the adapter's is not
+    /// known.
+    Given(crate::dialect::DialectRef),
+    /// The run gives a dialect other than the one the adapter's SQL is
+    /// written in.
+    GivenOverAdapter {
+        given: crate::dialect::DialectRef,
+        adapter: String,
+        written_in: crate::dialect::DialectRef,
+    },
+    /// The run gives none: the dialect of the profile's adapter.
+    Adapter {
+        adapter: String,
+        dialect: crate::dialect::DialectRef,
+    },
+    /// The run gives none and no dialect is known for the project: its
+    /// adapter is one no dialect reads, or (`None`) no profile gives one.
+    /// The project is read in the default dialect.
+    NotKnown { adapter: Option<String> },
+}
+
+impl ProjectReading {
+    /// The reading of a project whose profile's adapter is `adapter`, the
+    /// run giving `given`.
+    pub fn new(given: Option<&crate::dialect::DialectRef>, adapter: Option<&str>) -> Self {
+        let written_in = adapter
+            .and_then(adapter_dialect)
+            .and_then(crate::dialect::dialect_from_name);
+        match (given, adapter, written_in) {
+            (Some(given), Some(adapter), Some(written_in)) if given.name() != written_in.name() => {
+                ProjectReading::GivenOverAdapter {
+                    given: given.clone(),
+                    adapter: adapter.to_string(),
+                    written_in,
+                }
+            }
+            (Some(given), _, _) => ProjectReading::Given(given.clone()),
+            (None, Some(adapter), Some(dialect)) => ProjectReading::Adapter {
+                adapter: adapter.to_string(),
+                dialect,
+            },
+            (None, adapter, None) => ProjectReading::NotKnown {
+                adapter: adapter.map(str::to_string),
+            },
+            (None, None, Some(_)) => ProjectReading::NotKnown { adapter: None },
+        }
+    }
+
+    /// The dialect the project is read in; `None`: the default.
+    pub fn dialect(&self) -> Option<crate::dialect::DialectRef> {
+        match self {
+            ProjectReading::Given(dialect)
+            | ProjectReading::GivenOverAdapter { given: dialect, .. }
+            | ProjectReading::Adapter { dialect, .. } => Some(dialect.clone()),
+            ProjectReading::NotKnown { .. } => None,
+        }
+    }
+}
+
 /// The database and schema a table named without them is one of under a
 /// target of the adapter `adapter_type` naming `database` and `schema`:
 /// those, where the adapter's connection opens there

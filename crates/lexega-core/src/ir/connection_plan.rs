@@ -38,6 +38,8 @@ pub struct ConnectionPlan {
     /// The principal `ALTER CONNECTION … [SET] OWNER TO <principal>` makes
     /// the connection's owner; `None` for any other statement.
     pub(crate) new_owner: Option<super::privilege_plan::PrivilegeGrantee>,
+    /// The name `RENAME TO` gives the object.
+    pub renamed_to: Option<ConnectionTarget>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -78,6 +80,7 @@ pub fn lower_create_connection_to_connection_plan(
     source: &str,
 ) -> ConnectionPlan {
     ConnectionPlan {
+        renamed_to: None,
         action: ConnectionAction::Create,
         target: Some(target_from_span(source, s.connection_name_span)),
         options: ConnectionOptions {
@@ -94,6 +97,7 @@ pub fn lower_create_connection_to_connection_plan(
                     source,
                     entry.key_span,
                     entry.value.as_ref(),
+                    entry.value_span,
                     false,
                 )
             })
@@ -121,6 +125,7 @@ pub fn lower_alter_connection_to_connection_plan(
                     source,
                     entry.key_span,
                     entry.value.as_ref(),
+                    entry.value_span,
                     false,
                 )
             })
@@ -132,6 +137,16 @@ pub fn lower_alter_connection_to_connection_plan(
         | AlterConnectionAction::Primary { .. } => Vec::new(),
     };
     ConnectionPlan {
+        renamed_to: match &s.action {
+            AlterConnectionAction::RenameTo { new_name_span, .. } => {
+                Some(target_from_span(source, *new_name_span))
+            }
+            AlterConnectionAction::OwnerTo { .. }
+            | AlterConnectionAction::Options { .. }
+            | AlterConnectionAction::EnableFailover { .. }
+            | AlterConnectionAction::DisableFailover { .. }
+            | AlterConnectionAction::Primary { .. } => None,
+        },
         action: ConnectionAction::Alter,
         target: Some(target_from_span(source, s.connection_name_span)),
         options: ConnectionOptions::default(),
@@ -161,6 +176,7 @@ pub fn lower_drop_connection_to_connection_plan(
     source: &str,
 ) -> ConnectionPlan {
     ConnectionPlan {
+        renamed_to: None,
         action: ConnectionAction::Drop,
         target: Some(target_from_span(source, s.connection_name_span)),
         options: ConnectionOptions {

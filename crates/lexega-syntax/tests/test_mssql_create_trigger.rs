@@ -314,7 +314,7 @@ fn a_trigger_lists_the_events_it_fires_on() {
         ),
         (
             "CREATE TRIGGER t ON DATABASE FOR CREATE_TABLE AS BEGIN SELECT 1; END;",
-            vec![E::Named],
+            vec![E::Named(lexega_syntax::lexer::Span { start: 33, end: 45 })],
         ),
     ] {
         let stmts = parse_mssql(sql);

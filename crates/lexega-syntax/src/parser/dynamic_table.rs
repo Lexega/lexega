@@ -446,6 +446,7 @@ fn time_travel_end(clause: &crate::ast::AstTimeTravelClause) -> u32 {
         crate::ast::AstTimeTravelClause::SnowflakeAtBefore(at) => at.span.end,
         crate::ast::AstTimeTravelClause::ForSystemTime(system_time) => system_time.span.end,
         crate::ast::AstTimeTravelClause::DatabricksAsOf(as_of) => as_of.span.end,
+        crate::ast::AstTimeTravelClause::AsOfTimestamp(as_of) => as_of.span.end,
     }
 }
 

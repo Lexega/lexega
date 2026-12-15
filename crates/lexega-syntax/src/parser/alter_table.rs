@@ -160,6 +160,7 @@ impl<'a> Parser<'a> {
                         kind: crate::ast::AstNamedTableAction::RefreshSchedule,
                         span,
                         name_span: None,
+                        location_spans: Vec::new(),
                         unread: None,
                     },
                 };
@@ -574,6 +575,12 @@ impl<'a> Parser<'a> {
             let lead = self.named_table_action_lead(first_idx);
             let read_to =
                 lead.and_then(|(named, past)| self.named_action_end(first_idx, past, named));
+            // The action as its syntax gives it, where it was read so.
+            let lead = match read_to {
+                Some((_, named)) => Some((named, ())),
+                None => lead.map(|(named, _)| (named, ())),
+            };
+            let read_to = read_to.map(|(end, _)| end);
             let (span, unread) = match read_to {
                 Some(end) => {
                     self.leave_at_action_end(end)?;
@@ -592,6 +599,58 @@ impl<'a> Parser<'a> {
                 Some((named, _)) => AstAlterTableActionKind::NamedAction {
                     kind: named,
                     span,
+                    location_spans: match named {
+                        crate::ast::AstNamedTableAction::SetLocation
+                        | crate::ast::AstNamedTableAction::AddPartition
+                        | crate::ast::AstNamedTableAction::PartitionMaintenance => {
+                            self.location_literals_in(first_idx, self.idx)
+                        }
+                        crate::ast::AstNamedTableAction::DropConstraint
+                        | crate::ast::AstNamedTableAction::DropIndex
+                        | crate::ast::AstNamedTableAction::DropForeignKey
+                        | crate::ast::AstNamedTableAction::DropCheck
+                        | crate::ast::AstNamedTableAction::DropPartition
+                        | crate::ast::AstNamedTableAction::DropPeriod
+                        | crate::ast::AstNamedTableAction::DropSystemVersioning
+                        | crate::ast::AstNamedTableAction::DropPrivacyPolicy
+                        | crate::ast::AstNamedTableAction::AddPrimaryKey
+                        | crate::ast::AstNamedTableAction::AddUnique
+                        | crate::ast::AstNamedTableAction::AddCheck
+                        | crate::ast::AstNamedTableAction::AddIndex
+                        | crate::ast::AstNamedTableAction::AddPeriod
+                        | crate::ast::AstNamedTableAction::AddDefault
+                        | crate::ast::AstNamedTableAction::CheckConstraint
+                        | crate::ast::AstNamedTableAction::NocheckConstraint
+                        | crate::ast::AstNamedTableAction::EnableTrigger
+                        | crate::ast::AstNamedTableAction::DisableTrigger
+                        | crate::ast::AstNamedTableAction::ChangeTracking
+                        | crate::ast::AstNamedTableAction::FiletableNamespace
+                        | crate::ast::AstNamedTableAction::Rebuild
+                        | crate::ast::AstNamedTableAction::RenameIndex
+                        | crate::ast::AstNamedTableAction::RenameConstraint
+                        | crate::ast::AstNamedTableAction::AlterIndex
+                        | crate::ast::AstNamedTableAction::AlterConstraint
+                        | crate::ast::AstNamedTableAction::ValidateConstraint
+                        | crate::ast::AstNamedTableAction::TableOption
+                        | crate::ast::AstNamedTableAction::Inherit
+                        | crate::ast::AstNamedTableAction::NoInherit
+                        | crate::ast::AstNamedTableAction::ReplicaIdentity
+                        | crate::ast::AstNamedTableAction::Distribution
+                        | crate::ast::AstNamedTableAction::RuleState
+                        | crate::ast::AstNamedTableAction::SearchOptimization
+                        | crate::ast::AstNamedTableAction::DropUnique
+                        | crate::ast::AstNamedTableAction::ResetOptions
+                        | crate::ast::AstNamedTableAction::RowLevelSecurity
+                        | crate::ast::AstNamedTableAction::KeysState
+                        | crate::ast::AstNamedTableAction::DropFeature { .. }
+                        | crate::ast::AstNamedTableAction::PredictiveOptimization
+                        | crate::ast::AstNamedTableAction::RefreshSchedule
+                        | crate::ast::AstNamedTableAction::ReplaceColumns
+                        | crate::ast::AstNamedTableAction::AppendFrom
+                        | crate::ast::AstNamedTableAction::RefreshFiles
+                        | crate::ast::AstNamedTableAction::AddFiles
+                        | crate::ast::AstNamedTableAction::RemoveFiles => Vec::new(),
+                    },
                     unread,
                     name_span: match named {
                         crate::ast::AstNamedTableAction::Inherit
@@ -605,6 +664,8 @@ impl<'a> Parser<'a> {
                         | crate::ast::AstNamedTableAction::DropCheck
                         | crate::ast::AstNamedTableAction::DropPartition
                         | crate::ast::AstNamedTableAction::DropPeriod
+                        | crate::ast::AstNamedTableAction::DropSystemVersioning
+                        | crate::ast::AstNamedTableAction::DropPrivacyPolicy
                         | crate::ast::AstNamedTableAction::AddPrimaryKey
                         | crate::ast::AstNamedTableAction::AddUnique
                         | crate::ast::AstNamedTableAction::AddCheck
@@ -634,7 +695,7 @@ impl<'a> Parser<'a> {
                         | crate::ast::AstNamedTableAction::ResetOptions
                         | crate::ast::AstNamedTableAction::RowLevelSecurity
                         | crate::ast::AstNamedTableAction::KeysState
-                        | crate::ast::AstNamedTableAction::DropFeature
+                        | crate::ast::AstNamedTableAction::DropFeature { .. }
                         | crate::ast::AstNamedTableAction::ReplaceColumns
                         | crate::ast::AstNamedTableAction::SetLocation
                         | crate::ast::AstNamedTableAction::RefreshSchedule
@@ -652,7 +713,11 @@ impl<'a> Parser<'a> {
             kind
         };
 
-        let action_end = self.peek().map(|t| t.span.start).unwrap_or(action_start);
+        // The action ends at the last token it took, at the end of the input
+        // too, where no token follows it.
+        let action_end = self
+            .last_consumed_span()
+            .map_or(action_start, |last| last.end.max(action_start));
         let span = Span {
             start: action_start,
             end: action_end,
@@ -850,13 +915,13 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// The columns a `DROP COLUMN` names, `COLUMN` (`column_span`)
-    /// consumed: `[IF EXISTS]` and the columns, then `CASCADE` or `RESTRICT`
-    /// after one name or a list in parentheses.
+    /// The columns a `DROP [COLUMN]` names, `COLUMN` (`column_span`, where
+    /// written) consumed: `[IF EXISTS]` and the columns, then `CASCADE` or
+    /// `RESTRICT` after one name or a list in parentheses.
     fn parse_dropped_columns(
         &mut self,
         drop_span: Option<Span>,
-        column_span: Span,
+        column_span: Option<Span>,
     ) -> ParseResult<AstAlterTableActionKind> {
         let start = self.current_span().start;
         self.consume_if_exists();
@@ -879,13 +944,68 @@ impl<'a> Parser<'a> {
         };
         Ok(AstAlterTableActionKind::DropColumn {
             drop_span,
-            column_span: Some(column_span),
+            column_span,
             columns_span: Span { start, end },
             columns,
         })
     }
 
+    /// Whether the columns of a `DROP` with `COLUMN` left out start at the
+    /// current token, the `DROP` at `drop_at`, where the dialect reads a
+    /// word there as a column's name
+    /// ([`crate::dialect::Dialect::table_drop_name`]): after `[IF EXISTS]`,
+    /// a list in parentheses, or a name the dialect does not reserve. A word
+    /// that leads another drop ([`Self::named_table_action_lead`]) is that
+    /// drop where more of it is written after the word; alone, it names a
+    /// column.
+    fn dropped_columns_lead_here(&self, drop_at: usize) -> bool {
+        match self.dialect.table_drop_name() {
+            crate::dialect::TableDropName::Column => {}
+            crate::dialect::TableDropName::NoColumn => return false,
+        }
+        let at = self
+            .words_end(self.idx, &["IF", "EXISTS"])
+            .unwrap_or(self.idx);
+        if self.parens_end(at).is_some() {
+            return true;
+        }
+        // A word the dialect reserves names no column unquoted.
+        let reserved = self.tokens.get(at).is_some_and(|word| {
+            matches!(
+                word.kind,
+                TokenKind::Keyword(_)
+                    | TokenKind::Identifier {
+                        kind: crate::lexer::IdentifierKind::Unquoted,
+                        ..
+                    }
+            ) && self.dialect.is_reserved_keyword(word.lexeme(self.source))
+        });
+        !reserved
+            && self.name_span_at(at, NamePosition::Object).is_some()
+            && (self.named_table_action_lead(drop_at).is_none()
+                || self.drop_word_alone_before(at + 1))
+    }
+
+    /// Whether a word after `DROP` stands alone before token `k`: the
+    /// action ends there (a comma, the statement's end, a statement after
+    /// it), or a column drop's `RESTRICT` or `CASCADE` follows.
+    fn drop_word_alone_before(&self, k: usize) -> bool {
+        let Some(next) = crate::parser::principal::next_non_trivia_idx(self.tokens, k) else {
+            return true;
+        };
+        matches!(
+            self.tokens[next].kind,
+            TokenKind::Eof
+                | TokenKind::Punctuation(Punctuation::Semi)
+                | TokenKind::Punctuation(Punctuation::Comma)
+        ) || self
+            .any_words_end(next, &[&["CASCADE"], &["RESTRICT"]])
+            .is_some()
+            || self.starts_statement(next, crate::parser::core::StatementContext::Recovery)
+    }
+
     fn parse_drop_action(&mut self) -> ParseResult<AstAlterTableActionKind> {
+        let drop_at = self.idx;
         let drop_tok = self
             .advance()
             .expect_invariant("DROP keyword consumed after caller match");
@@ -927,7 +1047,7 @@ impl<'a> Parser<'a> {
                 let col_tok = self
                     .advance()
                     .expect_invariant("COLUMN keyword consumed after match in parse_drop_action");
-                return self.parse_dropped_columns(drop_span, col_tok.span);
+                return self.parse_dropped_columns(drop_span, Some(col_tok.span));
             } else if tok.lexeme(self.source).eq_ignore_ascii_case("CONSTRAINT") {
                 let constraint_tok = self.advance().expect_invariant(
                     "CONSTRAINT keyword consumed after match in parse_drop_action",
@@ -975,22 +1095,35 @@ impl<'a> Parser<'a> {
                     constraint_span: Some(constraint_tok.span),
                     name_span,
                 });
-            } else if tok.lexeme(self.source).eq_ignore_ascii_case("CLUSTERING") {
+            } else if self
+                .words_end(self.idx, &["STORAGE", "LIFECYCLE", "POLICY"])
+                .is_some()
+            {
+                // Snowflake's "ALTER TABLE [ IF EXISTS ] <name> DROP STORAGE
+                // LIFECYCLE POLICY".
+                let mut word = || {
+                    Some(
+                        self.advance()
+                            .expect_invariant("STORAGE LIFECYCLE POLICY matched above")
+                            .span,
+                    )
+                };
+                let (storage_span, lifecycle_span, policy_span) = (word(), word(), word());
+                return Ok(AstAlterTableActionKind::DropStorageLifecyclePolicy {
+                    drop_span,
+                    storage_span,
+                    lifecycle_span,
+                    policy_span,
+                });
+            } else if self.words_end(self.idx, &["CLUSTERING", "KEY"]).is_some() {
                 let clustering_tok = self
                     .advance()
                     .expect_invariant("CLUSTERING keyword consumed after match");
-                let key_span = if let Some(k) = self.peek_non_trivia() {
-                    if k.lexeme(self.source).eq_ignore_ascii_case("KEY") {
-                        let kt = self
-                            .advance()
-                            .expect_invariant("KEY keyword consumed after match");
-                        Some(kt.span)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let key_span = Some(
+                    self.advance()
+                        .expect_invariant("KEY keyword consumed after match")
+                        .span,
+                );
 
                 return Ok(AstAlterTableActionKind::DropClusteringKey {
                     drop_span,
@@ -1053,6 +1186,11 @@ impl<'a> Parser<'a> {
                     behavior_span,
                 });
             }
+        }
+
+        // `DROP [IF EXISTS] column`, `COLUMN` left out.
+        if self.dropped_columns_lead_here(drop_at) {
+            return self.parse_dropped_columns(drop_span, None);
         }
 
         // T-SQL's `DROP [IF EXISTS] constraint_name`.
@@ -1654,6 +1792,25 @@ impl<'a> Parser<'a> {
 
     /// The table a `[NO] INHERIT` or `APPEND FROM` action whose first
     /// token is at `i` names.
+    /// The string, quotes included, after each `LOCATION` in the tokens
+    /// `from..to`.
+    fn location_literals_in(&self, from: usize, to: usize) -> Vec<Span> {
+        (from..to)
+            .filter(|&i| self.word_at(i, "LOCATION"))
+            .filter_map(|i| {
+                let literal = self
+                    .one_literal_at(i + 1)
+                    .filter(|literal| self.literal_ends(literal))?;
+                let first = self.tokens.get(literal.first)?.span;
+                let last = self.tokens.get(literal.past.checked_sub(1)?)?.span;
+                Some(Span {
+                    start: first.start,
+                    end: last.end,
+                })
+            })
+            .collect()
+    }
+
     fn inherited_table_at(&self, i: usize) -> Option<Span> {
         let past =
             self.any_words_end(i, &[&["INHERIT"], &["NO", "INHERIT"], &["APPEND", "FROM"]])?;
@@ -1784,20 +1941,21 @@ impl<'a> Parser<'a> {
     }
 
     /// The index past the named action at `i`, its leading words ending at
-    /// `past`, where its syntax ends. `None` where it is not written so.
+    /// `past`, where its syntax ends, with the action as its syntax gives it.
+    /// `None` where it is not written so.
     pub(crate) fn named_action_end(
         &mut self,
         i: usize,
         past: usize,
         named: crate::ast::AstNamedTableAction,
-    ) -> Option<usize> {
+    ) -> Option<(usize, crate::ast::AstNamedTableAction)> {
         use crate::ast::AstNamedTableAction as N;
         let names_or_all = |p: &Self, k: usize| {
             p.words_end(k, &["ALL"])
                 .or_else(|| p.comma_list_end(k, |j| p.object_name_end(j)))
         };
         let literal = |p: &Self, k: usize| p.literal_end(k);
-        match named {
+        let end = match named {
             N::DropConstraint | N::DropIndex | N::DropForeignKey | N::DropCheck | N::DropUnique => {
                 let k = self.words_end(past, &["IF", "EXISTS"]).unwrap_or(past);
                 let k = self.parens_end(k).or_else(|| self.object_name_end(k))?;
@@ -1814,9 +1972,13 @@ impl<'a> Parser<'a> {
                 .words_end(past, &["FOR", "SYSTEM_TIME"])
                 .and_then(|k| self.parens_end(k)),
             N::DropPeriod => self.words_end(past, &["FOR", "SYSTEM_TIME"]),
+            // "ALTER TABLE t DROP SYSTEM VERSIONING;".
+            N::DropSystemVersioning => Some(past),
+            // "DROP PRIVACY POLICY <policy_name>".
+            N::DropPrivacyPolicy => self.object_name_end(past),
             N::AddPartition => {
                 if let Some(k) = self.words_end(past, &["PARTITIONS"]) {
-                    return self.number_end(k);
+                    return self.number_end(k).map(|end| (end, named));
                 }
                 let mut k = past;
                 loop {
@@ -1826,16 +1988,16 @@ impl<'a> Parser<'a> {
                     }
                     match self.words_end(k, &["PARTITION"]) {
                         Some(next) => k = next,
-                        None => return Some(k),
+                        None => return Some((k, named)),
                     }
                 }
             }
             N::DropPartition => {
                 if let Some(k) = self.words_end(past, &["LOCATION"]) {
-                    return literal(self, k);
+                    return literal(self, k).map(|end| (end, named));
                 }
                 let Some(mut k) = self.parens_end(past) else {
-                    return names_or_all(self, past);
+                    return names_or_all(self, past).map(|end| (end, named));
                 };
                 while let Some(next) = self
                     .comma_at(k)
@@ -1870,7 +2032,7 @@ impl<'a> Parser<'a> {
             N::AlterIndex => {
                 let k = self.object_name_end(past)?;
                 if let Some(k) = self.any_words_end(k, &[&["VISIBLE"], &["INVISIBLE"]]) {
-                    return Some(k);
+                    return Some((k, named));
                 }
                 let k = self.words_end(k, &["REBUILD"])?;
                 let k = self.words_end(k, &["NONCLUSTERED"]).unwrap_or(k);
@@ -1893,10 +2055,10 @@ impl<'a> Parser<'a> {
                 }),
             N::Distribution => {
                 if self.words_end(i, &["ALTER", "DISTKEY"]).is_some() {
-                    return self.object_name_end(past);
+                    return self.object_name_end(past).map(|end| (end, named));
                 }
                 if self.words_end(i, &["ALTER", "ENCODE"]).is_some() {
-                    return self.words_end(past, &["AUTO"]);
+                    return self.words_end(past, &["AUTO"]).map(|end| (end, named));
                 }
                 if self.words_end(i, &["ALTER", "DISTSTYLE"]).is_some() {
                     return self
@@ -1904,7 +2066,8 @@ impl<'a> Parser<'a> {
                         .or_else(|| {
                             self.words_end(past, &["KEY", "DISTKEY"])
                                 .and_then(|k| self.object_name_end(k))
-                        });
+                        })
+                        .map(|end| (end, named));
                 }
                 self.parens_end(past)
                     .or_else(|| self.any_words_end(past, &[&["AUTO"], &["NONE"]]))
@@ -1939,9 +2102,22 @@ impl<'a> Parser<'a> {
                 Some(_) => self.any_words_end(past, &[&["ENABLE"], &["DISABLE"], &["INHERIT"]]),
                 None => Some(past),
             },
-            N::DropFeature => {
+            N::DropFeature { .. } => {
                 let k = literal(self, past).or_else(|| self.object_name_end(past))?;
-                Some(self.words_end(k, &["TRUNCATE", "HISTORY"]).unwrap_or(k))
+                return Some(match self.words_end(k, &["TRUNCATE", "HISTORY"]) {
+                    Some(end) => (
+                        end,
+                        N::DropFeature {
+                            truncates_history: true,
+                        },
+                    ),
+                    None => (
+                        k,
+                        N::DropFeature {
+                            truncates_history: false,
+                        },
+                    ),
+                });
             }
             N::SetLocation => literal(self, past),
             N::RefreshSchedule => self.refresh_schedule_end(i),
@@ -1957,7 +2133,8 @@ impl<'a> Parser<'a> {
                         .unwrap_or(k),
                 )
             }
-        }
+        };
+        end.map(|end| (end, named))
     }
 
     /// Leaves the parser at `end`, where the syntax of the action just
@@ -2255,11 +2432,17 @@ impl<'a> Parser<'a> {
 
     /// The index past what follows `ADD {PRIMARY KEY | UNIQUE}` at `i`.
     fn key_constraint_end(&self, i: usize) -> Option<usize> {
+        self.key_constraint_at(i).map(|(end, _)| end)
+    }
+
+    /// [`Self::key_constraint_end`], and the `(` of the key's index options
+    /// (`WITH (…)`) where they are written.
+    fn key_constraint_at(&self, i: usize) -> Option<(usize, Option<usize>)> {
         // PostgreSQL `USING INDEX name`.
         if let Some(k) = self.words_end(i, &["USING", "INDEX"]) {
             return self
                 .object_name_end(k)
-                .map(|k| self.constraint_options_end(k));
+                .map(|k| (self.constraint_options_end(k), None));
         }
         let k = self
             .any_words_end(
@@ -2283,14 +2466,42 @@ impl<'a> Parser<'a> {
                 using(k).unwrap_or(k)
             }
         };
-        let k = self.index_parameters_end(self.parens_end(k)?);
+        let (k, options) = self.index_parameters_at(self.parens_end(k)?);
         let k = self.filegroup_end(k).unwrap_or(k);
-        Some(self.constraint_options_end(self.index_options_end(k)))
+        Some((
+            self.constraint_options_end(self.index_options_end(k)),
+            options,
+        ))
+    }
+
+    /// The entries of the index options (`WITH (…)`) of the table key
+    /// constraint at `i`, `[CONSTRAINT name] {PRIMARY KEY | UNIQUE} …`;
+    /// empty where none are written.
+    pub(crate) fn table_key_options(&mut self, i: usize) -> Vec<crate::ast::AstTableProperty> {
+        let open = self
+            .constraint_body_starts(i)
+            .into_iter()
+            .flatten()
+            .find_map(|at| {
+                let k = self.any_words_end(at, &[&["PRIMARY", "KEY"], &["UNIQUE"]])?;
+                self.key_constraint_at(k).map(|(_, options)| options)
+            })
+            .flatten();
+        match open {
+            Some(open) => self.property_list_entries(open),
+            None => Vec::new(),
+        }
     }
 
     /// The index past `[INCLUDE (…)] [WITH {FILLFACTOR = n | (…)}] [USING
     /// INDEX TABLESPACE name]` at `i`.
     pub(crate) fn index_parameters_end(&self, i: usize) -> usize {
+        self.index_parameters_at(i).0
+    }
+
+    /// [`Self::index_parameters_end`], and the `(` of its `WITH (…)` where
+    /// one is written.
+    pub(crate) fn index_parameters_at(&self, i: usize) -> (usize, Option<usize>) {
         let k = self
             .words_end(i, &["INCLUDE"])
             .and_then(|at| self.parens_end(at))
@@ -2299,23 +2510,36 @@ impl<'a> Parser<'a> {
             .words_end(k, &["WITH", "FILLFACTOR"])
             .and_then(|at| self.eq_value_end(at))
             .unwrap_or(k);
-        let k = self.with_parens_end(k).unwrap_or(k);
-        self.words_end(k, &["USING", "INDEX", "TABLESPACE"])
+        let (k, options) = match self.with_parens_end(k) {
+            Some(past) => (past, Some(k + 1)),
+            None => (k, None),
+        };
+        let k = self
+            .words_end(k, &["USING", "INDEX", "TABLESPACE"])
             .and_then(|at| self.object_name_end(at))
-            .unwrap_or(k)
+            .unwrap_or(k);
+        (k, options)
     }
 
     /// The index past the table constraint at `i`, `[CONSTRAINT [IF NOT
     /// EXISTS] [name]]` and what it constrains, where its syntax ends.
     /// `None` where it is not written so.
     pub(crate) fn table_constraint_end(&mut self, i: usize) -> Option<usize> {
+        let [named, unnamed] = self.constraint_body_starts(i);
+        named
+            .and_then(|body| self.constraint_body_end(body))
+            .or_else(|| unnamed.and_then(|body| self.constraint_body_end(body)))
+    }
+
+    /// Where the body of the table constraint at `i` starts: past its
+    /// `CONSTRAINT [IF NOT EXISTS] name`, else past `CONSTRAINT [IF NOT
+    /// EXISTS]` alone; at `i` where no `CONSTRAINT` is written.
+    fn constraint_body_starts(&self, i: usize) -> [Option<usize>; 2] {
         let Some(k) = self.words_end(i, &["CONSTRAINT"]) else {
-            return self.constraint_body_end(i);
+            return [Some(i), None];
         };
         let k = self.words_end(k, &["IF", "NOT", "EXISTS"]).unwrap_or(k);
-        self.object_name_end(k)
-            .and_then(|body| self.constraint_body_end(body))
-            .or_else(|| self.constraint_body_end(k))
+        [self.object_name_end(k), Some(k)]
     }
 
     /// [`Self::table_constraint_end`] past the constraint's name.
@@ -2528,6 +2752,30 @@ impl<'a> Parser<'a> {
     /// `TABLESPACE name`. The value of an option whose word also starts a
     /// statement (`COMMENT ON`, `CHECKSUM TABLE`) is never a word.
     pub(crate) fn stored_table_option_end(&self, i: usize) -> Option<usize> {
+        if let Some(k) = self.words_end(i, &["TABLESPACE"]) {
+            let k = self.eq_value_end(k).or_else(|| self.object_name_end(k))?;
+            return Some(
+                self.any_words_end(k, &[&["STORAGE", "DISK"], &["STORAGE", "MEMORY"]])
+                    .unwrap_or(k),
+            );
+        }
+        let value = |k: usize| self.eq_value_end(k).or_else(|| self.template_word_end(k));
+        if let Some(k) = self.any_words_end(i, &[&["COMMENT"], &["CHECKSUM"], &["UNION"]]) {
+            return value(k).or_else(|| self.literal_end(k)).or_else(|| {
+                if self.is_word_at(k) {
+                    None
+                } else {
+                    self.option_value_end(k)
+                }
+            });
+        }
+        self.valued_table_option_at(i).map(|(_, past)| past)
+    }
+
+    /// The option at `i` one of MySQL's table option keys writes, its `=`
+    /// optional (`ENGINE [=] InnoDB`, `DEFAULT CHARSET = utf8mb4`): the
+    /// index past its key and the index past its value.
+    pub(crate) fn valued_table_option_at(&self, i: usize) -> Option<(usize, usize)> {
         const VALUED: &[&[&str]] = &[
             &["AUTOEXTEND_SIZE"],
             &["AUTO_INCREMENT"],
@@ -2559,25 +2807,12 @@ impl<'a> Parser<'a> {
             &["CHARSET"],
             &["COLLATE"],
         ];
-        if let Some(k) = self.words_end(i, &["TABLESPACE"]) {
-            let k = self.eq_value_end(k).or_else(|| self.object_name_end(k))?;
-            return Some(
-                self.any_words_end(k, &[&["STORAGE", "DISK"], &["STORAGE", "MEMORY"]])
-                    .unwrap_or(k),
-            );
-        }
-        let value = |k: usize| self.eq_value_end(k).or_else(|| self.template_word_end(k));
-        if let Some(k) = self.any_words_end(i, &[&["COMMENT"], &["CHECKSUM"], &["UNION"]]) {
-            return value(k).or_else(|| self.literal_end(k)).or_else(|| {
-                if self.is_word_at(k) {
-                    None
-                } else {
-                    self.option_value_end(k)
-                }
-            });
-        }
         let k = self.any_words_end(i, VALUED)?;
-        value(k).or_else(|| self.option_value_end(k))
+        let past = self
+            .eq_value_end(k)
+            .or_else(|| self.template_word_end(k))
+            .or_else(|| self.option_value_end(k))?;
+        Some((k, past))
     }
 
     /// The index past the change of partitions at `i`, its leading words
@@ -2755,6 +2990,8 @@ impl<'a> Parser<'a> {
             (&["DROP", "PARTITION"], N::DropPartition),
             (&["DROP", "IF", "EXISTS", "PARTITION"], N::DropPartition),
             (&["DROP", "PERIOD"], N::DropPeriod),
+            (&["DROP", "SYSTEM", "VERSIONING"], N::DropSystemVersioning),
+            (&["DROP", "PRIVACY", "POLICY"], N::DropPrivacyPolicy),
             (&["ADD", "PRIMARY", "KEY"], N::AddPrimaryKey),
             (&["ADD", "UNIQUE"], N::AddUnique),
             (&["ADD", "CHECK"], N::AddCheck),
@@ -2852,7 +3089,12 @@ impl<'a> Parser<'a> {
             (&["ROW", "LEVEL", "SECURITY"], N::RowLevelSecurity),
             (&["ENABLE", "KEYS"], N::KeysState),
             (&["DISABLE", "KEYS"], N::KeysState),
-            (&["DROP", "FEATURE"], N::DropFeature),
+            (
+                &["DROP", "FEATURE"],
+                N::DropFeature {
+                    truncates_history: false,
+                },
+            ),
             (
                 &["ENABLE", "PREDICTIVE", "OPTIMIZATION"],
                 N::PredictiveOptimization,
@@ -3113,16 +3355,12 @@ impl<'a> Parser<'a> {
                 .lexeme(self.source)
                 .eq_ignore_ascii_case("TBLPROPERTIES")
             {
-                let tblproperties_tok = self.advance().expect_invariant("TBLPROPERTIES consumed");
-                let tblproperties_span = Some(tblproperties_tok.span);
-                self.record_option_list_secrets(self.idx);
-                let properties = self.property_list_entries(self.idx);
-                let list_end = self.parens_end(self.idx).unwrap_or(self.idx);
+                let list = self.tblproperties_list(false);
                 return Ok(AstAlterTableActionKind::SetTblProperties {
                     set_span,
-                    tblproperties_span,
-                    properties_span: self.consume_action_text(list_end)?,
-                    properties,
+                    tblproperties_span: Some(list.keyword),
+                    properties_span: self.consume_action_text(list.list_end)?,
+                    properties: list.entries,
                 });
             }
             // BigQuery: SET OPTIONS (key=value, ...)
@@ -3300,45 +3538,17 @@ impl<'a> Parser<'a> {
                 .lexeme(self.source)
                 .eq_ignore_ascii_case("TBLPROPERTIES")
             {
-                let tblproperties_tok = self.advance().expect_invariant("TBLPROPERTIES consumed");
-                let tblproperties_span = Some(tblproperties_tok.span);
-                // Check for optional IF EXISTS
-                let if_exists_span = if let Some(if_tok) = self.peek_non_trivia() {
-                    if matches!(if_tok.kind, TokenKind::Keyword(Keyword::If)) {
-                        let if_start = if_tok.span.start;
-                        self.advance(); // consume IF
-                        if let Some(exists_tok) = self.peek_non_trivia() {
-                            if matches!(exists_tok.kind, TokenKind::Keyword(Keyword::Exists)) {
-                                let exists_end = exists_tok.span.end;
-                                self.advance(); // consume EXISTS
-                                Some(Span {
-                                    start: if_start,
-                                    end: exists_end,
-                                })
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let keys = self
-                    .property_list_entries(self.idx)
-                    .into_iter()
-                    .map(|entry| entry.key_span)
-                    .collect();
-                let list_end = self.parens_end(self.idx).unwrap_or(self.idx);
+                let list = self.tblproperties_list(true);
                 return Ok(AstAlterTableActionKind::UnsetTblProperties {
                     unset_span,
-                    tblproperties_span,
-                    if_exists_span,
-                    keys_span: self.consume_action_text(list_end)?,
-                    keys,
+                    tblproperties_span: Some(list.keyword),
+                    if_exists_span: list.if_exists,
+                    keys_span: self.consume_action_text(list.list_end)?,
+                    keys: list
+                        .entries
+                        .into_iter()
+                        .map(|entry| entry.key_span)
+                        .collect(),
                 });
             }
         }
@@ -3481,7 +3691,7 @@ impl<'a> Parser<'a> {
         let start = start_tok.span.start;
         // A later item of T-SQL's `DROP` list: `{COLUMN | CONSTRAINT} [IF EXISTS] …`.
         if start_tok.lexeme(self.source).eq_ignore_ascii_case("COLUMN") {
-            return self.parse_dropped_columns(None, start_tok.span);
+            return self.parse_dropped_columns(None, Some(start_tok.span));
         }
         if start_tok
             .lexeme(self.source)
@@ -4637,7 +4847,10 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            type_end = self.peek().map(|t| t.span.start).unwrap_or(type_start);
+            // The type ends at its last token, at the end of the input too.
+            type_end = self
+                .last_consumed_span()
+                .map_or(type_start, |last| last.end.max(type_start));
             Some(Span {
                 start: type_start,
                 end: type_end,
@@ -4866,7 +5079,11 @@ impl<'a> Parser<'a> {
             };
         }
         let definition = definition.map(Box::new);
-        let end = self.peek().map(|t| t.span.start).unwrap_or(type_end);
+        // The column ends at the last token it took, at the end of the input
+        // too.
+        let end = self
+            .last_consumed_span()
+            .map_or(type_end, |last| last.end.max(type_end));
 
         Ok(AstAlterTableColumnDef {
             node_id: self.id_gen.next(),

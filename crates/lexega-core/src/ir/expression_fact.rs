@@ -411,6 +411,16 @@ pub fn scalar_to_expression_fact(
             operator: op.as_sql_str().to_string(),
             operand: Box::new(scalar_to_expression_fact(arg, bindings, scan_index)),
         },
+        // A row, as `RowCmp`'s left row is: a `ROW` of its elements.
+        ScalarExpr::Row { elements, .. } => ExpressionFact::Function {
+            name: "ROW".to_string(),
+            args: elements
+                .iter()
+                .map(|e| scalar_to_expression_fact(e, bindings, scan_index))
+                .collect(),
+            is_distinct: false,
+            non_values: Vec::new(),
+        },
         ScalarExpr::FuncCall {
             func,
             args,
@@ -644,6 +654,7 @@ pub fn scalar_to_expression_fact(
                         // remains structurally faithful.
                         accessor_parts.push("<expr>".to_string());
                     }
+                    FieldStep::Slice { .. } => accessor_parts.push("<slice>".to_string()),
                 }
             }
             let access = ExpressionFact::Access {
@@ -800,7 +811,7 @@ fn walk_for_subquery_tables(plan: &RelPlan, out: &mut Vec<String>) {
             super::plan::InsertSource::Values(p) | super::plan::InsertSource::Query(p) => {
                 walk_for_subquery_tables(p, out)
             }
-            super::plan::InsertSource::DefaultValues => {}
+            super::plan::InsertSource::DefaultValues | super::plan::InsertSource::FromClient => {}
         },
         RelPlan::Merge { source, .. } | RelPlan::MultiInsert { source, .. } => {
             walk_for_subquery_tables(source, out)

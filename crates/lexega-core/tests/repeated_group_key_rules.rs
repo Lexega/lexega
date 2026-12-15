@@ -85,7 +85,7 @@ fn a_volatile_subquery_item_named_by_a_group_key_is_non_deterministic() {
         );
         let findings = analyze_query_facts(&sql).expect("analyzes");
         let ids = rule_ids(&findings);
-        assert!(ids.contains(&"Q-NONDET"), "GROUP BY {by}: {ids:?}");
+        assert!(ids.contains(&"Q-AGG-NONDET"), "GROUP BY {by}: {ids:?}");
         assert!(ids.contains(&"Q-SUBQ-SCALAR"), "GROUP BY {by}: {ids:?}");
     }
 }

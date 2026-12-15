@@ -913,7 +913,9 @@ fn differing_paths(
     match (a, b) {
         (Value::Object(x), Value::Object(y)) => {
             let keys = x.keys().chain(y.keys().filter(|k| !x.contains_key(*k)));
-            for key in keys.filter(|k| k.as_str() != "statement_preview") {
+            // Both quote the statement's text: the preview as written, the
+            // identity as its digest
+            for key in keys.filter(|k| !matches!(k.as_str(), "statement_preview" | "identity")) {
                 let (p, q) = (x.get(key), y.get(key));
                 differing_paths(
                     p.unwrap_or(&Value::Null),

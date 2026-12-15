@@ -23,7 +23,8 @@ option_table! {
         PrComment = Declaration::flag("--pr-comment")
             .help(&["Post the review as a pull/merge-request comment (CI)"]),
         Impact = Declaration::flag("--impact")
-            .help(&["Name the columns downstream that still derive from a column the change removes, read from the SQL files under the paths at HEAD. A dbt model's removal finding names the models still reading the column without it"]),
+            .help(&["Name the columns downstream that still derive from a column the change removes: for a dbt model, from the project's models; otherwise from the SQL files under the paths at HEAD"])
+            .offered(Capability::Impact),
         Format(text) = FORMAT
             .help(&["Stdout format: markdown (default), text, json, yaml, sarif, gl-sast, both"]),
         MinSeverity(text) = MIN_SEVERITY.help(&[MIN_SEVERITY_HELP]),

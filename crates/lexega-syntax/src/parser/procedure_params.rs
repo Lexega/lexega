@@ -14,8 +14,9 @@
 //! | Dialect      | Shape                                                          |
 //! |--------------|----------------------------------------------------------------|
 //! | T-SQL        | `@name TYPE [= default] [OUTPUT\|OUT\|READONLY]`                |
-//! | PostgreSQL   | `[IN\|OUT\|INOUT\|VARIADIC] [name] TYPE [DEFAULT expr]`         |
-//! | Snowflake    | `name TYPE [DEFAULT expr]` (no OUT — return via RETURNS)        |
+//! | PostgreSQL   | `[mode] [name] TYPE [DEFAULT expr]` or `name mode TYPE …`,      |
+//! |              | mode `IN\|OUT\|INOUT\|VARIADIC`                                  |
+//! | Snowflake    | `name [IN\|INPUT\|OUT\|OUTPUT] TYPE [DEFAULT expr]`              |
 //! | MySQL        | `[IN\|OUT\|INOUT] name TYPE`                                    |
 //! | BigQuery     | `[name] TYPE`                                                   |
 //! | Databricks   | `name TYPE`                                                     |
@@ -64,26 +65,183 @@ pub fn parse_procedure_params(
     out
 }
 
-/// The arguments a `DROP` of a routine lists at `params_span`, parentheses
-/// included. Every dialect that lists them writes `[mode] [name] type`, the
-/// shape of a PostgreSQL parameter; a list of types alone is that shape
-/// with neither.
-pub(crate) fn parse_dropped_routine_args(
-    params_span: Span,
-    source: &str,
-    tokens: &[Token],
-    id_gen: &crate::ast::NodeIdGenerator,
-) -> Vec<AstProcedureParam> {
-    parse_procedure_params(
-        params_span,
-        source,
-        tokens,
-        ProcedureParamGrammar::LeadingModeOptionalName,
-        id_gen,
-    )
+/// The argument list a statement that names a routine writes after its
+/// name (`GRANT … ON FUNCTION`, `DROP`, `ALTER`), which tells overloads apart.
+pub(crate) struct RoutineSignature {
+    /// The index past its `)`.
+    pub(crate) past: usize,
+    /// Its `(`.
+    pub(crate) lparen_span: Span,
+    /// Its `)`.
+    pub(crate) rparen_span: Span,
+    /// Its span, parentheses included.
+    pub(crate) span: Span,
+    /// Its arguments. Every dialect that lists them writes `[mode] [name]
+    /// type`, the shape of a PostgreSQL parameter; a list of types alone is
+    /// that shape with neither. `Err` where an argument is not written so,
+    /// its type read by the dialect's type grammar: the text inside the
+    /// parentheses, unread.
+    pub(crate) params: Result<Vec<AstProcedureParam>, crate::ast::UnreadText>,
 }
 
 impl crate::parser::core::Parser<'_> {
+    /// The signature whose `(` is at `open`; nothing is consumed. `None`
+    /// where no `(` is there, or its statement ends before a `)` closes it.
+    pub(crate) fn routine_signature_at(&mut self, open: usize) -> Option<RoutineSignature> {
+        let past = self.parens_end(open)?;
+        let close = past - 1;
+        let (lparen_span, rparen_span) = (self.tokens[open].span, self.tokens[close].span);
+        let span = Span {
+            start: lparen_span.start,
+            end: rparen_span.end,
+        };
+        let params = match self.signature_arguments_read(open + 1, close) {
+            true => Ok(parse_procedure_params(
+                span,
+                self.source,
+                self.tokens,
+                ProcedureParamGrammar::LeadingModeOptionalName,
+                &self.id_gen,
+            )),
+            false => Err(crate::ast::UnreadText {
+                span: Span {
+                    start: self.tokens[open + 1].span.start,
+                    end: self.tokens[close - 1].span.end,
+                },
+            }),
+        };
+        Some(RoutineSignature {
+            past,
+            lparen_span,
+            rparen_span,
+            span,
+            params,
+        })
+    }
+
+    /// Whether the tokens from `at` to the `)` at `close` are arguments
+    /// `[mode] [name] type`, separated by commas, each type as the
+    /// dialect's type grammar reads one ([`Self::data_type_end`]), or
+    /// PostgreSQL's `column%TYPE`; none is a list of none. An aggregate's
+    /// signature is `*`, or lists the arguments it orders by after `ORDER
+    /// BY`, first or after its direct ones.
+    fn signature_arguments_read(&mut self, mut at: usize, close: usize) -> bool {
+        if at == close {
+            return true;
+        }
+        let every_row = self
+            .tokens
+            .get(at)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Operator(Operator::Star)));
+        if every_row && at + 1 == close {
+            return true;
+        }
+        let type_end = |p: &mut Self, k: usize| {
+            p.data_type_end(k)
+                .map(|end| p.words_end(end, &["%", "TYPE"]).unwrap_or(end))
+                .filter(|&end| {
+                    end == close || p.comma_at(end) || p.words_end(end, &["ORDER", "BY"]).is_some()
+                })
+        };
+        let mut ordered = false;
+        if let Some(k) = self.words_end(at, &["ORDER", "BY"]) {
+            at = k;
+            ordered = true;
+        }
+        loop {
+            let after_mode = self.any_words_end(at, PG_MODES).filter(|&k| k < close);
+            let mut end = None;
+            for k in after_mode.into_iter().chain(std::iter::once(at)) {
+                if let Some(typed) = type_end(self, k) {
+                    end = Some(typed);
+                    break;
+                }
+                let named = self
+                    .tokens
+                    .get(k)
+                    .is_some_and(|name| self.can_be_identifier_token(name));
+                if let Some(typed) = named.then(|| type_end(self, k + 1)).flatten() {
+                    end = Some(typed);
+                    break;
+                }
+                // `name mode type`, where no mode is written first.
+                let moded = (named && after_mode.is_none())
+                    .then(|| self.any_words_end(k + 1, PG_MODES))
+                    .flatten()
+                    .filter(|&m| m < close);
+                if let Some(typed) = moded.and_then(|m| type_end(self, m)) {
+                    end = Some(typed);
+                    break;
+                }
+            }
+            let Some(end) = end else {
+                return false;
+            };
+            if end == close {
+                return true;
+            }
+            if self.comma_at(end) {
+                at = end + 1;
+                continue;
+            }
+            match self.words_end(end, &["ORDER", "BY"]).filter(|_| !ordered) {
+                Some(k) => {
+                    at = k;
+                    ordered = true;
+                }
+                None => return false,
+            }
+        }
+    }
+
+    /// The signature at the current token ([`Self::routine_signature_at`]),
+    /// consumed; an error where none is written whole there.
+    pub(crate) fn parse_routine_signature(
+        &mut self,
+    ) -> crate::error::ParseResult<RoutineSignature> {
+        self.skip_trivia();
+        let signature = self.routine_signature_at(self.idx).ok_or_else(|| {
+            crate::error::ParseError::new(
+                self.current_span(),
+                crate::error::ParseErrorKind::InvalidStatement {
+                    message: "Expected a routine's argument list in parentheses".to_string(),
+                },
+            )
+        })?;
+        self.idx = signature.past;
+        Ok(signature)
+    }
+
+    /// The signature an `ALTER FUNCTION` or `ALTER PROCEDURE` writes after
+    /// the routine's name, where a `(` is there, consumed
+    /// ([`Self::parse_routine_signature`]); arguments that do not read are
+    /// kept in `extras`, unread.
+    pub(crate) fn parse_altered_routine_signature(
+        &mut self,
+        extras: &mut Vec<crate::ast::types::AstUnknownClause>,
+    ) -> crate::error::ParseResult<(Option<Span>, Option<Vec<AstProcedureParam>>)> {
+        let open = self
+            .peek_non_trivia()
+            .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)));
+        if !open {
+            return Ok((None, None));
+        }
+        let signature = self.parse_routine_signature()?;
+        let params = match signature.params {
+            Ok(params) => Some(params),
+            Err(text) => {
+                extras.push(crate::ast::types::AstUnknownClause {
+                    node_id: self.id_gen.next(),
+                    introducer: None,
+                    text,
+                    kind: crate::ast::types::UnknownKind::Clause,
+                });
+                None
+            }
+        };
+        Ok((Some(signature.span), params))
+    }
+
     /// The parameters written at `params_span` ([`parse_procedure_params`]),
     /// each initializer read as the expression it is where it is one. The
     /// initializer of a parameter whose name says secret is a value given
@@ -108,6 +266,10 @@ impl crate::parser::core::Parser<'_> {
         params
     }
 }
+
+/// PostgreSQL's argument modes, the two-word `IN OUT` (gram.y's
+/// `arg_class`: `IN_P OUT_P`, INOUT) before `IN`.
+const PG_MODES: &[&[&str]] = &[&["IN", "OUT"], &["IN"], &["OUT"], &["INOUT"], &["VARIADIC"]];
 
 /// One parameter declaration: its span, from its first token to its
 /// last, and its words.
@@ -302,6 +464,13 @@ fn parse_tsql_param(
     } else {
         return None;
     };
+    // `@parameter AS type`.
+    if toks
+        .get(idx)
+        .is_some_and(|t| t.0.eq_ignore_ascii_case("AS"))
+    {
+        idx += 1;
+    }
     let typ = toks.get(idx).cloned();
     if typ.is_some() {
         idx += 1;
@@ -311,10 +480,12 @@ fn parse_tsql_param(
     let _ = default_after_eq;
     // Mode keyword: scan remaining tokens for OUTPUT / OUT.
     let mut mode = ProcedureParamMode::In;
-    for (lex, _) in &toks[idx..] {
+    let mut mode_span = None;
+    for (lex, span) in &toks[idx..] {
         let up = lex.to_ascii_uppercase();
         if up == "OUTPUT" || up == "OUT" {
             mode = ProcedureParamMode::Out;
+            mode_span = Some(*span);
             break;
         }
     }
@@ -324,6 +495,7 @@ fn parse_tsql_param(
         name_span: name.map(|n| n.1),
         type_span: typ.map(|t| t.1),
         mode,
+        mode_span,
         default_expr: None,
         default_span: default_span(toks, sec),
     })
@@ -340,29 +512,8 @@ fn parse_pg_param(
     if toks.is_empty() {
         return None;
     }
-    let mut idx = 0usize;
-    let mut mode = ProcedureParamMode::In;
-    if let Some(first) = toks.get(idx) {
-        match first.0.to_ascii_uppercase().as_str() {
-            "IN" => {
-                mode = ProcedureParamMode::In;
-                idx += 1;
-            }
-            "OUT" => {
-                mode = ProcedureParamMode::Out;
-                idx += 1;
-            }
-            "INOUT" => {
-                mode = ProcedureParamMode::InOut;
-                idx += 1;
-            }
-            "VARIADIC" => {
-                mode = ProcedureParamMode::Variadic;
-                idx += 1;
-            }
-            _ => {}
-        }
-    }
+    let leading = pg_mode_words(toks);
+    let idx = leading.map_or(0, |(_, words)| words);
     // After the mode keyword: either `name type` or `type` (unnamed OUT),
     // the type of as many words as are written before an initializer. A
     // first word that starts a type is the name only where a second does.
@@ -371,12 +522,34 @@ fn parse_pg_param(
         return None;
     }
     let words = before_initializer(remaining);
-    let named =
-        words.len() >= 2 && (!is_pg_builtin_type(&words[0].0) || is_pg_builtin_type(&words[1].0));
-    let (name_span, type_span) = if named {
-        (Some(words[0].1), words_span(&words[1..]))
-    } else {
-        (None, words_span(words))
+    // `name mode type`: PostgreSQL 16 reads `(x OUT int)` as an OUT
+    // parameter x; Redshift: "Name and mode are optional and their position
+    // can be switched".
+    let trailing = match leading {
+        None => words
+            .get(1..)
+            .and_then(pg_mode_words)
+            .filter(|(_, moded)| words.len() > 1 + moded),
+        Some(_) => None,
+    };
+    let mode = leading
+        .or(trailing)
+        .map_or(ProcedureParamMode::In, |(mode, _)| mode);
+    let mode_span = match (leading, trailing) {
+        (Some((_, moded)), _) => words_span(&toks[..moded]),
+        (None, Some((_, moded))) => words_span(&words[1..1 + moded]),
+        (None, None) => None,
+    };
+    let (name_span, type_span) = match trailing {
+        Some((_, moded)) => (Some(words[0].1), words_span(&words[1 + moded..])),
+        None => {
+            let named = words.len() >= 2
+                && (!is_pg_builtin_type(&words[0].0) || is_pg_builtin_type(&words[1].0));
+            match named {
+                true => (Some(words[0].1), words_span(&words[1..])),
+                false => (None, words_span(words)),
+            }
+        }
     };
     Some(AstProcedureParam {
         node_id: id_gen.next(),
@@ -384,9 +557,41 @@ fn parse_pg_param(
         name_span,
         type_span,
         mode,
+        mode_span,
         default_expr: None,
         default_span: default_span(toks, sec),
     })
+}
+
+/// The mode `words` begin with, where they begin with one, and how many
+/// words it is: PostgreSQL's `IN OUT` is INOUT, as PostgreSQL 16 reads
+/// `(x IN OUT int)` and `(IN OUT x int)`.
+fn pg_mode_words(words: &[(String, Span)]) -> Option<(ProcedureParamMode, usize)> {
+    let first = pg_mode(&words.first()?.0)?;
+    let then_out = words
+        .get(1)
+        .is_some_and(|(second, _)| second.eq_ignore_ascii_case("OUT"));
+    match (first, then_out) {
+        (ProcedureParamMode::In, true) => Some((ProcedureParamMode::InOut, 2)),
+        (
+            ProcedureParamMode::In
+            | ProcedureParamMode::Out
+            | ProcedureParamMode::InOut
+            | ProcedureParamMode::Variadic,
+            _,
+        ) => Some((first, 1)),
+    }
+}
+
+/// The mode the PostgreSQL word `lex` writes, where it writes one.
+fn pg_mode(lex: &str) -> Option<ProcedureParamMode> {
+    match lex.to_ascii_uppercase().as_str() {
+        "IN" => Some(ProcedureParamMode::In),
+        "OUT" => Some(ProcedureParamMode::Out),
+        "INOUT" => Some(ProcedureParamMode::InOut),
+        "VARIADIC" => Some(ProcedureParamMode::Variadic),
+        _ => None,
+    }
 }
 
 /// Whether `lex`, a length or array suffix left out, is a word a PostgreSQL
@@ -427,7 +632,8 @@ fn is_pg_builtin_type(lex: &str) -> bool {
     )
 }
 
-/// Snowflake: `name TYPE [DEFAULT expr]`.
+/// Snowflake: `name [IN | INPUT | OUT | OUTPUT] TYPE [DEFAULT expr]`; "IN
+/// and INPUT are synonymous".
 fn parse_snowflake_param(
     sec: &ParamSection,
     _source: &str,
@@ -438,13 +644,24 @@ fn parse_snowflake_param(
         return None;
     }
     let name_span = Some(toks[0].1);
-    let type_span = words_span(before_initializer(&toks[1..]));
+    let words = before_initializer(&toks[1..]);
+    let mode = match words {
+        [(word, _), _, ..] => match word.to_ascii_uppercase().as_str() {
+            "IN" | "INPUT" => Some(ProcedureParamMode::In),
+            "OUT" | "OUTPUT" => Some(ProcedureParamMode::Out),
+            _ => None,
+        },
+        [] | [_] => None,
+    };
+    let type_span = words_span(&words[usize::from(mode.is_some())..]);
+    let mode_span = mode.and(words.first()).map(|(_, span)| *span);
     Some(AstProcedureParam {
         node_id: id_gen.next(),
         span: sec.span,
         name_span,
         type_span,
-        mode: ProcedureParamMode::In,
+        mode: mode.unwrap_or(ProcedureParamMode::In),
+        mode_span,
         default_expr: None,
         default_span: default_span(toks, sec),
     })
@@ -482,18 +699,21 @@ fn parse_mysql_param(
     if remaining.is_empty() {
         return None;
     }
+    let mode_span = toks.get(..idx).and_then(words_span);
     Some(AstProcedureParam {
         node_id: id_gen.next(),
         span: sec.span,
         name_span: Some(remaining[0].1),
         type_span: remaining.get(1).map(|t| t.1),
         mode,
+        mode_span,
         default_expr: None,
         default_span: default_span(toks, sec),
     })
 }
 
-/// BigQuery: `[name] TYPE`.
+/// BigQuery: `[IN|OUT|INOUT] [name] TYPE`, a mode written only before a
+/// name.
 fn parse_bq_param(
     sec: &ParamSection,
     _source: &str,
@@ -503,6 +723,27 @@ fn parse_bq_param(
     if toks.is_empty() {
         return None;
     }
+    // `[IN | OUT | INOUT] name type`: neither word is reserved, so a
+    // leading one is a mode only where a name and a type follow it. A
+    // parameter named `out` of a type of several words (`STRUCT<a INT64>`,
+    // `ANY TYPE`) has no name after it.
+    let mode = match before_initializer(toks) {
+        [(word, _), (name, _), (first, _), rest @ ..]
+            if bq_plain_name(name)
+                && first.starts_with(|c: char| c.is_ascii_alphabetic())
+                && !bq_any_type(name, first, rest) =>
+        {
+            match word.to_ascii_uppercase().as_str() {
+                "IN" => Some(ProcedureParamMode::In),
+                "OUT" => Some(ProcedureParamMode::Out),
+                "INOUT" => Some(ProcedureParamMode::InOut),
+                _ => None,
+            }
+        }
+        [] | [_] | [_, _] | [_, _, _, ..] => None,
+    };
+    let mode_span = mode.and(toks.first()).map(|(_, span)| *span);
+    let toks = &toks[usize::from(mode.is_some())..];
     let (name_span, type_span) = if toks.len() >= 2 {
         (Some(toks[0].1), Some(toks[1].1))
     } else {
@@ -513,10 +754,25 @@ fn parse_bq_param(
         span: sec.span,
         name_span,
         type_span,
-        mode: ProcedureParamMode::In,
+        mode: mode.unwrap_or(ProcedureParamMode::In),
+        mode_span,
         default_expr: None,
         default_span: default_span(toks, sec),
     })
+}
+
+/// Whether `word` is a BigQuery name written plain or quoted in backticks:
+/// a parameter's name, not the start of a type.
+fn bq_plain_name(word: &str) -> bool {
+    let quoted = word.len() >= 2 && word.starts_with('`') && word.ends_with('`');
+    let plain = word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    quoted || plain
+}
+
+/// Whether `name`, `first` and `rest` are the type `ANY TYPE` alone.
+fn bq_any_type(name: &str, first: &str, rest: &[(String, Span)]) -> bool {
+    rest.is_empty() && name.eq_ignore_ascii_case("ANY") && first.eq_ignore_ascii_case("TYPE")
 }
 
 #[cfg(test)]

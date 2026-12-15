@@ -1631,13 +1631,7 @@ impl<'a> Parser<'a> {
             placed.push((text.len(), part));
             text.push_str(written);
         }
-        let secrets: Vec<std::ops::Range<usize>> = crate::secrets::url_password_ranges(&text)
-            .into_iter()
-            .chain(crate::secrets::written_connection_string_secret_values(
-                &text,
-            ))
-            .filter(|secret| !secret.is_empty())
-            .collect();
+        let secrets = crate::secrets::written_secret_ranges(&text);
         for secret in secrets {
             for &(at, part) in &placed {
                 let part_end = at + (part.end - part.start) as usize;
@@ -2212,7 +2206,13 @@ impl<'a> Parser<'a> {
         else {
             return;
         };
-        let fold = |name: &str| crate::dialect::normalize_identifier_in(self.dialect, name);
+        let fold = |name: &str| {
+            crate::dialect::normalize_identifier_in(
+                self.dialect,
+                name,
+                crate::dialect::NameKind::Routine,
+            )
+        };
         if fold(called) != fold("set_config") {
             return;
         }

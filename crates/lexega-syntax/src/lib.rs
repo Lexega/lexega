@@ -91,7 +91,16 @@ pub fn parse_sql(src: &str) -> ParseResult<AstScript> {
 
 /// Parse SQL source into an AST script using a specific dialect.
 pub fn parse_sql_with_dialect(src: &str, dialect: &dyn Dialect) -> ParseResult<AstScript> {
-    let tokens = lexer::tokenize_with_dialect(src, dialect).tokens;
+    parse_sql_with_jinja(src, dialect, lexer::JinjaDelimiters::Blocks)
+}
+
+/// [`parse_sql_with_dialect`], reading `{{`, `{%` and `{#` as `jinja` says.
+pub fn parse_sql_with_jinja(
+    src: &str,
+    dialect: &dyn Dialect,
+    jinja: lexer::JinjaDelimiters,
+) -> ParseResult<AstScript> {
+    let tokens = lexer::tokenize_with_jinja(src, dialect, jinja).tokens;
     parser::try_parse_script_with_dialect(src, &tokens, dialect)
 }
 
@@ -113,7 +122,7 @@ pub fn format_sql(src: &str) -> ParseResult<String> {
 /// Format SQL with custom configuration.
 pub fn format_sql_with_config(src: &str, config: &FormatterConfig) -> ParseResult<String> {
     // Parse the SQL into a script using the dialect from config
-    let lex_result = lexer::tokenize_with_dialect(src, config.dialect.as_ref());
+    let lex_result = lexer::tokenize_with_jinja(src, config.dialect.as_ref(), config.jinja);
     let script =
         parser::try_parse_script_with_dialect(src, &lex_result.tokens, config.dialect.as_ref())?;
 
@@ -244,8 +253,19 @@ fn verify_formatting_impl_with_dialect(
     formatted: &str,
     dialect: &dyn dialect::Dialect,
 ) -> Result<(), String> {
-    let orig_tokens = lexer::tokenize_with_dialect(original, dialect).tokens;
-    let fmt_tokens = lexer::tokenize_with_dialect(formatted, dialect).tokens;
+    verify_formatting_safe_reading(original, formatted, dialect, lexer::JinjaDelimiters::Blocks)
+}
+
+/// [`verify_formatting_safe_with_dialect`], reading `{{`, `{%` and `{#` in
+/// both texts as `jinja` says.
+pub fn verify_formatting_safe_reading(
+    original: &str,
+    formatted: &str,
+    dialect: &dyn dialect::Dialect,
+    jinja: lexer::JinjaDelimiters,
+) -> Result<(), String> {
+    let orig_tokens = lexer::tokenize_with_jinja(original, dialect, jinja).tokens;
+    let fmt_tokens = lexer::tokenize_with_jinja(formatted, dialect, jinja).tokens;
     verify_token_streams(original, formatted, &orig_tokens, &fmt_tokens, dialect)
 }
 

@@ -338,6 +338,7 @@ impl ChainLevel {
             | Op::RegexNotMatchI
             | Op::Exponent
             | Op::BitwiseNot
+            | Op::Positive
             | Op::Assign
             | Op::QueryMatch
             | Op::JsonExistsAny
@@ -403,7 +404,11 @@ pub(crate) fn infix_binding_power(
         TokenKind::Keyword(Keyword::Like)
         | TokenKind::Keyword(Keyword::Ilike)
         | TokenKind::Keyword(Keyword::Rlike)
-        | TokenKind::Keyword(Keyword::Regexp) => Some((30, 31)),
+        | TokenKind::Keyword(Keyword::Regexp)
+        | TokenKind::Operator(Operator::TildeTilde)
+        | TokenKind::Operator(Operator::TildeTildeStar)
+        | TokenKind::Operator(Operator::BangTildeTilde)
+        | TokenKind::Operator(Operator::BangTildeTildeStar) => Some((30, 31)),
 
         // Addition/subtraction and string concatenation (left-associative)
         // || as concat (Snowflake/PG) binds at arithmetic level
@@ -489,7 +494,11 @@ pub(crate) fn compound_predicate_binding_power(tok: &Token) -> Option<(u8, u8)> 
         | TokenKind::Keyword(Keyword::Like)
         | TokenKind::Keyword(Keyword::Ilike)
         | TokenKind::Keyword(Keyword::Rlike)
-        | TokenKind::Keyword(Keyword::Regexp) => Some((30, 31)),
+        | TokenKind::Keyword(Keyword::Regexp)
+        | TokenKind::Operator(crate::lexer::Operator::TildeTilde)
+        | TokenKind::Operator(crate::lexer::Operator::TildeTildeStar)
+        | TokenKind::Operator(crate::lexer::Operator::BangTildeTilde)
+        | TokenKind::Operator(crate::lexer::Operator::BangTildeTildeStar) => Some((30, 31)),
         _ => None,
     }
 }
@@ -530,7 +539,66 @@ pub(crate) fn is_expr_terminator(tok: &Token, paren_depth: i32) -> bool {
 }
 
 // Implementation methods will be added here via:
+/// The parts of an `INTERVAL` literal after its keyword.
+struct IntervalTail {
+    /// The end of its last token.
+    end: u32,
+    value: Span,
+    leading: Option<Span>,
+    trailing: Option<Span>,
+}
+
 impl<'a> Parser<'a> {
+    /// Close the parenthesised statement `stmt` that `lparen` opens: a
+    /// statement a Snowflake `RESULTSET` takes as its value (`EXECUTE
+    /// IMMEDIATE`, `CALL`), held as a parenthesised query is, so walkers
+    /// reach it through the expression.
+    pub(crate) fn close_statement_value(
+        &mut self,
+        lparen: &Token,
+        lparen_token_id: crate::cst::TokenId,
+        stmt: AstStmt,
+    ) -> ParseResult<AstExpr> {
+        let rparen = match self.advance() {
+            Some(tok) if matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen)) => tok,
+            Some(tok) => {
+                return Err(ParseError::unexpected_token(
+                    tok.span,
+                    vec![")".to_string()],
+                    Parser::token_description(tok, self.source),
+                ))
+            }
+            None => {
+                return Err(ParseError::new(
+                    lparen.span,
+                    ParseErrorKind::UnexpectedEof {
+                        expected: vec![")".to_string()],
+                    },
+                ))
+            }
+        };
+        let span = Span {
+            start: lparen.span.start,
+            end: rparen.span.end,
+        };
+        let r_paren = self.last_token_id();
+        let syntax_id = self
+            .syntax_arena
+            .alloc_subquery(crate::syntax::SyntaxSubquery {
+                l_paren: lparen_token_id,
+                select_span: stmt.span(),
+                r_paren,
+                span,
+                inner: None,
+            });
+        Ok(AstExpr::ScalarSubquery {
+            syntax_id,
+            subquery: Box::new(stmt),
+            span,
+            node_id: self.id_gen.next(),
+        })
+    }
+
     /// Whether the `EXISTS` at `i` is the array function
     /// `exists(<array>, <lambda>)`: its parentheses hold no query and no
     /// template expression.
@@ -576,14 +644,17 @@ impl<'a> Parser<'a> {
     /// after them in view: `a.b` before a `(` stays a name. `None` where
     /// they are not one expression. The current token is left where it is.
     pub(crate) fn expr_of_tokens(&mut self, first: usize, past: usize) -> Option<AstExpr> {
-        let (all, at) = (self.tokens, self.idx);
-        self.tokens = all.get(..past)?;
+        if past > self.tokens.len() {
+            return None;
+        }
+        let at = self.idx;
         self.idx = first;
-        let expr = self.try_read(|p| {
-            let expr = p.parse_expr_without_recovery()?;
-            (p.idx == past).then_some(expr)
+        let expr = self.with_hard_limit(past, |p| {
+            p.try_read(|p| {
+                let expr = p.parse_expr_without_recovery()?;
+                (p.idx == past).then_some(expr)
+            })
         });
-        self.tokens = all;
         self.idx = at;
         expr
     }
@@ -902,7 +973,9 @@ impl<'a> Parser<'a> {
     /// followed by its unit (`INTERVAL n + 1 DAY`, as BigQuery, MySQL and
     /// Databricks write a count). Returns the end byte offset of the last
     /// consumed token.
-    fn parse_interval_literal_tail(&mut self) -> ParseResult<u32> {
+    /// The value and units of an `INTERVAL` after its keyword, consumed:
+    /// the index's end, the value's span, the unit and the unit after `TO`.
+    fn parse_interval_literal_tail(&mut self) -> ParseResult<IntervalTail> {
         let value_tok = self.peek().ok_or_else(|| {
             ParseError::unexpected_eof(
                 self.current_span(),
@@ -915,6 +988,9 @@ impl<'a> Parser<'a> {
                 | TokenKind::Literal(crate::lexer::LiteralKind::Number)
         );
 
+        let value_start = value_tok.span.start;
+        let mut leading = None;
+        let mut trailing = None;
         let mut end = if literal_value {
             self.advance()
                 .expect_invariant("interval value after peek")
@@ -940,6 +1016,10 @@ impl<'a> Parser<'a> {
             }
             count.span().end
         };
+        let value = Span {
+            start: value_start,
+            end,
+        };
 
         // Optionally consume time unit (DAY, HOUR, MONTH, YEAR, SECOND, MINUTE, etc.)
         // These are typically identifiers or keywords
@@ -949,6 +1029,7 @@ impl<'a> Parser<'a> {
                     .advance()
                     .expect_invariant("time unit token after peek");
                 end = unit.span.end;
+                leading = Some(unit.span);
 
                 // Check for range form: unit TO unit (e.g., HOUR TO SECOND)
                 if let Some(to_tok) = self.peek() {
@@ -961,6 +1042,7 @@ impl<'a> Parser<'a> {
                                 let end_unit =
                                     self.advance().expect_invariant("end time unit after peek");
                                 end = end_unit.span.end;
+                                trailing = Some(end_unit.span);
                             } else {
                                 // TO was not followed by a time unit — restore
                                 self.idx = save_idx;
@@ -974,7 +1056,12 @@ impl<'a> Parser<'a> {
             }
         }
 
-        Ok(end)
+        Ok(IntervalTail {
+            end,
+            value,
+            leading,
+            trailing,
+        })
     }
 
     /// Try to parse an ODBC escape clause in expression position:
@@ -1116,18 +1203,21 @@ impl<'a> Parser<'a> {
                 Ok(inner)
             }
             OdbcExprIntro::Interval => {
-                self.parse_interval_literal_tail()?;
+                let tail = self.parse_interval_literal_tail()?;
                 let rcurly_span = self.expect_odbc_rcurly()?;
-                // Same treatment as the native INTERVAL literal: an opaque
-                // string literal emitted verbatim; the span (and thus the
-                // literal text consumers read) includes the braces.
+                // Same treatment as the native INTERVAL literal, emitted
+                // verbatim; the span (and thus the literal text consumers
+                // read) includes the braces.
                 Ok(AstExpr::Literal {
                     node_id: self.id_gen.next(),
-                    literal: AstLiteral::String {
+                    literal: AstLiteral::Interval {
                         span: Span {
                             start: lcurly_span.start,
                             end: rcurly_span.end,
                         },
+                        value: tail.value,
+                        leading: tail.leading,
+                        trailing: tail.trailing,
                     },
                 })
             }
@@ -1356,6 +1446,7 @@ impl<'a> Parser<'a> {
                     kind: crate::ast::AstIdentifierKind::Name,
                     templated: None,
                 },
+                outer_join_marker: None,
             });
 
             // If no parens, we only parse one column
@@ -1526,6 +1617,7 @@ impl<'a> Parser<'a> {
                         kind: crate::ast::AstIdentifierKind::Name,
                         templated: None,
                     },
+                    outer_join_marker: None,
                 },
             });
 
@@ -1734,6 +1826,7 @@ impl<'a> Parser<'a> {
                         kind: crate::ast::AstIdentifierKind::Name,
                         templated: None,
                     },
+                    outer_join_marker: None,
                 },
                 as_span,
                 alias: AstIdentifier {
@@ -1972,8 +2065,9 @@ impl<'a> Parser<'a> {
     }
 
     /// The index past the time zone written at `i`, of the `TIME` or
-    /// `TIMESTAMP` at `first`, or the character set of the `CHAR` there
-    /// (MySQL), which no column label can follow.
+    /// `TIMESTAMP` at `first`, the collation of a type that takes one there
+    /// ([`crate::dialect::Dialect::collated_types`]), or the character set
+    /// of the `CHAR` there (MySQL), which no column label can follow.
     fn type_suffix_end(&self, first: usize, i: usize, labelled: bool) -> Option<usize> {
         const ZONES: &[&[&str]] = &[
             &["WITH", "TIME", "ZONE"],
@@ -1988,6 +2082,18 @@ impl<'a> Parser<'a> {
                 self.type_words_end(i, zone, &format!("{word} {}", zone.join(" ")), labelled)
             });
         }
+        // A collation, where the dialect's type takes one: `STRING COLLATE
+        // UTF8_BINARY`.
+        let collated = self
+            .dialect
+            .collated_types()
+            .iter()
+            .any(|ty| self.word_at(first, ty));
+        if collated && !labelled {
+            return self
+                .words_end(i, &["COLLATE"])
+                .and_then(|name| self.object_name_end(name));
+        }
         if labelled || !self.word_at(first, "CHAR") {
             return None;
         }
@@ -1998,18 +2104,20 @@ impl<'a> Parser<'a> {
             })
     }
 
-    /// The index past the array bound at `i`, where the dialect's types take
-    /// them: `[]` or `[n]`, or as the type's only one (`alone`) `ARRAY` or
-    /// `ARRAY[n]`.
+    /// The index past the array bound at `i`: `[]` in every dialect, since
+    /// empty brackets subscript nothing (Redshift's catalog `'{}'::aclitem[]`);
+    /// where the dialect's types take them, `[n]`, or as the type's only one
+    /// (`alone`) `ARRAY` or `ARRAY[n]`.
     fn array_bound_end(&self, i: usize, alone: bool) -> Option<usize> {
-        if !self.dialect.types_take_array_bounds() {
-            return None;
-        }
         let is = |at: usize, p: Punctuation| {
             self.tokens
                 .get(at)
                 .is_some_and(|t| t.kind == TokenKind::Punctuation(p))
         };
+        if !self.dialect.types_take_array_bounds() {
+            return (is(i, Punctuation::LBracket) && is(i + 1, Punctuation::RBracket))
+                .then_some(i + 2);
+        }
         let brackets_end = |open: usize| {
             let sized = self.tokens.get(open + 1).is_some_and(|t| {
                 matches!(
@@ -2037,6 +2145,18 @@ impl<'a> Parser<'a> {
             // A dialect may reserve the type's name (Redshift).
             None if self.word_at(self.idx, "INTERVAL") => {
                 self.advance().expect_invariant("INTERVAL above").span
+            }
+            // Or that of a type it writes with angle brackets (BigQuery
+            // `RANGE<DATE>`).
+            None if self.peek().is_some_and(|word| {
+                self.dialect.takes_angle_brackets(word.lexeme(self.source))
+            }) && self.peek_ahead(1).is_some_and(|lt| {
+                matches!(lt.kind, TokenKind::Operator(crate::lexer::Operator::Lt))
+            }) =>
+            {
+                self.advance()
+                    .expect_invariant("angle-bracket type name above")
+                    .span
             }
             None => return None,
         };
@@ -2183,170 +2303,64 @@ impl<'a> Parser<'a> {
             name_span
         };
 
-        // Check for optional precision/scale
-        if let Some(lp) = self.peek() {
-            if matches!(
+        // What the type's parentheses hold: other types (a structured
+        // type), the schema collection that types it, a precision and a
+        // scale, or, where the dialect takes them, other modifiers.
+        if self.peek().is_some_and(|lp| {
+            matches!(
                 lp.kind,
                 TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-            ) {
-                let lparen_token_id = self.current_token_id();
-                let lparen_span = self.advance()?.span;
-
-                // Parse precision (must be a number or MAX for MSSQL types like VARCHAR(MAX))
-                let precision_tok = match self.peek() {
-                    Some(t) => t,
-                    None => {
-                        return Some(Err(ParseError::unexpected_eof(
-                            Span {
-                                start: lparen_span.end,
-                                end: lparen_span.end,
-                            },
-                            vec!["number (precision) or MAX".to_string()],
-                        )))
-                    }
-                };
-                let precision_error = ParseError::unexpected_token(
-                    precision_tok.span,
-                    vec!["number (precision) or MAX".to_string()],
-                    precision_tok.lexeme(self.source).to_string(),
-                );
-                let Some(precision_span) = self.take_type_argument(true) else {
-                    return Some(Err(precision_error));
-                };
-
-                // Check for optional scale after comma
-                if let Some(comma) = self.peek() {
-                    if matches!(
-                        comma.kind,
-                        TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
-                    ) {
-                        let comma_token_id = self.current_token_id();
-                        let comma_span = self.advance()?.span;
-
-                        // Parse scale (must be a number)
-                        let scale_tok = match self.peek() {
-                            Some(t) => t,
-                            None => {
-                                return Some(Err(ParseError::unexpected_eof(
-                                    Span {
-                                        start: comma_span.end,
-                                        end: comma_span.end,
-                                    },
-                                    vec!["number (scale)".to_string()],
-                                )))
-                            }
-                        };
-                        let scale_error = ParseError::unexpected_token(
-                            scale_tok.span,
-                            vec!["number (scale)".to_string()],
-                            scale_tok.lexeme(self.source).to_string(),
-                        );
-                        let Some(scale_span) = self.take_type_argument(false) else {
-                            return Some(Err(scale_error));
-                        };
-
-                        // Expect closing paren
-                        let rparen_token_id = self.current_token_id();
-                        let rp = match self.advance() {
-                            Some(t) => t,
-                            None => {
-                                return Some(Err(ParseError::unexpected_eof(
-                                    Span {
-                                        start: scale_span.end,
-                                        end: scale_span.end,
-                                    },
-                                    vec![")".to_string()],
-                                )))
-                            }
-                        };
-                        if !matches!(
-                            rp.kind,
-                            TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-                        ) {
-                            return Some(Err(ParseError::unexpected_token(
-                                rp.span,
-                                vec![")".to_string()],
-                                rp.lexeme(self.source).to_string(),
-                            )));
-                        }
-                        let rparen_span = rp.span;
-
-                        let span = Span {
-                            start: name_span.start,
-                            end: rparen_span.end,
-                        };
-
-                        // Allocate syntax node
-                        let syntax_id = self.syntax_arena.alloc_type_precision_scale(
-                            crate::syntax::SyntaxTypePrecisionScale {
-                                l_paren: lparen_token_id,
-                                comma: comma_token_id,
-                                r_paren: rparen_token_id,
-                                span,
-                            },
-                        );
-
-                        return Some(Ok(AstDataType::WithPrecisionScale {
-                            syntax_id,
-                            name_span,
-                            precision_span,
-                            scale_span,
-                        }));
-                    }
-                }
-
-                // Just precision, no scale
-                let rparen_token_id = self.current_token_id();
-                let rp = match self.advance() {
-                    Some(t) => t,
-                    None => {
-                        return Some(Err(ParseError::unexpected_eof(
-                            Span {
-                                start: precision_span.end,
-                                end: precision_span.end,
-                            },
-                            vec![")".to_string()],
-                        )))
-                    }
-                };
-                if !matches!(
-                    rp.kind,
-                    TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-                ) {
-                    return Some(Err(ParseError::unexpected_token(
-                        rp.span,
-                        vec![")".to_string()],
-                        rp.lexeme(self.source).to_string(),
-                    )));
-                }
-                let rparen_span = rp.span;
-
-                let span = Span {
-                    start: name_span.start,
-                    end: rparen_span.end,
-                };
-
-                // Allocate syntax node
-                let syntax_id =
-                    self.syntax_arena
-                        .alloc_type_precision(crate::syntax::SyntaxTypePrecision {
-                            l_paren: lparen_token_id,
-                            r_paren: rparen_token_id,
-                            span,
-                        });
-
-                return Some(Ok(AstDataType::WithPrecision {
-                    syntax_id,
-                    name_span,
-                    precision_span,
-                }));
+            )
+        }) {
+            let open = self.idx;
+            let source = self.source;
+            let name_text = &source[name_span.start as usize..name_span.end as usize];
+            if let Some(past) = self.type_parameters_end(name_text, open) {
+                return Some(Ok(self.parameterized_type(name_span, past)));
             }
+            return Some(match self.read_type_precision(name_span)? {
+                Ok(data_type) => Ok(data_type),
+                Err(error) => match self.type_modifiers_end(open) {
+                    Some(past) => Ok(self.parameterized_type(name_span, past)),
+                    None => Err(error),
+                },
+            });
         }
 
-        // Check for angle-bracket parameterized types: ARRAY<STRING>, STRUCT<a INT64, b STRING>
-        // BigQuery uses this syntax for generic type parameters
+        // Angle-bracket parameters (`ARRAY<STRING>`, `STRUCT<a INT64>`), only
+        // after a type the dialect writes so; any other `<` is a comparison.
+        let name_text = &self.source[name_span.start as usize..name_span.end as usize];
         if let Some(lt_tok) = self.peek() {
-            if matches!(lt_tok.kind, TokenKind::Operator(crate::lexer::Operator::Lt)) {
+            if matches!(lt_tok.kind, TokenKind::Operator(crate::lexer::Operator::Lt))
+                && self.dialect.takes_angle_brackets(name_text)
+            {
+                // What the brackets hold, read as types where they are.
+                let open = self.idx;
+                let owed = self.owed_angle_closes;
+                self.angle_type_depth += 1;
+                let typed = self.typed_angle_params(name_text);
+                self.angle_type_depth -= 1;
+                // The outermost type leaves no `>` owed.
+                let closed = self.angle_type_depth > 0 || self.owed_angle_closes == owed;
+                if let Some(params) = typed.filter(|_| closed) {
+                    // Closed by the first `>` of a `>>`, the type ends before
+                    // the second, which is the enclosing type's.
+                    let shared = u32::from(self.owed_angle_closes > owed);
+                    let span = Span {
+                        start: name_span.start,
+                        end: self.tokens[self.idx - 1].span.end - shared,
+                    };
+                    let syntax_id = self
+                        .syntax_arena
+                        .alloc_parameterized_type(crate::syntax::SyntaxParameterizedType { span });
+                    return Some(Ok(AstDataType::Parameterized {
+                        syntax_id,
+                        span,
+                        params,
+                    }));
+                }
+                self.idx = open;
+                self.owed_angle_closes = owed;
                 // Consume the '<' and parse until matching '>'
                 self.advance(); // consume '<'
                 let mut depth: u32 = 1;
@@ -2390,12 +2404,399 @@ impl<'a> Parser<'a> {
                 return Some(Ok(AstDataType::Parameterized {
                     syntax_id,
                     span: param_span,
+                    params: crate::ast::AstTypeParams::Written,
                 }));
             }
         }
 
         // Simple type without parameters
         Some(Ok(AstDataType::Simple { name_span }))
+    }
+
+    /// The precision, and the scale after it where written, in the
+    /// parentheses at the current token after the type named at
+    /// `name_span`, each a number, `MAX` or a marker.
+    fn read_type_precision(&mut self, name_span: Span) -> Option<ParseResult<AstDataType>> {
+        let lparen_token_id = self.current_token_id();
+        let lparen_span = self.advance()?.span;
+
+        // Parse precision (must be a number or MAX for MSSQL types like VARCHAR(MAX))
+        let precision_tok = match self.peek() {
+            Some(t) => t,
+            None => {
+                return Some(Err(ParseError::unexpected_eof(
+                    Span {
+                        start: lparen_span.end,
+                        end: lparen_span.end,
+                    },
+                    vec!["number (precision) or MAX".to_string()],
+                )))
+            }
+        };
+        let precision_error = ParseError::unexpected_token(
+            precision_tok.span,
+            vec!["number (precision) or MAX".to_string()],
+            precision_tok.lexeme(self.source).to_string(),
+        );
+        let Some(precision_span) = self.take_type_argument(true) else {
+            return Some(Err(precision_error));
+        };
+
+        // Check for optional scale after comma
+        if let Some(comma) = self.peek() {
+            if matches!(
+                comma.kind,
+                TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+            ) {
+                let comma_token_id = self.current_token_id();
+                let comma_span = self.advance()?.span;
+
+                // Parse scale (must be a number)
+                let scale_tok = match self.peek() {
+                    Some(t) => t,
+                    None => {
+                        return Some(Err(ParseError::unexpected_eof(
+                            Span {
+                                start: comma_span.end,
+                                end: comma_span.end,
+                            },
+                            vec!["number (scale)".to_string()],
+                        )))
+                    }
+                };
+                let scale_error = ParseError::unexpected_token(
+                    scale_tok.span,
+                    vec!["number (scale)".to_string()],
+                    scale_tok.lexeme(self.source).to_string(),
+                );
+                let Some(scale_span) = self.take_type_argument(false) else {
+                    return Some(Err(scale_error));
+                };
+
+                // Expect closing paren
+                let rparen_token_id = self.current_token_id();
+                let rp = match self.advance() {
+                    Some(t) => t,
+                    None => {
+                        return Some(Err(ParseError::unexpected_eof(
+                            Span {
+                                start: scale_span.end,
+                                end: scale_span.end,
+                            },
+                            vec![")".to_string()],
+                        )))
+                    }
+                };
+                if !matches!(
+                    rp.kind,
+                    TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
+                ) {
+                    return Some(Err(ParseError::unexpected_token(
+                        rp.span,
+                        vec![")".to_string()],
+                        rp.lexeme(self.source).to_string(),
+                    )));
+                }
+                let rparen_span = rp.span;
+
+                let span = Span {
+                    start: name_span.start,
+                    end: rparen_span.end,
+                };
+
+                // Allocate syntax node
+                let syntax_id = self.syntax_arena.alloc_type_precision_scale(
+                    crate::syntax::SyntaxTypePrecisionScale {
+                        l_paren: lparen_token_id,
+                        comma: comma_token_id,
+                        r_paren: rparen_token_id,
+                        span,
+                    },
+                );
+
+                return Some(Ok(AstDataType::WithPrecisionScale {
+                    syntax_id,
+                    name_span,
+                    precision_span,
+                    scale_span,
+                    span,
+                }));
+            }
+        }
+
+        // Just precision, no scale
+        let rparen_token_id = self.current_token_id();
+        let rp = match self.advance() {
+            Some(t) => t,
+            None => {
+                return Some(Err(ParseError::unexpected_eof(
+                    Span {
+                        start: precision_span.end,
+                        end: precision_span.end,
+                    },
+                    vec![")".to_string()],
+                )))
+            }
+        };
+        if !matches!(
+            rp.kind,
+            TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
+        ) {
+            return Some(Err(ParseError::unexpected_token(
+                rp.span,
+                vec![")".to_string()],
+                rp.lexeme(self.source).to_string(),
+            )));
+        }
+        let rparen_span = rp.span;
+
+        let span = Span {
+            start: name_span.start,
+            end: rparen_span.end,
+        };
+
+        // Allocate syntax node
+        let syntax_id =
+            self.syntax_arena
+                .alloc_type_precision(crate::syntax::SyntaxTypePrecision {
+                    l_paren: lparen_token_id,
+                    r_paren: rparen_token_id,
+                    span,
+                });
+
+        Some(Ok(AstDataType::WithPrecision {
+            syntax_id,
+            name_span,
+            precision_span,
+            span,
+        }))
+    }
+
+    /// The index past the parentheses at `open` after the type named `name`
+    /// where they hold what the dialect writes there besides a precision
+    /// and a scale: other types ([`crate::dialect::Dialect::structured_types`])
+    /// or a schema collection
+    /// ([`crate::dialect::Dialect::schema_collection_types`]).
+    fn type_parameters_end(&mut self, name: &str, open: usize) -> Option<usize> {
+        let close = self.parens_end(open)? - 1;
+        let named = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(name));
+        if named(self.dialect.structured_types()) {
+            return self
+                .structured_parameters_read(open + 1, close)
+                .then_some(close + 1);
+        }
+        if named(self.dialect.schema_collection_types()) {
+            let at = self
+                .any_words_end(open + 1, &[&["CONTENT"], &["DOCUMENT"]])
+                .unwrap_or(open + 1);
+            return (self.object_name_end(at) == Some(close)).then_some(close + 1);
+        }
+        None
+    }
+
+    /// Whether the tokens from `at` to the `)` at `close` are a structured
+    /// type's parameters: none, or items separated by commas, each a number
+    /// or a type, read as any type is, its key's name before it and `NOT
+    /// NULL` after it where written.
+    fn structured_parameters_read(&mut self, mut at: usize, close: usize) -> bool {
+        if at == close {
+            return true;
+        }
+        let Ok(_depth) = self.track_depth("structured type") else {
+            return false;
+        };
+        let item_end = |p: &mut Self, k: usize| {
+            p.data_type_end(k)
+                .map(|end| p.words_end(end, &["NOT", "NULL"]).unwrap_or(end))
+                .filter(|&end| end == close || p.comma_at(end))
+        };
+        loop {
+            let number = self
+                .number_end(at)
+                .filter(|&end| end == close || self.comma_at(end));
+            let keyed = self
+                .tokens
+                .get(at)
+                .is_some_and(|key| self.can_be_identifier_token(key));
+            let end = match number {
+                Some(end) => Some(end),
+                None => {
+                    item_end(self, at).or_else(|| keyed.then(|| item_end(self, at + 1)).flatten())
+                }
+            };
+            match end {
+                Some(end) if end == close => return true,
+                Some(comma) => at = comma + 1,
+                None => return false,
+            }
+        }
+    }
+
+    /// The index past the parentheses at `open` where the dialect takes a
+    /// type's modifiers there
+    /// ([`crate::dialect::Dialect::type_modifiers_take_names`]) and they are
+    /// simple constants or names, separated by commas.
+    fn type_modifiers_end(&self, open: usize) -> Option<usize> {
+        if !self.dialect.type_modifiers_take_names() {
+            return None;
+        }
+        let close = self.parens_end(open)? - 1;
+        let mut at = open + 1;
+        loop {
+            let modifier = self.tokens.get(at).filter(|_| at < close)?;
+            let simple =
+                modifier.kind.literal_kind().is_some() || self.can_be_identifier_token(modifier);
+            if !simple {
+                return None;
+            }
+            if at + 1 == close {
+                return Some(close + 1);
+            }
+            if !self.comma_at(at + 1) {
+                return None;
+            }
+            at += 2;
+        }
+    }
+
+    /// The type from `name_span` to the `)` before `past`, consumed, with
+    /// what its parentheses hold as written.
+    fn parameterized_type(&mut self, name_span: Span, past: usize) -> AstDataType {
+        self.idx = past;
+        let span = Span {
+            start: name_span.start,
+            end: self.tokens[past - 1].span.end,
+        };
+        let syntax_id = self
+            .syntax_arena
+            .alloc_parameterized_type(crate::syntax::SyntaxParameterizedType { span });
+        AstDataType::Parameterized {
+            syntax_id,
+            span,
+            params: crate::ast::AstTypeParams::Written,
+        }
+    }
+
+    /// What the angle brackets of the type named `name` hold, read as types
+    /// from their `<`, the current token, through their `>`: the element of
+    /// an `ARRAY`, the key and value of a `MAP`, the fields of a `STRUCT`.
+    /// A `>>` closes the enclosing type's brackets too
+    /// ([`Parser::owed_angle_closes`]). `None` where they hold something
+    /// else; the caller restores the parser.
+    fn typed_angle_params(&mut self, name: &str) -> Option<crate::ast::AstTypeParams> {
+        use crate::ast::AstTypeParams as P;
+        self.advance(); // `<`
+        let read_type = |p: &mut Self| p.parse_data_type().and_then(Result::ok).map(Box::new);
+        let params = if name.eq_ignore_ascii_case("STRUCT") {
+            P::Fields(self.typed_struct_fields()?)
+        } else if name.eq_ignore_ascii_case("MAP") {
+            let key = read_type(self)?;
+            if !matches!(
+                self.peek()?.kind,
+                TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+            ) {
+                return None;
+            }
+            self.advance();
+            P::KeyValue(key, read_type(self)?)
+        } else {
+            P::Element(read_type(self)?)
+        };
+        self.close_angle().then_some(params)
+    }
+
+    /// Close the angle brackets the current type opened: with a close a
+    /// nested `>>` owes it, or the `>` or `>>` at the current token.
+    fn close_angle(&mut self) -> bool {
+        use crate::lexer::Operator;
+        if self.owed_angle_closes > 0 {
+            self.owed_angle_closes -= 1;
+            return true;
+        }
+        match self.peek().map(|t| &t.kind) {
+            Some(TokenKind::Operator(Operator::Gt)) => {
+                self.advance();
+                true
+            }
+            Some(TokenKind::Operator(Operator::GtGt)) => {
+                self.advance();
+                self.owed_angle_closes += 1;
+                true
+            }
+            Some(_) | None => false,
+        }
+    }
+
+    /// The fields of a `STRUCT<…>` from the current token to its closing
+    /// `>`, each `[name [:]] type [NOT NULL]` and what it holds after
+    /// (`COMMENT '…'`, `OPTIONS (…)`), kept in its span.
+    fn typed_struct_fields(&mut self) -> Option<Vec<crate::ast::AstTypeField>> {
+        use crate::lexer::{Operator, Punctuation};
+        let closes = |p: &Self| {
+            p.owed_angle_closes > 0
+                || p.peek().is_some_and(|t| {
+                    matches!(
+                        t.kind,
+                        TokenKind::Operator(Operator::Gt) | TokenKind::Operator(Operator::GtGt)
+                    )
+                })
+        };
+        let mut fields = Vec::new();
+        while !closes(self) {
+            let first = self.idx;
+            // A field written as a type alone: no word follows its first.
+            let named = self.is_word_at(first)
+                && self.tokens.get(first + 1).is_some_and(|next| {
+                    !matches!(
+                        next.kind,
+                        TokenKind::Punctuation(Punctuation::Comma)
+                            | TokenKind::Punctuation(Punctuation::LParen)
+                            | TokenKind::Operator(Operator::Gt)
+                            | TokenKind::Operator(Operator::GtGt)
+                            | TokenKind::Operator(Operator::Lt)
+                    )
+                });
+            let name = match named {
+                true => {
+                    let span = self.advance()?.span;
+                    if matches!(
+                        self.peek()?.kind,
+                        TokenKind::Punctuation(Punctuation::Colon)
+                    ) {
+                        self.advance();
+                    }
+                    Some(span)
+                }
+                false => None,
+            };
+            let data_type = Box::new(self.parse_data_type()?.ok()?);
+            let mut not_null = None;
+            while !closes(self)
+                && !matches!(
+                    self.peek()?.kind,
+                    TokenKind::Punctuation(Punctuation::Comma)
+                )
+            {
+                if let Some(past) = self.words_end(self.idx, &["NOT", "NULL"]) {
+                    not_null = self.tokens_span(self.idx, past);
+                    self.idx = past;
+                } else if let Some(past) = self.parens_end(self.idx) {
+                    self.idx = past;
+                } else {
+                    self.advance()?;
+                }
+            }
+            fields.push(crate::ast::AstTypeField {
+                name,
+                data_type,
+                not_null,
+                span: self.tokens_span(first, self.idx)?,
+            });
+            if !closes(self) {
+                self.advance(); // `,`
+            }
+        }
+        Some(fields)
     }
 
     /// The index past the data type at `i` ([`Self::parse_data_type`]);
@@ -2462,6 +2863,20 @@ impl<'a> Parser<'a> {
         template.then_some((at, end))
     }
 
+    /// The amount of the money literal `tok`: what follows its currency
+    /// symbol (`-23` of `$-23`, `5` of `€5`).
+    fn money_amount_span(&self, tok: &Token) -> Span {
+        let symbol = tok
+            .lexeme(self.source)
+            .chars()
+            .next()
+            .map_or(0, char::len_utf8) as u32;
+        Span {
+            start: tok.span.start + symbol,
+            end: tok.span.end,
+        }
+    }
+
     pub(crate) fn parse_primary_expr_in_mode(&mut self) -> ParseResult<AstExpr> {
         let _guard = track_depth("parse_primary_expr_in_mode", self.current_span())?;
 
@@ -2495,6 +2910,27 @@ impl<'a> Parser<'a> {
         // SQL Server's graph predicate.
         if self.at_graph_match() {
             return self.parse_graph_match();
+        }
+
+        // `NEXT VALUE FOR sequence`.
+        if let Some(past) = self.words_end(self.idx, &["NEXT", "VALUE", "FOR"]) {
+            let start = tok.span.start;
+            let keywords_end = self.tokens[past - 1].span.end;
+            self.idx = past;
+            let sequence = self.parse_object_ref()?;
+            let span = Span {
+                start,
+                end: sequence.span.end,
+            };
+            return Ok(AstExpr::NextValueFor {
+                node_id: self.id_gen.next(),
+                keywords_span: Span {
+                    start,
+                    end: keywords_end,
+                },
+                sequence,
+                span,
+            });
         }
 
         // Redshift `APPROXIMATE <aggregate>(...)` prefix — e.g.
@@ -2641,6 +3077,7 @@ impl<'a> Parser<'a> {
                                 kind: crate::ast::AstIdentifierKind::Name,
                                 templated: Some(Box::new(name)),
                             },
+                            outer_join_marker: None,
                         },
                     });
                 }
@@ -3037,7 +3474,27 @@ impl<'a> Parser<'a> {
             }
             // Unary plus for numeric literals and positional refs so that
             // expressions like +1 and +$1 tokenize and round-trip cleanly.
+            // Before any other operand it is the prefix `+`, which binds as
+            // T-SQL's "+ (Positive)" does, at the level of addition: `+ a * b`
+            // is `+ (a * b)`, `+ a + b` is `(+ a) + b`.
             TokenKind::Operator(crate::lexer::Operator::Plus) => {
+                let joined = self.peek_ahead(1).is_some_and(|next| {
+                    matches!(
+                        next.kind,
+                        TokenKind::Literal(
+                            crate::lexer::LiteralKind::Number
+                                | crate::lexer::LiteralKind::Position
+                                | crate::lexer::LiteralKind::Parameter
+                                | crate::lexer::LiteralKind::Money
+                        )
+                    )
+                });
+                if !joined {
+                    return self
+                        .parse_prefix_operation(crate::ast::BinaryOperator::Positive, |p| {
+                            p.parse_expr_bp(41)
+                        });
+                }
                 let plus_tok = self.advance().expect_invariant("+ after peek");
                 let next = self.peek().ok_or_else(|| {
                     ParseError::unexpected_eof(
@@ -3094,10 +3551,7 @@ impl<'a> Parser<'a> {
                                     start: plus_tok.span.start,
                                     end: tok.span.end,
                                 },
-                                amount_span: Span {
-                                    start: tok.span.start + 1,
-                                    end: tok.span.end,
-                                },
+                                amount_span: self.money_amount_span(tok),
                             },
                         })
                     }
@@ -3176,10 +3630,7 @@ impl<'a> Parser<'a> {
                                 node_id: self.id_gen.next(),
                                 literal: AstLiteral::Money {
                                     span: tok.span,
-                                    amount_span: Span {
-                                        start: tok.span.start + 1,
-                                        end: tok.span.end,
-                                    },
+                                    amount_span: self.money_amount_span(tok),
                                 },
                             }
                         } else if matches!(
@@ -3266,10 +3717,7 @@ impl<'a> Parser<'a> {
                     node_id: self.id_gen.next(),
                     literal: AstLiteral::Money {
                         span: tok.span,
-                        amount_span: Span {
-                            start: tok.span.start + 1,
-                            end: tok.span.end,
-                        },
+                        amount_span: self.money_amount_span(tok),
                     },
                 })
             }
@@ -3335,14 +3783,20 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::Interval) => {
                 let interval_tok = self.advance().expect_invariant("INTERVAL after peek");
                 let start = interval_tok.span.start;
-                let end = self.parse_interval_literal_tail()?;
+                let tail = self.parse_interval_literal_tail()?;
 
-                // Return as a string literal with the span covering INTERVAL ... [unit [TO unit]]
-                // The formatter will emit the source tokens verbatim
+                // The literal's span covers INTERVAL … [unit [TO unit]]; the
+                // formatter emits the source tokens verbatim.
                 Ok(AstExpr::Literal {
                     node_id: self.id_gen.next(),
-                    literal: AstLiteral::String {
-                        span: Span { start, end },
+                    literal: AstLiteral::Interval {
+                        span: Span {
+                            start,
+                            end: tail.end,
+                        },
+                        value: tail.value,
+                        leading: tail.leading,
+                        trailing: tail.trailing,
                     },
                 })
             }
@@ -4572,15 +5026,18 @@ impl<'a> Parser<'a> {
                 // Generic function call like COUNT(*), SUM(x), AVG(salary), window functions, etc.
                 // Use the shared helper that handles all function call syntax.
                 //
-                // Special case: STRUCT<type_params>(...) - BigQuery typed STRUCT constructor
-                // The angle brackets contain type parameters, not comparison operators.
-                // We consume them here and extend name_span to include STRUCT<...>.
+                // Special case: STRUCT<type_params>(...) - BigQuery typed STRUCT constructor.
+                // Where the dialect makes a value with the type's angle brackets they hold
+                // its parameters, consumed here into name_span; elsewhere `<` compares.
                 if qualifier.is_none() {
                     if let Some(lt) = self.peek() {
                         if matches!(lt.kind, TokenKind::Operator(crate::lexer::Operator::Lt)) {
                             let lex = tok.lexeme(self.source);
-                            if lex.eq_ignore_ascii_case("STRUCT")
-                                || lex.eq_ignore_ascii_case("ARRAY")
+                            if self
+                                .dialect
+                                .angle_bracket_constructors()
+                                .iter()
+                                .any(|name| name.eq_ignore_ascii_case(lex))
                             {
                                 // Consume angle-bracket type parameters: <field_name type, ...>
                                 // Use depth tracking to handle nested angle brackets like STRUCT<a STRUCT<b INT64>>
@@ -4781,6 +5238,7 @@ impl<'a> Parser<'a> {
                             },
                             templated,
                         },
+                        outer_join_marker: None,
                     },
                 })
             }
@@ -4877,8 +5335,22 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
-            // PRIOR expression for hierarchical queries
-            TokenKind::Keyword(Keyword::Prior) => {
+            // PRIOR expression of a CONNECT BY condition. Before a `.`, and
+            // anywhere else, PRIOR is a word: a name where the dialect lets
+            // it be one (T-SQL's `OUTER APPLY (…) AS prior`).
+            TokenKind::Keyword(Keyword::Prior)
+                if self.in_connect_by
+                    && !crate::parser::principal::next_non_trivia_idx(
+                        self.tokens,
+                        self.idx + 1,
+                    )
+                    .is_some_and(|next| {
+                        matches!(
+                            self.tokens[next].kind,
+                            TokenKind::Punctuation(crate::lexer::Punctuation::Dot)
+                        )
+                    }) =>
+            {
                 let prior_tok = self.advance().expect_invariant("PRIOR after peek");
                 let expr = self.parse_mul_expr_in_mode()?;
                 let span = Span {
@@ -4969,6 +5441,7 @@ impl<'a> Parser<'a> {
                                             kind: crate::ast::AstIdentifierKind::Name,
                                             templated: None,
                                         },
+                                        outer_join_marker: None,
                                     },
                                 });
                             }
@@ -5002,6 +5475,7 @@ impl<'a> Parser<'a> {
                             kind: crate::ast::AstIdentifierKind::Name,
                             templated: None,
                         },
+                        outer_join_marker: None,
                     },
                 })
             }
@@ -5024,45 +5498,11 @@ impl<'a> Parser<'a> {
                             crate::parser::scripting::try_parse_execute_immediate_stmt(self);
                         match ei_result {
                             Ok(ei_stmt) => {
-                                let rparen_tok = if let Some(tok) = self.advance() {
-                                    if !matches!(
-                                        tok.kind,
-                                        TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-                                    ) {
-                                        return Err(ParseError::unexpected_token(
-                                            tok.span,
-                                            vec![")".to_string()],
-                                            Parser::token_description(tok, self.source),
-                                        ));
-                                    }
-                                    tok
-                                } else {
-                                    return Err(ParseError::new(
-                                        lparen_tok.span,
-                                        ParseErrorKind::UnexpectedEof {
-                                            expected: vec![")".to_string()],
-                                        },
-                                    ));
-                                };
-                                let span = Span {
-                                    start: lparen_tok.span.start,
-                                    end: rparen_tok.span.end,
-                                };
-                                let rparen_token_id = self.last_token_id();
-                                let syntax_subquery = crate::syntax::SyntaxSubquery {
-                                    l_paren: lparen_token_id,
-                                    select_span: ei_stmt.span(),
-                                    r_paren: rparen_token_id,
-                                    span,
-                                    inner: None,
-                                };
-                                let syntax_id = self.syntax_arena.alloc_subquery(syntax_subquery);
-                                return Ok(AstExpr::ScalarSubquery {
-                                    syntax_id,
-                                    subquery: Box::new(ei_stmt),
-                                    span,
-                                    node_id: self.id_gen.next(),
-                                });
+                                return self.close_statement_value(
+                                    lparen_tok,
+                                    lparen_token_id,
+                                    ei_stmt,
+                                );
                             }
                             Err(err) => {
                                 if err.kind.is_resource_exhaustion() {
@@ -5573,6 +6013,7 @@ impl<'a> Parser<'a> {
                             kind: crate::ast::AstIdentifierKind::Name,
                             templated: None,
                         },
+                        outer_join_marker: None,
                     },
                 })
             }

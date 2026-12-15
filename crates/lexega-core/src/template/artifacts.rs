@@ -35,6 +35,10 @@ pub struct RenderArtifacts {
     /// these so a credential value that is a rendered placeholder is not
     /// reported as a hardcoded literal.
     pub placeholder_spans: Vec<crate::lexer::token::Span>,
+    /// Each run of `sql` that stands in for template text, with that text as
+    /// written (`ref('orders')`), in order: a report quotes the template's
+    /// text in its place.
+    pub stand_ins: Vec<(crate::lexer::token::Span, String)>,
     /// Those of `placeholder_spans` that are the stand-in of a macro call
     /// the render could not resolve (`PlaceholderKind::UnresolvedMacro`),
     /// in order: SQL text the run cannot see stands at each. Analysis reads
@@ -64,10 +68,10 @@ pub struct RenderArtifacts {
     /// as the loader of their macros named them; none for a macro whose
     /// loader named no file.
     pub macro_files: Vec<String>,
-    /// The template's branches the render did not take on a choice resting
-    /// on a value the run does not know, each holding text: SQL that may
-    /// run, which the analysis does not see.
-    pub undecided_branches: Vec<UndecidedBranch>,
+    /// Each choice of the template (an `if`, a loop over a sequence) that
+    /// rests on a value the run does not know, once per place in the
+    /// template.
+    pub unknown_choices: Vec<UnknownChoice>,
     /// The Jinja comments of a template outside a dbt project: text the
     /// render removes, which a client that does not read Jinja runs. Its
     /// statements are SQL that may run, which the analysis does not see.
@@ -82,14 +86,32 @@ pub struct JinjaComments {
     pub comments: Vec<crate::lexer::token::Span>,
 }
 
-/// A branch of a template's `if` the render did not take, its choice
-/// resting on a value the run does not know.
+/// A choice of a template that rests on a value the run does not know
+/// ([`RenderArtifacts::unknown_choices`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UndecidedBranch {
-    /// The template line (1-based) the branch's text starts on.
-    pub line: usize,
-    /// The condition the choice rests on, as written.
+pub struct UnknownChoice {
+    /// Where in the rendered SQL the text the choice may write would
+    /// stand; inside a macro, where the outermost call's text is written.
+    /// `None` inside a `{% set %}` block, whose text is written wherever
+    /// the value is.
+    pub output_at: Option<usize>,
+    /// The template line (1-based) of the text it may write.
+    pub template_line: usize,
+    /// The condition, or the sequence, as written.
     pub condition: String,
+    pub kind: ChoiceKind,
+    /// Whether a branch it did not take, or the loop's body, holds text:
+    /// SQL that may run, which the analysis does not see.
+    pub holds_text: bool,
+}
+
+/// What a template's choice is ([`UnknownChoice`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChoiceKind {
+    /// An `if` / `elif` chain.
+    If,
+    /// A loop over a sequence.
+    Loop,
 }
 
 /// Where a render's SQL text holds text the run cannot see, by what wrote
@@ -253,10 +275,7 @@ impl ConfigHook<'_> {
 pub fn record_spans(records: &[PlaceholderRecord]) -> Vec<crate::lexer::token::Span> {
     records
         .iter()
-        .map(|r| crate::lexer::token::Span {
-            start: r.render_start as u32,
-            end: r.render_end as u32,
-        })
+        .flat_map(|record| record.emissions.iter().copied())
         .collect()
 }
 
@@ -298,12 +317,8 @@ impl RenderArtifacts {
                 .iter()
                 .filter(|record| {
                     record.kind == crate::template::records::PlaceholderKind::UnresolvedMacro
-                        && record.render_end > record.render_start
                 })
-                .map(|record| crate::lexer::token::Span {
-                    start: record.render_start as u32,
-                    end: record.render_end as u32,
-                }),
+                .flat_map(PlaceholderRecord::written_spans),
         );
         self.unresolved_macro_spans
             .sort_by_key(|span| (span.start, span.end));
@@ -312,7 +327,7 @@ impl RenderArtifacts {
                 .iter()
                 .filter(|record| {
                     use crate::template::records::PlaceholderKind as K;
-                    let variable = match record.kind {
+                    match record.kind {
                         K::EnvVar | K::Var | K::UndefinedVar => true,
                         K::Relation
                         | K::Column
@@ -322,21 +337,27 @@ impl RenderArtifacts {
                         | K::InvocationContext
                         | K::UnknownConstruct
                         | K::UnresolvedMacro => false,
-                    };
-                    variable && record.render_end > record.render_start
+                    }
                 })
-                .map(|record| crate::lexer::token::Span {
-                    start: record.render_start as u32,
-                    end: record.render_end as u32,
-                }),
+                .flat_map(PlaceholderRecord::written_spans),
         );
         self.unresolved_variable_spans
             .sort_by_key(|span| (span.start, span.end));
+        self.stand_ins.extend(records.iter().flat_map(|record| {
+            record.written.iter().flat_map(move |written| {
+                record
+                    .written_spans()
+                    .map(move |span| (span, written.clone()))
+            })
+        }));
+        self.stand_ins
+            .sort_by_key(|(span, _)| (span.start, span.end));
     }
 
     /// Drop every placeholder span: a rewrite of `sql` left them stale.
     pub fn clear_placeholder_spans(&mut self) {
         self.placeholder_spans.clear();
+        self.stand_ins.clear();
         self.unresolved_macro_spans.clear();
         self.unresolved_variable_spans.clear();
     }
@@ -403,6 +424,19 @@ impl RenderArtifacts {
     /// template text.
     pub fn render_failed(&self) -> bool {
         self.render_error.is_some()
+    }
+
+    /// The text `hook`, one of [`Self::config_hooks`], runs, analysed as a
+    /// script of its own: its values the render does not know placed in it,
+    /// and what this render withholds withheld.
+    pub fn hook_text(&self, hook: &ConfigHook<'_>) -> RenderArtifacts {
+        let mut text = RenderArtifacts {
+            sql: hook.sql.to_string(),
+            withheld: self.withheld.clone(),
+            ..RenderArtifacts::default()
+        };
+        text.attach_placeholder_spans(hook.placeholders);
+        text
     }
 
     /// The hooks and grants the model is given, in the order of

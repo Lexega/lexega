@@ -5,16 +5,26 @@
 
 use crate::dialect::Dialect;
 use crate::facts::reasoning::{Reasoning, RecognitionOnly};
+use crate::families::ddl_facts::{
+    alter_account_facts, alter_user_facts, ddl_statement_facts, privilege_plan_facts, DdlReading,
+};
+use crate::families::ddl_family::{ddl_family, DdlFamily, FamilyReader};
+use crate::families::evaluate::evaluate_statements;
+use crate::families::query::{query_facts, LastStatement, QueryReading};
+use crate::flatten::flat_stmts_for_rules;
+use crate::pipeline::comparison::ScriptAnalysis;
+use crate::pipeline::prepare::{
+    prepare_and_parse_for_analysis, prepare_sql_for_analysis_with_context, PreparedScript,
+};
+use crate::pipeline::{
+    analyze_carrying, analyze_for_comparison, analyze_reading_last, analyze_risk_core,
+    builtin_load_failure_to_parse_error, secret_parameters_of, SecretParameter,
+};
+use crate::run_scripts::CarriedRelations;
+use crate::secrets::parsed_secrets;
 use crate::{
-    adopt_dialect, alter_account_facts, alter_user_facts, analyze_carrying, analyze_for_comparison,
-    analyze_reading_last, analyze_risk_core, analyzer, ast, build_script_context_fold,
-    builtin_load_failure_to_parse_error, ddl_family, ddl_statement_facts, error,
-    evaluate_statements, facts, flat_stmts_for_rules, ir, parse_sql, parse_sql_with_dialect,
-    parse_with_optional_dialect, parsed_secrets, prepare_and_parse_for_analysis,
-    prepare_sql_for_analysis_with_context, privilege_plan_facts, query_facts, rules,
-    script_relations, secret_parameters_of, template, CarriedRelations, DdlFamily, DdlReading,
-    DialectScope, FamilyReader, LastStatement, PreparedScript, QueryReading, ScriptAnalysis,
-    SecretParameter,
+    adopt_dialect, analyzer, ast, error, facts, ir, parse_sql, parse_sql_with_dialect,
+    parse_with_optional_dialect, rules, template, DialectScope,
 };
 
 /// Runs analysis with the semantic depth its reasoning provider supplies.
@@ -64,7 +74,7 @@ impl<'r> Engine<'r> {
         src: &str,
         file_path: Option<&std::path::Path>,
     ) -> Result<template::RenderArtifacts, analyzer::RiskError> {
-        prepare_sql_for_analysis_with_context(src, file_path, self.reasoning)
+        prepare_sql_for_analysis_with_context(src, file_path, None, self.reasoning)
     }
 
     /// Adopt `dialect` (Snowflake when `None`) for the current thread until
@@ -335,7 +345,11 @@ impl<'r> Engine<'r> {
     ) -> Result<Vec<rules::Finding>, error::ParseError> {
         let script = parse_sql(sql)?;
         let _dialect = adopt_dialect(None, self.reasoning);
-        let fold = build_script_context_fold(&script, sql);
+        let fold = crate::context_fold::read::script_context_fold(
+            &script,
+            sql,
+            &crate::ir::normalize::dialect_in_force(),
+        );
         let corpus = rules::all_builtin_rules().map_err(builtin_load_failure_to_parse_error)?;
         Ok(evaluate_statements(
             &flat_stmts_for_rules(&script),
@@ -369,7 +383,11 @@ impl<'r> Engine<'r> {
     ) -> Result<Vec<rules::Finding>, error::ParseError> {
         let script = parse_sql(sql)?;
         let _dialect = adopt_dialect(None, self.reasoning);
-        let fold = build_script_context_fold(&script, sql);
+        let fold = crate::context_fold::read::script_context_fold(
+            &script,
+            sql,
+            &crate::ir::normalize::dialect_in_force(),
+        );
         let corpus = rules::all_builtin_rules().map_err(builtin_load_failure_to_parse_error)?;
         Ok(evaluate_statements(
             &flat_stmts_for_rules(&script),
@@ -439,62 +457,62 @@ impl<'r> Engine<'r> {
         };
         let _dialect = adopt_dialect(dialect, self.reasoning);
         let dialect_name = dialect.map(|d| d.name()).unwrap_or("snowflake");
-        let fold = build_script_context_fold(&script, sql);
+        let bodies_dialect = run_bodies_dialect(dialect_name);
+        // `sql` is text as the caller wrote it: no render read an environment.
+        let withheld = template::WithheldTexts::default();
+        // The SQL text the script runs, read where each statement runs it.
+        let state = crate::script_state::ScriptState::read(
+            &script,
+            sql,
+            crate::script_state::RunsReading::Here {
+                elsewhere: &facts::reasoning::RecognitionOnly,
+                reading: crate::dynamic_bodies::DynamicBodies::reading(
+                    &bodies_dialect,
+                    &withheld,
+                    crate::dynamic_bodies::Keep {
+                        masking: true,
+                        held: true,
+                        analysis: false,
+                    },
+                ),
+            },
+            crate::script_state::FoldStart::AsWritten,
+        );
         let corpus = rules::all_builtin_rules().map_err(builtin_load_failure_to_parse_error)?;
         let reasoning = self.reasoning;
-        let functions = crate::ir::ScriptFunctions::new(
-            crate::ir::CatalogDialect::from_dialect_name(dialect_name),
-            &fold,
-        );
         // The dialect read, and what it states its syntax means.
         let snowflake = crate::dialect::snowflake();
         let read_in = dialect.unwrap_or(snowflake.as_ref());
         let meaning = read_in.syntax_meaning();
-        let bodies_dialect = run_bodies_dialect(dialect_name);
-        // `sql` is text as the caller wrote it: no render read an environment.
-        let withheld = template::WithheldTexts::default();
-        let (relations, bodies) = script_relations(
-            &script,
-            sql,
-            &[],
-            template::TemplateHoles::default(),
-            &fold,
-            &functions,
-            read_in,
-            None,
-            reasoning,
-            None,
-            None,
-            &[],
-            crate::RunTexts::Read {
-                dialect: &bodies_dialect,
-                withheld: &withheld,
-                analysed: false,
-            },
-        );
-        let bodies =
-            bodies.unwrap_or_else(|| crate::DynamicBodies::lending(&bodies_dialect, &withheld));
-        let script_reasoning = reasoning.for_script(facts::reasoning::ScriptInputs {
-            script: &script,
-            source: sql,
+        let state = state
+            .with_functions(crate::script_state::FunctionCatalogs::Built(
+                crate::ir::CatalogDialect::from_dialect_name(dialect_name),
+            ))
+            .related(crate::script_state::RelationInputs {
+                placeholders: &[],
+                holes: template::TemplateHoles::default(),
+                dialect: read_in,
+                catalog: None,
+                models: None,
+                reasoning,
+                session_sql: &[],
+                run_columns: crate::script_state::RunColumns::NotWritten,
+            });
+        let (fold, functions, relations) = (state.fold(), state.functions(), state.relations());
+        let script_reasoning = state.reasoning(crate::script_state::ScriptReasoningInputs {
             dialect_name,
-            fold: &fold,
             catalog: None,
             model_catalog: None,
-            bodies: &bodies,
-            functions: &functions,
-            earlier: facts::reasoning::EarlierRemovals::none(),
-            temporary_drops: relations.relations.temporary_drops(),
         });
         let query = QueryReading {
             sql,
             placeholders: &[],
             holes: crate::template::TemplateHoles::default(),
-            fold: &fold,
-            functions: &functions,
+            fold,
+            functions,
             meaning,
             catalog: None,
-            relations: &relations,
+            relations,
             model_catalog: None,
             reasoning,
             output_columns: false,
@@ -504,15 +522,15 @@ impl<'r> Engine<'r> {
             &script,
             sql,
             &[],
-            &fold,
-            &functions,
+            fold,
+            functions,
             reasoning,
             &query,
             script_reasoning.as_ref(),
         );
         Ok(evaluate_statements(
             &flat_stmts_for_rules(&script),
-            &fold,
+            fold,
             &parsed_secrets(&script, sql, dialect),
             corpus,
             None,
@@ -598,62 +616,62 @@ impl<'r> Engine<'r> {
         };
         let _dialect = adopt_dialect(dialect, self.reasoning);
         let dialect_name = dialect.map(|d| d.name()).unwrap_or("snowflake");
-        let fold = build_script_context_fold(&script, sql);
+        let bodies_dialect = run_bodies_dialect(dialect_name);
+        // `sql` is text as the caller wrote it: no render read an environment.
+        let withheld = template::WithheldTexts::default();
+        // The SQL text the script runs, read where each statement runs it.
+        let state = crate::script_state::ScriptState::read(
+            &script,
+            sql,
+            crate::script_state::RunsReading::Here {
+                elsewhere: &facts::reasoning::RecognitionOnly,
+                reading: crate::dynamic_bodies::DynamicBodies::reading(
+                    &bodies_dialect,
+                    &withheld,
+                    crate::dynamic_bodies::Keep {
+                        masking: true,
+                        held: true,
+                        analysis: false,
+                    },
+                ),
+            },
+            crate::script_state::FoldStart::AsWritten,
+        );
         let corpus = rules::all_builtin_rules().map_err(builtin_load_failure_to_parse_error)?;
         let reasoning = self.reasoning;
-        let functions = crate::ir::ScriptFunctions::new(
-            crate::ir::CatalogDialect::from_dialect_name(dialect_name),
-            &fold,
-        );
         // The dialect read, and what it states its syntax means.
         let snowflake = crate::dialect::snowflake();
         let read_in = dialect.unwrap_or(snowflake.as_ref());
         let meaning = read_in.syntax_meaning();
-        let bodies_dialect = run_bodies_dialect(dialect_name);
-        // `sql` is text as the caller wrote it: no render read an environment.
-        let withheld = template::WithheldTexts::default();
-        let (relations, bodies) = script_relations(
-            &script,
-            sql,
-            &[],
-            template::TemplateHoles::default(),
-            &fold,
-            &functions,
-            read_in,
-            catalog,
-            reasoning,
-            None,
-            None,
-            &[],
-            crate::RunTexts::Read {
-                dialect: &bodies_dialect,
-                withheld: &withheld,
-                analysed: false,
-            },
-        );
-        let bodies =
-            bodies.unwrap_or_else(|| crate::DynamicBodies::lending(&bodies_dialect, &withheld));
-        let mut script_reasoning = reasoning.for_script(facts::reasoning::ScriptInputs {
-            script: &script,
-            source: sql,
+        let state = state
+            .with_functions(crate::script_state::FunctionCatalogs::Built(
+                crate::ir::CatalogDialect::from_dialect_name(dialect_name),
+            ))
+            .related(crate::script_state::RelationInputs {
+                placeholders: &[],
+                holes: template::TemplateHoles::default(),
+                dialect: read_in,
+                catalog,
+                models: None,
+                reasoning,
+                session_sql: &[],
+                run_columns: crate::script_state::RunColumns::NotWritten,
+            });
+        let (fold, functions, relations) = (state.fold(), state.functions(), state.relations());
+        let mut script_reasoning = state.reasoning(crate::script_state::ScriptReasoningInputs {
             dialect_name,
-            fold: &fold,
             catalog,
             model_catalog: None,
-            bodies: &bodies,
-            functions: &functions,
-            earlier: facts::reasoning::EarlierRemovals::none(),
-            temporary_drops: relations.relations.temporary_drops(),
         });
         let query = QueryReading {
             sql,
             placeholders: &[],
             holes: crate::template::TemplateHoles::default(),
-            fold: &fold,
-            functions: &functions,
+            fold,
+            functions,
             meaning,
             catalog,
-            relations: &relations,
+            relations,
             model_catalog: None,
             reasoning,
             output_columns: false,
@@ -661,7 +679,7 @@ impl<'r> Engine<'r> {
         };
         Ok(evaluate_statements(
             &flat_stmts_for_rules(&script),
-            &fold,
+            fold,
             &parsed_secrets(&script, sql, dialect),
             corpus,
             None,
@@ -707,7 +725,11 @@ impl<'r> Engine<'r> {
     ) -> Result<Vec<rules::Finding>, error::ParseError> {
         let script = parse_sql(sql)?;
         let _dialect = adopt_dialect(None, self.reasoning);
-        let fold = build_script_context_fold(&script, sql);
+        let fold = crate::context_fold::read::script_context_fold(
+            &script,
+            sql,
+            &crate::ir::normalize::dialect_in_force(),
+        );
         let corpus = rules::all_builtin_rules().map_err(builtin_load_failure_to_parse_error)?;
         Ok(evaluate_statements(
             &flat_stmts_for_rules(&script),

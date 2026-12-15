@@ -16,12 +16,12 @@
 //! - Params may be separated by commas, whitespace, or newlines.
 
 use crate::ast::{
-    AstAlterSession, AstAlterSessionAction, AstSessionSetParam, AstSessionUnsetParam,
-    AstSettingValueKind, AstStmt,
+    AstAlterSession, AstAlterSessionAction, AstSessionParameter, AstSessionSetParam,
+    AstSessionUnsetParam, AstSettingValueKind, AstStmt,
 };
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::token::LiteralKind;
-use crate::lexer::{Keyword, Operator, Punctuation, Span, TokenKind};
+use crate::lexer::{Keyword, Operator, Punctuation, Span, Token, TokenKind};
 use crate::parser::core::Parser;
 
 impl<'a> Parser<'a> {
@@ -145,6 +145,7 @@ impl<'a> Parser<'a> {
 
             let name_tok = self.advance().expect_invariant("parameter name after peek");
             let name_span = name_tok.span;
+            let parameter = session_parameter(name_tok.lexeme(self.source));
 
             // `=`
             let eq_tok = self
@@ -164,7 +165,7 @@ impl<'a> Parser<'a> {
             let value_tok = self
                 .advance()
                 .ok_or_eof(self.current_span(), vec!["parameter value".to_string()])?;
-            let value_kind = setting_value_kind(&value_tok.kind);
+            let value_kind = setting_value_kind(value_tok, self.source);
             let value_span = value_tok.span;
 
             params.push(AstSessionSetParam {
@@ -172,6 +173,7 @@ impl<'a> Parser<'a> {
                 eq_span,
                 value_span,
                 value_kind,
+                parameter,
             });
         }
 
@@ -202,6 +204,7 @@ impl<'a> Parser<'a> {
             let name_tok = self.advance().expect_invariant("parameter name after peek");
             params.push(AstSessionUnsetParam {
                 name_span: name_tok.span,
+                parameter: session_parameter(name_tok.lexeme(self.source)),
             });
         }
 
@@ -217,13 +220,25 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// The kind of a value written as the one token of `kind`.
-pub(crate) fn setting_value_kind(kind: &TokenKind) -> AstSettingValueKind {
-    match kind {
+/// The session parameter a name written in `ALTER SESSION` names.
+fn session_parameter(name: &str) -> AstSessionParameter {
+    if name.eq_ignore_ascii_case("TRANSACTION_ABORT_ON_ERROR") {
+        AstSessionParameter::TransactionAbortOnError
+    } else {
+        AstSessionParameter::Other
+    }
+}
+
+/// The kind of a value written as the one token `tok`. Only `TRUE` and
+/// `FALSE` lex as a boolean literal.
+pub(crate) fn setting_value_kind(tok: &Token, source: &str) -> AstSettingValueKind {
+    match &tok.kind {
         TokenKind::Literal(lit) => match lit {
             LiteralKind::String | LiteralKind::StringFragment => AstSettingValueKind::String,
             LiteralKind::Number => AstSettingValueKind::Number,
-            LiteralKind::Boolean => AstSettingValueKind::Boolean,
+            LiteralKind::Boolean => {
+                AstSettingValueKind::Boolean(tok.lexeme(source).eq_ignore_ascii_case("TRUE"))
+            }
             LiteralKind::Null => AstSettingValueKind::Null,
             LiteralKind::Position | LiteralKind::Parameter | LiteralKind::Money => {
                 AstSettingValueKind::Other

@@ -137,7 +137,11 @@ pub(crate) struct Recovery {
 pub struct Parser<'a> {
     /// The original source text (for getting token text via spans)
     pub(crate) source: &'a str,
+    /// The tokens in view: all the parser was given, or fewer while a read
+    /// runs under a hard limit ([`Self::with_hard_limit`]).
     pub(crate) tokens: &'a [Token],
+    /// Every token the parser was given, whatever is in view.
+    all_tokens: &'a [Token],
     /// SQL dialect controlling keyword and feature support.
     #[allow(dead_code)] // Used in dialect-specific parsing but not all methods
     pub(crate) dialect: &'a dyn Dialect,
@@ -194,10 +198,11 @@ pub struct Parser<'a> {
     /// while it is read: its arguments follow ODBC's grammar, not the
     /// dialect's.
     pub(crate) odbc_call: Option<u32>,
-    /// Nesting depth of T-SQL `WHILE` bodies being parsed. Non-zero allows
-    /// `BREAK` / `CONTINUE` in a block or `IF` inside one, whose statements
-    /// are read in block context.
-    pub(crate) while_body_depth: u32,
+    /// Nesting depth of loop bodies being parsed: T-SQL `WHILE`'s, and the
+    /// `FOR`, `LOOP`, `WHILE` and `REPEAT` bodies of scripting blocks.
+    /// Non-zero allows `BREAK` / `CONTINUE` / `EXIT` in a block or `IF`
+    /// inside one, whose statements are read in block context.
+    pub(crate) loop_body_depth: u32,
     /// Nesting depth of blocks being read inside a dollar-quoted routine or
     /// `DO` body. Non-zero reads `SELECT … INTO [STRICT] target, …` as a
     /// variable target list (PL/pgSQL), where `INTO` would otherwise name a
@@ -207,6 +212,9 @@ pub struct Parser<'a> {
     /// `IF`'s, a loop's), where a block closes at such an `END`
     /// ([`Self::closes_block_at`]).
     pub(crate) in_end_closed_body: bool,
+    /// Whether the expression being read is a `CONNECT BY` condition, the
+    /// one place `PRIOR` is an operator; anywhere else it is a word.
+    pub(crate) in_connect_by: bool,
     /// Declared-column lists read where a call is read (a `WITH (…)` schema
     /// after it in an expression, a `COLUMNS (…)` argument), keyed by the
     /// clause's span, for the table reference holding the call to take.
@@ -216,11 +224,11 @@ pub struct Parser<'a> {
     /// parser reading a copy of part of the script, so the token ids it
     /// writes index the script's tokens.
     pub(crate) token_id_base: u32,
-    /// The index of the last `END` keyword of `tokens`, found once
+    /// The indexes of the `END` keywords of all the tokens, found once
     /// ([`Self::end_written_after`]).
-    last_end: std::cell::OnceCell<Option<usize>>,
+    ends: std::cell::OnceCell<Vec<usize>>,
     /// The indexes of the tokens that end a statement ([`ends_statement`]),
-    /// found once ([`Self::next_terminator`]).
+    /// in all the tokens, found once ([`Self::next_terminator`]).
     terminators: std::cell::OnceCell<Vec<usize>>,
     /// The reads of block bodies and statements that failed, by the tokens
     /// they stood at.
@@ -243,6 +251,11 @@ pub struct Parser<'a> {
     /// of ([`crate::dialect::Dialect::wrapper_after_right_table`]). Each
     /// factor sets it for its own reading and restores the one around it.
     pub(crate) factor_leaves_wrapper: bool,
+    /// The `>` of enclosing angle-bracketed types a nested type's `>>`
+    /// closed already (`ARRAY<STRUCT<a INT64>>`).
+    pub(crate) owed_angle_closes: u32,
+    /// How many angle-bracketed types are being read, each inside the last.
+    pub(crate) angle_type_depth: u32,
 }
 
 std::thread_local! {
@@ -411,7 +424,9 @@ pub(crate) enum StatementContext {
     /// A compound statement's header with its keyword missing, which ends
     /// where its body's first statement starts.
     CompoundHeader,
-    /// A `FOR` loop's header, which is a statement where one starts it.
+    /// A `FOR` loop's header, or the query `OPEN … FOR` opens a cursor
+    /// for: a statement where one starts it, `TABLE name` and `EXPLAIN …`
+    /// among them.
     LoopQuery,
     /// An option, property or name list read to its end, or an expression
     /// the parser gave up on.
@@ -627,6 +642,18 @@ pub(crate) fn ends_statement(tok: &Token) -> bool {
     )
 }
 
+/// A `TBLPROPERTIES` list a `SET` or `UNSET` writes
+/// ([`Parser::tblproperties_list`]).
+pub(crate) struct TblPropertiesList {
+    pub(crate) keyword: Span,
+    /// The `IF EXISTS` of an `UNSET`.
+    pub(crate) if_exists: Option<Span>,
+    /// The list's entries; for an `UNSET`, each key is an entry's key.
+    pub(crate) entries: Vec<crate::ast::AstTableProperty>,
+    /// The token index past the list's `)`.
+    pub(crate) list_end: usize,
+}
+
 /// One entry of a parenthesised property list, by token index
 /// ([`Parser::property_list_items`]).
 #[derive(Debug, Clone, Copy)]
@@ -796,6 +823,7 @@ impl<'a> Parser<'a> {
         Parser {
             source,
             tokens,
+            all_tokens: tokens,
             dialect,
             idx: 0,
             recovery_errors: Vec::new(),
@@ -813,12 +841,13 @@ impl<'a> Parser<'a> {
             syntax_arena: crate::syntax::SyntaxArena::new(),
             odbc_depth: 0,
             odbc_call: None,
-            while_body_depth: 0,
+            loop_body_depth: 0,
             dollar_body_block_depth: 0,
             in_end_closed_body: false,
+            in_connect_by: false,
             declared_columns: std::collections::HashMap::new(),
             token_id_base: 0,
-            last_end: std::cell::OnceCell::new(),
+            ends: std::cell::OnceCell::new(),
             terminators: std::cell::OnceCell::new(),
             failed_reads: crate::parser::scripting::FailedReads::default(),
             unparsed_secrets_read: crate::parser::principal::UnparsedSecretsRead::default(),
@@ -827,19 +856,39 @@ impl<'a> Parser<'a> {
             action_text_read_to: 0,
             view_text_read_to: 0,
             factor_leaves_wrapper: false,
+            owed_angle_closes: 0,
+            angle_type_depth: 0,
         }
     }
 
-    /// Whether an `END` keyword is written after token `at`: a block that
-    /// `BEGIN` opens there closes only at one.
+    /// Whether an `END` keyword is written after token `at`, among the
+    /// tokens in view: a block that `BEGIN` opens there closes only at one.
     pub(crate) fn end_written_after(&self, at: usize) -> bool {
-        self.last_end
-            .get_or_init(|| {
-                self.tokens
-                    .iter()
-                    .rposition(|t| matches!(t.kind, TokenKind::Keyword(Keyword::End)))
-            })
-            .is_some_and(|end| end > at)
+        let ends = self.ends.get_or_init(|| {
+            self.all_tokens
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| matches!(t.kind, TokenKind::Keyword(Keyword::End)))
+                .map(|(i, _)| i)
+                .collect()
+        });
+        ends.get(ends.partition_point(|&end| end <= at))
+            .is_some_and(|&end| end < self.tokens.len())
+    }
+
+    /// `read` run with the tokens from `past` on out of view, as if the
+    /// input ended there; every token is in view again after it. A limit
+    /// past the tokens in view keeps them all.
+    pub(crate) fn with_hard_limit<T>(
+        &mut self,
+        past: usize,
+        read: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let in_view = self.tokens;
+        self.tokens = &in_view[..past.min(in_view.len())];
+        let read = read(self);
+        self.tokens = in_view;
+        read
     }
 
     /// Install the template-placeholder spans for this parse (formatter
@@ -897,11 +946,15 @@ impl<'a> Parser<'a> {
         )
     }
 
-    /// True when `span` overlaps a template-placeholder span — the text at
-    /// `span` is a render artifact standing in for an injected value, not
-    /// content the author wrote.
+    /// True when `span` overlaps text standing in for a value the analysis
+    /// does not know: a render artifact for an injected value, or, in text a
+    /// script builds, the stand-in for what it writes there when it runs
+    /// (`unknown_text`). No literal is read there.
     pub(crate) fn span_overlaps_placeholder(&self, span: crate::lexer::token::Span) -> bool {
-        self.placeholder_spans.iter().any(|p| p.overlaps(span))
+        self.placeholder_spans
+            .iter()
+            .chain(&self.unknown_text)
+            .any(|p| p.overlaps(span))
     }
 
     /// The `[=] '…'` password literal after the keyword at `keyword_idx`:
@@ -1039,28 +1092,34 @@ impl<'a> Parser<'a> {
         let open = self
             .advance()
             .expect_invariant("dollar-quote opener available at reassembly entry");
-        let open_lo = open.span.start as usize;
-        let open_hi = open.span.end as usize;
         let start = open.span.start;
+        if let Some(close) = self.dollar_quote_closer(self.idx - 1) {
+            self.idx = close + 1;
+            return Span {
+                start,
+                end: self.tokens[close].span.end,
+            };
+        }
+        // Unterminated: the run takes every token left.
         let mut end = open.span.end;
-        loop {
-            let step = self.peek().map(|t| {
-                let is_close = is_dollar_quote_delimiter(&t.kind)
-                    && t.lexeme(self.source) == &self.source[open_lo..open_hi];
-                (t.span, is_close)
-            });
-            match step {
-                Some((t_span, is_close)) => {
-                    let _ = self.advance();
-                    end = t_span.end;
-                    if is_close {
-                        break;
-                    }
-                }
-                None => break, // EOF without closer (degraded); stop at last consumed
-            }
+        while let Some(token) = self.advance() {
+            end = token.span.end;
         }
         Span { start, end }
+    }
+
+    /// The index of the delimiter that closes the dollar quote opened at
+    /// token `open`: the next one written the same (`$$`, `$tag$`). The
+    /// lexer leaves no such delimiter inside the quote. `None` where none
+    /// follows.
+    pub(crate) fn dollar_quote_closer(&self, open: usize) -> Option<usize> {
+        let tag = self.tokens.get(open)?.lexeme(self.source);
+        self.tokens
+            .iter()
+            .enumerate()
+            .skip(open + 1)
+            .find(|(_, t)| self.delimits_dollar_quote(t) && t.lexeme(self.source) == tag)
+            .map(|(at, _)| at)
     }
 
     // ========== Jinja CST Allocation Helpers ==========
@@ -1580,13 +1639,12 @@ impl<'a> Parser<'a> {
             );
             // Show tokens around error position
             let err_pos = _e.span.start as usize;
-            let tokens_around: Vec<_> = self
-                .tokens
+            let (low, high) = (err_pos.saturating_sub(50) as u32, (err_pos + 50) as u32);
+            let first = self.tokens.partition_point(|t| t.span.start < low);
+            let tokens_around: Vec<_> = self.tokens[first..]
                 .iter()
-                .filter(|t| {
-                    t.span.start >= err_pos.saturating_sub(50) as u32
-                        && t.span.end <= (err_pos + 50) as u32
-                })
+                .take_while(|t| t.span.start <= high)
+                .filter(|t| t.span.end <= high)
                 .take(10)
                 .map(|t| format!("{:?}@{}", t.kind, t.span.start))
                 .collect();
@@ -1617,6 +1675,15 @@ impl<'a> Parser<'a> {
         let mut unterminated: Option<crate::ast::NodeId> = None;
         // The script's first statement starts a batch, as does each after `GO`.
         let mut first_of_batch = true;
+        // The index of each `GO`: a statement reads no further than the
+        // next, so nothing reads across a batch's end.
+        let separators: Vec<usize> = self
+            .tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, tok)| self.is_batch_separator(tok))
+            .map(|(i, _)| i)
+            .collect();
         loop {
             loop_count += 1;
             if loop_count > max_loops {
@@ -1660,50 +1727,56 @@ impl<'a> Parser<'a> {
             let saved_idx = self.idx;
             let stmt_start = tok.span.start;
             let before = unterminated.take();
-            let stmt = match &tok.kind {
-                TokenKind::Keyword(Keyword::Declare) => {
-                    let result = self.parse_declare_statement();
-                    self.stmt_or_opaque(result, saved_idx, stmt_start)
-                }
-                TokenKind::Keyword(Keyword::Begin) => {
-                    let result = self.parse_begin_statement();
-                    self.stmt_or_opaque(result, saved_idx, stmt_start)
-                }
-                // Jinja comment at statement level: {# comment #}
-                TokenKind::JinjaComment => {
-                    // Simple placeholder for comments
-                    let jinja_tok = self.advance().ok_or_else(|| {
-                        ParseError::unexpected_eof(
-                            self.current_span(),
-                            vec!["Jinja comment".to_string()],
-                        )
-                    })?;
-                    AstStmt::JinjaPlaceholder {
-                        node_id: self.id_gen.next(),
-                        span: jinja_tok.span,
-                        kind: crate::ast::JinjaKind::Comment,
-                        expr: None,
-                        stmt: None,
+            let batch_end = separators
+                .get(separators.partition_point(|&at| at <= saved_idx))
+                .copied()
+                .unwrap_or(self.tokens.len());
+            let stmt = self.with_hard_limit(batch_end, |p| {
+                Ok::<_, ParseError>(match &tok.kind {
+                    TokenKind::Keyword(Keyword::Declare) => {
+                        let result = p.parse_declare_statement();
+                        p.stmt_or_opaque(result, saved_idx, stmt_start)
                     }
-                }
-                // Top-level label detection: identifier/keyword followed by colon followed by loop/block keyword
-                // e.g., outer: BEGIN SELECT 1; END outer;
-                TokenKind::Identifier { .. } | TokenKind::Keyword(..)
-                    if crate::parser::scripting::is_label_before_loop_at(self, self.idx) =>
-                {
-                    let begin_start = tok.span.start;
-                    let result =
-                        crate::parser::scripting::parse_label_and_dispatch(self, begin_start);
-                    self.stmt_or_opaque(result, saved_idx, stmt_start)
-                }
-                // All other statements - parse_flow_statement handles both regular and pipe chain cases
-                _ => {
-                    self.batch_start = first_of_batch;
-                    let result = self.parse_flow_statement();
-                    self.batch_start = false;
-                    self.stmt_or_opaque(result, saved_idx, stmt_start)
-                }
-            };
+                    TokenKind::Keyword(Keyword::Begin) => {
+                        let result = p.parse_begin_statement();
+                        p.stmt_or_opaque(result, saved_idx, stmt_start)
+                    }
+                    // Jinja comment at statement level: {# comment #}
+                    TokenKind::JinjaComment => {
+                        // Simple placeholder for comments
+                        let jinja_tok = p.advance().ok_or_else(|| {
+                            ParseError::unexpected_eof(
+                                p.current_span(),
+                                vec!["Jinja comment".to_string()],
+                            )
+                        })?;
+                        AstStmt::JinjaPlaceholder {
+                            node_id: p.id_gen.next(),
+                            span: jinja_tok.span,
+                            kind: crate::ast::JinjaKind::Comment,
+                            expr: None,
+                            stmt: None,
+                        }
+                    }
+                    // Top-level label detection: identifier/keyword followed by colon followed by loop/block keyword
+                    // e.g., outer: BEGIN SELECT 1; END outer;
+                    TokenKind::Identifier { .. } | TokenKind::Keyword(..)
+                        if crate::parser::scripting::is_label_before_loop_at(p, p.idx) =>
+                    {
+                        let begin_start = tok.span.start;
+                        let result =
+                            crate::parser::scripting::parse_label_and_dispatch(p, begin_start);
+                        p.stmt_or_opaque(result, saved_idx, stmt_start)
+                    }
+                    // All other statements - parse_flow_statement handles both regular and pipe chain cases
+                    _ => {
+                        p.batch_start = first_of_batch;
+                        let result = p.parse_flow_statement();
+                        p.batch_start = false;
+                        p.stmt_or_opaque(result, saved_idx, stmt_start)
+                    }
+                })
+            })?;
             first_of_batch = std::mem::take(&mut self.batch_ended);
             // Advance parser position to after the parsed statement
             // For DECLARE blocks, we need to update our position
@@ -2493,49 +2566,10 @@ impl<'a> Parser<'a> {
                 crate::parser::scripting::try_parse_mysql_admin(self)
             }
             // SET session variable statement
-            TokenKind::Keyword(Keyword::Set) => {
-                let after_set =
-                    crate::parser::principal::next_non_trivia_idx(self.tokens, self.idx + 1);
-                if self.sets_catalog_at(self.idx) {
-                    self.try_parse_use_stmt_with_parser()
-                } else if after_set
-                    .is_some_and(|i| crate::parser::scripting::set_variable_keyword_at(self, i))
-                {
-                    // `SET VAR x = …` assigns in every dialect.
-                    self.try_parse_set_variable_stmt()
-                } else if self.dialect.supports_mysql_set_grammar() {
-                    self.try_parse_mysql_set_stmt()
-                } else if self.dialect.supports_session_config_set() {
-                    self.try_parse_pg_set_stmt()
-                } else if self.dialect.set_distinguishes_options() {
-                    // MSSQL: distinguish SET option ON/OFF from SET @var = expr
-                    // Lookahead: SET <ident> ... ON/OFF  vs  SET @var = expr
-                    let saved_idx = self.idx;
-                    let _ = self.advance(); // skip SET
-                    self.skip_trivia();
-                    let is_set_option = if let Some(next) = self.peek_non_trivia() {
-                        matches!(
-                            next.kind,
-                            TokenKind::Identifier {
-                                kind: crate::lexer::IdentifierKind::Unquoted,
-                                ..
-                            } // `SET TRANSACTION ISOLATION LEVEL <level>` — TRANSACTION
-                              // is a keyword, not an unquoted identifier, so it needs an
-                              // explicit gate to reach the set-option parser.
-                        ) || matches!(next.kind, TokenKind::Keyword(Keyword::Transaction))
-                    } else {
-                        false
-                    };
-                    self.idx = saved_idx;
-                    if is_set_option {
-                        crate::parser::scripting::try_parse_mssql_set_option(self)
-                    } else {
-                        self.try_parse_set_variable_stmt()
-                    }
-                } else {
-                    self.try_parse_set_variable_stmt()
-                }
-            }
+            TokenKind::Keyword(Keyword::Set) => crate::parser::scripting::try_parse_set_statement(
+                self,
+                crate::parser::scripting::SetPlace::TopLevel,
+            ),
             // SELECT statements and set operations (UNION/INTERSECT/EXCEPT)
             TokenKind::Keyword(Keyword::Select)
             | TokenKind::Keyword(Keyword::With)
@@ -2972,6 +3006,14 @@ impl<'a> Parser<'a> {
                         // ALTER DOMAIN (PostgreSQL)
                         self.idx = saved_idx;
                         self.try_parse_alter_domain_stmt()
+                    } else if kind_is(&[K::Extension]) {
+                        // ALTER EXTENSION (PostgreSQL)
+                        self.idx = saved_idx;
+                        self.try_parse_alter_extension()
+                    } else if kind_is(&[K::Statistics]) {
+                        // ALTER STATISTICS (PostgreSQL)
+                        self.idx = saved_idx;
+                        self.try_parse_alter_statistics()
                     } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Policy)) {
                         // ALTER POLICY (PostgreSQL RLS)
                         self.idx = saved_idx;
@@ -2989,11 +3031,11 @@ impl<'a> Parser<'a> {
                     } else if kind_is(&[K::Publication]) {
                         // ALTER PUBLICATION (PostgreSQL logical replication)
                         self.idx = saved_idx;
-                        self.try_parse_pg_publication_stmt()
+                        self.try_parse_pg_publication_stmt(crate::ast::AstReplicationVerb::Alter)
                     } else if kind_is(&[K::Subscription]) {
                         // ALTER SUBSCRIPTION (PostgreSQL logical replication)
                         self.idx = saved_idx;
-                        self.try_parse_pg_subscription_stmt()
+                        self.try_parse_pg_subscription_stmt(crate::ast::AstReplicationVerb::Alter)
                     } else if kind_is(&[K::Tablespace]) {
                         // ALTER TABLESPACE (PostgreSQL storage management)
                         self.idx = saved_idx;
@@ -3363,6 +3405,10 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::Replace) if self.word_at(self.idx + 1, "TABLE") => {
                 self.try_parse_create_table_stmt()
             }
+            // Snowflake's `DEFINE TABLE`: a `CREATE OR ALTER TABLE`.
+            TokenKind::Keyword(Keyword::Define) if self.word_at(self.idx + 1, "TABLE") => {
+                self.try_parse_create_table_stmt()
+            }
             // MySQL REPLACE [INTO] — statement-position only, so no
             // collision with the REPLACE() function.
             TokenKind::Keyword(Keyword::Replace) => self.try_parse_replace_into_stmt(),
@@ -3371,7 +3417,20 @@ impl<'a> Parser<'a> {
                 crate::parser::scripting::try_parse_start_transaction_stmt(self)
             }
             TokenKind::Keyword(Keyword::Commit) => self.try_parse_commit_stmt(),
+            // PostgreSQL's `END [WORK | TRANSACTION]`, a COMMIT.
+            TokenKind::Keyword(Keyword::End)
+                if self.dialect.end_commits_transaction() && self.ends_transaction_at(self.idx) =>
+            {
+                self.try_parse_commit_stmt()
+            }
             TokenKind::Keyword(Keyword::Rollback) => self.try_parse_rollback_stmt(),
+            // PostgreSQL's and Redshift's `ABORT [WORK | TRANSACTION]`, a
+            // ROLLBACK.
+            TokenKind::Identifier { .. }
+                if self.dialect.abort_rolls_back() && self.word_at(self.idx, "ABORT") =>
+            {
+                self.try_parse_rollback_stmt()
+            }
             // Procedure call
             TokenKind::Keyword(Keyword::Call) => {
                 crate::parser::scripting::try_parse_call_stmt(self)
@@ -3534,6 +3593,16 @@ impl<'a> Parser<'a> {
                     // modifier skip above reads `LIVE` before `TEMPORARY`, so a
                     // `LIVE` after it is the type lexeme here.
                     self.try_parse_create_table_stmt()
+                } else if create_type_lexeme
+                    .map(|s| s.eq_ignore_ascii_case("EVENT"))
+                    .unwrap_or(false)
+                    && create_type_next_lexeme
+                        .map(|s| s.eq_ignore_ascii_case("TRIGGER"))
+                        .unwrap_or(false)
+                {
+                    // PostgreSQL `CREATE EVENT TRIGGER`; `TRIGGER` is reserved
+                    // in MySQL, so no MySQL event is named so unquoted.
+                    self.try_parse_create_pg_event_trigger_stmt()
                 } else if create_type_lexeme
                     .map(|s| s.eq_ignore_ascii_case("EVENT"))
                     .unwrap_or(false)
@@ -3731,7 +3800,9 @@ impl<'a> Parser<'a> {
                         // TABLE; BigQuery, Snowflake, Redshift Spectrum and
                         // PolyBase forms have their own.
                         self.idx = saved_idx;
-                        if self.spark_external_table_at(type_at + 1) {
+                        if self.spark_external_table_at(type_at + 1)
+                            || self.dialect.external_table_is_create_table()
+                        {
                             self.try_parse_create_table_stmt()
                         } else {
                             self.try_parse_create_external_table()
@@ -4089,11 +4160,11 @@ impl<'a> Parser<'a> {
                 } else if kind_is(&[K::Publication]) {
                     // CREATE PUBLICATION (PostgreSQL logical replication)
                     self.idx = saved_idx;
-                    self.try_parse_pg_publication_stmt()
+                    self.try_parse_pg_publication_stmt(crate::ast::AstReplicationVerb::Create)
                 } else if kind_is(&[K::Subscription]) {
                     // CREATE SUBSCRIPTION (PostgreSQL logical replication)
                     self.idx = saved_idx;
-                    self.try_parse_pg_subscription_stmt()
+                    self.try_parse_pg_subscription_stmt(crate::ast::AstReplicationVerb::Create)
                 } else if kind_is(&[K::Tablespace]) {
                     // CREATE TABLESPACE (PostgreSQL storage)
                     self.idx = saved_idx;
@@ -4136,6 +4207,12 @@ impl<'a> Parser<'a> {
                     // CREATE SEARCH INDEX (BigQuery)
                     self.idx = saved_idx;
                     self.try_parse_bq_create_search_index()
+                } else if create_type_lexeme
+                    .map(|s| s.eq_ignore_ascii_case("STATISTICS"))
+                    .unwrap_or(false)
+                {
+                    self.idx = saved_idx;
+                    self.try_parse_create_statistics()
                 } else if create_type_lexeme
                     .map(|s| s.eq_ignore_ascii_case("VECTOR"))
                     .unwrap_or(false)
@@ -4630,6 +4707,12 @@ impl<'a> Parser<'a> {
             {
                 crate::parser::scripting::try_parse_mssql_waitfor(self)
             }
+            // Handle T-SQL RECEIVE (Identifier, not Keyword)
+            TokenKind::Identifier { .. }
+                if crate::parser::mssql_statements::is_mssql_receive_at(self, self.idx) =>
+            {
+                self.try_parse_mssql_receive()
+            }
             // Handle GOTO (MSSQL unconditional jump — Identifier, not Keyword)
             TokenKind::Identifier { .. }
                 if first.lexeme(self.source).eq_ignore_ascii_case("GOTO")
@@ -4707,6 +4790,8 @@ impl<'a> Parser<'a> {
                         break_span: ctrl_tok.span,
                         break_token: Some(ctrl_token_id),
                         label_span,
+                        label: label_span
+                            .and_then(|s| crate::parser::scripting::label_name(self, s)),
                         when_span: None,
                         condition: None,
                         semicolon_token,
@@ -4718,6 +4803,8 @@ impl<'a> Parser<'a> {
                         continue_span: ctrl_tok.span,
                         continue_token: Some(ctrl_token_id),
                         label_span,
+                        label: label_span
+                            .and_then(|s| crate::parser::scripting::label_name(self, s)),
                         when_span: None,
                         condition: None,
                         semicolon_token,
@@ -5017,12 +5104,18 @@ impl<'a> Parser<'a> {
     /// Returns the span of the next token, or the last token if at EOF.
     #[inline]
     pub(crate) fn current_span(&self) -> Span {
-        if let Some(tok) = self.peek() {
-            tok.span
-        } else if !self.tokens.is_empty() {
-            self.tokens[self.tokens.len() - 1].span
-        } else {
-            Span { start: 0, end: 0 }
+        match (self.peek(), self.tokens.last()) {
+            (Some(tok), _) => tok.span,
+            // The end of the input: its end token, or, under a hard limit,
+            // the empty span after the last token in view.
+            (None, Some(last)) => match last.kind {
+                TokenKind::Eof => last.span,
+                _ => Span {
+                    start: last.span.end,
+                    end: last.span.end,
+                },
+            },
+            (None, None) => Span { start: 0, end: 0 },
         }
     }
 
@@ -6009,18 +6102,46 @@ impl<'a> Parser<'a> {
                     return false;
                 }
             }
+            // Queries no statement keyword leads.
+            StatementContext::LoopQuery => {
+                if self.unkeyed_query_at(at) {
+                    return true;
+                }
+            }
             StatementContext::Unterminated
             | StatementContext::ActionTail
             | StatementContext::Recovery
             | StatementContext::TolerantRecovery
             | StatementContext::BodyRecovery
-            | StatementContext::LoopQuery
             | StatementContext::OptionTail
             | StatementContext::Declaration => {}
         }
         self.leader_at(at).is_some_and(|leader| {
             leader.starts_in(context, self.dialect.uses_optional_statement_terminators())
         })
+    }
+
+    /// Whether a query no statement keyword leads starts at `at`: `TABLE
+    /// name` where the dialect has it, and `EXPLAIN` before its options or
+    /// before a statement a loop's query may be.
+    fn unkeyed_query_at(&self, at: usize) -> bool {
+        if self
+            .tokens
+            .get(at)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Keyword(Keyword::Table)))
+        {
+            return self.dialect.supports_table_query_statement();
+        }
+        let next = crate::parser::principal::next_non_trivia_idx(self.tokens, at + 1);
+        self.word_at(at, "EXPLAIN")
+            && next.is_some_and(|n| {
+                matches!(
+                    self.tokens[n].kind,
+                    TokenKind::Punctuation(Punctuation::LParen)
+                ) || self.word_at(n, "ANALYZE")
+                    || self.word_at(n, "VERBOSE")
+                    || self.starts_statement(n, StatementContext::LoopQuery)
+            })
     }
 
     /// Whether the word at `at` leads a statement, whatever is being read
@@ -6435,6 +6556,22 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    /// The name at `start` ([`Self::name_span_at`]): the index just past it
+    /// and the number of its parts.
+    pub(crate) fn name_parts_at(
+        &self,
+        start: usize,
+        position: NamePosition,
+    ) -> Option<(usize, usize)> {
+        let read = self.read_object_name(start, position)?;
+        let parts = match (&read.parts, &read.identifier) {
+            (Some(parts), _) => parts.len(),
+            (None, Some(written)) => written.len(),
+            (None, None) => return None,
+        };
+        Some((read.next, parts))
+    }
+
     /// What kind of name the token naming an object makes the reference.
     pub(crate) fn table_name_kind(&self, tok: &Token) -> crate::ast::AstTableNameKind {
         use crate::ast::AstTableNameKind;
@@ -6797,22 +6934,24 @@ impl<'a> Parser<'a> {
             let mut params = Vec::new();
             let mut closed = true;
             if at(next, Punctuation::LParen) {
-                match self.closing_paren_index(next) {
-                    Some(close) => {
-                        let span = Span {
-                            start: self.tokens[next].span.start,
-                            end: self.tokens[close].span.end,
-                        };
-                        params = crate::parser::procedure_params::parse_dropped_routine_args(
-                            span,
-                            self.source,
-                            self.tokens,
-                            &self.id_gen,
-                        );
+                // A signature whose arguments do not read ends the list
+                // before it: the rest is the statement's, unread.
+                match self.routine_signature_at(next) {
+                    Some(crate::parser::procedure_params::RoutineSignature {
+                        params: Ok(read),
+                        span,
+                        past,
+                        ..
+                    }) => {
+                        params = read;
                         signature = Some(span);
-                        next = close + 1;
+                        next = past;
                     }
-                    None => closed = false,
+                    Some(crate::parser::procedure_params::RoutineSignature {
+                        params: Err(_),
+                        ..
+                    })
+                    | None => closed = false,
                 }
             }
             targets.push(crate::ast::AstDropTarget {
@@ -6879,18 +7018,22 @@ impl<'a> Parser<'a> {
         close.flatten().unwrap_or(at) + 1
     }
 
-    /// The index of the first token from `at` that ends a statement, in
-    /// parentheses or not; past the last token where none does.
+    /// The index of the first token in view from `at` that ends a
+    /// statement, in parentheses or not; past the last token in view where
+    /// none does.
     pub(crate) fn next_terminator(&self, at: usize) -> usize {
         let ends = self.terminators.get_or_init(|| {
-            let tokens = self.tokens.iter().enumerate();
+            let tokens = self.all_tokens.iter().enumerate();
             tokens
                 .filter(|(_, tok)| ends_statement(tok))
                 .map(|(i, _)| i)
                 .collect()
         });
         let next = ends.partition_point(|&end| end < at);
-        ends.get(next).copied().unwrap_or(self.tokens.len())
+        ends.get(next)
+            .copied()
+            .filter(|&end| end < self.tokens.len())
+            .unwrap_or(self.tokens.len())
     }
 
     /// The index past what `read` reads from token `from`, no further than
@@ -6908,7 +7051,7 @@ impl<'a> Parser<'a> {
         let rest = self.tokens.get(from..past).unwrap_or_default();
         let mut reader = Parser::with_dialect(self.source, rest, self.dialect);
         reader.mode = self.mode;
-        reader.while_body_depth = self.while_body_depth;
+        reader.loop_body_depth = self.loop_body_depth;
         reader.dollar_body_block_depth = self.dollar_body_block_depth;
         reader.in_end_closed_body = self.in_end_closed_body;
         reader.placeholder_spans = std::mem::take(&mut self.placeholder_spans);
@@ -7023,14 +7166,21 @@ impl<'a> Parser<'a> {
     }
 
     /// Consumes what follows a statement's parsed clauses up to its
-    /// terminator (`;`, `|`, the end) or a token `stop` accepts, and returns
-    /// its span. Under a dialect whose statements need no terminator a
-    /// statement ends where its grammar does: nothing is consumed.
-    pub(crate) fn consume_unparsed_tail(&mut self, stop: impl Fn(&str) -> bool) -> Option<Span> {
+    /// terminator (`;`, `|`, the end) or a token `stop` accepts: text no
+    /// reader read, returned as such. Under a dialect whose statements need
+    /// no terminator a statement ends where its grammar does: nothing is
+    /// consumed.
+    pub(crate) fn consume_unparsed_tail(
+        &mut self,
+        stop: impl Fn(&str) -> bool,
+    ) -> Option<crate::ast::UnreadText> {
         if self.dialect.uses_optional_statement_terminators() {
             return None;
         }
         let start = self.idx;
+        // The tokens the loop takes; moving past an end-of-input token is
+        // taking none.
+        let mut taken: Option<(usize, usize)> = None;
         while let Some(tok) = self.peek_non_trivia() {
             let ends = matches!(
                 tok.kind,
@@ -7041,14 +7191,15 @@ impl<'a> Parser<'a> {
             if ends || stop(tok.lexeme(self.source)) {
                 break;
             }
+            let at = self.idx;
             self.advance();
+            taken = Some((taken.map_or(at, |(first, _)| first), self.idx));
         }
         // The text is not read: its secrets are recorded as unparsed text's are.
         self.record_unparsed_secrets(start, self.idx);
-        (self.idx > start).then(|| Span {
-            start: self.tokens[start].span.start,
-            end: self.tokens[self.idx - 1].span.end,
-        })
+        taken
+            .and_then(|(first, past)| self.tokens_span(first, past))
+            .map(|span| crate::ast::UnreadText { span })
     }
 
     /// The token index a statement's clauses stop at, where its grammar
@@ -7068,8 +7219,8 @@ impl<'a> Parser<'a> {
     /// and `SQL SECURITY <mode>`, Databricks' `LIVE` and `PRIVATE` (before
     /// `MATERIALIZED` or `STREAMING`), `SECURE`, `INTERACTIVE`, `RECURSIVE`,
     /// `LOCAL` / `GLOBAL`, `TEMP` / `TEMPORARY` / `VOLATILE` / `TRANSIENT` /
-    /// `UNLOGGED`, and `AGGREGATE` before `FUNCTION`, in any order. The
-    /// cursor is where it was.
+    /// `UNLOGGED`, Snowflake's `READ ONLY` before `TABLE`, and `AGGREGATE`
+    /// before `FUNCTION`, in any order. The cursor is where it was.
     pub(crate) fn create_modifiers_end(&mut self, i: usize) -> usize {
         const WORDS: &[&str] = &[
             "LIVE",
@@ -7099,6 +7250,11 @@ impl<'a> Parser<'a> {
                 || (self.word_at(at, "AGGREGATE") && self.word_at(at + 1, "FUNCTION"))
             {
                 at += 1;
+            } else if self
+                .words_end(at, &["READ", "ONLY"])
+                .is_some_and(|past| self.word_at(past, "TABLE"))
+            {
+                at += 2;
             } else if (self.word_at(at, "ALGORITHM") && equals(self, at + 1))
                 || self.words_end(at, &["SQL", "SECURITY"]).is_some()
             {
@@ -7187,6 +7343,32 @@ impl<'a> Parser<'a> {
     }
 
     /// The index past `words`, written in order from `i`.
+    /// Whether `END [WORK | TRANSACTION]` is written at token `i`, the
+    /// statement ending after it.
+    pub(crate) fn ends_transaction_at(&self, i: usize) -> bool {
+        if !self
+            .tokens
+            .get(i)
+            .is_some_and(|t| t.kind == TokenKind::Keyword(Keyword::End))
+        {
+            return false;
+        }
+        let next = self
+            .any_words_end(i + 1, &[&["WORK"], &["TRANSACTION"]])
+            .unwrap_or(i + 1);
+        let next = self
+            .any_words_end(next, &[&["AND", "CHAIN"], &["AND", "NO", "CHAIN"]])
+            .unwrap_or(next);
+        self.tokens.get(next).is_none_or(|t| {
+            matches!(
+                t.kind,
+                TokenKind::Eof
+                    | TokenKind::Punctuation(Punctuation::Semi)
+                    | TokenKind::Operator(Operator::Pipe)
+            )
+        })
+    }
+
     pub(crate) fn words_end(&self, i: usize, words: &[&str]) -> Option<usize> {
         words
             .iter()
@@ -7449,6 +7631,47 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Databricks `TBLPROPERTIES [IF EXISTS] (…)` of a `SET` (`unset`
+    /// false) or an `UNSET` (true), its keyword the current token: the
+    /// keyword is consumed, and for an `UNSET` an `IF EXISTS`; the list is
+    /// read, its secrets recorded for a `SET`, and left to the caller to
+    /// consume.
+    pub(crate) fn tblproperties_list(&mut self, unset: bool) -> TblPropertiesList {
+        let keyword = self
+            .advance()
+            .expect_invariant("TBLPROPERTIES consumed after peek")
+            .span;
+        let if_exists = match unset {
+            true => {
+                let at = self.idx;
+                self.skip_trivia();
+                match self.words_end(self.idx, &["IF", "EXISTS"]) {
+                    Some(past) => {
+                        let span = self.tokens_span(self.idx, past);
+                        self.idx = past;
+                        span
+                    }
+                    None => {
+                        self.idx = at;
+                        None
+                    }
+                }
+            }
+            false => None,
+        };
+        if !unset {
+            self.record_option_list_secrets(self.idx);
+        }
+        let entries = self.property_list_entries(self.idx);
+        let list_end = self.parens_end(self.idx).unwrap_or(self.idx);
+        TblPropertiesList {
+            keyword,
+            if_exists,
+            entries,
+            list_end,
+        }
+    }
+
     /// The entries of the property list whose `(` is the token at `open`
     /// ([`Self::property_list_items`]), each value read as an expression.
     /// Empty where no list opens there. The current token is left where it
@@ -7470,9 +7693,38 @@ impl<'a> Parser<'a> {
                         .has_value()
                         .then(|| self.expr_of_tokens(item.value_at, item.end))
                         .flatten(),
+                    value_span: item
+                        .has_value()
+                        .then(|| self.tokens_span(item.value_at, item.end))
+                        .flatten(),
+                    options: self.switched_options(item.value_at, item.end),
+                    switch: self.option_switch(item.value_at, item.end),
                 })
             })
             .collect()
+    }
+
+    /// The entries of the property list a value from `value_at` to before
+    /// `past` writes after its switch word (`ON (k = v, …)`); empty where
+    /// the value is not written so.
+    pub(crate) fn switched_options(
+        &mut self,
+        value_at: usize,
+        past: usize,
+    ) -> Vec<crate::ast::AstTableProperty> {
+        match self.option_switch(value_at, past) {
+            Some(_) => self.property_list_entries(value_at + 1),
+            None => Vec::new(),
+        }
+    }
+
+    /// The switch word of a value from `value_at` to before `past` written
+    /// `word (…)`.
+    pub(crate) fn option_switch(&self, value_at: usize, past: usize) -> Option<Span> {
+        (value_at < past
+            && self.is_word_at(value_at)
+            && self.parens_end(value_at + 1) == Some(past))
+        .then(|| self.tokens[value_at].span)
     }
 
     /// The index past `item (, item)*` at `i`, each item read by `item`.
@@ -7862,10 +8114,26 @@ impl<'a> Parser<'a> {
     /// name with no gap, up to a `;`, `,` or parenthesis. `None` where no
     /// name follows the `@`.
     pub(crate) fn stage_ref_at(&self, at: usize) -> Option<crate::ast::AstStageRef> {
-        let (mut next, name) = self.stage_name_at(at)?;
-        let mut end = name.span.end;
+        let (next, name) = self.stage_name_at(at)?;
+        let past = self.gapless_run_end(next, name.span.end);
+        let end = self
+            .tokens_span(next, past)
+            .map_or(name.span.end, |path| path.end);
+        let path = (end > name.span.end).then_some(Span {
+            start: name.span.end,
+            end,
+        });
+        Some(crate::ast::AstStageRef { name, path })
+    }
+
+    /// The index past the tokens from `from` written against what ends at
+    /// `end` with no gap, each against the one before, up to a `;`, `,` or
+    /// parenthesis: the rest of a path written bare (`@s/a/b.csv`,
+    /// `file:///tmp/a.csv`).
+    pub(crate) fn gapless_run_end(&self, from: usize, mut end: u32) -> usize {
+        let mut next = from;
         while let Some(tok) = self.tokens.get(next) {
-            let ends_path = tok.span.start != end
+            let ends_run = tok.span.start != end
                 || matches!(
                     tok.kind,
                     TokenKind::Eof
@@ -7876,17 +8144,13 @@ impl<'a> Parser<'a> {
                                 | Punctuation::RParen
                         )
                 );
-            if ends_path {
+            if ends_run {
                 break;
             }
             end = tok.span.end;
             next += 1;
         }
-        let path = (end > name.span.end).then_some(Span {
-            start: name.span.end,
-            end,
-        });
-        Some(crate::ast::AstStageRef { name, path })
+        next
     }
 
     /// The file format named by `FORMAT_NAME = name` written inside the
@@ -7974,16 +8238,26 @@ impl<'a> Parser<'a> {
     }
 
     /// Index of the `)` that closes the `(` at `open`, before any token
-    /// `stops` holds for, given with its index.
+    /// `stops` holds for, given with its index. A dollar-quoted string is
+    /// stepped over whole: its text holds no `)` and ends no statement.
     fn closing_paren_before(
         &self,
         open: usize,
         stops: impl Fn(usize, &Token) -> bool,
     ) -> Option<usize> {
         let mut depth: usize = 0;
-        for (i, t) in self.tokens.iter().enumerate().skip(open) {
+        let mut i = open;
+        while let Some(t) = self.tokens.get(i) {
             if stops(i, t) {
                 return None;
+            }
+            if let Some(close) = self
+                .delimits_dollar_quote(t)
+                .then(|| self.dollar_quote_closer(i))
+                .flatten()
+            {
+                i = close + 1;
+                continue;
             }
             if matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)) {
                 depth += 1;
@@ -7993,6 +8267,7 @@ impl<'a> Parser<'a> {
                     return Some(i);
                 }
             }
+            i += 1;
         }
         None
     }
@@ -9072,14 +9347,14 @@ mod recovery_fragmentation_tests {
                 "mysql",
                 "CREATE PROCEDURE p() BEGIN UPDATE t SET flag = a DIV WHERE id = 1; END"
             ),
-            pair("UPDATE t SET flag = a", "DIV WHERE id = 1")
+            pair("UPDATE t SET flag = a", "DIV WHERE id = 1;")
         );
         assert_eq!(
             cuts(
                 "mysql",
                 "CREATE PROCEDURE p() BEGIN IF 1 = 1 THEN DELETE FROM t WHERE a XOR; END IF; END"
             ),
-            pair("DELETE FROM t WHERE a", "XOR")
+            pair("DELETE FROM t WHERE a", "XOR;")
         );
         // A symbol the lexer does not read: psql's `\gx`, SnowSQL's `!set`.
         // psql's `\g` ends the statement as `;` does.
@@ -9109,7 +9384,7 @@ mod recovery_fragmentation_tests {
                 "mysql",
                 "CREATE PROCEDURE p() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION UPDATE t SET flag = a DIV WHERE id = 1; SELECT 1; END"
             ),
-            pair("UPDATE t SET flag = a", "DIV WHERE id = 1")
+            pair("UPDATE t SET flag = a", "DIV WHERE id = 1;")
         );
         assert_eq!(
             cuts(

@@ -378,6 +378,12 @@ pub enum Operator {
     RegexNotMatch,
     /// Regex not match case-insensitive: !~*
     RegexNotMatchI,
+    /// `~~`, `~~*`, `!~~`, `!~~*`: LIKE, ILIKE, NOT LIKE, NOT ILIKE
+    /// (PostgreSQL, Redshift).
+    TildeTilde,
+    TildeTildeStar,
+    BangTildeTilde,
+    BangTildeTildeStar,
     /// Geometric distance operator: <->
     LtMinusGt,
     /// Null-safe equality: <=> (MySQL / Spark)
@@ -661,6 +667,10 @@ pub enum TriviaKind {
     BlockComment,
     /// Jinja comment: {# ... #}
     JinjaComment,
+    /// A `{% raw %}` tag, or the `{% endraw %}` that closes its block. Jinja
+    /// outputs nothing for either, and the text between them as written,
+    /// which is lexed as SQL with `{{`, `{%` and `{#` read as text.
+    JinjaRawTag,
     /// A marker of a MySQL executable comment: the opening `/*!`,
     /// `/*!50100` or MariaDB `/*M!…`, or its closing `*/`. The text between
     /// the markers is lexed as SQL, as the server runs it.

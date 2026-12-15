@@ -85,6 +85,7 @@ pub fn expr_to_simple_fact(
                             context: PredicateContext::Where,
                             logical_operator: Some(LogicalOperator::And),
                             or_branch_id: 0,
+                            disjunct: None,
                             not_isolation_id: 0,
                             scope_id: 0,
                             join_scope_id: 0,
@@ -133,6 +134,7 @@ pub fn expr_to_simple_fact(
                     context: PredicateContext::Where,
                     logical_operator: Some(LogicalOperator::And),
                     or_branch_id: 0,
+                    disjunct: None,
                     not_isolation_id: 0,
                     scope_id: 0,
                     join_scope_id: 0,
@@ -191,6 +193,7 @@ pub fn expr_to_simple_fact(
                     context: PredicateContext::Where,
                     logical_operator: Some(LogicalOperator::And),
                     or_branch_id: 0,
+                    disjunct: None,
                     not_isolation_id: 0,
                     scope_id: 0,
                     join_scope_id: 0,
@@ -256,6 +259,7 @@ pub fn expr_to_simple_fact(
                     context: PredicateContext::Where,
                     logical_operator: Some(LogicalOperator::And),
                     or_branch_id: 0,
+                    disjunct: None,
                     not_isolation_id: 0,
                     scope_id: 0,
                     join_scope_id: 0,
@@ -324,6 +328,7 @@ pub fn expr_to_simple_fact(
                     context: PredicateContext::Where,
                     logical_operator: Some(LogicalOperator::And),
                     or_branch_id: 0,
+                    disjunct: None,
                     not_isolation_id: 0,
                     scope_id: 0,
                     join_scope_id: 0,
@@ -349,6 +354,7 @@ pub fn expr_to_simple_fact(
         | ScalarExpr::LogicalChain { .. }
         | ScalarExpr::UnaryOp { .. }
         | ScalarExpr::FuncCall { .. }
+        | ScalarExpr::Row { .. }
         | ScalarExpr::Case { .. }
         | ScalarExpr::Cast { .. }
         | ScalarExpr::Like { .. }

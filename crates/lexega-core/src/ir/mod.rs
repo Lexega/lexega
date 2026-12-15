@@ -58,6 +58,7 @@ pub mod connection_plan;
 pub mod constraint_types;
 pub mod correlation;
 pub mod cortex_search_service_plan;
+pub mod cursor_plan;
 pub mod data_metric_function_plan;
 pub mod database_plan;
 pub mod datashare_plan;
@@ -211,6 +212,10 @@ pub use cortex_search_service_plan::{
     lower_drop_cortex_search_service_to_plan, CortexSearchServiceAction,
     CortexSearchServiceOptions, CortexSearchServicePlan, CortexSearchServiceTarget,
 };
+pub use cursor_plan::{
+    lower_declare_cursor_to_cursor_plan, lower_let_cursor_to_cursor_plan, CursorHolder, CursorPlan,
+    CursorUpdatabilityPlan,
+};
 pub use data_metric_function_plan::{
     lower_create_data_metric_function_to_plan, lower_drop_data_metric_function_to_plan,
     DataMetricFunctionAction, DataMetricFunctionOptions, DataMetricFunctionPlan,
@@ -230,7 +235,7 @@ pub use datashare_plan::{
     DatashareTarget,
 };
 pub use dbcc_plan::{lower_dbcc_to_dbcc_plan, MssqlDbccPlan};
-pub use ddl_plan::{CloneOrigin, CreateDisposition, DdlPlan, IrTimeTravel, IrTimeTravelPoint};
+pub use ddl_plan::{CloneOrigin, CreateDisposition, DdlPlan, IrTimeTravel};
 pub use derived_facts::{
     derive_facts_from_plan, derive_scan_modifier_facts, ChangesTag, DerivedFacts, OriginTag,
     ScanModifierFact, TimeTravelTag,
@@ -477,10 +482,7 @@ pub use stage_plan::{
     StageAction, StageCredentialOption, StageCredentialValue, StageCredentials, StageLocation,
     StagePlan,
 };
-pub use statement_facts::{
-    ForUpdateFact, IntoVarTarget, JinjaFragmentRef, LockStrength, OutputFormat, SelectAsKind,
-    StatementFacts, WaitPolicy,
-};
+pub use statement_facts::{JinjaFragmentRef, StatementFacts};
 pub use statement_plan::StatementPlan;
 pub(crate) use storage_credential_plan::IrStorageCredentialAlterAction;
 pub use storage_credential_plan::{

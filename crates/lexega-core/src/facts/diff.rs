@@ -348,6 +348,9 @@ pub enum DiffEvent {
     AggregateAdded {
         function: AggregateFunction,
         on: Option<ColumnRef>,
+        /// Where the head writes the call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_span: Option<Span>,
     },
     AggregateRemoved {
         function: AggregateFunction,
@@ -357,11 +360,17 @@ pub enum DiffEvent {
         baseline: AggregateFunction,
         head: AggregateFunction,
         on: Option<ColumnRef>,
+        /// Where the head writes the call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_span: Option<Span>,
     },
     AggregateDistinctChanged {
         function: AggregateFunction,
         direction: DistinctChange,
         on: Option<ColumnRef>,
+        /// Where the head writes the call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_span: Option<Span>,
     },
     /// Aggregate input expression changed. `argument_containment`
     /// is the structural relationship between baseline and head
@@ -371,6 +380,9 @@ pub enum DiffEvent {
     AggregateArgumentChanged {
         function: AggregateFunction,
         on: Option<ColumnRef>,
+        /// Where the head writes the call's arguments.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_span: Option<Span>,
         argument_containment: ExpressionContainment,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         node_deltas: Vec<ExpressionDelta>,
@@ -752,12 +764,18 @@ impl DiffEvent {
             | DiffEvent::WindowPartitionChanged { source_span, .. }
             | DiffEvent::WindowPartitionRemoved { source_span, .. }
             | DiffEvent::WindowFrameChanged { source_span, .. } => *source_span,
-            DiffEvent::AggregateAdded { on, .. }
-            | DiffEvent::AggregateFunctionChanged { on, .. }
-            | DiffEvent::AggregateDistinctChanged { on, .. }
-            | DiffEvent::AggregateArgumentChanged { on, .. } => {
-                on.as_ref().and_then(|on| on.source_span)
+            DiffEvent::AggregateAdded {
+                on, source_span, ..
             }
+            | DiffEvent::AggregateFunctionChanged {
+                on, source_span, ..
+            }
+            | DiffEvent::AggregateDistinctChanged {
+                on, source_span, ..
+            }
+            | DiffEvent::AggregateArgumentChanged {
+                on, source_span, ..
+            } => source_span.or_else(|| on.as_ref().and_then(|on| on.source_span)),
             DiffEvent::StatementKindChanged { .. }
             | DiffEvent::StatementAdded { .. }
             | DiffEvent::StatementRemoved { .. }

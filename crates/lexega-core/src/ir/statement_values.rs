@@ -47,7 +47,7 @@ thread_local! {
 }
 
 /// The values known at one statement, in force while it lives
-/// ([`crate::ScriptContextFold::enter_statement`]). A statement lowered
+/// ([`crate::context_fold::ScriptContextFold::enter_statement`]). A statement lowered
 /// inside another reads its own.
 #[must_use = "the values are in force only while the guard lives"]
 #[derive(Debug)]

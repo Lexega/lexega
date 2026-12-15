@@ -32,6 +32,8 @@ pub(crate) struct LimitOffsetParsed {
     /// When `Some`, `offset_expr` precedes `limit_expr` in source and the
     /// formatter must re-emit the comma form, not synthesize OFFSET.
     pub limit_comma_span: Option<Span>,
+    /// `ALL` in `LIMIT ALL`: no row count, `limit_expr` is `None`.
+    pub limit_all_span: Option<Span>,
 }
 
 // Implementation methods will be added here via:
@@ -859,6 +861,7 @@ impl<'a> Parser<'a> {
             syntax_id: None, // No syntax node for Jinja-generated GROUP BY
             with_modifier: None,
             with_modifier_span: None,
+            quantifier: None,
             prefix_inline_fragments: vec![],
             suffix_inline_fragments: vec![],
             span: full_span,
@@ -1050,6 +1053,58 @@ impl<'a> Parser<'a> {
         self.parse_group_by_content_as(true)
     }
 
+    /// Whether the grouping-element list of a `GROUP BY` ends at the cursor:
+    /// a clause keyword after it, a `;` or `)`, a dialect's clause keyword
+    /// with no call written there (`window(ts, '5 minutes')`), or the close
+    /// of a template block around it.
+    fn group_by_ends_here(&self) -> bool {
+        let Some(tok) = self.peek() else {
+            return true;
+        };
+        if matches!(
+            tok.kind,
+            TokenKind::Keyword(Keyword::Order)
+                | TokenKind::Keyword(Keyword::Where)
+                | TokenKind::Keyword(Keyword::Qualify)
+                | TokenKind::Keyword(Keyword::Having)
+                | TokenKind::Keyword(Keyword::Limit)
+                | TokenKind::Keyword(Keyword::Union)
+                | TokenKind::Keyword(Keyword::Intersect)
+                | TokenKind::Keyword(Keyword::Except)
+                | TokenKind::Keyword(Keyword::Minus)
+                | TokenKind::Keyword(Keyword::Connect)
+                | TokenKind::Keyword(Keyword::Start)
+                | TokenKind::Keyword(Keyword::On)
+                | TokenKind::Keyword(Keyword::With)
+                | TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
+                | TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
+        ) {
+            return true;
+        }
+        if self.can_be_identifier_token(tok)
+            && self
+                .dialect
+                .is_clause_boundary_keyword(tok.lexeme(self.source))
+            && !self.tokens.get(self.idx + 1).is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+                )
+            })
+        {
+            return true;
+        }
+        self.peek_jinja_block_kind().is_some_and(|kind| {
+            matches!(
+                kind,
+                crate::ast::JinjaBlockKind::EndIf
+                    | crate::ast::JinjaBlockKind::EndFor
+                    | crate::ast::JinjaBlockKind::Else
+                    | crate::ast::JinjaBlockKind::Elif
+            )
+        })
+    }
+
     /// `GROUP BY …`, with `GROUP AND ORDER BY` read where `and_order`.
     fn parse_group_by_content_as(
         &mut self,
@@ -1134,8 +1189,37 @@ impl<'a> Parser<'a> {
                 }),
         );
 
+        // `ALL` / `DISTINCT` before grouping elements: whether duplicate
+        // grouping sets are kept (PostgreSQL), or every group (T-SQL's
+        // `GROUP BY ALL`). `ALL` with no element after it is `GROUP BY ALL`,
+        // every select item that is no aggregate.
+        let quantifier = self.peek().and_then(|tok| {
+            if matches!(tok.kind, TokenKind::Keyword(Keyword::Distinct)) {
+                Some((crate::ast::AstGroupByQuantifierKind::Distinct, tok.span))
+            } else if matches!(tok.kind, TokenKind::Keyword(Keyword::All)) {
+                Some((crate::ast::AstGroupByQuantifierKind::All, tok.span))
+            } else {
+                None
+            }
+        });
+        let quantifier = match quantifier {
+            Some((kind, span)) => {
+                let at = self.idx;
+                self.advance();
+                let elements_follow = !self.group_by_ends_here();
+                if elements_follow || matches!(kind, crate::ast::AstGroupByQuantifierKind::Distinct)
+                {
+                    Some(crate::ast::AstGroupByQuantifier { kind, span })
+                } else {
+                    self.idx = at;
+                    None
+                }
+            }
+            None => None,
+        };
+
         // Check for GROUP BY ALL
-        if let Some(tok) = self.peek() {
+        if let Some(tok) = self.peek().filter(|_| quantifier.is_none()) {
             if matches!(tok.kind, TokenKind::Keyword(Keyword::All)) {
                 let all_tok = self
                     .advance()
@@ -1156,6 +1240,7 @@ impl<'a> Parser<'a> {
                         syntax_id,
                         with_modifier: None,
                         with_modifier_span: None,
+                        quantifier: None,
                         prefix_inline_fragments,
                         suffix_inline_fragments,
                         span: Span {
@@ -1176,66 +1261,7 @@ impl<'a> Parser<'a> {
         let mut elements: Vec<crate::ast::AstGroupElement> = Vec::new();
         let mut has_grouping_op = false;
 
-        while let Some(expr_tok) = self.peek() {
-            // Stop at a clause keyword that ends GROUP BY.
-            if matches!(
-                expr_tok.kind,
-                TokenKind::Keyword(Keyword::Order)
-                    | TokenKind::Keyword(Keyword::Where)
-                    | TokenKind::Keyword(Keyword::Qualify)
-                    | TokenKind::Keyword(Keyword::Having)
-                    | TokenKind::Keyword(Keyword::Limit)
-                    | TokenKind::Keyword(Keyword::Union)
-                    | TokenKind::Keyword(Keyword::Intersect)
-                    | TokenKind::Keyword(Keyword::Except)
-                    | TokenKind::Keyword(Keyword::Minus)
-                    | TokenKind::Keyword(Keyword::Connect)
-                    | TokenKind::Keyword(Keyword::Start)
-                    | TokenKind::Keyword(Keyword::On)
-                    | TokenKind::Keyword(Keyword::With)
-            ) {
-                break;
-            }
-
-            // Stop at a semicolon or closing paren (subqueries / CTEs).
-            if matches!(
-                expr_tok.kind,
-                TokenKind::Punctuation(crate::lexer::Punctuation::Semi)
-                    | TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-            ) {
-                break;
-            }
-
-            // Stop at a dialect-specific clause boundary (e.g. WINDOW in
-            // PostgreSQL), unless a call is written there (`window(ts, '5
-            // minutes')`).
-            if self.can_be_identifier_token(expr_tok)
-                && self
-                    .dialect
-                    .is_clause_boundary_keyword(expr_tok.lexeme(self.source))
-                && !self.tokens.get(self.idx + 1).is_some_and(|t| {
-                    matches!(
-                        t.kind,
-                        TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                    )
-                })
-            {
-                break;
-            }
-
-            // Stop at a Jinja closing delimiter belonging to an outer wrapper.
-            if let Some(kind) = self.peek_jinja_block_kind() {
-                if matches!(
-                    kind,
-                    crate::ast::JinjaBlockKind::EndIf
-                        | crate::ast::JinjaBlockKind::EndFor
-                        | crate::ast::JinjaBlockKind::Else
-                        | crate::ast::JinjaBlockKind::Elif
-                ) {
-                    break;
-                }
-            }
-
+        while !self.group_by_ends_here() {
             let element = self.parse_group_element()?;
             if !matches!(element.kind, crate::ast::AstGroupElementKind::Expr(_)) {
                 has_grouping_op = true;
@@ -1328,6 +1354,7 @@ impl<'a> Parser<'a> {
                 syntax_id,
                 with_modifier,
                 with_modifier_span,
+                quantifier,
                 prefix_inline_fragments,
                 suffix_inline_fragments,
                 span: Span {
@@ -1838,10 +1865,12 @@ impl<'a> Parser<'a> {
 
         let nocycle = self.parse_connect_by_nocycle();
 
-        // Parse CONNECT BY conditions (can include PRIOR)
+        // Parse CONNECT BY conditions, where PRIOR is an operator
         let mut conditions = Vec::new();
-        let expr = self.parse_expr()?;
-        conditions.push(expr);
+        let outer = std::mem::replace(&mut self.in_connect_by, true);
+        let expr = self.parse_expr();
+        self.in_connect_by = outer;
+        conditions.push(expr?);
 
         // Parse optional ORDER SIBLINGS BY clause
         let order_siblings_by = if let Some(tok) = self.peek() {
@@ -2645,6 +2674,22 @@ impl<'a> Parser<'a> {
             break;
         }
 
+        // BigQuery `OPTIONS ( … )` after the definitions.
+        let options = if self.word_at(self.idx, "OPTIONS")
+            && self.tokens.get(self.idx + 1).is_some_and(|tok| {
+                tok.kind == TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+            }) {
+            let start = self.tokens[self.idx].span.start;
+            self.advance(); // OPTIONS
+            let list = self.consume_balanced_parens()?;
+            Some(Span {
+                start,
+                end: list.end,
+            })
+        } else {
+            None
+        };
+
         // Expect closing ')'
         let rp = self
             .advance()
@@ -2712,6 +2757,7 @@ impl<'a> Parser<'a> {
             after_match_skip,
             pattern,
             define,
+            options,
             span: mr_span,
         }))
     }
@@ -2803,6 +2849,7 @@ impl<'a> Parser<'a> {
                 asc: suffix.and_then(|suffix| suffix.asc),
                 syntax_id: suffix.map(|suffix| suffix.syntax_id),
                 nulls_first: suffix.and_then(|suffix| suffix.nulls_first),
+                using: suffix.and_then(|suffix| suffix.using),
                 span,
             },
             suffix.is_some(),
@@ -2821,8 +2868,37 @@ impl<'a> Parser<'a> {
         let mut nulls_order_keyword: Option<crate::cst::TokenId> = None;
         let mut suffix_start: Option<u32> = None;
         let mut span_end = item.end;
+        // PostgreSQL `USING <operator>`: `<` sorts ascending, `>` descending;
+        // another operator as its operator family does.
+        let mut using: Option<Span> = None;
+        if self
+            .peek()
+            .is_some_and(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::Using)))
+            && self
+                .tokens
+                .get(self.idx + 1)
+                .is_some_and(|tok| matches!(tok.kind, TokenKind::Operator(_)))
+        {
+            let using_tok = self.advance().expect_invariant("USING confirmed by peek");
+            let operator = self
+                .advance()
+                .expect_invariant("operator confirmed by peek");
+            asc = if operator.kind == TokenKind::Operator(crate::lexer::Operator::Lt) {
+                Some(true)
+            } else if operator.kind == TokenKind::Operator(crate::lexer::Operator::Gt) {
+                Some(false)
+            } else {
+                None
+            };
+            suffix_start = Some(using_tok.span.start);
+            span_end = operator.span.end;
+            using = Some(Span {
+                start: using_tok.span.start,
+                end: operator.span.end,
+            });
+        }
         // Parse ASC/DESC - can be a keyword, identifier, or Jinja block
-        if let Some(dir_tok) = self.peek() {
+        if let Some(dir_tok) = self.peek().filter(|_| using.is_none()) {
             match &dir_tok.kind {
                 TokenKind::Identifier { .. }
                     if dir_tok.lexeme(self.source).eq_ignore_ascii_case("ASC") =>
@@ -2906,6 +2982,7 @@ impl<'a> Parser<'a> {
             asc,
             nulls_first,
             syntax_id,
+            using,
             span: Span {
                 start: suffix_start,
                 end: span_end.max(suffix_start),
@@ -3123,6 +3200,7 @@ impl<'a> Parser<'a> {
         let mut fetch_with_ties_span: Option<Span> = None;
         let mut offset_keyword_span: Option<Span> = None;
         let mut limit_comma_span: Option<Span> = None;
+        let mut limit_all_span: Option<Span> = None;
 
         if let Some(tok) = self.peek() {
             if matches!(tok.kind, TokenKind::Keyword(Keyword::Limit)) {
@@ -3130,11 +3208,22 @@ impl<'a> Parser<'a> {
                     .advance()
                     .expect_invariant("LIMIT keyword consumed after peek match"); // Consume LIMIT
                 limit_keyword_span = Some(limit_tok.span);
-                limit = Some(self.parse_expr()?);
+                // `LIMIT ALL` sets no row count.
+                if self
+                    .peek()
+                    .is_some_and(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::All)))
+                {
+                    let all = self
+                        .advance()
+                        .expect_invariant("ALL keyword consumed after peek match");
+                    limit_all_span = Some(all.span);
+                } else {
+                    limit = Some(self.parse_expr()?);
+                }
 
                 // MySQL comma form: LIMIT offset, count — the first expr is
                 // the OFFSET, the second the row count (dialect-gated).
-                if self.dialect.supports_limit_comma_offset() {
+                if limit_all_span.is_none() && self.dialect.supports_limit_comma_offset() {
                     if let Some(comma_tok) = self.peek() {
                         if matches!(
                             comma_tok.kind,
@@ -3285,6 +3374,7 @@ impl<'a> Parser<'a> {
             fetch_with_ties_span,
             offset_keyword_span,
             limit_comma_span,
+            limit_all_span,
         })
     }
 

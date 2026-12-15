@@ -25,11 +25,12 @@ impl<'a> Parser<'a> {
         // Capture CASE keyword token ID for syntax layer
         // Note: CASE token was already advanced by caller, so use last_token_id()
         let case_token_id = self.last_token_id();
-        // Optional simple operand: CASE <expr> WHEN ...
+        // Optional simple operand, any expression: CASE <expr> WHEN ...
+        // (T-SQL `CASE @flags & 3 WHEN 1 …`).
         let operand = if let Some(next) = self.peek() {
             match next.kind {
                 TokenKind::Keyword(Keyword::When) => None,
-                _ => Some(self.parse_add_expr_in_mode()?),
+                _ => Some(self.parse_expr_in_mode()?),
             }
         } else {
             None

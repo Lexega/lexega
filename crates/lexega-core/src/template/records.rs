@@ -51,12 +51,28 @@ pub struct PlaceholderRecord {
     pub origin: String,
     /// Position in source template
     pub source_position: usize,
-    /// Start position in rendered output (byte offset)
-    pub render_start: usize,
-    /// End position in rendered output (byte offset)  
-    pub render_end: usize,
-    /// The placeholder text that was inserted (the sentinel token)
-    pub placeholder_text: String,
+    /// Each place the producing stage wrote it, as byte spans of its
+    /// output, in order: none where it was not written (a value a choice
+    /// rests on, or one in a branch not rendered), zero-width where an
+    /// expression rendered nothing for it.
+    pub emissions: Vec<crate::lexer::token::Span>,
+    /// The text written for it; `None` for one never written as text.
+    pub stand_in: Option<String>,
+    /// The template text it stands in for, as written (the call
+    /// `ref('orders')`): a report quotes it in place of the stand-in.
+    /// `None` where the output holds the template's own text, or the text
+    /// it stands for is not written in the template.
+    pub written: Option<String>,
+}
+
+impl PlaceholderRecord {
+    /// The spans it was written as that hold text.
+    pub fn written_spans(&self) -> impl Iterator<Item = crate::lexer::token::Span> + '_ {
+        self.emissions
+            .iter()
+            .copied()
+            .filter(|span| span.end > span.start)
+    }
 }
 
 /// Kind of dbt dependency discovered during rendering
@@ -78,6 +94,16 @@ pub enum DependencyKind {
         name: String,
         default_value: Option<String>,
     },
+    /// A `ref(...)` or `source(...)` whose name the run does not know: an
+    /// argument holds a value it does not know.
+    NotNamed { function: NamingFunction },
+}
+
+/// The function a relation's name is given to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamingFunction {
+    Ref,
+    Source,
 }
 
 /// Record of a dbt dependency discovered during rendering

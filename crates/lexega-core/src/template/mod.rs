@@ -230,6 +230,69 @@ fn home_dir() -> Option<PathBuf> {
     None
 }
 
+/// Whether a `dbt_project.yml` declares run hooks: the `on-run-start` and
+/// `on-run-end` SQL dbt runs with every run, whatever the run selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunHooks {
+    /// Neither key holds a hook.
+    None,
+    /// One of them holds a hook.
+    Declared,
+    /// The file does not read: what it declares is not known.
+    NotRead,
+}
+
+/// The run hook keys of a `dbt_project.yml` as written.
+#[derive(Deserialize)]
+struct RunHookKeys {
+    #[serde(rename = "on-run-start", alias = "on_run_start", default)]
+    on_run_start: serde_yaml_ng::Value,
+    #[serde(rename = "on-run-end", alias = "on_run_end", default)]
+    on_run_end: serde_yaml_ng::Value,
+}
+
+impl RunHooks {
+    /// What `project_file`, the text of a `dbt_project.yml`, declares.
+    pub fn of(project_file: &str) -> Self {
+        match load_yaml_text::<RunHookKeys>(project_file) {
+            Ok(keys) if holds_no_hook(&keys.on_run_start) && holds_no_hook(&keys.on_run_end) => {
+                RunHooks::None
+            }
+            Ok(_) => RunHooks::Declared,
+            Err(_) => RunHooks::NotRead,
+        }
+    }
+
+    /// What the `dbt_project.yml` in `root` declares, read from disk.
+    pub fn at(root: &Path) -> Self {
+        match std::fs::read_to_string(root.join(PROJECT_FILE)) {
+            Ok(text) => Self::of(&text),
+            Err(_) => RunHooks::NotRead,
+        }
+    }
+
+    /// Whether the project's runs may run SQL of its own file: a hook it
+    /// declares, or one a file that does not read may.
+    pub fn may_run_sql(self) -> bool {
+        match self {
+            RunHooks::None => false,
+            RunHooks::Declared | RunHooks::NotRead => true,
+        }
+    }
+}
+
+/// Whether the run hook config `value` holds no hook: left out, null, or
+/// an empty text or list.
+fn holds_no_hook(value: &serde_yaml_ng::Value) -> bool {
+    use serde_yaml_ng::Value;
+    match value {
+        Value::Null => true,
+        Value::String(sql) => sql.trim().is_empty(),
+        Value::Sequence(hooks) => hooks.is_empty(),
+        Value::Bool(_) | Value::Number(_) | Value::Mapping(_) | Value::Tagged(_) => false,
+    }
+}
+
 /// The directories a dbt project's `dbt_project.yml` names, each from the
 /// project's root, as dbt-core reads them: a key left out, or null, is
 /// dbt's default.
@@ -688,7 +751,7 @@ pub fn render_substituted<E>(
 }
 
 pub use artifacts::{
-    JinjaComments, RenderArtifacts, TemplateHoles, UndecidedBranch, WithheldTexts,
+    ChoiceKind, JinjaComments, RenderArtifacts, TemplateHoles, UnknownChoice, WithheldTexts,
 };
 pub use context::{
     CommandLineOnlyKey, ContextError, EnvAllowlist, EnvRead, SnowsqlConfigRead,
@@ -698,7 +761,9 @@ pub use deployvars::{
     DeployVarsPrep, SubstitutionConfig, SubstitutionConfigError, SubstitutionSyntax,
     UnresolvedVariables,
 };
-pub use records::{DependencyKind, DependencyRecord, PlaceholderKind, PlaceholderRecord};
+pub use records::{
+    DependencyKind, DependencyRecord, NamingFunction, PlaceholderKind, PlaceholderRecord,
+};
 pub use source_map::{LineSource, RunOrigin, SourceMap, SourceMapStats};
 
 #[cfg(test)]

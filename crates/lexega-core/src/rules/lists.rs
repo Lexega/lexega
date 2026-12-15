@@ -38,11 +38,17 @@ impl NameForm {
     }
 
     /// `written`, a name as a rule writes it, as a field of this form holds
-    /// it under the thread's folding: one part folded, or each part of a
-    /// dotted name folded and joined as a canonical name is.
-    pub fn fold(self, written: &str) -> String {
+    /// it under the thread's folding: a name folded as one of `kind` is, a
+    /// routine's or an event's qualifiers as a database's or schema's
+    /// (`shop.install_scoring`); or each part of a dotted name folded and
+    /// joined as a canonical name is.
+    pub fn fold(self, written: &str, kind: crate::dialect::NameKind) -> String {
         match self {
-            NameForm::Part => crate::ir::normalize::normalize_identifier(written),
+            NameForm::Part => {
+                let parts = crate::ir::lower_ddl::split_qualified(written);
+                let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+                crate::dialect::normalize_qualified_name(&parts, kind).join(".")
+            }
             NameForm::Qualified => crate::facts::identity::canonical_of_written(written),
         }
     }
@@ -69,13 +75,13 @@ impl ValueList {
 
     /// True when `name`, a folded name of `form`, equals a list value or
     /// matches a list pattern, each item folded as [`NameForm::fold`] folds
-    /// it.
-    pub fn holds_name(&self, name: &str, form: NameForm) -> bool {
-        self.values.iter().any(|v| form.fold(v) == name)
+    /// a name of `kind`.
+    pub fn holds_name(&self, name: &str, form: NameForm, kind: crate::dialect::NameKind) -> bool {
+        self.values.iter().any(|v| form.fold(v, kind) == name)
             || self
                 .patterns
                 .iter()
-                .any(|p| glob_match(&form.fold(p), name))
+                .any(|p| glob_match(&form.fold(p, kind), name))
     }
 }
 

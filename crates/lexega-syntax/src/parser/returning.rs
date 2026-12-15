@@ -5,7 +5,8 @@
 // (Common in PostgreSQL, also supported by some other databases)
 
 use crate::ast::{
-    AstIdentifier, AstIdentifierKind, AstReturning, AstReturningAliases, AstReturningItem,
+    AstIdentifier, AstIdentifierKind, AstReturning, AstReturningAliases, AstReturningInto,
+    AstReturningItem,
 };
 use crate::error::{ExpectInvariant, ParseResult};
 use crate::lexer::{Keyword, Punctuation, Span, TokenKind};
@@ -36,8 +37,50 @@ impl<'a> Parser<'a> {
         let returning_span = returning_tok.span;
         let with_aliases = self.parse_returning_aliases();
 
-        // Parse expression list (at least one expression required)
-        // Each item can have an optional AS alias: expr [AS alias]
+        let items = self.returned_items()?;
+
+        let into = self.parse_returning_into();
+
+        // Calculate span covering RETURNING, all items and the INTO targets
+        let last_item_end = items
+            .last()
+            .map(|i| i.span.end)
+            .unwrap_or(returning_span.end);
+        let end = into.as_ref().map_or(last_item_end, |into| {
+            into.targets
+                .last()
+                .copied()
+                .or(into.strict_span)
+                .unwrap_or(into.into_span)
+                .end
+        });
+        let span = Span {
+            start: returning_span.start,
+            end,
+        };
+
+        // Build CST node
+        let syntax_node = SyntaxReturning {
+            returning_token: returning_token_id,
+            span,
+        };
+        let syntax_id = self.syntax_arena.alloc_returning(syntax_node);
+
+        // Build AST node
+        Ok(Some(AstReturning {
+            syntax_id: Some(syntax_id),
+            returning_span,
+            with_aliases,
+            items,
+            into,
+            span,
+            node_id: self.id_gen.next(),
+        }))
+    }
+
+    /// The items of a `RETURNING` or `OUTPUT` list at the current token,
+    /// consumed: `expr [[AS] alias]`, comma-separated, at least one.
+    pub(crate) fn returned_items(&mut self) -> ParseResult<Vec<AstReturningItem>> {
         let mut items = Vec::new();
 
         loop {
@@ -74,32 +117,39 @@ impl<'a> Parser<'a> {
             break;
         }
 
-        // Calculate span covering RETURNING + all items
-        let last_item_end = items
-            .last()
-            .map(|i| i.span.end)
-            .unwrap_or(returning_span.end);
-        let span = Span {
-            start: returning_span.start,
-            end: last_item_end,
-        };
+        Ok(items)
+    }
 
-        // Build CST node
-        let syntax_node = SyntaxReturning {
-            returning_token: returning_token_id,
-            span,
+    /// PL/pgSQL's `INTO [STRICT] target, …` after a `RETURNING` list, where
+    /// `INTO` is followed by a target. `None`, consuming nothing, otherwise.
+    fn parse_returning_into(&mut self) -> Option<AstReturningInto> {
+        let into = self
+            .peek()
+            .filter(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::Into)))?;
+        let into_span = into.span;
+        let target_follows = self.peek_ahead(1).is_some_and(|next| {
+            self.can_be_identifier_token(next)
+                || matches!(next.kind, TokenKind::Punctuation(Punctuation::Colon))
+        });
+        if !target_follows {
+            return None;
+        }
+        self.advance().expect_invariant("INTO confirmed by peek");
+        let (strict_span, targets) = match self.parse_into_variable_target().map(|target| *target) {
+            Some(crate::ast::AstSelectIntoTarget::ScriptingVars { vars, strict_span }) => {
+                (strict_span, vars)
+            }
+            Some(
+                crate::ast::AstSelectIntoTarget::NewTable(_)
+                | crate::ast::AstSelectIntoTarget::OutFile(_),
+            )
+            | None => (None, Vec::new()),
         };
-        let syntax_id = self.syntax_arena.alloc_returning(syntax_node);
-
-        // Build AST node
-        Ok(Some(AstReturning {
-            syntax_id: Some(syntax_id),
-            returning_span,
-            with_aliases,
-            items,
-            span,
-            node_id: self.id_gen.next(),
-        }))
+        Some(AstReturningInto {
+            into_span,
+            strict_span,
+            targets,
+        })
     }
 
     /// `WITH ( { OLD | NEW } AS name [, …] )` after `RETURNING`: the names

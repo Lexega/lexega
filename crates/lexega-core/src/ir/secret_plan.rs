@@ -7,12 +7,9 @@
 //! projection of the AST that `derive_facts_from_secret_plan` folds
 //! into the public `StatementFacts.ddl.secret` carrier.
 //!
-//! **Least-leak invariant:** secret VALUES (passwords, tokens, secret
-//! strings) are never copied out of the source — the carrier records
-//! which property NAMES were written, the TYPE discriminator, the
-//! ENABLED flag, and the API_AUTHENTICATION integration reference
-//! (a name, not a credential). Echoing secret values into facts would
-//! leak them into reports and SARIF artifacts.
+//! Each property `CREATE` or `ALTER … SET` writes is kept with its value,
+//! as a stage's credentials are; the facts that hold them are masked where
+//! a report prints them, the parser having recorded each value as a secret.
 
 use super::ddl_plan::CreateDisposition;
 use crate::ast::{
@@ -40,8 +37,32 @@ pub struct SecretPlan {
     pub set_property_names: Vec<String>,
     /// Property names removed by `ALTER … UNSET` (upper-cased).
     pub unset_property_names: Vec<String>,
+    /// Each property CREATE or `ALTER … SET` writes (TYPE / COMMENT
+    /// excluded), with its value.
+    pub properties: Vec<SecretPropertyIr>,
     pub node_id: NodeId,
     pub span: Span,
+}
+
+/// A property a secret's statement writes.
+#[derive(Debug, Clone)]
+pub struct SecretPropertyIr {
+    /// Upper-cased name as written.
+    pub name: String,
+    pub name_span: Span,
+    /// The value; `None` for a list, and where a placeholder or a value the
+    /// run does not know overlaps it.
+    pub value: Option<SecretPropertyValue>,
+}
+
+/// The value of a [`SecretPropertyIr`].
+#[derive(Debug, Clone)]
+pub struct SecretPropertyValue {
+    /// A string's value without its quotes; any other value as written.
+    pub text: String,
+    pub span: Span,
+    /// The value is a string.
+    pub string: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,7 +86,11 @@ pub struct SecretOptions {
 }
 
 /// Lower a typed [`AstCreateSecret`] into a [`SecretPlan`].
-pub fn lower_create_secret_to_secret_plan(s: &AstCreateSecret, source: &str) -> SecretPlan {
+pub fn lower_create_secret_to_secret_plan(
+    s: &AstCreateSecret,
+    source: &str,
+    placeholders: &[Span],
+) -> SecretPlan {
     let mut plan = SecretPlan {
         action: SecretAction::Create,
         target: Some(target_from_span(source, s.name_span)),
@@ -81,17 +106,22 @@ pub fn lower_create_secret_to_secret_plan(s: &AstCreateSecret, source: &str) -> 
         enabled: None,
         set_property_names: Vec::new(),
         unset_property_names: Vec::new(),
+        properties: Vec::new(),
         node_id: s.node_id,
         span: s.span,
     };
-    fold_properties(&mut plan, &s.properties, source);
+    fold_properties(&mut plan, &s.properties, source, placeholders);
     plan
 }
 
 /// Lower a typed [`AstAlterSecret`] into a [`SecretPlan`].
 ///
 /// Closed-enum exhaustive `match` over [`AstAlterSecretActionKind`].
-pub fn lower_alter_secret_to_secret_plan(s: &AstAlterSecret, source: &str) -> SecretPlan {
+pub fn lower_alter_secret_to_secret_plan(
+    s: &AstAlterSecret,
+    source: &str,
+    placeholders: &[Span],
+) -> SecretPlan {
     let mut plan = SecretPlan {
         action: SecretAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
@@ -104,12 +134,13 @@ pub fn lower_alter_secret_to_secret_plan(s: &AstAlterSecret, source: &str) -> Se
         enabled: None,
         set_property_names: Vec::new(),
         unset_property_names: Vec::new(),
+        properties: Vec::new(),
         node_id: s.node_id,
         span: s.span,
     };
     match &s.action.kind {
         AstAlterSecretActionKind::Set { properties, .. } => {
-            fold_properties(&mut plan, properties, source);
+            fold_properties(&mut plan, properties, source, placeholders);
         }
         AstAlterSecretActionKind::Unset {
             property_name_spans,
@@ -143,20 +174,33 @@ pub fn lower_drop_secret_to_secret_plan(s: &AstDrop, source: &str) -> SecretPlan
         enabled: None,
         set_property_names: Vec::new(),
         unset_property_names: Vec::new(),
+        properties: Vec::new(),
         node_id: s.node_id,
         span: s.span,
     }
 }
 
 /// Fold typed property pairs into the plan: TYPE / COMMENT are excluded
-/// (dedicated slots), ENABLED and API_AUTHENTICATION get typed slots,
-/// every other property contributes its NAME only.
-fn fold_properties(plan: &mut SecretPlan, properties: &[AstObjectProperty], source: &str) {
+/// (dedicated slots), ENABLED and API_AUTHENTICATION get typed slots as
+/// well; every other property is kept with its value.
+fn fold_properties(
+    plan: &mut SecretPlan,
+    properties: &[AstObjectProperty],
+    source: &str,
+    placeholders: &[Span],
+) {
     for prop in properties {
         let Some(name) = slice_span(source, prop.name_span) else {
             continue;
         };
         let name = name.trim().to_ascii_uppercase();
+        if !matches!(name.as_str(), "TYPE" | "COMMENT") {
+            plan.properties.push(SecretPropertyIr {
+                name: name.clone(),
+                name_span: prop.name_span,
+                value: property_value(prop, source, placeholders),
+            });
+        }
         match name.as_str() {
             "TYPE" | "COMMENT" => {}
             "ENABLED" => {
@@ -177,6 +221,33 @@ fn fold_properties(plan: &mut SecretPlan, properties: &[AstObjectProperty], sour
             }
         }
     }
+}
+
+/// The value `prop` writes ([`SecretPropertyIr::value`]).
+fn property_value(
+    prop: &AstObjectProperty,
+    source: &str,
+    placeholders: &[Span],
+) -> Option<SecretPropertyValue> {
+    if !prop.properties.is_empty() || !prop.items.is_empty() {
+        return None;
+    }
+    let span = prop.value_span?;
+    if let Some(text) = crate::ir::span_extract::literal_value_unfilled(span, source, placeholders)
+    {
+        return Some(SecretPropertyValue {
+            text,
+            span,
+            string: true,
+        });
+    }
+    let written = slice_span(source, span)?.trim();
+    let is_string = crate::ir::span_extract::decode_string_literal_text(written).is_some();
+    (!is_string && !placeholders.iter().any(|p| p.overlaps(span))).then(|| SecretPropertyValue {
+        text: written.to_string(),
+        span,
+        string: false,
+    })
 }
 
 fn target_from_span(source: &str, span: Span) -> SecretTarget {

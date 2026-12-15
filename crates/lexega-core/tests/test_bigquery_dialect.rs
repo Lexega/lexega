@@ -1031,10 +1031,6 @@ fn a_pipe_query_has_the_facts_of_its_select_blocks() {
                 "SELECT * REPLACE (a + 1 AS a) FROM t",
             ),
             (
-                "FROM t |> WHERE a > 0 |> TABLESAMPLE SYSTEM (10 PERCENT)",
-                "SELECT * FROM (SELECT * FROM t WHERE a > 0) TABLESAMPLE SYSTEM (10 PERCENT)",
-            ),
-            (
                 "FROM t |> AGGREGATE COUNT(*) AS n",
                 "SELECT COUNT(*) AS n FROM t",
             ),
@@ -1054,10 +1050,6 @@ fn a_pipe_query_has_the_facts_of_its_select_blocks() {
             (
                 "FROM t |> ORDER BY a DESC, b |> LIMIT 10 OFFSET 5",
                 "SELECT * FROM t ORDER BY a DESC, b LIMIT 10 OFFSET 5",
-            ),
-            (
-                "FROM t |> LIMIT 3 |> ORDER BY a",
-                "SELECT * FROM (SELECT * FROM t LIMIT 3) ORDER BY a",
             ),
             (
                 "FROM t |> JOIN u ON t.id = u.id |> WHERE u.x > 0",
@@ -1117,6 +1109,33 @@ fn a_pipe_query_has_the_facts_of_its_select_blocks() {
             ),
         ] {
             assert_same_facts(pipe, blocks, &dialect);
+        }
+        // A pipe's earlier operators are the statement's own: the WHERE
+        // before a TABLESAMPLE, the LIMIT before an ORDER BY, is the
+        // statement's, where the blocks SQL nests it in a derived table.
+        // The facts differ only in that flag.
+        for (pipe, blocks, flag) in [
+            (
+                "FROM t |> WHERE a > 0 |> TABLESAMPLE SYSTEM (10 PERCENT)",
+                "SELECT * FROM (SELECT * FROM t WHERE a > 0) TABLESAMPLE SYSTEM (10 PERCENT)",
+                "has_where",
+            ),
+            (
+                "FROM t |> LIMIT 3 |> ORDER BY a",
+                "SELECT * FROM (SELECT * FROM t LIMIT 3) ORDER BY a",
+                "has_limit",
+            ),
+        ] {
+            let piped = query_facts_apart_from_places(pipe, &dialect);
+            let written = query_facts_apart_from_places(blocks, &dialect);
+            let unset = format!("\"{flag}\": false");
+            assert_eq!(written.matches(&unset).count(), 1, "{pipe}: {written}");
+            assert_eq!(
+                piped,
+                written.replacen(&unset, &format!("\"{flag}\": true"), 1),
+                "{}: {pipe}",
+                dialect.name()
+            );
         }
     }
     // BigQuery reads a query as a table function's argument.
@@ -1229,7 +1248,7 @@ fn test_bq_unbounded_delete_on_a_dashed_project_name() {
     );
     assert_eq!(report.summary.statements_skipped, 0);
     assert_eq!(report.summary.statements_partial, 0);
-    assert!(report.summary.databases_accessed.contains("MY-PROJECT"));
+    assert!(report.summary.databases_accessed.contains("my-project"));
 }
 
 #[test]

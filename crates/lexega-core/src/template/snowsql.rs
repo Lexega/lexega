@@ -461,9 +461,13 @@ fn emit_var(
         kind: PlaceholderKind::Var,
         origin: name.to_string(),
         source_position: start,
-        render_start: start,
-        render_end: out.len(),
-        placeholder_text: name.to_string(),
+        emissions: vec![crate::lexer::token::Span {
+            start: start as u32,
+            end: out.len() as u32,
+        }],
+        stand_in: Some(name.to_string()),
+        // The output holds the variable's own name
+        written: None,
     });
 }
 
@@ -660,7 +664,10 @@ mod tests {
         assert_eq!(ph.origin, "ghost");
         assert!(matches!(ph.kind, PlaceholderKind::Var));
         // The record points at the bare name in the substituted SQL.
-        assert_eq!(&prep.sql[ph.render_start..ph.render_end], "ghost");
+        assert_eq!(
+            &prep.sql[ph.emissions[0].start as usize..ph.emissions[0].end as usize],
+            "ghost"
+        );
     }
 
     #[test]

@@ -96,6 +96,8 @@ pub struct WarehouseAlterFlags {
     pub queries_aborted: bool,
     /// `ALTER WAREHOUSE … RENAME TO …`. Drives SNW-WH-RENAME.
     pub renamed: bool,
+    /// The name `RENAME TO` gives the warehouse.
+    pub renamed_to: Option<WarehouseTarget>,
     /// `ALTER WAREHOUSE … SET …` action present. Drives SNW-WH-SET.
     pub set: bool,
     /// `ALTER WAREHOUSE … SET …` whose properties span contains
@@ -203,7 +205,10 @@ fn classify_alter_action(
         K::Suspend { .. } => flags.suspended = true,
         K::Resume { .. } => flags.resumed = true,
         K::AbortAllQueries { .. } => flags.queries_aborted = true,
-        K::RenameTo { .. } => flags.renamed = true,
+        K::RenameTo { new_name_span, .. } => {
+            flags.renamed = true;
+            flags.renamed_to = Some(target_from_span(source, *new_name_span));
+        }
         K::Set {
             properties_span, ..
         } => {

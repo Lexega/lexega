@@ -180,7 +180,10 @@ impl Default for MaskingPolicyFacts {
         Self {
             arguments: Vec::new(),
             return_type: DataType {
-                kind: super::literal::DataTypeKind::Other(IdentName::plain("")),
+                kind: super::literal::DataTypeKind::Other(IdentName::plain_as(
+                    "",
+                    crate::dialect::NameKind::Column,
+                )),
                 precision: None,
                 scale: None,
                 length: None,
@@ -249,7 +252,10 @@ impl Default for RowAccessPolicyFacts {
         Self {
             arguments: Vec::new(),
             return_type: DataType {
-                kind: super::literal::DataTypeKind::Other(IdentName::plain("")),
+                kind: super::literal::DataTypeKind::Other(IdentName::plain_as(
+                    "",
+                    crate::dialect::NameKind::Column,
+                )),
                 precision: None,
                 scale: None,
                 length: None,
@@ -360,11 +366,9 @@ pub struct NetworkPolicyProperty {
     pub kind: NetworkPolicyPropertyKind,
 }
 
-/// Typed kind of property clause that appeared in a network-policy
-/// CREATE / ALTER. One entry is pushed onto
-/// [`NetworkPolicyFacts::properties`] for every property the statement
-/// syntactically specified — regardless of whether the value list was
-/// non-empty.
+/// A property a network policy's `CREATE` or `ALTER` writes.
+/// `policy.variant.properties` has one entry for each property the statement
+/// writes, even one whose value list is empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]

@@ -201,7 +201,7 @@ fn walk_source_nodes(plan: &RelPlan, out: &mut BodySources) {
             super::plan::InsertSource::Values(p) | super::plan::InsertSource::Query(p) => {
                 walk_source_nodes(p, out)
             }
-            super::plan::InsertSource::DefaultValues => {}
+            super::plan::InsertSource::DefaultValues | super::plan::InsertSource::FromClient => {}
         },
         RelPlan::Update { from, .. } => {
             if let Some(f) = from {
@@ -275,7 +275,7 @@ fn walk_for_cte_bodies<'a>(
             super::plan::InsertSource::Values(p) | super::plan::InsertSource::Query(p) => {
                 walk_for_cte_bodies(p, out)
             }
-            super::plan::InsertSource::DefaultValues => {}
+            super::plan::InsertSource::DefaultValues | super::plan::InsertSource::FromClient => {}
         },
         RelPlan::Update { from, .. } => {
             if let Some(f) = from {
@@ -506,7 +506,7 @@ fn collect_local_source_nodes(
             super::plan::InsertSource::Values(p) | super::plan::InsertSource::Query(p) => {
                 collect_local_source_nodes(p, cte_sources, followed, out)
             }
-            super::plan::InsertSource::DefaultValues => {}
+            super::plan::InsertSource::DefaultValues | super::plan::InsertSource::FromClient => {}
         },
         RelPlan::Update { from, .. } => {
             if let Some(f) = from {
@@ -689,9 +689,9 @@ fn opens_block(parent: &RelPlan, child: &RelPlan) -> bool {
         RelPlan::WithScope { body, .. } => !std::ptr::eq(body.as_ref(), child),
         RelPlan::Insert { source, .. } => match source {
             super::plan::InsertSource::Query(query) => std::ptr::eq(query.as_ref(), child),
-            super::plan::InsertSource::Values(_) | super::plan::InsertSource::DefaultValues => {
-                false
-            }
+            super::plan::InsertSource::Values(_)
+            | super::plan::InsertSource::DefaultValues
+            | super::plan::InsertSource::FromClient => false,
         },
         RelPlan::MultiInsert { source, .. } => std::ptr::eq(source.as_ref(), child),
         RelPlan::Pivot { pivot_values, .. } => match pivot_values {
@@ -818,6 +818,8 @@ mod tests {
             select_span: sp(),
             span: sp(),
             hints: Vec::new(),
+            select_as: None,
+            tail: None,
         };
 
         // Outer: SELECT a FROM t WHERE (...)
@@ -830,6 +832,7 @@ mod tests {
                     subquery: Box::new(sub_body),
                     correlates_with: vec![],
                     span: sp(),
+                    function_input: false,
                 },
                 kind: FilterKind::Where,
                 node_id: nid(),
@@ -853,6 +856,8 @@ mod tests {
             select_span: sp(),
             span: sp(),
             hints: Vec::new(),
+            select_as: None,
+            tail: None,
         };
 
         populate_subquery_correlates(&mut outer, &super::super::column::BindingTable::new());
@@ -888,6 +893,8 @@ mod tests {
             select_span: sp(),
             span: sp(),
             hints: Vec::new(),
+            select_as: None,
+            tail: None,
         };
 
         let mut outer = RelPlan::Filter {
@@ -897,6 +904,7 @@ mod tests {
                 subquery: Box::new(sub_body),
                 correlates_with: vec![],
                 span: sp(),
+                function_input: false,
             },
             kind: FilterKind::Where,
             node_id: nid(),
@@ -963,6 +971,8 @@ mod tests {
                 output: max_login,
                 null_treatment: NullTreatment::Default,
                 span: sp(),
+                limit: None,
+                having: None,
             }],
             having: None,
             output_columns: vec![max_login],
@@ -970,6 +980,7 @@ mod tests {
             hints: Vec::new(),
             node_id: nid(),
             span: sp(),
+            written_grouping: None,
         };
 
         let mut outer = RelPlan::Filter {
@@ -979,6 +990,7 @@ mod tests {
                 subquery: Box::new(sub_body),
                 correlates_with: vec![],
                 span: sp(),
+                function_input: false,
             },
             kind: FilterKind::Where,
             node_id: nid(),

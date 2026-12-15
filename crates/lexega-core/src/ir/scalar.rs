@@ -149,6 +149,13 @@ pub enum ScalarExpr {
         span: Span,
     },
 
+    /// A row of values: `(a, b)` or `ROW(a, b)`.
+    Row {
+        elements: Vec<ScalarExpr>,
+        /// The row as written, parentheses or `ROW(…)` included.
+        span: Span,
+    },
+
     /// `CASE … WHEN … THEN … ELSE … END`. `operand` is `Some` for simple CASE.
     Case {
         operand: Option<Box<ScalarExpr>>,
@@ -189,6 +196,10 @@ pub enum ScalarExpr {
     Like {
         kind: LikeKind,
         negated: bool,
+        /// `LIKE ANY | SOME | ALL ( … )`: `expr` is compared with each
+        /// pattern, `pattern` a `Row` of the patterns written, or, where the
+        /// dialect compares with them, an array or a query.
+        quantifier: Option<Quantifier>,
         expr: Box<ScalarExpr>,
         pattern: Box<ScalarExpr>,
         escape: Option<Box<ScalarExpr>>,
@@ -209,6 +220,10 @@ pub enum ScalarExpr {
     ScalarSubquery {
         subquery: Box<RelPlan>,
         correlates_with: Vec<ColumnId>,
+        /// The query is a function's argument written without parentheses
+        /// of its own (`ARRAY(SELECT …)`): the function takes every row it
+        /// yields, not one value.
+        function_input: bool,
         span: Span,
     },
 
@@ -328,6 +343,9 @@ pub enum OpaqueScalarReason {
     /// A name written with `IDENTIFIER(…)` read as a value, a part of
     /// which gives text not known at the statement.
     NameAtRunTime,
+    /// The condition of `WHERE CURRENT OF cursor`: the row the cursor is
+    /// on.
+    CursorPosition,
     /// Permissive lowering of an expression that failed, its error kept.
     Lowering(super::lower::LowerErrorKind),
 }
@@ -348,6 +366,7 @@ impl OpaqueScalarReason {
             OpaqueScalarReason::NotCarried => Cow::Borrowed("derived-facts-sourced"),
             OpaqueScalarReason::GraphPath => Cow::Borrowed("graph_path"),
             OpaqueScalarReason::NameAtRunTime => Cow::Borrowed("name_at_run_time"),
+            OpaqueScalarReason::CursorPosition => Cow::Borrowed("cursor_position"),
             OpaqueScalarReason::Lowering(kind) => Cow::Owned(kind.label()),
         }
     }
@@ -367,7 +386,8 @@ impl OpaqueScalarReason {
             | OpaqueScalarReason::QuantifierWithoutComparison
             | OpaqueScalarReason::NotCarried
             | OpaqueScalarReason::GraphPath
-            | OpaqueScalarReason::NameAtRunTime => false,
+            | OpaqueScalarReason::NameAtRunTime
+            | OpaqueScalarReason::CursorPosition => false,
         }
     }
 }
@@ -834,7 +854,7 @@ impl LikeKind {
     /// `REGEXP` is `RLIKE`, anything else is the standard `LIKE`.
     pub fn from_keyword(kw: &str) -> Self {
         match kw {
-            "ILIKE" => Self::ILike,
+            "ILIKE" | "~~*" | "!~~*" => Self::ILike,
             "RLIKE" | "REGEXP" => Self::RLike,
             "SIMILAR TO" => Self::SimilarTo,
             _ => Self::Like,
@@ -864,6 +884,12 @@ pub enum FieldStep {
     Index(i64),
     /// `payload[expr]` — array index via expression.
     IndexExpr(Box<ScalarExpr>),
+    /// `a[lower:upper]` — an array slice, either bound optional: an array
+    /// of the base's elements in that range, not an element.
+    Slice {
+        lower: Option<Box<ScalarExpr>>,
+        upper: Option<Box<ScalarExpr>>,
+    },
 }
 
 /// One segment of a [`FieldPath`].
@@ -918,10 +944,13 @@ impl FieldPath {
         for step in steps {
             out.push(match step {
                 FieldStep::Field(name) => {
-                    FieldPathSegment::Field(crate::context::node_metadata::IdentKey::new(name))
+                    FieldPathSegment::Field(crate::context::node_metadata::IdentKey::new_as(
+                        name,
+                        crate::dialect::NameKind::Column,
+                    ))
                 }
                 FieldStep::Index(i) => FieldPathSegment::Index(*i),
-                FieldStep::IndexExpr(_) => FieldPathSegment::Dynamic,
+                FieldStep::IndexExpr(_) | FieldStep::Slice { .. } => FieldPathSegment::Dynamic,
             });
         }
         Self(out)
@@ -1069,6 +1098,7 @@ impl ScalarExpr {
             | ScalarExpr::OperatorChain { span, .. }
             | ScalarExpr::UnaryOp { span, .. }
             | ScalarExpr::FuncCall { span, .. }
+            | ScalarExpr::Row { span, .. }
             | ScalarExpr::Case { span, .. }
             | ScalarExpr::Cast { span, .. }
             | ScalarExpr::InList { span, .. }
@@ -1090,7 +1120,8 @@ impl ScalarExpr {
     pub(crate) fn called_function(&self) -> Option<&super::plan::ResolvedFunc> {
         match self {
             ScalarExpr::FuncCall { func, .. } => Some(func),
-            ScalarExpr::Column { .. }
+            ScalarExpr::Row { .. }
+            | ScalarExpr::Column { .. }
             | ScalarExpr::OuterRef { .. }
             | ScalarExpr::Lit { .. }
             | ScalarExpr::BinOp { .. }

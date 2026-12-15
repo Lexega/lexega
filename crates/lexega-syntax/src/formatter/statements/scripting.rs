@@ -62,6 +62,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
             name,
             type_span,
             assign_op_span,
+            async_span,
             expr,
             semicolon_token,
             ..
@@ -73,6 +74,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
                 name,
                 *type_span,
                 *assign_op_span,
+                *async_span,
                 expr.as_ref(),
             )?;
             if let Some(semi_id) = semicolon_token {
@@ -108,6 +110,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
             name_span,
             subscript_span,
             assign_op_span,
+            async_span,
             expr,
             semicolon_token,
             ..
@@ -117,8 +120,21 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
                 *name_span,
                 *subscript_span,
                 *assign_op_span,
+                *async_span,
                 expr.as_ref(),
             )?;
+            if let Some(semi_id) = semicolon_token {
+                printer.push_token_id(*semi_id);
+            }
+        }
+        AstStmt::Async {
+            async_span,
+            job,
+            semicolon_token,
+            ..
+        } => {
+            push_async(printer, Some(*async_span));
+            format_expression(printer, job.as_ref())?;
             if let Some(semi_id) = semicolon_token {
                 printer.push_token_id(*semi_id);
             }
@@ -127,13 +143,20 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
             return_span,
             return_token,
             expr,
+            kind,
             semicolon_token,
             ..
         } => {
+            let kind_span = match kind {
+                crate::ast::AstReturnKind::Return => None,
+                crate::ast::AstReturnKind::Next { keyword_span }
+                | crate::ast::AstReturnKind::Query { keyword_span } => Some(*keyword_span),
+            };
             format_return(
                 printer,
                 *return_span,
                 *return_token,
+                kind_span,
                 expr.as_ref().map(|e| e.as_ref()),
             )?;
             if let Some(semi_id) = semicolon_token {
@@ -156,6 +179,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
                     &variable.name,
                     variable.type_span,
                     variable.default_op_token,
+                    variable.async_span,
                     variable.default_expr.as_deref(),
                 )?;
             } else {
@@ -188,25 +212,23 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
             }
         }
         AstStmt::DeclareCursor {
-            declare_span,
-            declare_token,
+            binding,
             cursor_name,
             cursor_token,
             for_token,
             query,
-            cursor_sensitivity_span,
+            updatability,
             semicolon_token,
             ..
         } => {
             format_declare_cursor(
                 printer,
-                *declare_span,
-                *declare_token,
+                *binding,
                 cursor_name,
                 *cursor_token,
                 *for_token,
                 query.as_ref(),
-                *cursor_sensitivity_span,
+                updatability.as_ref().map(|clause| clause.span()),
             )?;
             if let Some(semi_id) = semicolon_token {
                 printer.push_token_id(*semi_id);
@@ -282,6 +304,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
                 f.for_span,
                 f.for_token,
                 f.loop_var_span,
+                &f.more_targets,
                 f.in_span,
                 f.in_token,
                 f.range_or_cursor_span,
@@ -301,6 +324,10 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
             }
         }
         AstStmt::ForEach(f) => {
+            if let Some(ls) = f.label_span {
+                printer.push_span(ls);
+                printer.newline();
+            }
             format_foreach(printer, f)?;
             if let Some(els) = f.end_label_span {
                 printer.space();
@@ -526,6 +553,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
             span,
             call_span,
             procedure_name_span,
+            into,
             syntax_id,
             semicolon_token,
             odbc,
@@ -544,6 +572,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
                     *span,
                     *call_span,
                     *procedure_name_span,
+                    *into,
                     *syntax_id,
                     *semicolon_token,
                 )?;
@@ -553,14 +582,29 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
         AstStmt::OpenCursor {
             open_span,
             cursor_name_span,
+            args_span,
+            scroll_span,
+            for_span,
+            query,
             using_clause_span,
             semicolon_token,
             ..
         } => {
+            // `[NO] SCROLL FOR` and the query, as written.
+            let opened_for =
+                scroll_span
+                    .or(*for_span)
+                    .zip(query.as_deref())
+                    .map(|(from, query)| Span {
+                        start: from.start,
+                        end: query.span().end,
+                    });
             format_open_cursor(
                 printer,
                 *open_span,
                 *cursor_name_span,
+                *args_span,
+                opened_for,
                 *using_clause_span,
                 *semicolon_token,
             )?;
@@ -682,6 +726,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
         // the top of a script, inside a block or a procedure body alike.
         AstStmt::ValuesQuery(_)
         | AstStmt::PipeQuery(_)
+        | AstStmt::MssqlReceive(_)
         | AstStmt::MssqlExecuteAs(_)
         | AstStmt::MssqlRevert { .. }
         | AstStmt::MssqlAuditDdl(_)
@@ -862,6 +907,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
         | AstStmt::CreateSequence(_)
         | AstStmt::AlterSequence(_)
         | AstStmt::CreatePgTrigger(_)
+        | AstStmt::PgCreateEventTrigger(_)
         | AstStmt::AlterPgTrigger(_)
         | AstStmt::DropPgTrigger(_)
         | AstStmt::CreateDomain(_)
@@ -897,6 +943,7 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
         | AstStmt::AlterPrincipal(_)
         | AstStmt::DropPrincipal(_)
         | AstStmt::PgDropExtension(_)
+        | AstStmt::PgAlterExtension(_)
         | AstStmt::PgAlterRule(_)
         | AstStmt::PgDropRule(_)
         | AstStmt::PgAlterTableTriggerState(_)
@@ -931,6 +978,10 @@ pub fn format_statement(printer: &mut Printer, stmt: &AstStmt) -> Result<(), For
         | AstStmt::MssqlBackup(_)
         | AstStmt::MssqlRestore(_)
         | AstStmt::MssqlDbcc(_)
+        | AstStmt::UpdateStatistics(_)
+        | AstStmt::CreateStatistics(_)
+        | AstStmt::DropStatistics(_)
+        | AstStmt::AlterStatistics(_)
         | AstStmt::MssqlKeyManagement(_)
         | AstStmt::MssqlSecurityPolicy(_)
         | AstStmt::MssqlKeyBackup(_)
@@ -1258,6 +1309,7 @@ fn format_let(
     name: &AstIdentifier,
     type_span: Option<Span>,
     assign_op_span: Option<Span>,
+    async_span: Option<Span>,
     expr: &AstExpr,
 ) -> Result<(), FormatterError> {
     if let Some(token_id) = let_token {
@@ -1288,6 +1340,7 @@ fn format_let(
     if printer.config().spaces_around_operators {
         printer.space();
     }
+    push_async(printer, async_span);
 
     // Format expression
     format_expression(printer, expr)?;
@@ -1358,7 +1411,8 @@ fn format_assign(
     printer: &mut Printer,
     name_span: Span,
     subscript_span: Option<Span>,
-    assign_op_span: Option<Span>,
+    assign_op_span: Span,
+    async_span: Option<Span>,
     expr: &AstExpr,
 ) -> Result<(), FormatterError> {
     // Format variable name with trivia emission
@@ -1371,15 +1425,11 @@ fn format_assign(
     if printer.config().spaces_around_operators {
         printer.space();
     }
-    if let Some(op_span) = assign_op_span {
-        printer.push_span(op_span);
-    } else {
-        printer.push_char(':');
-        printer.push_char('=');
-    }
+    printer.push_span(assign_op_span);
     if printer.config().spaces_around_operators {
         printer.space();
     }
+    push_async(printer, async_span);
 
     // Format the parsed expression
     format_expression(printer, expr)?;
@@ -1392,12 +1442,18 @@ fn format_return(
     printer: &mut Printer,
     return_span: Span,
     return_token: Option<crate::cst::TokenId>,
+    kind_span: Option<Span>,
     expr: Option<&AstExpr>,
 ) -> Result<(), FormatterError> {
     if let Some(token_id) = return_token {
         printer.push_token_id(token_id);
     } else {
         printer.push_keyword_span(return_span);
+    }
+    // PL/pgSQL `RETURN NEXT` / `RETURN QUERY`.
+    if let Some(kind) = kind_span {
+        printer.space();
+        printer.push_keyword_span(kind);
     }
     if let Some(e) = expr {
         printer.space();
@@ -1413,6 +1469,7 @@ fn format_call(
     span: Span,
     call_span: Span,
     procedure_name_span: Span,
+    into: Option<crate::ast::AstCallInto>,
     syntax_id: Option<crate::syntax::SyntaxCallStmtId>,
     semicolon_token: Option<crate::cst::TokenId>,
 ) -> Result<(), FormatterError> {
@@ -1458,6 +1515,14 @@ fn format_call(
             }
         }
 
+        // `INTO :variable`, as written.
+        if let Some(into) = into {
+            printer.space();
+            printer.push_keyword_span(into.into_span);
+            printer.space();
+            printer.push_span(into.variable);
+        }
+
         // Emit semicolon if present (scripting context)
         if let Some(semi_id) = semicolon_token {
             printer.push_token_id(semi_id);
@@ -1488,6 +1553,8 @@ fn format_open_cursor(
     printer: &mut Printer,
     open_span: Span,
     cursor_name_span: Span,
+    args_span: Option<Span>,
+    opened_for: Option<Span>,
     using_clause_span: Option<Span>,
     semicolon_token: Option<crate::cst::TokenId>,
 ) -> Result<(), FormatterError> {
@@ -1496,6 +1563,16 @@ fn format_open_cursor(
 
     // Emit cursor name
     printer.push_span(cursor_name_span);
+
+    // A bound cursor's arguments, parentheses included, as written.
+    if let Some(args) = args_span {
+        printer.push_span(args);
+    }
+
+    if let Some(opened_for) = opened_for {
+        printer.space();
+        printer.push_span(opened_for);
+    }
 
     // Emit USING clause if present
     if let Some(using_span) = using_clause_span {
@@ -1597,6 +1674,7 @@ fn format_declaration_body(printer: &mut Printer, decl: &AstStmt) -> Result<(), 
                 type_span,
                 default_op_span,
                 default_expr,
+                async_span,
                 ..
             }] = variables.as_slice()
             else {
@@ -1636,6 +1714,7 @@ fn format_declaration_body(printer: &mut Printer, decl: &AstStmt) -> Result<(), 
                 if printer.config().spaces_around_operators {
                     printer.space();
                 }
+                push_async(printer, *async_span);
                 // Format the parsed expression recursively
                 format_expression(printer, expr)?;
             }
@@ -1666,10 +1745,11 @@ fn format_declaration_body(printer: &mut Printer, decl: &AstStmt) -> Result<(), 
             cursor_token,
             for_token,
             query,
-            cursor_sensitivity_span,
+            updatability,
             semicolon_token,
             ..
         } => {
+            let cursor_sensitivity_span = updatability.as_ref().map(|clause| clause.span());
             // Use push_identifier_span to emit trivia attached to the cursor name token
             printer.push_identifier_span(cursor_name.span);
             push_cursor_head(printer, cursor_name.span.end, *cursor_token, *for_token);
@@ -1691,7 +1771,7 @@ fn format_declaration_body(printer: &mut Printer, decl: &AstStmt) -> Result<(), 
             // Emit optional cursor sensitivity clause (FOR READ ONLY / FOR UPDATE)
             if let Some(cs_span) = cursor_sensitivity_span {
                 printer.newline_if_needed();
-                printer.push_span(*cs_span);
+                printer.push_span(cs_span);
             }
 
             // Restore indentation if we increased it
@@ -1720,6 +1800,7 @@ fn format_declare(
     name: &AstIdentifier,
     type_span: Option<Span>,
     default_op_token: Option<crate::cst::TokenId>,
+    async_span: Option<Span>,
     default_expr: Option<&AstExpr>,
 ) -> Result<(), FormatterError> {
     if let Some(token_id) = declare_token {
@@ -1748,11 +1829,20 @@ fn format_declare(
         if printer.config().spaces_around_operators {
             printer.space();
         }
+        push_async(printer, async_span);
         // Format the parsed expression recursively
         format_expression(printer, expr)?;
     }
 
     Ok(())
+}
+
+/// Snowflake's `ASYNC` before a value, where written, and a space.
+fn push_async(printer: &mut Printer, async_span: Option<Span>) {
+    if let Some(span) = async_span {
+        printer.push_keyword_span(span);
+        printer.space();
+    }
 }
 
 /// Format DECLARE @var TABLE(column_defs)
@@ -1820,23 +1910,48 @@ fn push_cursor_head(
 
 fn format_declare_cursor(
     printer: &mut Printer,
-    declare_span: Span,
-    declare_token: Option<crate::cst::TokenId>,
+    binding: crate::ast::AstCursorBinding,
     cursor_name: &AstIdentifier,
     cursor_token: Option<crate::cst::TokenId>,
     for_token: Option<crate::cst::TokenId>,
     query: &AstStmt,
     cursor_sensitivity_span: Option<Span>,
 ) -> Result<(), FormatterError> {
-    if let Some(token_id) = declare_token {
-        printer.push_token_id(token_id);
-    } else {
-        printer.push_keyword_span(declare_span);
+    let push_keyword =
+        |printer: &mut Printer, token: Option<crate::cst::TokenId>, span: Span| match token {
+            Some(token_id) => printer.push_token_id(token_id),
+            None => printer.push_keyword_span(span),
+        };
+    match binding {
+        crate::ast::AstCursorBinding::Declared {
+            declare_span,
+            declare_token,
+        } => {
+            push_keyword(printer, declare_token, declare_span);
+            printer.space();
+            printer.push_identifier_span(cursor_name.span);
+            push_cursor_head(printer, cursor_name.span.end, cursor_token, for_token);
+        }
+        // T-SQL `SET @c = CURSOR …`.
+        crate::ast::AstCursorBinding::Assigned {
+            set_span,
+            set_token,
+            eq_token,
+        } => {
+            push_keyword(printer, set_token, set_span);
+            printer.space();
+            printer.push_identifier_span(cursor_name.span);
+            printer.space();
+            let eq_end = eq_token
+                .and_then(|id| printer.get_token_by_id(id))
+                .map_or(cursor_name.span.end, |t| t.span.end);
+            match eq_token {
+                Some(token_id) => printer.push_token_id(token_id),
+                None => printer.push("="),
+            }
+            push_cursor_head(printer, eq_end, cursor_token, for_token);
+        }
     }
-    printer.space();
-
-    printer.push_identifier_span(cursor_name.span);
-    push_cursor_head(printer, cursor_name.span.end, cursor_token, for_token);
 
     // Check config for cursor query formatting
     if printer.config().cursor_query_on_newline {
@@ -2277,6 +2392,7 @@ fn format_for(
     for_span: Span,
     for_token: Option<crate::cst::TokenId>,
     loop_var_span: Option<Span>,
+    more_targets: &[Span],
     in_span: Option<Span>,
     in_token: Option<crate::cst::TokenId>,
     range_span: Span,
@@ -2302,6 +2418,13 @@ fn format_for(
     if let Some(loop_var_span) = loop_var_span {
         // Use push_identifier_span to emit trivia attached to loop variable
         printer.push_identifier_span(loop_var_span);
+        // PL/pgSQL's further targets, with their commas, as written.
+        if let Some(last) = more_targets.last() {
+            printer.push_span(Span {
+                start: loop_var_span.end,
+                end: last.end,
+            });
+        }
         printer.space();
         if let Some(token_id) = in_token {
             printer.push_token_id(token_id);

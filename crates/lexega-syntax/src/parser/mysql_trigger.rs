@@ -17,7 +17,10 @@
 //! (a `BEGIN … END` body is a compound block, not `START TRANSACTION`) so its
 //! inner SQL is visible as statements.
 
-use crate::ast::types::{AstCreateMysqlTrigger, AstStmt, TriggerEvent, TriggerTiming};
+use crate::ast::types::{
+    AstCreateMysqlTrigger, AstStmt, AstTriggerOrder, AstTriggerOrderKind, TriggerEvent,
+    TriggerTiming,
+};
 use crate::error::{ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Span, TokenKind};
 use crate::parser::core::Parser;
@@ -109,18 +112,29 @@ impl<'a> Parser<'a> {
         }
 
         // Optional trigger order: { FOLLOWS | PRECEDES } other_trigger.
-        if self
-            .peek_non_trivia()
-            .map(|t| {
-                let lx = t.lexeme(self.source);
-                lx.eq_ignore_ascii_case("FOLLOWS") || lx.eq_ignore_ascii_case("PRECEDES")
-            })
-            .unwrap_or(false)
-        {
-            self.advance(); // FOLLOWS / PRECEDES
-            if let Ok(other) = self.parse_qualified_name_span() {
-                end = other.end;
+        let order_kind = self.peek_non_trivia().and_then(|t| {
+            let lx = t.lexeme(self.source);
+            if lx.eq_ignore_ascii_case("FOLLOWS") {
+                Some(AstTriggerOrderKind::Follows)
+            } else if lx.eq_ignore_ascii_case("PRECEDES") {
+                Some(AstTriggerOrderKind::Precedes)
+            } else {
+                None
             }
+        });
+        let mut order = None;
+        if let Some(kind) = order_kind {
+            self.skip_trivia();
+            let keyword = self
+                .advance()
+                .ok_or_eof(self.current_span(), vec!["FOLLOWS".to_string()])?;
+            let other_span = self.parse_qualified_name_span()?;
+            end = other_span.end;
+            order = Some(AstTriggerOrder {
+                kind,
+                keyword_span: keyword.span,
+                other_span,
+            });
         }
 
         let body_stmt = self.parse_routine_body(&mut end);
@@ -136,6 +150,7 @@ impl<'a> Parser<'a> {
             timing,
             event,
             target_table_span,
+            order,
             body_stmt,
         };
         Ok(AstStmt::CreateMysqlTrigger(Box::new(node)))

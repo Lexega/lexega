@@ -38,7 +38,8 @@
 
 use crate::ast::{
     AstGrant, AstGrantObject, AstGrantShape, AstGrantee, AstGrantor, AstImpliedSecurable,
-    AstObjectKind, AstPrivilegeGrantBody, AstPrivilegeKind, AstPrivilegeList, AstStmt,
+    AstObjectKind, AstPrivilegeGrantBody, AstPrivilegeKind, AstPrivilegeList, AstSecurableClass,
+    AstStmt,
 };
 use crate::error::{ExpectInvariant, ParseResult, ParseResultExt};
 use crate::lexer::token::{Span, TokenKind};
@@ -217,16 +218,30 @@ pub(crate) fn implied_securable(privileges: &AstPrivilegeList) -> AstImpliedSecu
 ///   preserved (e.g. `LOGIN::`, `SERVER ROLE::`)
 /// - no class → [`AstObjectKind::SchemaObject`], T-SQL's default class
 pub(crate) fn parse_mssql_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGrantObject> {
-    let (object_kind, kind_span) = if peek_two_lexemes_form_class_qualifier(p) {
+    let (object_kind, kind_span, class) = if peek_two_lexemes_form_class_qualifier(p) {
+        p.skip_trivia();
+        let at = p.idx;
         let class_tok = p.advance().expect_invariant("class lexeme");
         let class_span = class_tok.span;
         let class_lex = class_tok.lexeme(p.source).to_uppercase();
         let _colon_colon = p.advance().expect_invariant("::");
         let kind = mssql_class_to_object_kind(&class_lex);
-        (kind, Some(class_span))
+        (kind, Some(class_span), securable_class(p, at, at + 1))
+    } else if let Some((kind, past)) = multi_word_class(p) {
+        let at = p.idx;
+        let class_span = match (p.tokens.get(p.idx), p.tokens.get(past - 1)) {
+            (Some(first), Some(last)) => Some(Span {
+                start: first.span.start,
+                end: last.span.end,
+            }),
+            (Some(_) | None, Some(_) | None) => None,
+        };
+        p.idx = past;
+        let _colon_colon = p.advance().expect_invariant("::");
+        (kind, class_span, securable_class(p, at, past))
     } else {
         // No class qualifier — MSSQL defaults to OBJECT class.
-        (AstObjectKind::SchemaObject, None)
+        (AstObjectKind::SchemaObject, None, None)
     };
 
     // `USER::u` and `ROLE::r` name principals.
@@ -243,7 +258,72 @@ pub(crate) fn parse_mssql_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGra
         kind_span,
         name_span,
         function_signature: None,
+        class,
     })
+}
+
+/// The classes of securable SQL Server's `class::` forms write that no
+/// kind types, by their words ("Securables").
+const SECURABLE_CLASSES: &[(&[&str], AstSecurableClass)] = &[
+    (&["APPLICATION", "ROLE"], AstSecurableClass::ApplicationRole),
+    (&["ASSEMBLY"], AstSecurableClass::Assembly),
+    (&["ASYMMETRIC", "KEY"], AstSecurableClass::AsymmetricKey),
+    (
+        &["AVAILABILITY", "GROUP"],
+        AstSecurableClass::AvailabilityGroup,
+    ),
+    (&["CERTIFICATE"], AstSecurableClass::Certificate),
+    (&["CONTRACT"], AstSecurableClass::Contract),
+    (
+        &["DATABASE", "SCOPED", "CREDENTIAL"],
+        AstSecurableClass::DatabaseScopedCredential,
+    ),
+    (&["ENDPOINT"], AstSecurableClass::Endpoint),
+    (&["FULLTEXT", "CATALOG"], AstSecurableClass::FulltextCatalog),
+    (
+        &["FULLTEXT", "STOPLIST"],
+        AstSecurableClass::FulltextStoplist,
+    ),
+    (&["LOGIN"], AstSecurableClass::Login),
+    (&["MESSAGE", "TYPE"], AstSecurableClass::MessageType),
+    (
+        &["REMOTE", "SERVICE", "BINDING"],
+        AstSecurableClass::RemoteServiceBinding,
+    ),
+    (&["ROUTE"], AstSecurableClass::Route),
+    (
+        &["SEARCH", "PROPERTY", "LIST"],
+        AstSecurableClass::SearchPropertyList,
+    ),
+    (&["SERVER", "ROLE"], AstSecurableClass::ServerRole),
+    (&["SERVICE"], AstSecurableClass::Service),
+    (&["SYMMETRIC", "KEY"], AstSecurableClass::SymmetricKey),
+    (&["TYPE"], AstSecurableClass::Type),
+    (
+        &["XML", "SCHEMA", "COLLECTION"],
+        AstSecurableClass::XmlSchemaCollection,
+    ),
+];
+
+/// The class the words from token `at` to `past` write, where they are one
+/// of [`SECURABLE_CLASSES`] whole.
+fn securable_class(p: &Parser<'_>, at: usize, past: usize) -> Option<AstSecurableClass> {
+    SECURABLE_CLASSES
+        .iter()
+        .find(|(words, _)| p.words_end(at, words) == Some(past))
+        .map(|(_, class)| *class)
+}
+
+/// A class of securable written in more than one word, then `::`, at the
+/// parser's position (`SERVER ROLE::r`, `AVAILABILITY GROUP::ag`): its kind,
+/// as [`Parser::object_kind_at`] reads the words, and the index past them.
+fn multi_word_class(p: &Parser<'_>) -> Option<(AstObjectKind, usize)> {
+    let (kind, past) = p.object_kind_at(p.idx)?;
+    let qualified = p
+        .tokens
+        .get(past)
+        .is_some_and(|t| matches!(t.kind, TokenKind::Operator(Operator::ColonColon)));
+    (past > p.idx + 1 && qualified).then_some((kind, past))
 }
 
 /// Peek for the `<identifier>::` pattern that marks an MSSQL class

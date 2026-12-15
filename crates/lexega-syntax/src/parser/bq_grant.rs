@@ -173,6 +173,7 @@ fn parse_bq_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGrantObject> {
         kind_span: Some(class_span),
         name_span,
         function_signature: None,
+        class: None,
     })
 }
 

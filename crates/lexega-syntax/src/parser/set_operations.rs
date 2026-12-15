@@ -179,6 +179,8 @@ pub(crate) fn try_parse_set_operand(p: &mut Parser<'_>) -> crate::error::ParseRe
                 set_select.paren_syntax_id
             } else if let AstStmt::ValuesQuery(vq) = &inner_stmt {
                 vq.paren_syntax_id
+            } else if let AstStmt::PipeQuery(pipe) = &inner_stmt {
+                pipe.paren_syntax_id
             } else {
                 None
             };
@@ -208,6 +210,10 @@ pub(crate) fn try_parse_set_operand(p: &mut Parser<'_>) -> crate::error::ParseRe
                 AstStmt::ValuesQuery(ref mut vq) => {
                     vq.paren_syntax_id = Some(syntax_id);
                     vq.paren_span = Some(paren_span);
+                }
+                AstStmt::PipeQuery(ref mut pipe) => {
+                    pipe.paren_syntax_id = Some(syntax_id);
+                    pipe.paren_span = Some(paren_span);
                 }
                 _ => {}
             }
@@ -317,6 +323,7 @@ fn parse_table_query_operand(p: &mut Parser<'_>) -> crate::error::ParseResult<As
     );
     select.table_syntax_span = Some(table_kw_span);
     select.limit_offset_comma_span = limit_offset.limit_comma_span;
+    select.limit_all_span = limit_offset.limit_all_span;
     select.fetch_with_ties_span = limit_offset.fetch_with_ties_span;
     Ok(AstStmt::Select(Box::new(select)))
 }
@@ -411,6 +418,7 @@ fn parse_values_operand(p: &mut Parser<'_>) -> crate::error::ParseResult<AstStmt
         fetch_clause_span: limit_offset.fetch_clause_span,
         fetch_with_ties_span: limit_offset.fetch_with_ties_span,
         offset_keyword_span: limit_offset.offset_keyword_span,
+        limit_all_span: limit_offset.limit_all_span,
         paren_syntax_id: None,
         paren_span: None,
         outer_tail: None,
@@ -479,7 +487,7 @@ pub(crate) fn set_or_select_stmt(p: &mut Parser<'_>) -> crate::error::ParseResul
                     return Ok(stmt);
                 }
                 TokenKind::Keyword(Keyword::Update) => {
-                    let mut stmt = super::sql_stmt::try_parse_update_stmt_with_parser(p)?;
+                    let mut stmt = super::sql_stmt::try_parse_update_dml(p)?;
                     if let AstStmt::Update(ref mut update) = &mut stmt {
                         let with_start = with.span.start;
                         update.with_clause = Some(with.clone());
@@ -730,6 +738,7 @@ fn join_set_operands(
         fetch_with_ties_span: None,
         offset_keyword_span: None,
         limit_offset_comma_span: None,
+        limit_all_span: None,
         outer_tail: None,
     })
 }
@@ -788,6 +797,7 @@ fn attach_outer_tail(p: &mut Parser<'_>, stmt: &mut AstStmt) -> crate::error::Pa
         fetch_with_ties_span: lim.fetch_with_ties_span,
         offset_keyword_span: lim.offset_keyword_span,
         limit_offset_comma_span: lim.limit_comma_span,
+        limit_all_span: lim.limit_all_span,
         query_span: crate::lexer::Span {
             start: start.min(paren_start),
             end,
@@ -834,6 +844,7 @@ pub(crate) fn attach_set_query_tail(
         set.fetch_with_ties_span = lim.fetch_with_ties_span;
         set.offset_keyword_span = lim.offset_keyword_span;
         set.limit_offset_comma_span = lim.limit_comma_span;
+        set.limit_all_span = lim.limit_all_span;
         return Ok(());
     }
 
@@ -893,7 +904,7 @@ fn absorbed_tail(sel: &AstSelect) -> Option<crate::lexer::Span> {
     let kept_inside = sel
         .pre_limit_extension_clauses
         .iter()
-        .map(|clause| clause.end)
+        .map(|clause| clause.span.end)
         .chain(sel.window_clause.as_ref().map(|window| window.span.end))
         .any(|clause_end| clause_end > start);
     (sel.span.end <= end && !kept_inside).then_some(crate::lexer::Span { start, end })

@@ -5,7 +5,7 @@
 //!
 //! Syntax:
 //! ```text
-//! ALTER FUNCTION [IF EXISTS] <name>(<arg_types>) <action>
+//! ALTER FUNCTION [IF EXISTS] <name>([argmode] [argname] argtype, ...) <action>
 //! ```
 //!
 //! Actions:
@@ -69,16 +69,12 @@ pub(crate) fn try_parse_alter_function(p: &mut Parser<'_>) -> ParseResult<AstStm
     // Function name (qualified name)
     let name_span = p.parse_qualified_name_span()?;
 
-    // Signature: (type, type, ...); Databricks writes the name alone.
-    let signature_span = match p.peek_non_trivia() {
-        Some(tok) if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) => {
-            Some(parse_signature_type_list(p)?)
-        }
-        Some(_) | None => None,
-    };
+    // Signature: `([argmode] [argname] argtype, …)`; Databricks writes the
+    // name alone.
+    let mut extras: Vec<AstUnknownClause> = Vec::new();
+    let (signature_span, params) = p.parse_altered_routine_signature(&mut extras)?;
 
     // Parse action
-    let mut extras: Vec<AstUnknownClause> = Vec::new();
     p.record_setting_secrets(p.idx);
     let action = parse_alter_function_action(p, &mut extras)?;
     let action_span = action.span;
@@ -97,6 +93,7 @@ pub(crate) fn try_parse_alter_function(p: &mut Parser<'_>) -> ParseResult<AstStm
         if_exists_span,
         name_span,
         signature_span,
+        params,
         action_span,
         action,
         extras,
@@ -130,99 +127,6 @@ fn parse_if_exists_af(p: &mut Parser<'_>) -> ParseResult<Option<Span>> {
         }
     }
     Ok(None)
-}
-
-/// Parse signature type list: (TYPE, TYPE, ...)
-///
-/// Unlike CREATE FUNCTION/PROCEDURE which has (name TYPE, name TYPE, ...),
-/// ALTER FUNCTION/PROCEDURE only has the type list for identification.
-/// Types are Identifiers (INT, VARCHAR, NUMBER, etc.), not Keywords.
-pub(crate) fn parse_signature_type_list(p: &mut Parser<'_>) -> ParseResult<Span> {
-    // Expect left paren
-    let lparen_tok = p
-        .advance()
-        .ok_or_eof(p.current_span(), vec!["(".to_string()])?;
-    if !matches!(lparen_tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-        return Err(ParseError::new(
-            lparen_tok.span,
-            ParseErrorKind::InvalidStatement {
-                message: "Expected ( for argument type list".to_string(),
-            },
-        ));
-    }
-    let start = lparen_tok.span.start;
-
-    // Check for empty signature ()
-    if let Some(tok) = p.peek_non_trivia() {
-        if matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen)) {
-            let rparen = p
-                .advance()
-                .expect_invariant("RParen consumed after kind check");
-            return Ok(Span {
-                start,
-                end: rparen.span.end,
-            });
-        }
-    }
-
-    // Parse type list
-    loop {
-        // Type name - can be Identifier or Keyword (some types like ARRAY might be keywords)
-        let type_tok = p
-            .advance()
-            .ok_or_eof(p.current_span(), vec!["type name".to_string()])?;
-
-        // Accept Identifier or Keyword for type names
-        if !matches!(
-            type_tok.kind,
-            TokenKind::Identifier { .. } | TokenKind::Keyword(_)
-        ) {
-            return Err(ParseError::new(
-                type_tok.span,
-                ParseErrorKind::InvalidStatement {
-                    message: format!("Expected type name, found '{}'", type_tok.lexeme(p.source)),
-                },
-            ));
-        }
-
-        // Check for parameterized types like VARCHAR(100), NUMBER(10,2)
-        if let Some(tok) = p.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-                // Consume the nested parens for type parameters
-                consume_balanced_parens(p)?;
-            }
-        }
-
-        // Check for comma or closing paren
-        if let Some(tok) = p.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Punctuation(Punctuation::Comma)) {
-                p.advance(); // consume comma
-                continue;
-            } else if matches!(tok.kind, TokenKind::Punctuation(Punctuation::RParen)) {
-                let rparen = p
-                    .advance()
-                    .expect_invariant("RParen consumed after kind check");
-                return Ok(Span {
-                    start,
-                    end: rparen.span.end,
-                });
-            } else {
-                return Err(ParseError::new(
-                    tok.span,
-                    ParseErrorKind::InvalidStatement {
-                        message: "Expected , or ) in argument type list".to_string(),
-                    },
-                ));
-            }
-        } else {
-            return Err(ParseError::new(
-                p.current_span(),
-                ParseErrorKind::InvalidStatement {
-                    message: "Unexpected end of input in argument type list".to_string(),
-                },
-            ));
-        }
-    }
 }
 
 /// Consume balanced parentheses (for type parameters like VARCHAR(100)).

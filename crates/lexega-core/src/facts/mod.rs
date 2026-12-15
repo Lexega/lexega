@@ -93,6 +93,7 @@ pub use ddl::{
     StorageCredentialChangeKind, StorageCredentialFacts, StorageCredentialKindFacts,
     StorageCredentialLiteral, StorageCredentialProviderFacts,
     StorageCredentialProviderVariantFacts, TimeTravelClause, TimeTravelPoint, TimeTravelPosition,
+    TimeTravelRange,
 };
 pub use diff::{
     ClauseKind, ConstraintFactArm, ConstraintFactSet, CteFact, DiffContext, DiffEvent, DiffFacts,
@@ -105,8 +106,8 @@ pub use expr::{
     BinaryOp, BinaryOpExpr, CaseBranch, CaseExpr, CastExpr, CastKind, CollectionExpr,
     CollectionKind, Expr, FieldAccessExpr, FuncCallExpr, InListExpr, IndexAccessExpr,
     NamedArgument, OpaqueExpr, OpaqueExprReason, OuterColumnRef, ParameterKind, ParameterRef,
-    StarExpr, StarRename, SubqueryExpr, SubqueryKind, UnaryOp, UnaryOpExpr, WindowExpr,
-    WindowFunctionName,
+    SliceAccessExpr, StarExpr, StarRename, StarReplacement, SubqueryExpr, SubqueryKind, UnaryOp,
+    UnaryOpExpr, WindowExpr, WindowFunctionName,
 };
 pub use extract::CatalogCtx;
 pub use identity::{
@@ -143,19 +144,23 @@ pub use policy_attachment::{
 };
 pub use privilege::{Privilege, PrivilegeChangeKind, PrivilegeFacts};
 pub use query::{
-    AggregateEvent, AggregateFunction, ColumnConstraintAnomaly, ColumnConstraintEvent,
-    ConnectionStringEntry, DroppedObjectKind, FkRelationshipStatus, FunctionOrigin, JoinColumnPair,
-    JoinEvent, JoinKind, JoinPredicateEvent, JoinSource, LimitEvent, NullsOrdering,
-    OrTautologyEvent, OrderByEvent, OrderDirection, PredicateEvent, ProjectionEvent,
-    ProjectionKind, QueryFacts, RangeBoundFact, ScopeFacts, ScopeKind, SetOpEvent, SetOpKind,
-    StaleColumnReference, StaleTableReference, StaleTableState, StarProjectionEvent,
-    SubqueryPosition, SubqueryRef, TableAccessKind, TableEvent, TableFunctionEvent,
-    TypeCompatibility, WindowEvent, WindowFrame, WindowFrameBound, WindowFrameExclusion,
-    WindowFrameKind,
+    AfterMatchSkipKind, AggregateEvent, AggregateFunction, ChangesInformation, ChangesRead,
+    ColumnConstraintAnomaly, ColumnConstraintEvent, ConnectionStringEntry, CteCycleEvent,
+    CteSearchEvent, CteSearchOrder, DroppedObjectKind, FkRelationshipStatus, FunctionOrigin,
+    GroupingEvent, GroupingKind, JoinColumnPair, JoinEvent, JoinHintKind, JoinKind,
+    JoinPredicateEvent, JoinSideFact, JoinSource, LimitEvent, MatchRecognizeEvent, NearestBy,
+    NearestEvent, NullsOrdering, OrTautologyEvent, OrderByEvent, OrderDirection, PivotAggregate,
+    PivotEvent, PredicateEvent, ProjectionEvent, ProjectionKind, QueryFacts, RangeBoundFact,
+    ReadOptionFact, RowsPerMatchKind, SampleMethod, SampleRead, SampleUnit, ScopeFacts, ScopeKind,
+    SemanticMember, SemanticRead, SetOpEvent, SetOpKind, StaleColumnReference, StaleTableReference,
+    StaleTableState, StarProjectionEvent, SubqueryPosition, SubqueryRef, TableAccessKind,
+    TableEvent, TableFunctionEvent, TypeCompatibility, UnpivotEvent, WindowEvent, WindowFrame,
+    WindowFrameBound, WindowFrameExclusion, WindowFrameKind,
 };
 pub use restore::{MssqlRestoreFacts, RestoreSource, RestoreTarget};
 pub use script_context::{
-    ControlFlowKind, DbtModelContext, EarlierDdl, EnclosingKind, ScriptContext, SessionContextFacts,
+    CallReading, ControlFlowKind, DbtModelContext, EarlierDdl, EnclosingKind, RoutineCallFacts,
+    RoutineDefinition, ScriptContext, SessionContextFacts,
 };
 pub use security_policy::{
     MssqlSecurityPolicyFacts, PolicyState as SecurityPolicyState,
@@ -164,6 +169,6 @@ pub use security_policy::{
 pub use service_master_key::{
     MssqlServiceMasterKeyFacts, ServiceMasterKeyOperation as ServiceMasterKeyOperationFacts,
 };
-pub use statement::{RiskLevel, StatementFacts, StatementKind};
+pub use statement::{LocationAccess, NamedLocation, RiskLevel, StatementFacts, StatementKind};
 pub use url::UrlFacts;
 pub use use_stmt::{UseFacts, UseStatementKind, UseTargetFacts};

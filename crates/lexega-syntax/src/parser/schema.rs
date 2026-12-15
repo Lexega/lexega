@@ -8,9 +8,9 @@
 
 use crate::ast::AstOrWord;
 use crate::ast::{
-    AstAlterSchema, AstAlterSchemaAction, AstAlterSchemaActionKind, AstCreateSchema,
-    AstCreateSchemaVariant, AstDropSchema, AstStmt, AstTagRef, AstUndropSchema, AstUnknownClause,
-    UnknownKind,
+    AstAlterSchema, AstAlterSchemaAction, AstAlterSchemaActionKind, AstCascadeMode,
+    AstCreateSchema, AstCreateSchemaVariant, AstDropSchema, AstStmt, AstTagRef, AstUndropSchema,
+    AstUnknownClause, UnknownKind,
 };
 use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, Operator, Punctuation, Span, TokenKind};
@@ -92,6 +92,7 @@ impl<'a> Parser<'a> {
         let mut tag_span: Option<Span> = None;
         let mut tags: Vec<AstTagRef> = Vec::new();
         let mut managed_location_span: Option<Span> = None;
+        let mut location_strings: Vec<Span> = Vec::new();
         let mut location_span: Option<Span> = None;
         let mut default_collation_span: Option<Span> = None;
         let mut dbproperties_span: Option<Span> = None;
@@ -141,6 +142,9 @@ impl<'a> Parser<'a> {
                             start: managed_tok.span.start,
                             end: path_tok.span.end,
                         });
+                        if path_tok.kind.is_string_literal() {
+                            location_strings.push(path_tok.span);
+                        }
                         continue;
                     } else if next.lexeme(self.source).eq_ignore_ascii_case("ACCESS") {
                         // Part of WITH MANAGED ACCESS without WITH prefix - handle as Snowflake
@@ -171,6 +175,9 @@ impl<'a> Parser<'a> {
                     start: loc_tok.span.start,
                     end: path_tok.span.end,
                 });
+                if path_tok.kind.is_string_literal() {
+                    location_strings.push(path_tok.span);
+                }
                 continue;
             }
 
@@ -347,6 +354,7 @@ impl<'a> Parser<'a> {
                         crate::ast::AstTimeTravelClause::SnowflakeAtBefore(at) => at.span.end,
                         crate::ast::AstTimeTravelClause::ForSystemTime(fst) => fst.span.end,
                         crate::ast::AstTimeTravelClause::DatabricksAsOf(dbx) => dbx.span.end,
+                        crate::ast::AstTimeTravelClause::AsOfTimestamp(as_of) => as_of.span.end,
                     };
                     span_end = span_end.max(tt_end);
                 }
@@ -390,6 +398,7 @@ impl<'a> Parser<'a> {
             with_managed_access_span,
             managed_location_span,
             location_span,
+            location_strings,
             default_collation_span,
             dbproperties_span,
             comment_span,
@@ -523,19 +532,24 @@ impl<'a> Parser<'a> {
         let name_span = self.parse_qualified_name_span()?;
 
         // Optional CASCADE or RESTRICT
-        let cascade_restrict_span = if let Some(tok) = self.peek_non_trivia() {
-            if tok.lexeme(self.source).eq_ignore_ascii_case("CASCADE")
-                || tok.lexeme(self.source).eq_ignore_ascii_case("RESTRICT")
-            {
+        let mode = self.peek_non_trivia().and_then(|tok| {
+            let word = tok.lexeme(self.source);
+            if word.eq_ignore_ascii_case("CASCADE") {
+                Some(AstCascadeMode::Cascade)
+            } else if word.eq_ignore_ascii_case("RESTRICT") {
+                Some(AstCascadeMode::Restrict)
+            } else {
+                None
+            }
+        });
+        let cascade_restrict_span = match mode {
+            Some(_) => {
                 let t = self
                     .advance()
                     .expect_invariant("CASCADE/RESTRICT: consumed after lexeme check");
                 Some(t.span)
-            } else {
-                None
             }
-        } else {
-            None
+            None => None,
         };
 
         let mut span_end = name_span.end;
@@ -556,6 +570,7 @@ impl<'a> Parser<'a> {
             if_exists_span,
             name_span,
             cascade_restrict_span,
+            cascade: mode,
         })))
     }
 

@@ -42,6 +42,8 @@ struct EventHeaderScan {
     enable_state: Option<EventEnableState>,
     /// A `RENAME TO` clause is present (ALTER only).
     rename_present: bool,
+    /// The new name the `RENAME TO` clause gives.
+    rename_to: Option<Span>,
 }
 
 impl<'a> Parser<'a> {
@@ -209,6 +211,9 @@ impl<'a> Parser<'a> {
                     scan.enable_state = Some(EventEnableState::DisableOnSlave);
                 } else if is_rename {
                     scan.rename_present = true;
+                    scan.rename_to = self.parse_event_rename_target(end);
+                    prev_not = false;
+                    continue;
                 }
             }
             prev_not = is_not;
@@ -217,6 +222,23 @@ impl<'a> Parser<'a> {
             }
         }
         scan
+    }
+
+    /// `RENAME [TO] <name>` in an `ALTER EVENT` header, extending `*end`:
+    /// the new name, where one is written.
+    fn parse_event_rename_target(&mut self, end: &mut u32) -> Option<Span> {
+        if let Some(rename) = self.advance() {
+            *end = rename.span.end;
+        }
+        self.skip_trivia();
+        if self.word_at(self.idx, "TO") {
+            if let Some(to) = self.advance() {
+                *end = to.span.end;
+            }
+        }
+        let name = self.parse_qualified_name_span().ok()?;
+        *end = name.end;
+        Some(name)
     }
 
     /// Sub-parse the `DO` body statement, extending `*end`. A body that does
@@ -369,6 +391,7 @@ impl<'a> Parser<'a> {
             name_span,
             schedule_present: scan.schedule_present,
             rename_present: scan.rename_present,
+            rename_to: scan.rename_to,
             enable_state: scan.enable_state,
             do_span,
             body_stmt,

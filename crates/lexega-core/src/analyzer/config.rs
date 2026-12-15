@@ -49,6 +49,11 @@ pub struct AnalysisConfig {
     /// builds each file's configuration from one value builds each
     /// catalog once.
     pub function_catalogs: crate::ir::DialectCatalogs,
+    /// Where the text is one of a run of texts the same session runs in
+    /// order (a gate's calls): the relations the texts before it leave
+    /// ([`crate::run_scripts::CarriedRelations`]), which its statements find before they
+    /// change them. The report's `relations_left` holds those it leaves.
+    pub relations_before: Option<crate::run_scripts::CarriedRelations>,
 }
 
 /// A value bound to the parameter marker `:name` of the text analysed.

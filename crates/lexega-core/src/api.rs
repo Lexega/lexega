@@ -10,9 +10,10 @@ use crate::analyzer::{AnalysisConfig, AnalysisReport, RiskError};
 use crate::catalog::CatalogIndex;
 use crate::dialect::Dialect;
 use crate::error::ParseError;
+use crate::pipeline::prepare::PreparedScript;
 use crate::rules::Finding;
 use crate::template::RenderArtifacts;
-use crate::{Engine, PreparedScript};
+use crate::Engine;
 
 /// Analyse SQL with the built-in rule corpus and default configuration.
 pub fn analyze_risk(src: &str) -> Result<AnalysisReport, RiskError> {

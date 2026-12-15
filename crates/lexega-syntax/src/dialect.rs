@@ -142,6 +142,9 @@ pub enum ArgumentUse {
     /// SQL text a job runs later, in a session of its own: a SQL Server
     /// Agent job step's T-SQL.
     RunsSqlInJob,
+    /// SQL text the routine runs at once in a session of its own, which
+    /// sees none of the caller's variables: Database Mail's `@query`.
+    RunsSqlInOwnSession,
     /// An operating-system command, or a script or package a job runs.
     Command,
     /// A password.
@@ -149,6 +152,9 @@ pub enum ArgumentUse {
     /// A connection string, or the name of a connection, whose secret
     /// values are credentials.
     ConnectionString,
+    /// The server the routine sends SQL to, by name: `OPENQUERY`'s linked
+    /// server. Read as a value is.
+    Server,
 }
 
 impl ArgumentUse {
@@ -156,8 +162,12 @@ impl ArgumentUse {
     /// another server.
     pub fn runs_sql(self) -> bool {
         match self {
-            ArgumentUse::RunsSql | ArgumentUse::RunsSqlRemotely | ArgumentUse::RunsSqlInJob => true,
+            ArgumentUse::RunsSql
+            | ArgumentUse::RunsSqlRemotely
+            | ArgumentUse::RunsSqlInJob
+            | ArgumentUse::RunsSqlInOwnSession => true,
             ArgumentUse::Value
+            | ArgumentUse::Server
             | ArgumentUse::Name
             | ArgumentUse::Flag
             | ArgumentUse::Command
@@ -284,6 +294,18 @@ pub struct TypeSynonyms {
     /// The scale a precision written without one means, as `0`; empty
     /// where the type takes no scale.
     pub scale: &'static str,
+}
+
+/// What a word written right after `ALTER TABLE … DROP [IF EXISTS]` names
+/// where it is not `COLUMN` ([`Dialect::table_drop_name`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableDropName {
+    /// No column: the grammar requires `COLUMN` (BigQuery), or the word is
+    /// a constraint's name (T-SQL).
+    NoColumn,
+    /// The column it names, unless the word leads the drop of something
+    /// else and more of that drop is written after it.
+    Column,
 }
 
 /// A routine of the dialect's own that its documentation gives other
@@ -414,9 +436,10 @@ impl WrittenValue {
                 | AstLiteral::Adjacent { .. }
                 | AstLiteral::StringWithJinja { .. } => WrittenValue::Text,
                 AstLiteral::Boolean { .. } => WrittenValue::Flag,
-                AstLiteral::Number { .. } | AstLiteral::Money { .. } | AstLiteral::Null { .. } => {
-                    WrittenValue::Other
-                }
+                AstLiteral::Number { .. }
+                | AstLiteral::Money { .. }
+                | AstLiteral::Null { .. }
+                | AstLiteral::Interval { .. } => WrittenValue::Other,
             },
             E::FunctionCall { .. }
             | E::Case { .. }
@@ -436,6 +459,7 @@ impl WrittenValue {
             | E::QuantifiedSubquery { .. }
             | E::QuantifiedArray { .. }
             | E::MatchAgainst { .. }
+            | E::FullTextPredicate { .. }
             | E::Spread { .. }
             | E::InList { .. }
             | E::Between { .. }
@@ -472,10 +496,13 @@ impl WrittenValue {
             | E::Trim { .. }
             | E::Substring { .. }
             | E::ArraySubscript { .. }
+            | E::ArraySlice { .. }
             | E::ObjectFieldColon { .. }
             | E::ObjectFieldBracket { .. }
             | E::ObjectFieldDot { .. }
             | E::MethodCall { .. }
+            | E::StaticMethodCall { .. }
+            | E::NextValueFor { .. }
             | E::AtTimeZone { .. }
             | E::TypedStringLiteral { .. }
             | E::Error { .. } => WrittenValue::Other,
@@ -525,7 +552,10 @@ impl SystemForm {
                     WrittenValue::Text => reads != ArgumentUse::Flag,
                     WrittenValue::Flag => matches!(
                         reads,
-                        ArgumentUse::Flag | ArgumentUse::Value | ArgumentUse::Name
+                        ArgumentUse::Flag
+                            | ArgumentUse::Value
+                            | ArgumentUse::Server
+                            | ArgumentUse::Name
                     ),
                     WrittenValue::Other => true,
                 };
@@ -638,12 +668,12 @@ impl SystemRoutine {
     pub fn masking_uses(&self, arguments: &[WrittenArgument<'_>]) -> Vec<Option<ArgumentUse>> {
         use ArgumentUse::{
             Command, ConnectionString, Credential, Flag, Name, RunsSql, RunsSqlInJob,
-            RunsSqlRemotely, Value,
+            RunsSqlInOwnSession, RunsSqlRemotely, Server, Value,
         };
         let masks = |reads: ArgumentUse| match reads {
-            Value | Name | Flag => Some(0),
+            Value | Server | Name | Flag => Some(0),
             ConnectionString => Some(1),
-            RunsSql | RunsSqlRemotely | RunsSqlInJob => Some(2),
+            RunsSql | RunsSqlRemotely | RunsSqlInJob | RunsSqlInOwnSession => Some(2),
             Command | Credential => None,
         };
         let mut most: Option<Vec<Option<ArgumentUse>>> = None;
@@ -1075,7 +1105,10 @@ fn postgres_keyword(upper: &str) -> Option<KeywordClass> {
 
 /// Amazon Redshift's "Reserved words"
 /// (docs.aws.amazon.com/redshift/latest/dg/r_pg_keywords.html).
-/// The unreserved words are the others the grammar reads as keywords.
+/// The unreserved words are the others the grammar reads as keywords. A
+/// reserved word labels a select item after `AS`, as in the PostgreSQL
+/// grammar Redshift's is: AWS's own admin views write `AS TABLE` and
+/// `AS USER`.
 fn redshift_keyword(upper: &str) -> Option<KeywordClass> {
     Some(match upper {
         "AES128" | "AES256" | "ALL" | "ALLOWOVERWRITE" | "ANALYSE" | "ANALYZE" | "AND" | "ANY"
@@ -1099,7 +1132,9 @@ fn redshift_keyword(upper: &str) -> Option<KeywordClass> {
         | "SIMILAR" | "SNAPSHOT" | "SOME" | "SYSDATE" | "SYSTEM" | "TABLE" | "TAG" | "TDES"
         | "TEXT255" | "TEXT32K" | "THEN" | "TIMESTAMP" | "TO" | "TOP" | "TRAILING" | "TRUE"
         | "TRUNCATECOLUMNS" | "UNION" | "UNIQUE" | "UNNEST" | "UNPIVOT" | "USER" | "USING"
-        | "VERBOSE" | "WALLET" | "WHEN" | "WHERE" | "WITH" | "WITHOUT" => KeywordClass::Reserved,
+        | "VERBOSE" | "WALLET" | "WHEN" | "WHERE" | "WITH" | "WITHOUT" => {
+            KeywordClass::ReservedLabelAfterAs
+        }
         "ABORT" | "ACCEPTINVCHARS" | "ADD" | "ADDQUOTES" | "ALTER" | "AUTO" | "AVRO" | "BEGIN"
         | "BIGINT" | "BINDING" | "BOOL" | "BOOLEAN" | "BPCHAR" | "BZIP" | "CALL" | "CASCADE"
         | "CATALOG" | "CHAR" | "CHARACTER" | "CLOSE" | "COALESCE" | "COMMENT" | "COMMIT"
@@ -1967,15 +2002,19 @@ pub enum GrantGrammar {
 /// parser dispatches on it instead of on the dialect name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcedureParamGrammar {
-    /// `name TYPE [DEFAULT expr]` — name then type, no mode keyword (Snowflake/Databricks).
+    /// `name [IN|INPUT|OUT|OUTPUT] TYPE [DEFAULT expr]` — name, a mode only
+    /// after it, then type (Snowflake).
     NameThenType,
-    /// `[name] TYPE` — type required, name optional (BigQuery).
+    /// `[IN|OUT|INOUT] [name] TYPE` — type required, name optional, a mode
+    /// only before a name (BigQuery).
     OptionalNameThenType,
     /// `@name TYPE [= default] [OUTPUT|OUT|READONLY]` — `@`-prefixed name, trailing mode (MSSQL/T-SQL).
     AtPrefixedTrailingMode,
-    /// `[IN|OUT|INOUT|VARIADIC] [name] TYPE [DEFAULT expr]` — leading mode, name optional (PostgreSQL).
+    /// `[IN|OUT|INOUT|VARIADIC] [name] TYPE [DEFAULT expr]` — leading mode, name optional,
+    /// or `name mode TYPE` (PostgreSQL, Redshift).
     LeadingModeOptionalName,
-    /// `[IN|OUT|INOUT] name TYPE` — leading mode, name required (MySQL).
+    /// `[IN|OUT|INOUT] name TYPE` — leading mode, name required (MySQL,
+    /// Databricks).
     LeadingModeRequiredName,
 }
 
@@ -2051,6 +2090,8 @@ pub struct NumberLiteralGrammar {
     /// A type suffix written against the number: `L`, `S`, `Y` on an
     /// integer, `D`, `F`, `BD` on any number (`10L`, `1.5BD`).
     pub type_suffixes: bool,
+    /// `0x` with no digit after it is a value: T-SQL's empty binary string.
+    pub empty_hexadecimal: bool,
 }
 
 impl NumberLiteralGrammar {
@@ -2061,8 +2102,21 @@ impl NumberLiteralGrammar {
         octal: RadixPrefix::Absent,
         digit_separators: false,
         type_suffixes: false,
+        empty_hexadecimal: false,
     };
 }
+
+/// The currency symbols a T-SQL money constant may start with, before an
+/// optional sign and the amount (`$12`, `$-23`, `$.99`, `€5`): "money and
+/// smallmoney (Transact-SQL)". Read where `$<digits>` is money
+/// ([`DollarNumber::Money`]).
+pub(crate) const MONEY_CURRENCY_SYMBOLS: &[char] = &[
+    '$', '\u{00A2}', '\u{00A3}', '\u{00A4}', '\u{00A5}', '\u{09F2}', '\u{09F3}', '\u{0E3F}',
+    '\u{17DB}', '\u{20A0}', '\u{20A1}', '\u{20A2}', '\u{20A3}', '\u{20A4}', '\u{20A5}', '\u{20A6}',
+    '\u{20A7}', '\u{20A8}', '\u{20A9}', '\u{20AA}', '\u{20AB}', '\u{20AC}', '\u{20AD}', '\u{20AE}',
+    '\u{20AF}', '\u{20B0}', '\u{20B1}', '\u{FDFC}', '\u{FE69}', '\u{FF04}', '\u{FFE0}', '\u{FFE1}',
+    '\u{FFE5}', '\u{FFE6}',
+];
 
 /// The order a bare star over `JOIN … USING (…)` lists the merged columns
 /// in. They come before the other columns of either side.
@@ -2113,6 +2167,28 @@ pub enum DatabaseLevel {
     Schema,
     /// Not stated: read as [`DatabaseLevel::AboveSchema`].
     NotStated,
+}
+
+/// The order the triggers one write into one table runs fire in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerOrder {
+    /// By the triggers' names (PostgreSQL).
+    Name,
+    /// In the order they were created, a trigger created to follow or
+    /// precede another placed after or before it (MySQL's `FOLLOWS` /
+    /// `PRECEDES`).
+    Created,
+    /// Not stated: each order is taken.
+    NotStated,
+}
+
+/// What `RESTRICT` on a `DROP SCHEMA` or `DROP DATABASE` refuses to drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropRestricts {
+    /// A namespace that holds any object.
+    NonEmpty,
+    /// A namespace whose tables a foreign key references.
+    Referenced,
 }
 
 /// Where a table `CREATE TEMPORARY TABLE` makes stands among the tables of
@@ -2205,13 +2281,36 @@ pub enum SchemaAfterCatalogChange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutineBodyNamespace {
     /// In the database the routine is in: MySQL runs a procedure or a
-    /// function with an implicit `USE` of its database.
+    /// function with an implicit `USE` of its database, and an event's `DO`
+    /// in its schema ("The schema to which an event belongs is the default
+    /// schema for table references in the DO clause").
     RoutineDatabase,
     /// In the database and schema a procedure is in where it runs with its
     /// owner's rights, as one with no `EXECUTE AS` does: Snowflake. A
     /// procedure with its caller's rights looks in the caller's session.
     OwnersRightsProcedure,
+    /// In the database the routine is in, with the schema of the session
+    /// it runs in: SQL Server runs a module in its own database (from
+    /// another, `EXEC a.dbo.p` runs `p` where `DB_NAME()` is `a` and an
+    /// unqualified `EXEC q` runs `a`'s `q`; the caller's database is back
+    /// after it, checked on SQL Server 2022).
+    RoutineDatabaseOnly,
     /// Not stated: read in the session the routine is created in.
+    NotStated,
+}
+
+/// Where the object a `RENAME TO` names is, where the new name is written
+/// without a schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenamedObjectSchema {
+    /// In the renamed object's own schema: the new name is a name alone,
+    /// and another statement moves an object to another schema
+    /// (PostgreSQL's `SET SCHEMA`; BigQuery takes no path in the new name).
+    OwnSchema,
+    /// In the current schema, as Databricks qualifies a table's new name;
+    /// a volume keeps its schema.
+    CurrentExceptVolumes,
+    /// Not stated: where a name written without a schema is looked for.
     NotStated,
 }
 
@@ -2260,6 +2359,67 @@ pub struct SyntaxMeaning {
     /// Where a routine's body looks for a name written without a database
     /// or schema.
     pub routine_body_namespace: RoutineBodyNamespace,
+    /// Where the object a `RENAME TO` names without a schema is.
+    pub renamed_object_schema: RenamedObjectSchema,
+    /// What a `DROP TABLE` does to the objects that depend on the table.
+    pub drop_table_dependents: DropTableDependents,
+    /// Which columns hold no NULL without `NOT NULL` written.
+    pub implied_not_null: ImpliedNotNull,
+    /// What a `CLONE` written with neither `SHALLOW` nor `DEEP` copies.
+    pub bare_clone: BareClone,
+}
+
+/// What a `CREATE TABLE … CLONE` written with neither `SHALLOW` nor `DEEP`
+/// copies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BareClone {
+    /// The dialect's own clone, its only kind (Snowflake, BigQuery).
+    Standard,
+    /// A deep clone: the source's files are copied (Databricks: "When you
+    /// specify `DEEP CLONE` (default) Databricks will make a complete,
+    /// independent copy of the source table").
+    Deep,
+    /// The dialect has no `CLONE` of a table, or does not state it.
+    NotStated,
+}
+
+/// Which columns of a `CREATE TABLE` hold no NULL without `NOT NULL`
+/// written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImpliedNotNull {
+    /// A column of the primary key, and an identity column (PostgreSQL,
+    /// Redshift, SQL Server, MySQL).
+    KeyAndIdentity,
+    /// A column of the primary key (Snowflake, Databricks).
+    Key,
+    /// None: a key the dialect does not enforce says nothing of NULL
+    /// (BigQuery's `PRIMARY KEY … NOT ENFORCED`).
+    NoColumn,
+    /// The vendor does not state it: only `NOT NULL` written.
+    NotStated,
+}
+
+/// What a `DROP TABLE` does to the objects that depend on the table (foreign
+/// keys that reference it, views over it), by the keyword it writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropTableDependents {
+    /// `CASCADE` drops them; `RESTRICT`, or neither, refuses while they
+    /// exist (PostgreSQL: RESTRICT "is the default"; Redshift: "This action
+    /// is the default").
+    RestrictedUnlessCascade,
+    /// The keyword written says what is done; neither says nothing.
+    AsWritten,
+    /// They are dropped with the table unless `RESTRICT` is written
+    /// (Snowflake: "Default: CASCADE for standard tables"; Databricks: "Any
+    /// foreign key constraints referencing the table are also dropped").
+    DroppedUnlessRestrict,
+    /// `CASCADE` and `RESTRICT` are read and do nothing, on `DROP TABLE` and
+    /// `DROP VIEW` alike (MySQL: "The RESTRICT and CASCADE keywords do
+    /// nothing. They are permitted to make porting easier from other database
+    /// systems.").
+    KeywordsIgnored,
+    /// The vendor does not state it: read as written.
+    NotStated,
 }
 
 impl SyntaxMeaning {
@@ -2276,6 +2436,671 @@ impl SyntaxMeaning {
         schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
         pivot_column_names: PivotColumnNames::NotStated,
         routine_body_namespace: RoutineBodyNamespace::NotStated,
+        renamed_object_schema: RenamedObjectSchema::NotStated,
+        drop_table_dependents: DropTableDependents::NotStated,
+        implied_not_null: ImpliedNotNull::NotStated,
+        bare_clone: BareClone::NotStated,
+    };
+}
+
+/// What a handler of a block's `EXCEPTION` section finds of the changes the
+/// block's statements made before the error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExceptionBlockChanges {
+    /// They stand: the handler starts where the error left them.
+    Kept,
+    /// The block's table changes are undone before the handler runs, and
+    /// variables keep their values: PostgreSQL.
+    RolledBack,
+    /// As [`ExceptionBlockChanges::RolledBack`], and the error is raised
+    /// again once the handler ends, so nothing after the block runs:
+    /// Redshift, in a procedure that is not `NONATOMIC` (one that is keeps
+    /// them).
+    RolledBackAndRaisedAgain,
+    /// Not stated: read as each of [`ExceptionBlockChanges::Kept`] and
+    /// [`ExceptionBlockChanges::RolledBack`].
+    NotStated,
+}
+
+/// When the query a `FOR` loop iterates runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopQueryRuns {
+    /// Once, before the first pass: BigQuery.
+    OnceAtStart,
+    /// Once where it reads Delta tables; where it reads another source, as
+    /// that source decides: Databricks.
+    OnceForDelta,
+    /// Not stated: read as running before every pass.
+    NotStated,
+}
+
+/// What a statement does to the transaction open where it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InTransaction {
+    /// It is part of the transaction: a `ROLLBACK` undoes it.
+    PartOfIt,
+    /// It commits the transaction and runs as its own, so a later
+    /// `ROLLBACK` undoes neither.
+    CommitsIt,
+    /// It neither ends the transaction nor is undone by its rollback: MySQL's
+    /// `CREATE` and `DROP TEMPORARY TABLE`.
+    OutsideIt,
+    /// Not stated: read as possibly committing it.
+    NotStated,
+}
+
+/// How a routine's body takes part in the transaction of the statement that
+/// runs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutineTransactions {
+    /// It runs in its caller's transaction: its `COMMIT` and `ROLLBACK` end
+    /// that transaction (T-SQL).
+    Shared,
+    /// Its own `BEGIN` starts a transaction apart from its caller's, whose
+    /// `COMMIT` an enclosing `ROLLBACK` does not undo; it cannot end its
+    /// caller's transaction (Snowflake).
+    Scoped,
+    /// Run where no transaction is open, it runs in one of its own, and its
+    /// `COMMIT` or `ROLLBACK` starts another at once; called by `CALL` from
+    /// such a routine, it runs in that one's transaction and ends it as its
+    /// caller would; run inside a transaction block, it cannot end it
+    /// (PostgreSQL; Redshift, outside a `NONATOMIC` procedure).
+    Chained,
+    /// Not stated: read as each of the others.
+    NotStated,
+}
+
+/// What a routine that ends by a raise it does not handle leaves of the
+/// transaction it ran in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaisedEnd {
+    /// Its own open transaction is rolled back (Snowflake, PostgreSQL).
+    OwnRolledBack,
+    /// The transaction it ran in is rolled back, its caller's included
+    /// (Redshift).
+    CurrentRolledBack,
+    /// The transaction stays as it was, open where it was open (T-SQL, with
+    /// `XACT_ABORT` off; see [`ErrorInTransaction::XactAbort`]).
+    Unchanged,
+    /// Not stated: read as each of the others.
+    NotStated,
+}
+
+/// What an error does to the transaction open where it is raised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorInTransaction {
+    /// By `TRANSACTION_ABORT_ON_ERROR`: with `TRUE`, "The non-autocommit
+    /// transaction is aborted"; with `FALSE`, the default, the changes of
+    /// the failed statement, a failed `CALL`'s included, are rolled back and
+    /// the transaction stays open. The account or the user may set it, so a
+    /// script that does not set it runs with either. A procedure runs with
+    /// the caller's session's value, an owner's rights one included; only a
+    /// caller's rights one may change it, and what it sets may stay after
+    /// the call (Snowflake).
+    TransactionAbortOnError,
+    /// Once no handler catches it, the transaction is aborted: nothing in it
+    /// commits (PostgreSQL).
+    Aborted,
+    /// With `SET XACT_ABORT ON`, the whole transaction is rolled back where
+    /// no handler catches it, and a handler finds it uncommittable; with
+    /// `OFF`, it stays after a `THROW` or `RAISERROR`, and after a statement
+    /// that fails it stays or is rolled back, by the error's severity
+    /// (T-SQL).
+    XactAbort,
+    /// Not stated: read as each of the others.
+    NotStated,
+}
+
+/// What ending a transaction does in a body run below another statement
+/// than `CALL` or `DO`: dynamic SQL, a function a query calls, a trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndBelowCall {
+    /// It fails, and so does it in every routine such a body calls
+    /// (PostgreSQL).
+    Fails,
+    /// `COMMIT` and `ROLLBACK` run as dynamic SQL fail; the rest is not
+    /// stated (Redshift).
+    FailsInDynamicSql,
+    /// It ends the transaction, as the caller would (T-SQL).
+    Ends,
+    /// Not stated: read as possibly failing.
+    NotStated,
+}
+
+/// Which routines cannot end a transaction, in their own body or in any
+/// routine they call, for options they were created with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicRoutines {
+    /// A routine with a `SET` option or `SECURITY DEFINER` (PostgreSQL).
+    SetOrSecurityDefiner,
+    /// A routine with a `SET` option (Redshift).
+    SetOptions,
+    /// Not stated: read as either such routine possibly failing.
+    NotStated,
+}
+
+/// What a rollback does to the session's database, schema and search path,
+/// and to its session variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRollback {
+    /// A rollback undoes them: "If SET (or equivalently SET SESSION) is
+    /// issued within a transaction that is later aborted, the effects of the
+    /// SET command disappear when the transaction is rolled back", and "The
+    /// effects of SET or SET LOCAL are also canceled by rolling back to a
+    /// savepoint that is earlier than the command" (PostgreSQL 16's
+    /// "SET").
+    Undone,
+    /// A rollback keeps them: `USE` and a user variable set in a transaction
+    /// stay after `ROLLBACK` and `ROLLBACK TO SAVEPOINT` (MySQL 8.0.45),
+    /// `USE` after `ROLLBACK` and `ROLLBACK TRANSACTION` to a savepoint
+    /// (SQL Server 2022), each run on the engine. Nothing was run of the
+    /// role: it is read both ways.
+    Kept,
+    /// Not stated: read as either.
+    NotStated,
+}
+
+/// What a trigger's name is unique within.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerNames {
+    /// Its table: "This must be distinct from the name of any other trigger
+    /// for the same table" (PostgreSQL); a second trigger of a name on
+    /// another table of the schema is created (PostgreSQL 16).
+    Table,
+    /// Its schema: a second trigger of a name on another table of the
+    /// schema is refused (MySQL 8.0.45, error 1359 "Trigger already exists";
+    /// SQL Server 2022, error 2714).
+    Schema,
+    /// Not stated: read as its table, so that a name alone ends no trigger.
+    NotStated,
+}
+
+/// Where the bodies a schedule runs run, by their kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduledBodies {
+    /// A task's.
+    pub tasks: ScheduledSession,
+    /// An alert's.
+    pub alerts: ScheduledSession,
+    /// An event's.
+    pub events: ScheduledSession,
+}
+
+impl ScheduledBodies {
+    /// Nothing stated.
+    pub const NOT_STATED: Self = Self {
+        tasks: ScheduledSession::NotStated,
+        alerts: ScheduledSession::NotStated,
+        events: ScheduledSession::NotStated,
+    };
+}
+
+/// The session a body a schedule runs runs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduledSession {
+    /// One of its own, not the script's: a Snowflake task sets its
+    /// parameters "for the session when the task runs" (Snowflake's
+    /// "CREATE TASK"); MySQL's "Events are executed by a special event
+    /// scheduler thread" (MySQL 8.0's "Event Scheduler Configuration").
+    OwnSession,
+    /// Not stated: read as the script's.
+    NotStated,
+}
+
+/// Whether a statement may change the database a session is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDatabase {
+    /// It cannot: "When connecting to the database server, a client must
+    /// specify the database name in its connection request. It is not
+    /// possible to access more than one database per connection."
+    /// (PostgreSQL 16's "Overview" of managing databases).
+    Fixed,
+    /// Not stated: a statement may change it.
+    NotStated,
+}
+
+/// What a procedure a query reads as a table (`FROM TABLE(p())`) may run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableProcedures {
+    /// `SELECT`, `SHOW`, `DESCRIBE` and `CALL` alone, and a procedure it
+    /// calls the same: "Only stored procedures that perform SELECT, SHOW,
+    /// DESCRIBE, or CALL statements can be placed in the FROM clause";
+    /// "Stored procedures that make modifications using DDL or DML
+    /// operations aren't allowed"; "For stored procedures that issue CALL
+    /// statements, these limitations apply to the stored procedures that
+    /// are called" (Snowflake's "Selecting from a stored procedure"). A
+    /// `SELECT` may still call a function of the dialect's own that changes
+    /// an object ([`Dialect::task_resuming_routines`]).
+    Queries,
+    /// Not stated: read as any statement.
+    NotStated,
+}
+
+/// What `ROLLBACK TO [SAVEPOINT] name` does where the transaction holds no
+/// savepoint of that name, changing nothing; in a dialect without the
+/// statement, wherever it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingSavepoint {
+    /// It raises. PostgreSQL 16: in a transaction block `savepoint "nosuch"
+    /// does not exist`, and the transaction is aborted ("current transaction
+    /// is aborted, commands ignored until end of transaction block"); outside
+    /// one "ROLLBACK TO SAVEPOINT can only be used in transaction blocks",
+    /// and the rest of the request does not run. MySQL 8.0: error 1305,
+    /// "SAVEPOINT nosuch does not exist", the transaction kept as it was; in
+    /// a routine with no handler for it, the routine ends there. Checked on
+    /// both, a released savepoint included. A client that sends the next
+    /// statement after it (psql without `ON_ERROR_STOP`, `mysql --force`)
+    /// goes on, not the server.
+    Raises,
+    /// The dialect has no such statement: the server rejects it, a savepoint
+    /// of that name held or not, and its batch does not run ("Incorrect
+    /// syntax near the keyword 'TO'", Msg 156); a procedure that holds it is
+    /// not created. Checked on SQL Server 2022.
+    Rejected,
+    /// Not stated: it raises, or goes on.
+    NotStated,
+}
+
+/// What `AND CHAIN` does where no transaction is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainOutside {
+    /// It raises: "`COMMIT AND CHAIN` when not inside a transaction is an
+    /// error" (PostgreSQL 16's "COMMIT"); "`ROLLBACK AND CHAIN` outside of a
+    /// transaction block is an error" (its "ROLLBACK"). `END` is
+    /// "equivalent to `COMMIT`", and `ABORT` "identical in behavior to"
+    /// `ROLLBACK` (its "END" and "ABORT").
+    Raises,
+    /// Not stated: it raises, or goes on with a transaction begun or with
+    /// none.
+    NotStated,
+}
+
+/// The transaction a trigger's body runs in, and what its ending it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerTransaction {
+    /// The firing statement's: the one open at it, else one the statement
+    /// begins for itself, commits a level of at its end and rolls back where
+    /// it fails. A trigger that returns with none open raises at the firing
+    /// statement: "The transaction ended in the trigger. The batch has been
+    /// aborted." (T-SQL).
+    Statements,
+    /// Not stated: read as the transaction open at the firing statement,
+    /// with nothing raised where the trigger ends it.
+    NotStated,
+}
+
+/// What a `SIGNAL` of a warning's SQLSTATE class (`'01'`) does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaisedWarning {
+    /// Execution goes on (MySQL).
+    GoesOn,
+    /// Not stated: read as either going on or raising.
+    NotStated,
+}
+
+/// What a `BEGIN` or `START TRANSACTION` does inside an open transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NestedBegin {
+    /// Nothing: the transaction goes on (PostgreSQL, Snowflake).
+    Ignored,
+    /// It counts one more level: a `COMMIT` below the outermost level only
+    /// ends that level, and `ROLLBACK` undoes to the outermost start; a
+    /// procedure that returns at another level than it was called at raises
+    /// at the call (T-SQL `@@TRANCOUNT`, Msg 266).
+    Counted,
+    /// It commits the open transaction and starts another (MySQL).
+    CommitsPending,
+    /// Not stated: read as either of the first and the last.
+    NotStated,
+}
+
+/// What a `RETURN` inside a top-level statement of a script, outside any
+/// routine, ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptReturn {
+    /// The rest of the batch (T-SQL) or of the script (BigQuery).
+    EndsBatch,
+    /// The top-level statement holding it.
+    EndsStatement,
+    /// Not stated: read as either.
+    NotStated,
+}
+
+/// Which variables the SQL text a dynamic-SQL statement runs can read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynamicSqlVariables {
+    /// None of the script's: only values bound to it (BigQuery, PostgreSQL,
+    /// Redshift, T-SQL).
+    NoneOfTheScripts,
+    /// Session variables, not a routine's or a block's own (MySQL).
+    SessionOnly,
+    /// Not stated: read as every variable in scope where it runs.
+    NotStated,
+}
+
+/// Which of the changes a body makes to the session, by its own statements
+/// or the routines they run, last past the statement that runs it: SQL
+/// text, or a routine's body. Ordered from the fewest kept to every one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SessionChangesKept {
+    /// None: the body runs in another session or on another server.
+    Apart,
+    /// A change of the session's own user (T-SQL `SETUSER`) alone: the
+    /// caller's database, settings and execution context hold again.
+    End,
+    /// The execution context too (`EXECUTE AS`, `REVERT`).
+    ContextLasts,
+    /// Every one: the body runs in the caller's session.
+    Last,
+}
+
+impl SessionChangesKept {
+    /// Whether a change of the database, schema or search path lasts.
+    pub fn keeps_namespace(self) -> bool {
+        match self {
+            SessionChangesKept::Last => true,
+            SessionChangesKept::ContextLasts
+            | SessionChangesKept::End
+            | SessionChangesKept::Apart => false,
+        }
+    }
+
+    /// Whether a change of the execution context (`EXECUTE AS`, `REVERT`)
+    /// lasts.
+    pub fn keeps_context(self) -> bool {
+        match self {
+            SessionChangesKept::Last | SessionChangesKept::ContextLasts => true,
+            SessionChangesKept::End | SessionChangesKept::Apart => false,
+        }
+    }
+
+    /// Whether a change of the session's own user (`SETUSER`, `SET ROLE`)
+    /// lasts.
+    pub fn keeps_session_user(self) -> bool {
+        match self {
+            SessionChangesKept::Last
+            | SessionChangesKept::ContextLasts
+            | SessionChangesKept::End => true,
+            SessionChangesKept::Apart => false,
+        }
+    }
+}
+
+/// What a body a statement runs leaves of the changes it makes to the
+/// session, by what runs it. Session variables, objects, routines and
+/// transactions are not among these changes: they stay.
+///
+/// T-SQL: "Changes in database context last only until the end of the
+/// `EXECUTE` statement" (EXECUTE). Checked on SQL Server 2022: after `EXEC
+/// (…)`, `EXEC (@s)` and `sp_executesql`, the caller's database, `NOCOUNT`,
+/// `XACT_ABORT` and isolation level hold again, as after a nested `EXEC`
+/// inside the text, and a `#temp` table the text made is gone; a `##global`
+/// temporary table, a permanent table, a transaction the text begins or
+/// ends (error 266, the batch going on), `sp_set_session_context` and
+/// `CONTEXT_INFO` stay. An `EXECUTE AS` or `REVERT` ends with an `EXEC
+/// (…)`, and stays after `sp_executesql` and `sp_prepexec`; `sp_setapprole`
+/// fails inside either ("Application roles can only be activated at the ad
+/// hoc level"). A routine cannot change its caller's database ("a USE
+/// database statement is not allowed in a procedure, function or
+/// trigger", Msg 154); an `EXECUTE AS` lasts until "the stored procedure
+/// or trigger where the command was executed exits" (EXECUTE AS); "If a
+/// SET statement runs in a stored procedure or trigger, the value of the
+/// SET option gets restored after the stored procedure or trigger returns
+/// control" (SET Statements). Checked on SQL Server 2022: a procedure's
+/// and a trigger's `EXECUTE AS` and `SET NOCOUNT` end with them, also where
+/// SQL text the procedure runs makes them, and a call after text a
+/// variable holds or a table supplies leaves the caller's database; a
+/// transaction a procedure begins (error 266) and its session context
+/// stay. "SETUSER remains in effect until another SETUSER statement is
+/// issued or until the current database is changed with the USE
+/// statement" (SETUSER): checked, it stays after a procedure, a trigger,
+/// `EXEC (…)` and `sp_executesql` that run it. PostgreSQL: a `search_path`
+/// its `EXECUTE` sets holds after it (checked on PostgreSQL 16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunSession {
+    /// SQL text a statement runs itself: T-SQL `EXEC (…)`, `EXECUTE
+    /// IMMEDIATE`, PostgreSQL's `EXECUTE`.
+    pub statement_text: SessionChangesKept,
+    /// SQL text a routine runs from its argument in the caller's session:
+    /// T-SQL `sp_executesql`, `sp_prepexec`.
+    pub routine_text: SessionChangesKept,
+    /// A routine's own body, run by a call or by a trigger's firing.
+    pub routine_body: SessionChangesKept,
+}
+
+impl RunSession {
+    /// Every change lasts, whatever runs the body.
+    pub const LASTS: Self = Self {
+        statement_text: SessionChangesKept::Last,
+        routine_text: SessionChangesKept::Last,
+        routine_body: SessionChangesKept::Last,
+    };
+}
+
+/// What a routine's signature keeps of a parameter type's modifiers
+/// ([`Dialect::signature_type_modifiers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureTypeModifiers {
+    /// Discarded: types that differ only in them are one.
+    Discarded,
+    /// Not stated: types that differ only in them may or may not be one
+    /// (Snowflake's `VECTOR(INT, 3)` and `VECTOR(FLOAT, 3)` are two).
+    NotStated,
+}
+
+/// Which of a routine's parameters tell it from another routine of its
+/// name ([`Dialect::routine_signature`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutineSignature {
+    /// The types of the parameters a call passes a value in: each but an
+    /// `OUT` one's.
+    InputTypes,
+    /// The type of every parameter, an `OUT` one's included.
+    EveryType,
+    /// None: a routine is named by its name alone.
+    NameOnly,
+}
+
+/// Which procedure a `DROP PROCEDURE` names whose argument list writes no
+/// mode ([`Dialect::unmarked_procedure_drop`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmarkedProcedureDrop {
+    /// The one of that signature ([`Dialect::routine_signature`]).
+    Signature,
+    /// The one of that signature, or the one those are the types of every
+    /// argument of, an `OUT` one's included.
+    SignatureOrEveryType,
+}
+
+/// Which operands of `AND` and `OR`, and which bounds of `BETWEEN`, an
+/// expression evaluates ([`Dialect::operand_evaluation`]). A later operand
+/// may not be evaluated in every reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperandEvaluation {
+    /// The vendor states that any of them may not be evaluated, the first
+    /// included.
+    AnyMaySkip,
+    /// Not stated: any of them may not be evaluated.
+    NotStated,
+}
+
+/// How a routine's parameter of one mode takes a call's argument
+/// ([`Dialect::parameter_binding`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParameterBinding {
+    /// Its place among the arguments of a call statement (`CALL`, `EXEC`).
+    pub statement_place: ArgumentPlace,
+    /// Its place among the arguments of a function call.
+    pub function_place: ArgumentPlace,
+    /// What it holds where the routine's body begins.
+    pub entry: EntryValue,
+}
+
+impl ParameterBinding {
+    /// An `IN` parameter: a place in every call, and the argument's value.
+    pub const IN: Self = ParameterBinding {
+        statement_place: ArgumentPlace::Taken,
+        function_place: ArgumentPlace::Taken,
+        entry: EntryValue::Argument,
+    };
+    /// A mode the vendor does not state.
+    pub const NOT_STATED: Self = ParameterBinding {
+        statement_place: ArgumentPlace::NotStated,
+        function_place: ArgumentPlace::NotStated,
+        entry: EntryValue::NotStated,
+    };
+
+    /// Its place among the arguments of a call, a statement where
+    /// `statement`.
+    pub fn place(self, statement: bool) -> ArgumentPlace {
+        match statement {
+            true => self.statement_place,
+            false => self.function_place,
+        }
+    }
+}
+
+/// Whether a parameter takes a place among the arguments a call writes to
+/// no name ([`ParameterBinding`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgumentPlace {
+    /// It takes one.
+    Taken,
+    /// It takes none: no argument is written for it.
+    NotTaken,
+    /// Not stated: the arguments at its place and after it may be bound to
+    /// it or to a later parameter.
+    NotStated,
+}
+
+/// What a parameter holds where its routine's body begins
+/// ([`ParameterBinding::entry`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryValue {
+    /// The value of the argument bound to it.
+    Argument,
+    /// Something else: NULL, or the arguments gathered.
+    Other,
+    /// Not stated.
+    NotStated,
+}
+
+/// What a procedure that runs with its owner's rights may change of its
+/// caller's session ([`ScriptFlow::owners_rights_session`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnersRightsSession {
+    /// None of it, nor may any procedure it calls: "Owner's rights stored
+    /// procedures are not permitted to change session state"; one "Cannot
+    /// view, set, or unset the caller's session variables"; "Any stored
+    /// procedure called directly or indirectly from an owner's rights stored
+    /// procedure" behaves as one (Snowflake's "Understanding caller's rights
+    /// and owner's rights stored procedures"). Its objects stay.
+    Unchanged,
+    /// Not stated: read as changing it as a caller's rights one does, or
+    /// not.
+    NotStated,
+}
+
+/// Whether SQL text a statement runs may change the database with a `USE`
+/// ([`ScriptFlow::text_use`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextUse {
+    /// A `USE` in it runs.
+    Runs,
+    /// The server refuses the text: its run fails and changes nothing.
+    /// MySQL runs SQL text only as a prepared statement, and "SQL Syntax
+    /// Permitted in Prepared Statements" lists no `USE` ("Other statements
+    /// are not supported").
+    Refused,
+}
+
+/// How control and changes move through a dialect's scripts where engines
+/// differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptFlow {
+    /// What a block's exception handler finds of the block's changes.
+    pub exception_block: ExceptionBlockChanges,
+    /// When a `FOR` loop's query runs.
+    pub loop_query: LoopQueryRuns,
+    /// What a statement that creates, changes or removes an object does to
+    /// an open transaction.
+    pub definition_in_transaction: InTransaction,
+    /// What `TRUNCATE` does to it.
+    pub truncate_in_transaction: InTransaction,
+    /// What `GRANT`, `REVOKE` and `DENY` do to it.
+    pub access_in_transaction: InTransaction,
+    /// What creating or dropping a temporary table does to it.
+    pub temporary_in_transaction: InTransaction,
+    /// How a routine's body takes part in its caller's transaction.
+    pub routine_transactions: RoutineTransactions,
+    /// What a routine ending by a raise leaves of its transaction.
+    pub raised_end: RaisedEnd,
+    /// What a `SIGNAL` of a warning's class does.
+    pub raised_warning: RaisedWarning,
+    /// What a `BEGIN` inside an open transaction does.
+    pub nested_begin: NestedBegin,
+    /// What a `RETURN` inside a top-level statement ends.
+    pub script_return: ScriptReturn,
+    /// Which variables dynamic SQL reads.
+    pub dynamic_sql_variables: DynamicSqlVariables,
+    /// What an error does to the transaction open where it is raised.
+    pub error_in_transaction: ErrorInTransaction,
+    /// What ending a transaction does in a body run below another
+    /// statement than `CALL` or `DO`.
+    pub end_below_call: EndBelowCall,
+    /// Which routines cannot end a transaction for their options.
+    pub atomic_routines: AtomicRoutines,
+    /// The transaction a trigger's body runs in.
+    pub trigger_transaction: TriggerTransaction,
+    /// What a rollback does to the session's settings and variables.
+    pub session_rollback: SessionRollback,
+    /// What a trigger's name is unique within.
+    pub trigger_names: TriggerNames,
+    /// Where the bodies a schedule runs run.
+    pub scheduled_bodies: ScheduledBodies,
+    /// What `AND CHAIN` does where no transaction is open.
+    pub chain_outside: ChainOutside,
+    /// What a rollback to a savepoint the transaction does not hold does,
+    /// and whether the dialect has the statement.
+    pub missing_savepoint: MissingSavepoint,
+    /// Whether SQL text a statement runs may change the database with a
+    /// `USE`.
+    pub text_use: TextUse,
+    /// What a body a statement runs leaves of its changes to the session.
+    pub run_session: RunSession,
+    /// What an owner's rights procedure may change of its caller's session.
+    pub owners_rights_session: OwnersRightsSession,
+}
+
+impl ScriptFlow {
+    /// Nothing stated.
+    pub const NOT_STATED: Self = Self {
+        exception_block: ExceptionBlockChanges::NotStated,
+        loop_query: LoopQueryRuns::NotStated,
+        definition_in_transaction: InTransaction::NotStated,
+        truncate_in_transaction: InTransaction::NotStated,
+        access_in_transaction: InTransaction::NotStated,
+        temporary_in_transaction: InTransaction::NotStated,
+        routine_transactions: RoutineTransactions::NotStated,
+        raised_end: RaisedEnd::NotStated,
+        raised_warning: RaisedWarning::NotStated,
+        nested_begin: NestedBegin::NotStated,
+        script_return: ScriptReturn::NotStated,
+        dynamic_sql_variables: DynamicSqlVariables::NotStated,
+        error_in_transaction: ErrorInTransaction::NotStated,
+        end_below_call: EndBelowCall::NotStated,
+        atomic_routines: AtomicRoutines::NotStated,
+        trigger_transaction: TriggerTransaction::NotStated,
+        session_rollback: SessionRollback::NotStated,
+        trigger_names: TriggerNames::NotStated,
+        scheduled_bodies: ScheduledBodies::NOT_STATED,
+        chain_outside: ChainOutside::NotStated,
+        missing_savepoint: MissingSavepoint::NotStated,
+        // Read as written.
+        text_use: TextUse::Runs,
+        // Read as the caller's own changes are.
+        run_session: RunSession::LASTS,
+        owners_rights_session: OwnersRightsSession::NotStated,
     };
 }
 
@@ -2390,6 +3215,14 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// doubled quote inside (Databricks, as Spark's lexer reads them, where
     /// `r'\'` is a string of one backslash). Where false, `R` is a word.
     fn reads_raw_strings_to_first_quote(&self) -> bool {
+        false
+    }
+
+    /// Whether three quotes in a row, `'''` or `"""` where `"…"` is a
+    /// string, open a string that ends at the next three unescaped quotes of
+    /// the same kind, newlines and lone quotes inside it as written
+    /// (BigQuery).
+    fn supports_triple_quoted_strings(&self) -> bool {
         false
     }
 
@@ -2524,6 +3357,13 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         &[]
     }
 
+    /// Whether the argument at `position` of the table function `function`
+    /// names a table or a stage whose rows it reads, written with no
+    /// `TABLE` keyword (Snowflake `ERROR_TABLE(t)`, `DIRECTORY(@stage)`).
+    fn names_read_relation(&self, _function: &str, _position: usize) -> bool {
+        false
+    }
+
     /// The arguments a keyword introduces in a call of `function`, in this
     /// dialect: each keyword and what follows it (`OVERLAY(s PLACING r FROM
     /// a)`, MySQL's `CONVERT(s USING utf8mb4)`). Empty where commas
@@ -2541,6 +3381,12 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// Whether a SELECT may write MySQL's select options before its list
     /// (`HIGH_PRIORITY`, `STRAIGHT_JOIN`, `SQL_CALC_FOUND_ROWS`, …).
     fn select_options(&self) -> bool {
+        false
+    }
+
+    /// Whether a `/*+ … */` comment right after `SELECT` gives the query's
+    /// optimizer hints (MySQL, Databricks).
+    fn reads_optimizer_hints(&self) -> bool {
         false
     }
 
@@ -2633,6 +3479,41 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// Whether the dialect supports the -> and ->> operators (JSON access)
     fn supports_json_operators(&self) -> bool;
 
+    /// Whether `~~`, `~~*`, `!~~` and `!~~*` are LIKE, ILIKE, NOT LIKE and
+    /// NOT ILIKE.
+    fn supports_tilde_like_operators(&self) -> bool {
+        false
+    }
+
+    /// Whether `column(+)` in a WHERE marks its table as the inner table
+    /// of an outer join.
+    fn supports_outer_join_marker(&self) -> bool {
+        false
+    }
+
+    /// Whether `FROM SEMANTIC_VIEW( … )` queries a semantic view.
+    fn supports_semantic_view(&self) -> bool {
+        false
+    }
+
+    /// Whether `GROUP BY ALL <columns>` keeps every group, those no row of
+    /// the WHERE reaches included; elsewhere `ALL` is the default.
+    fn group_by_all_keeps_every_group(&self) -> bool {
+        false
+    }
+
+    /// Whether `CONTAINS ( … )` and `FREETEXT ( … )` in an expression are
+    /// full-text search predicates (SQL Server).
+    fn supports_full_text_predicates(&self) -> bool {
+        false
+    }
+
+    /// Whether a `TABLESAMPLE` that writes no method samples by `SYSTEM`,
+    /// the dialect's only method.
+    fn samples_by_system_by_default(&self) -> bool {
+        false
+    }
+
     /// Whether the dialect supports the => operator (named arguments)
     fn supports_named_args_operator(&self) -> bool;
 
@@ -2643,6 +3524,79 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// (PostgreSQL). Elsewhere `[n]` after a cast is a subscript.
     fn types_take_array_bounds(&self) -> bool {
         false
+    }
+
+    /// Whether `type::Method(args)` after a name calls a static method of
+    /// that type (T-SQL `geography::Point(1, 2, 4326)`), and `::fn(args)` in
+    /// a FROM list is the older spelling of a system table function
+    /// (`FROM ::fn_helpcollations()`).
+    fn static_method_calls(&self) -> bool {
+        false
+    }
+
+    /// Whether a two-character comparison operator may be written with
+    /// whitespace or comments between its characters (`> =`, `! <`,
+    /// `< /* … */ >`), which SQL Server's tokenizer reads as one operator.
+    fn spaced_comparison_operators(&self) -> bool {
+        false
+    }
+
+    /// Whether a subscript may be a slice, `a[lower:upper]` with either
+    /// bound optional (PostgreSQL arrays). Where it may, a `:` after an
+    /// operand is a slice's, never a field lookup.
+    fn subscripts_take_slices(&self) -> bool {
+        false
+    }
+
+    /// The data types the dialect writes with their parameters in angle
+    /// brackets (BigQuery `ARRAY<INT64>`, Databricks `MAP<STRING, INT>`),
+    /// in upper case. A `<` after any other type is a comparison.
+    fn angle_bracket_types(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Whether `name`, as written, names one of
+    /// [`Self::angle_bracket_types`].
+    fn takes_angle_brackets(&self, name: &str) -> bool {
+        self.angle_bracket_types()
+            .iter()
+            .any(|ty| ty.eq_ignore_ascii_case(name))
+    }
+
+    /// The types of [`Self::angle_bracket_types`] whose name and angle
+    /// brackets also make a value (BigQuery `STRUCT<a INT64>(1)`,
+    /// `ARRAY<INT64>[1, 2]`), in upper case. In an expression, a `<` after
+    /// any other word compares.
+    fn angle_bracket_constructors(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The data types whose parentheses hold other types (Snowflake
+    /// `ARRAY(NUMBER)`, `OBJECT(city VARCHAR)`, `MAP(VARCHAR, NUMBER)`,
+    /// `VECTOR(FLOAT, 256)`), in upper case: each item a type, its key's
+    /// name before it and `NOT NULL` after it where written, or a number.
+    fn structured_types(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Whether a type's parentheses may hold simple constants and names as
+    /// its modifiers, as many as written (PostgreSQL `geometry(Point,
+    /// 4326)`), where they are no precision and scale.
+    fn type_modifiers_take_names(&self) -> bool {
+        false
+    }
+
+    /// The data types whose parentheses name the schema collection that
+    /// types them, after `CONTENT` or `DOCUMENT` where written (T-SQL
+    /// `xml(CONTENT dbo.schemas)`), in upper case.
+    fn schema_collection_types(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The data types a collation follows where written (Databricks
+    /// `STRING COLLATE UTF8_BINARY`), in upper case.
+    fn collated_types(&self) -> &'static [&'static str] {
+        &[]
     }
 
     /// Whether `ANY`, `SOME` and `ALL` after a comparison operator take an
@@ -2807,6 +3761,12 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         SyntaxMeaning::NOT_STATED
     }
 
+    /// How control and changes move through the dialect's scripts where
+    /// engines differ: nothing stated unless the dialect says otherwise.
+    fn script_flow(&self) -> ScriptFlow {
+        ScriptFlow::NOT_STATED
+    }
+
     /// Whether the dialect supports national string literals prefixed with `N`,
     /// e.g. `N'text'` (MSSQL/T-SQL).
     fn supports_national_string_literals(&self) -> bool {
@@ -2847,8 +3807,9 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         false
     }
 
-    /// Whether `#` and `##` are identifier prefixes for temp tables (MSSQL/T-SQL).
-    /// When true, `#temp` and `##global_temp` are lexed as single `TempTable` identifier tokens.
+    /// Whether `#` and `##` are identifier prefixes for temp tables (T-SQL,
+    /// Redshift). When true, `#temp` and `##global_temp` are lexed as single
+    /// `TempTable` identifier tokens; a `#` before no name stays an operator.
     /// Mutually exclusive with `hash_is_line_comment()` — if `#` is a comment, it can't be an identifier.
     fn hash_is_identifier_prefix(&self) -> bool {
         false
@@ -2978,12 +3939,83 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         false
     }
 
-    /// Whether a `USE` or search-path change in the text a dynamic-SQL
-    /// statement runs lasts past that statement. SQL Server: false, a
-    /// database change in `EXEC` lasting only until the end of the `EXEC`.
-    /// Elsewhere true.
-    fn executed_namespace_change_lasts(&self) -> bool {
-        true
+    /// Whether a statistics object belongs to its table and is named with
+    /// it: `CREATE STATISTICS name ON table ( column [, …] ) [ WHERE filter
+    /// ] [ WITH option [, …] ]` and `DROP STATISTICS table.statistics_name
+    /// [, …]` (SQL Server). Otherwise it is a schema object of its own:
+    /// `CREATE STATISTICS [ [ IF NOT EXISTS ] name ] [ ( kind [, …] ) ] ON {
+    /// column | ( expression ) | call } [, …] FROM table` and `DROP STATISTICS
+    /// [ IF EXISTS ] name [, …] [ CASCADE | RESTRICT ]` (PostgreSQL).
+    fn statistics_named_by_table(&self) -> bool {
+        false
+    }
+
+    /// Whether `RETURN NEXT` and `RETURN QUERY` add rows to a set-returning
+    /// function's result and execution goes on (PL/pgSQL), so `NEXT` and
+    /// `QUERY` after `RETURN` are words of the statement, not a value.
+    fn return_adds_rows(&self) -> bool {
+        false
+    }
+
+    /// Whether `ASYNC` before a parenthesised query or `CALL` runs it as an
+    /// asynchronous child job: Snowflake's "an asynchronous child job is a
+    /// query that runs in the background while code in a block continues to
+    /// run" (Working with asynchronous child jobs). Elsewhere the word is a
+    /// name.
+    fn async_child_jobs(&self) -> bool {
+        false
+    }
+
+    /// Whether an expression a routine's statement evaluates runs as the
+    /// query `SELECT <expression>`, so it may carry that query's clauses
+    /// after it (`x := count(*) FROM t WHERE …`). PL/pgSQL: "Since an
+    /// expression is converted to a SELECT command, it can contain the same
+    /// clauses that an ordinary SELECT would, except that it cannot include
+    /// a top-level UNION, INTERSECT, or EXCEPT clause."
+    fn expressions_run_as_queries(&self) -> bool {
+        false
+    }
+
+    /// Which operands of `AND` and `OR`, and which bounds of `BETWEEN`, an
+    /// expression evaluates.
+    fn operand_evaluation(&self) -> OperandEvaluation {
+        OperandEvaluation::NotStated
+    }
+
+    /// How a routine's parameter of `mode` takes a call's argument. An `IN`
+    /// one takes a place in every call and the argument's value; the other
+    /// modes are the dialect's to state.
+    fn parameter_binding(&self, mode: crate::ast::ProcedureParamMode) -> ParameterBinding {
+        match mode {
+            crate::ast::ProcedureParamMode::In => ParameterBinding::IN,
+            crate::ast::ProcedureParamMode::Out
+            | crate::ast::ProcedureParamMode::InOut
+            | crate::ast::ProcedureParamMode::Variadic => ParameterBinding::NOT_STATED,
+        }
+    }
+
+    /// What a routine's signature keeps of the modifiers written in
+    /// parentheses after a parameter's type (`varchar(10)`, `numeric(10,
+    /// 2)`): which routine a `DROP`, `ALTER` or a second `CREATE` written
+    /// with them names.
+    fn signature_type_modifiers(&self) -> SignatureTypeModifiers {
+        SignatureTypeModifiers::NotStated
+    }
+
+    /// Which of a routine's parameters tell it from another routine of its
+    /// name: which routine a `DROP`, `ALTER` or a second `CREATE` names.
+    fn routine_signature(&self) -> RoutineSignature;
+
+    /// Which procedure a `DROP PROCEDURE` names whose argument list writes
+    /// no mode.
+    fn unmarked_procedure_drop(&self) -> UnmarkedProcedureDrop {
+        UnmarkedProcedureDrop::Signature
+    }
+
+    /// Whether a loop's or block's label may be a word the dialect reserves
+    /// elsewhere, as PL/pgSQL's `<<outer>> LOOP … EXIT outer;` does.
+    fn keyword_labels(&self) -> bool {
+        false
     }
 
     /// Severity-level keywords that may directly follow `RAISE` in this
@@ -3166,10 +4198,11 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         true
     }
 
-    /// Whether a function or a trigger a user defines may run DDL, and so
-    /// change what a table declares (MySQL forbids it). A dialect that does
-    /// not say is read as one where it may.
-    fn user_functions_run_ddl(&self) -> bool {
+    /// Whether a function a user defines may run a statement other than a
+    /// query: set a variable or a setting, change the namespace, write, or
+    /// create, change or drop an object. A dialect that does not say is
+    /// read as one where it may.
+    fn user_functions_run_statements(&self) -> bool {
         true
     }
 
@@ -3193,6 +4226,23 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// FROM TABLE(proc(…))`).
     fn table_calls_may_run_procedures(&self) -> bool {
         false
+    }
+
+    /// What a procedure a query reads as a table may run, where
+    /// [`Self::table_calls_may_run_procedures`] says one may be called so.
+    fn table_procedures(&self) -> TableProcedures {
+        TableProcedures::NotStated
+    }
+
+    /// The routines of the dialect's own, in upper case, that resume the
+    /// task an argument names and every task that depends on it.
+    fn task_resuming_routines(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Whether a statement may change the database a session is in.
+    fn session_database(&self) -> SessionDatabase {
+        SessionDatabase::NotStated
     }
 
     /// The schema every built-in function of the dialect is in, where a
@@ -3314,9 +4364,38 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         SelectListGenerators::Computed
     }
 
+    /// Whether a CTE may name itself in its body only under `WITH
+    /// RECURSIVE`. Where it need not, a CTE whose body is a `UNION` reads
+    /// itself wherever its second branch names it.
+    fn cte_recursion_needs_keyword(&self) -> bool {
+        true
+    }
+
     /// What a set operation's `BY NAME`, with no mode written, keeps.
     fn set_by_name_mode(&self) -> SetByNameMode {
         SetByNameMode::Every
+    }
+
+    /// Whether `END [WORK | TRANSACTION]` written as a statement commits the
+    /// transaction, as `COMMIT` does (PostgreSQL's synonym), rather than
+    /// closing a block.
+    fn end_commits_transaction(&self) -> bool {
+        false
+    }
+
+    /// Whether `ABORT [WORK | TRANSACTION]` written as a statement rolls
+    /// the transaction back, as `ROLLBACK` does: "This command is identical
+    /// in behavior to the standard SQL command ROLLBACK" (PostgreSQL 16's
+    /// "ABORT"); Redshift's "performs the same function as the ROLLBACK
+    /// command" (its "ABORT").
+    fn abort_rolls_back(&self) -> bool {
+        false
+    }
+
+    /// Whether a `COPY INTO <table>` that states no column matching matches
+    /// the columns it reads to the target's by name rather than position.
+    fn load_matches_columns_by_name(&self) -> bool {
+        false
     }
 
     /// Whether a `VALUES` row may be one expression written without
@@ -3395,6 +4474,25 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether `DROP DATABASE` or `DROP CATALOG`, of a namespace that holds
+    /// schemas, written without `CASCADE` or `RESTRICT` drops the objects it
+    /// holds, rather than being refused while it holds any (Databricks
+    /// `DROP CATALOG`: "RESTRICT … restricts dropping a non-empty catalog.
+    /// Enabled by default").
+    fn drop_database_drops_contents(&self) -> bool {
+        true
+    }
+
+    /// What `RESTRICT` on `DROP SCHEMA` or `DROP DATABASE` refuses to drop.
+    fn drop_restricts(&self) -> DropRestricts {
+        DropRestricts::NonEmpty
+    }
+
+    /// The order the triggers one write into one table runs fire in.
+    fn trigger_order(&self) -> TriggerOrder {
+        TriggerOrder::NotStated
+    }
+
     /// Whether a procedure created without `EXECUTE AS` runs with its
     /// owner's rights (Snowflake).
     fn procedure_runs_as_owner_by_default(&self) -> bool {
@@ -3419,6 +4517,19 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// identifiers; they are MySQL reserved words, so unquoted-lexeme
     /// matching cannot collide with a table name.
     fn supports_insert_modifiers(&self) -> bool {
+        false
+    }
+
+    /// Whether `INSERT` takes a `TOP (n) [PERCENT]` cap before its target
+    /// (T-SQL). Elsewhere `INSERT top (a) VALUES …` names a table `top`.
+    fn insert_takes_top(&self) -> bool {
+        false
+    }
+
+    /// Whether `INSERT BULK name (column definitions)` is the bulk-load
+    /// form a client sends before its rows (T-SQL, where `BULK` is
+    /// reserved). Elsewhere `INSERT bulk …` names a table `bulk`.
+    fn insert_takes_bulk(&self) -> bool {
         false
     }
 
@@ -3508,6 +4619,13 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether `CREATE EXTERNAL TABLE` is the dialect's `CREATE TABLE`
+    /// (Databricks: a table whose files it does not own, in any of the
+    /// statement's forms) rather than a statement of its own.
+    fn external_table_is_create_table(&self) -> bool {
+        false
+    }
+
     /// What a grantee written with no keyword (`TO bob`) names.
     fn unqualified_grantee(&self) -> UnqualifiedGrantee {
         UnqualifiedGrantee::Role
@@ -3532,6 +4650,12 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
     /// DEFAULT ROLE, TRANSACTION). Routes `SET` to the MySQL set parser.
     fn supports_mysql_set_grammar(&self) -> bool {
         false
+    }
+
+    /// What a word right after `ALTER TABLE … DROP [IF EXISTS]` names,
+    /// where it is not `COLUMN`.
+    fn table_drop_name(&self) -> TableDropName {
+        TableDropName::NoColumn
     }
 
     /// `LOW_PRIORITY` / `IGNORE` (UPDATE) and `LOW_PRIORITY` / `QUICK` /
@@ -3591,8 +4715,58 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
 pub struct SnowflakeDialect;
 
 impl Dialect for SnowflakeDialect {
+    // `ERROR_TABLE( <base_table_name> )`, `DYNAMIC_TABLE_REFRESH_BOUNDARY(
+    // <object_name> )`, `DIRECTORY( @<stage_name> )`.
+    fn names_read_relation(&self, function: &str, position: usize) -> bool {
+        position == 0
+            && matches!(
+                AsciiUpper::new(function.trim()).as_str(),
+                "ERROR_TABLE" | "DYNAMIC_TABLE_REFRESH_BOUNDARY" | "DIRECTORY"
+            )
+    }
     fn slash_slash_is_line_comment(&self) -> bool {
         true
+    }
+    // "WITH [ RECURSIVE ] <cte_name> ( <cte_column_list> ) AS ( anchorClause
+    // UNION ALL recursiveClause )".
+    fn cte_recursion_needs_keyword(&self) -> bool {
+        false
+    }
+    fn routine_signature(&self) -> RoutineSignature {
+        // DROP PROCEDURE: "For each argument defined for the procedure, the
+        // data type for the argument must be specified." Snowflake
+        // Scripting: "A stored procedure can't be overloaded by specifying
+        // different argument types in the signature", where the argument
+        // type is its mode: the page's `(a OUT NUMBER)` after
+        // `(a IN NUMBER)` fails, the procedure already existing. Procedures
+        // of one name and other data types are overloads.
+        RoutineSignature::EveryType
+    }
+    fn parameter_binding(&self, mode: crate::ast::ProcedureParamMode) -> ParameterBinding {
+        match mode {
+            crate::ast::ProcedureParamMode::In => ParameterBinding::IN,
+            // Snowflake Scripting: an output argument "is initialized with
+            // the supplied value"; "The stored procedure takes an initial
+            // value for the output argument". No function takes one.
+            crate::ast::ProcedureParamMode::Out => ParameterBinding {
+                function_place: ArgumentPlace::NotStated,
+                ..ParameterBinding::IN
+            },
+            crate::ast::ProcedureParamMode::InOut | crate::ast::ProcedureParamMode::Variadic => {
+                ParameterBinding::NOT_STATED
+            }
+        }
+    }
+    // "ARRAY( <element_type> [ NOT NULL ] )", "OBJECT( [ <key> <value_type> [
+    // NOT NULL ] [ , <key> <value_type> [ NOT NULL ] ] [ , ... ] ] )", "MAP(
+    // <key_type> , <value_type> [ NOT NULL ] )", "VECTOR( <type>, <dimension>
+    // )".
+    fn structured_types(&self) -> &'static [&'static str] {
+        &["ARRAY", "OBJECT", "MAP", "VECTOR"]
+    }
+    // "DROP [ COLUMN ] [ IF EXISTS ] <col1_name> [, <col2_name> ... ]".
+    fn table_drop_name(&self) -> TableDropName {
+        TableDropName::Column
     }
     // "UNION [ ALL ] BY NAME": the inputs need not have the same columns; a
     // column one lacks is filled with NULL.
@@ -3605,6 +4779,12 @@ impl Dialect for SnowflakeDialect {
     }
     fn drop_schema_drops_contents(&self) -> bool {
         true
+    }
+    /// `DROP SCHEMA` and `DROP DATABASE`: "RESTRICT returns a warning about
+    /// existing foreign key references and does not drop the schema", of
+    /// "foreign keys … that reference any tables in the schema".
+    fn drop_restricts(&self) -> DropRestricts {
+        DropRestricts::Referenced
     }
     fn procedure_runs_as_owner_by_default(&self) -> bool {
         true
@@ -3621,11 +4801,28 @@ impl Dialect for SnowflakeDialect {
     fn user_functions_write(&self) -> bool {
         false // a UDF runs no DML; a procedure is called
     }
+    /// "In a UDF, you can use SQL to execute queries only (not DML or DDL
+    /// statements)." (Snowflake's "Choosing whether to write a stored
+    /// procedure or a user-defined function").
+    fn user_functions_run_statements(&self) -> bool {
+        false
+    }
     fn shown_settings(&self) -> &'static [ShownSetting] {
         SNOWFLAKE_SHOWN_SETTINGS
     }
     fn table_calls_may_run_procedures(&self) -> bool {
         true // `SELECT … FROM TABLE(proc(…))` selects from a stored procedure
+    }
+    fn table_procedures(&self) -> TableProcedures {
+        TableProcedures::Queries
+    }
+    fn async_child_jobs(&self) -> bool {
+        true // `ASYNC ( <query> )`, `ASYNC ( CALL … )`
+    }
+    /// "Recursively resumes a specified task and all its dependent tasks."
+    /// (Snowflake's "SYSTEM$TASK_DEPENDENTS_ENABLE").
+    fn task_resuming_routines(&self) -> &'static [&'static str] {
+        &["SYSTEM$TASK_DEPENDENTS_ENABLE"]
     }
     fn builtin_function_schema(&self) -> Option<&'static str> {
         Some("INFORMATION_SCHEMA")
@@ -3643,6 +4840,45 @@ impl Dialect for SnowflakeDialect {
             schema_after_catalog_change: SchemaAfterCatalogChange::CatalogDefault,
             pivot_column_names: PivotColumnNames::QuotedValue,
             routine_body_namespace: RoutineBodyNamespace::OwnersRightsProcedure,
+            renamed_object_schema: RenamedObjectSchema::NotStated,
+            drop_table_dependents: DropTableDependents::DroppedUnlessRestrict,
+            implied_not_null: ImpliedNotNull::Key,
+            bare_clone: BareClone::Standard,
+        }
+    }
+
+    fn script_flow(&self) -> ScriptFlow {
+        ScriptFlow {
+            exception_block: ExceptionBlockChanges::Kept,
+            loop_query: LoopQueryRuns::NotStated,
+            definition_in_transaction: InTransaction::CommitsIt,
+            truncate_in_transaction: InTransaction::PartOfIt,
+            access_in_transaction: InTransaction::NotStated,
+            temporary_in_transaction: InTransaction::NotStated,
+            routine_transactions: RoutineTransactions::Scoped,
+            raised_end: RaisedEnd::OwnRolledBack,
+            raised_warning: RaisedWarning::NotStated,
+            nested_begin: NestedBegin::Ignored,
+            script_return: ScriptReturn::NotStated,
+            dynamic_sql_variables: DynamicSqlVariables::NotStated,
+            error_in_transaction: ErrorInTransaction::TransactionAbortOnError,
+            end_below_call: EndBelowCall::NotStated,
+            atomic_routines: AtomicRoutines::NotStated,
+            trigger_transaction: TriggerTransaction::NotStated,
+            session_rollback: SessionRollback::NotStated,
+            trigger_names: TriggerNames::NotStated,
+            // An alert's session is not stated: "The alerts are run by the
+            // system service" (Snowflake's "Setting up alerts based on data
+            // in Snowflake").
+            scheduled_bodies: ScheduledBodies {
+                tasks: ScheduledSession::OwnSession,
+                ..ScheduledBodies::NOT_STATED
+            },
+            chain_outside: ChainOutside::NotStated,
+            missing_savepoint: MissingSavepoint::NotStated,
+            text_use: TextUse::Runs,
+            run_session: RunSession::LASTS,
+            owners_rights_session: OwnersRightsSession::Unchanged,
         }
     }
 
@@ -3834,6 +5070,15 @@ impl Dialect for SnowflakeDialect {
     fn supports_for_update(&self) -> bool {
         true // Snowflake supports FOR UPDATE for hybrid tables
     }
+    // "Outer joins can be specified by using either the (+) syntax in the
+    // WHERE clause or the OUTER JOIN keywords".
+    fn supports_outer_join_marker(&self) -> bool {
+        true
+    }
+    // "SEMANTIC_VIEW( [<namespace>.]<semantic_view_name> … )".
+    fn supports_semantic_view(&self) -> bool {
+        true
+    }
 
     fn supports_for_update_nowait(&self) -> bool {
         true // Parse permissively - let Snowflake reject at execution if invalid
@@ -3994,10 +5239,17 @@ pub enum NameKind {
     Column,
     /// A part of a relation's name: server, database, schema, table.
     Relation,
+    /// A name a query gives a relation: a table's alias, the name a
+    /// reference is known by in its query (its own name where it has no
+    /// alias), a CTE's name, a derived table's alias.
+    TableAlias,
     /// A role, user or login.
     Principal,
     /// A part of a procedure's or a function's name.
     Routine,
+    /// The name of an object that is no relation, routine or principal: an
+    /// index, an event, a stage, a warehouse, a policy, an integration.
+    Object,
 }
 
 /// How unquoted identifiers are case-folded.
@@ -4028,6 +5280,18 @@ pub struct NormalizationConfig {
     pub quoted: QuotedHandling,
     /// Whether a quoted column name preserves case or is folded
     pub quoted_columns: QuotedHandling,
+    /// Whether a quoted name a query gives a relation preserves case or is
+    /// folded ([`NameKind::TableAlias`])
+    pub quoted_aliases: QuotedHandling,
+    /// Whether an unquoted relation name compares as written: MySQL, whose
+    /// table and database names compare as written where
+    /// `lower_case_table_names` is 0 (its Unix default), and BigQuery
+    /// ("Dataset and table names are case-sensitive")
+    pub relation_names_keep_case: bool,
+    /// Whether an unquoted name a query gives a relation compares as
+    /// written: MySQL ("table aliases are case-sensitive on Unix", a CTE's
+    /// name and a derived table's alias alike)
+    pub table_aliases_keep_case: bool,
     /// Whether a quoted part of a routine's name preserves case or is folded
     pub quoted_routines: QuotedHandling,
     /// Whether a quoted routine name holding dots writes a qualified name
@@ -4058,6 +5322,9 @@ impl Default for NormalizationConfig {
             fold: CaseFold::Upper,
             quoted: QuotedHandling::CaseSensitive,
             quoted_columns: QuotedHandling::CaseSensitive,
+            quoted_aliases: QuotedHandling::CaseSensitive,
+            relation_names_keep_case: false,
+            table_aliases_keep_case: false,
             quoted_routines: QuotedHandling::CaseSensitive,
             quoted_name_is_path: false,
             routine_names_keep_case: false,
@@ -4077,6 +5344,9 @@ impl NormalizationConfig {
                 fold: CaseFold::Lower,
                 quoted: QuotedHandling::CaseSensitive,
                 quoted_columns: QuotedHandling::CaseSensitive,
+                quoted_aliases: QuotedHandling::CaseSensitive,
+                relation_names_keep_case: false,
+                table_aliases_keep_case: false,
                 quoted_routines: QuotedHandling::CaseSensitive,
                 quoted_name_is_path: false,
                 routine_names_keep_case: false,
@@ -4091,6 +5361,9 @@ impl NormalizationConfig {
                 fold: CaseFold::Lower,
                 quoted: QuotedHandling::CaseSensitive,
                 quoted_columns: QuotedHandling::CaseSensitive,
+                quoted_aliases: QuotedHandling::CaseSensitive,
+                relation_names_keep_case: false,
+                table_aliases_keep_case: false,
                 // A quoted name folds to lower case, as a bare one does,
                 // while `enable_case_sensitive_identifier` is off (the
                 // default); a routine's name follows that.
@@ -4110,6 +5383,9 @@ impl NormalizationConfig {
                 // Column names are case-insensitive whatever their quoting.
                 quoted: QuotedHandling::CaseSensitive,
                 quoted_columns: QuotedHandling::CaseInsensitive,
+                quoted_aliases: QuotedHandling::CaseSensitive,
+                relation_names_keep_case: true,
+                table_aliases_keep_case: true,
                 // Stored routine names are case-insensitive whatever their
                 // quoting.
                 quoted_routines: QuotedHandling::CaseInsensitive,
@@ -4130,6 +5406,9 @@ impl NormalizationConfig {
                 // Ref: https://cloud.google.com/bigquery/docs/reference/standard-sql/lexical#case_sensitivity
                 quoted: QuotedHandling::CaseSensitive,
                 quoted_columns: QuotedHandling::CaseInsensitive,
+                quoted_aliases: QuotedHandling::CaseInsensitive,
+                relation_names_keep_case: true,
+                table_aliases_keep_case: false,
                 // A routine's reference compares as written, quoted or bare
                 // ("User-Defined Function names" are case-sensitive, and a
                 // dataset's `isCaseInsensitive` "does not affect routine
@@ -4151,6 +5430,9 @@ impl NormalizationConfig {
                 // Ref: https://docs.databricks.com/en/sql/language-manual/sql-ref-identifiers.html
                 quoted: QuotedHandling::CaseInsensitive,
                 quoted_columns: QuotedHandling::CaseInsensitive,
+                quoted_aliases: QuotedHandling::CaseInsensitive,
+                relation_names_keep_case: false,
+                table_aliases_keep_case: false,
                 quoted_routines: QuotedHandling::CaseInsensitive,
                 quoted_name_is_path: false,
                 routine_names_keep_case: false,
@@ -4166,6 +5448,9 @@ impl NormalizationConfig {
                 // Every name compares as the default, case-insensitive collation does.
                 quoted: QuotedHandling::CaseInsensitive,
                 quoted_columns: QuotedHandling::CaseInsensitive,
+                quoted_aliases: QuotedHandling::CaseInsensitive,
+                relation_names_keep_case: false,
+                table_aliases_keep_case: false,
                 quoted_routines: QuotedHandling::CaseInsensitive,
                 quoted_name_is_path: false,
                 routine_names_keep_case: false,
@@ -4186,6 +5471,7 @@ impl NormalizationConfig {
                 "ignore_quoted" | "quoted_ignore_case" | "ignore-quoted" => {
                     self.quoted = QuotedHandling::CaseInsensitive;
                     self.quoted_columns = QuotedHandling::CaseInsensitive;
+                    self.quoted_aliases = QuotedHandling::CaseInsensitive;
                     self.quoted_routines = QuotedHandling::CaseInsensitive;
                 }
                 _ => {}
@@ -4197,9 +5483,19 @@ impl NormalizationConfig {
     /// `name`, a name of `kind`, as this configuration compares it: quotes
     /// stripped, folded unless quoted and case-sensitive for its kind.
     fn normalize(&self, name: &str, kind: NameKind) -> String {
-        match self.quoted_inner(name) {
-            Some(inner) => self.fold_quoted(inner, kind),
-            None => self.fold_unquoted(name),
+        match (self.quoted_inner(name), self.keeps_case(kind)) {
+            (Some(inner), _) => self.fold_quoted(inner, kind),
+            (None, true) => name.to_string(),
+            (None, false) => self.fold_unquoted(name),
+        }
+    }
+
+    /// Whether a name of `kind` written bare is compared as written.
+    fn keeps_case(&self, kind: NameKind) -> bool {
+        match kind {
+            NameKind::Relation => self.relation_names_keep_case,
+            NameKind::TableAlias => self.table_aliases_keep_case,
+            NameKind::Column | NameKind::Principal | NameKind::Routine | NameKind::Object => false,
         }
     }
 
@@ -4215,31 +5511,38 @@ impl NormalizationConfig {
             .then(|| &name[1..name.len() - 1])
     }
 
-    /// The parts the written parts `written` of a routine's name name, each
-    /// as this configuration compares it: each part of a quoted path where
-    /// the dialect reads a quoted name holding dots as one
-    /// ([`Self::quoted_name_is_path`]); every part but the last, a schema or
-    /// a database, as a relation's part is compared, the last as a
-    /// routine's own name ([`NameKind::Routine`]); each as written where
-    /// the dialect compares a routine's reference so
-    /// ([`Self::routine_names_keep_case`]). A part written empty (`db..p`)
-    /// is kept, empty.
+    /// The parts the written parts `written` of a routine's name name
+    /// ([`Self::qualified_parts`] with a routine's own name).
     fn routine_parts(&self, written: &[&str]) -> Vec<String> {
+        self.qualified_parts(written, NameKind::Routine)
+    }
+
+    /// The parts the written parts `written` of the name of an object whose
+    /// own name is of `own`, each as this configuration compares it: each
+    /// part of a quoted path where the dialect reads a quoted name holding
+    /// dots as one ([`Self::quoted_name_is_path`]); every part but the last,
+    /// a schema or a database, as a relation's part is compared, the last as
+    /// a name of `own`; each part of a routine's reference as written where
+    /// the dialect compares one so ([`Self::routine_names_keep_case`]). A
+    /// part written empty (`db..p`) is kept, empty.
+    fn qualified_parts(&self, written: &[&str], own: NameKind) -> Vec<String> {
         let pieces = self.name_pieces(written);
         let last = pieces.len().saturating_sub(1);
+        let routine = matches!(own, NameKind::Routine) && self.routine_names_keep_case;
         pieces
             .iter()
             .enumerate()
             .map(|(at, &(piece, in_path))| {
                 let kind = match at == last {
-                    true => NameKind::Routine,
+                    true => own,
                     false => NameKind::Relation,
                 };
                 let quoted = match in_path {
                     true => Some(piece),
                     false => self.quoted_inner(piece),
                 };
-                match (quoted, self.routine_names_keep_case) {
+                let as_written = routine || self.keeps_case(kind);
+                match (quoted, as_written) {
                     (Some(inner), true) => inner.to_string(),
                     (Some(inner), false) => self.fold_quoted(inner, kind),
                     (None, true) => piece.to_string(),
@@ -4321,7 +5624,8 @@ impl NormalizationConfig {
     fn fold_quoted(&self, inner: &str, kind: NameKind) -> String {
         let handling = match kind {
             NameKind::Column => self.quoted_columns,
-            NameKind::Relation | NameKind::Principal => self.quoted,
+            NameKind::Relation | NameKind::Principal | NameKind::Object => self.quoted,
+            NameKind::TableAlias => self.quoted_aliases,
             NameKind::Routine => self.quoted_routines,
         };
         match handling {
@@ -4459,6 +5763,13 @@ pub fn normalize_routine_name(written: &[&str]) -> Vec<String> {
     read_normalization_config().routine_parts(written)
 }
 
+/// The parts the written parts `written` of the name of an object whose
+/// own name is of `own` name, each as the thread's folding compares it
+/// (`NormalizationConfig::qualified_parts`).
+pub fn normalize_qualified_name(written: &[&str], own: NameKind) -> Vec<String> {
+    read_normalization_config().qualified_parts(written, own)
+}
+
 /// The text inside `name`'s identifier quotes, where the thread's dialect
 /// reads `name` as a quoted identifier (`"x"`, `` `x` ``, `[x]`).
 pub fn identifier_quoted_inner(name: &str) -> Option<&str> {
@@ -4505,13 +5816,13 @@ pub fn normalize_string_name(name: &str, dialect: &dyn Dialect) -> String {
     read_normalization_config().normalize_string(name, dialect)
 }
 
-/// `name` normalized as [`normalize_identifier`] does inside a scope of
-/// `dialect`, whatever the thread's folding: the parser runs outside any
-/// scope and reads a name by its own dialect.
-pub(crate) fn normalize_identifier_in(dialect: &dyn Dialect, name: &str) -> String {
+/// `name`, a name of `kind`, normalized as [`normalize_identifier_as`]
+/// does inside a scope of `dialect`, whatever the thread's folding: the
+/// parser runs outside any scope and reads a name by its own dialect.
+pub(crate) fn normalize_identifier_in(dialect: &dyn Dialect, name: &str, kind: NameKind) -> String {
     NormalizationConfig::from_dialect(dialect.name())
         .with_env_overrides()
-        .normalize(name, NameKind::Relation)
+        .normalize(name, kind)
 }
 
 /// `name`, a name of `kind` as written, folded as the dialect called
@@ -4814,6 +6125,29 @@ impl Dialect for PostgresDialect {
     fn declare_starts_block(&self) -> bool {
         false // a top-level DECLARE is the SQL cursor command
     }
+    // "The operator ~~ is equivalent to LIKE, and ~~* corresponds to ILIKE.
+    // There are also !~~ and !~~* operators".
+    fn supports_tilde_like_operators(&self) -> bool {
+        true
+    }
+    // "PostgreSQL allows user-defined types to take one or more simple
+    // constants or identifiers as modifiers."
+    fn type_modifiers_take_names(&self) -> bool {
+        true
+    }
+    // "DROP [ COLUMN ] [ IF EXISTS ] column_name [ RESTRICT | CASCADE ]".
+    fn table_drop_name(&self) -> TableDropName {
+        TableDropName::Column
+    }
+    fn end_commits_transaction(&self) -> bool {
+        true
+    }
+    fn abort_rolls_back(&self) -> bool {
+        true
+    }
+    fn session_database(&self) -> SessionDatabase {
+        SessionDatabase::Fixed
+    }
     // Select-list set-returning functions run in lockstep.
     fn select_list_generators(&self) -> SelectListGenerators {
         SelectListGenerators::RowsFrom
@@ -4854,6 +6188,39 @@ impl Dialect for PostgresDialect {
             schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
             pivot_column_names: PivotColumnNames::NotStated,
             routine_body_namespace: RoutineBodyNamespace::NotStated,
+            renamed_object_schema: RenamedObjectSchema::OwnSchema,
+            drop_table_dependents: DropTableDependents::RestrictedUnlessCascade,
+            implied_not_null: ImpliedNotNull::KeyAndIdentity,
+            bare_clone: BareClone::NotStated,
+        }
+    }
+
+    fn script_flow(&self) -> ScriptFlow {
+        ScriptFlow {
+            exception_block: ExceptionBlockChanges::RolledBack,
+            loop_query: LoopQueryRuns::NotStated,
+            definition_in_transaction: InTransaction::PartOfIt,
+            truncate_in_transaction: InTransaction::PartOfIt,
+            access_in_transaction: InTransaction::PartOfIt,
+            temporary_in_transaction: InTransaction::PartOfIt,
+            routine_transactions: RoutineTransactions::Chained,
+            raised_end: RaisedEnd::OwnRolledBack,
+            raised_warning: RaisedWarning::NotStated,
+            nested_begin: NestedBegin::Ignored,
+            script_return: ScriptReturn::NotStated,
+            dynamic_sql_variables: DynamicSqlVariables::NoneOfTheScripts,
+            error_in_transaction: ErrorInTransaction::Aborted,
+            end_below_call: EndBelowCall::Fails,
+            atomic_routines: AtomicRoutines::SetOrSecurityDefiner,
+            trigger_transaction: TriggerTransaction::NotStated,
+            session_rollback: SessionRollback::Undone,
+            trigger_names: TriggerNames::Table,
+            scheduled_bodies: ScheduledBodies::NOT_STATED,
+            chain_outside: ChainOutside::Raises,
+            missing_savepoint: MissingSavepoint::Raises,
+            text_use: TextUse::Runs,
+            run_session: RunSession::LASTS,
+            owners_rights_session: OwnersRightsSession::NotStated,
         }
     }
 
@@ -4866,6 +6233,72 @@ impl Dialect for PostgresDialect {
     }
     fn supports_plpgsql_dynamic_execute(&self) -> bool {
         true // EXECUTE <expr> [INTO [STRICT] tgt] [USING …] (PL/pgSQL)
+    }
+    fn return_adds_rows(&self) -> bool {
+        true
+    }
+    fn expressions_run_as_queries(&self) -> bool {
+        true // PL/pgSQL: "an expression is converted to a SELECT command"
+    }
+    fn routine_signature(&self) -> RoutineSignature {
+        // Checked on PostgreSQL 16: `p(a int, OUT r text)` after `p(a int,
+        // OUT r int)` fails ("already exists with same argument types"),
+        // for a procedure and a function, and `DROP PROCEDURE p(int)` drops
+        // the first.
+        RoutineSignature::InputTypes
+    }
+    fn unmarked_procedure_drop(&self) -> UnmarkedProcedureDrop {
+        // DROP PROCEDURE: "it is also allowed to write all the argument
+        // data types (including those of OUT arguments) without any argmode
+        // markers"; "The DROP command will attempt the lookup both ways".
+        // Checked on PostgreSQL 16: `DROP PROCEDURE p(text, text)` drops
+        // `p(s OUT text, t text)`, and `p(IN text, IN text)` drops nothing;
+        // `DROP FUNCTION` looks a function up by its input types alone.
+        UnmarkedProcedureDrop::SignatureOrEveryType
+    }
+    /// "If more than one trigger is defined for the same event on the same
+    /// relation, the triggers will be fired in alphabetical order by trigger
+    /// name" ("Overview of Trigger Behavior").
+    fn trigger_order(&self) -> TriggerOrder {
+        TriggerOrder::Name
+    }
+    fn signature_type_modifiers(&self) -> SignatureTypeModifiers {
+        // CREATE FUNCTION, Notes: "parenthesized type modifiers (e.g., the
+        // precision field for type numeric) are discarded by CREATE
+        // FUNCTION. Thus for example CREATE FUNCTION foo (varchar(10)) ...
+        // is exactly the same as CREATE FUNCTION foo (varchar) ..."
+        SignatureTypeModifiers::Discarded
+    }
+    fn operand_evaluation(&self) -> OperandEvaluation {
+        // 4.2.14: "The order of evaluation of subexpressions is not
+        // defined. ... SELECT true OR somefunc(); then somefunc() would
+        // (probably) not be called at all. The same would be the case if
+        // one wrote: SELECT somefunc() OR true;"
+        OperandEvaluation::AnyMaySkip
+    }
+    fn parameter_binding(&self, mode: crate::ast::ProcedureParamMode) -> ParameterBinding {
+        match mode {
+            crate::ast::ProcedureParamMode::In => ParameterBinding::IN,
+            // 38.5: "output parameters are not included in the calling
+            // argument list when invoking such a function"; CALL: "Arguments
+            // must be supplied for all procedure parameters that lack
+            // defaults, including OUT parameters. However, arguments matching
+            // OUT parameters are not evaluated".
+            crate::ast::ProcedureParamMode::Out => ParameterBinding {
+                statement_place: ArgumentPlace::Taken,
+                function_place: ArgumentPlace::NotTaken,
+                entry: EntryValue::Other,
+            },
+            crate::ast::ProcedureParamMode::InOut => ParameterBinding::IN,
+            // The arguments from its place on, gathered into an array.
+            crate::ast::ProcedureParamMode::Variadic => ParameterBinding {
+                entry: EntryValue::Other,
+                ..ParameterBinding::IN
+            },
+        }
+    }
+    fn keyword_labels(&self) -> bool {
+        true
     }
     fn raise_severity_levels(&self) -> &'static [&'static str] {
         &["DEBUG", "LOG", "INFO", "NOTICE", "WARNING", "EXCEPTION"]
@@ -4890,6 +6323,9 @@ impl Dialect for PostgresDialect {
     }
     fn system_routines(&self) -> &'static [SystemRoutine] {
         POSTGRES_SYSTEM_ROUTINES
+    }
+    fn builtin_routines(&self) -> &'static [SystemRoutine] {
+        POSTGRES_BUILTIN_ROUTINES
     }
     fn names_system_routines(&self, qualifier: &[&str]) -> bool {
         match qualifier {
@@ -5116,6 +6552,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn subscripts_take_slices(&self) -> bool {
+        true
+    }
+
     fn compares_array_elements(&self) -> bool {
         true
     }
@@ -5196,6 +6636,7 @@ impl Dialect for PostgresDialect {
             octal: RadixPrefix::AnyCase,
             digit_separators: true,
             type_suffixes: false,
+            empty_hexadecimal: false,
         }
     }
 
@@ -5228,8 +6669,15 @@ pub fn postgres() -> DialectRef {
 pub struct MySqlDialect;
 
 impl Dialect for MySqlDialect {
+    fn reads_optimizer_hints(&self) -> bool {
+        true
+    }
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         MYSQL_TYPE_SYNONYMS
+    }
+    // "DROP [COLUMN] col_name".
+    fn table_drop_name(&self) -> TableDropName {
+        TableDropName::Column
     }
     fn unqualified_grantee(&self) -> UnqualifiedGrantee {
         UnqualifiedGrantee::Account // GRANT … TO 'name'@'host': a user or a role
@@ -5240,14 +6688,19 @@ impl Dialect for MySqlDialect {
     fn drop_schema_drops_contents(&self) -> bool {
         true
     }
+    /// CREATE TRIGGER: "By default, triggers that have the same trigger
+    /// event and action time activate in the order they were created. …
+    /// With `FOLLOWS`, the new trigger activates after the existing trigger.
+    /// With `PRECEDES`, the new trigger activates before the existing
+    /// trigger."
+    fn trigger_order(&self) -> TriggerOrder {
+        TriggerOrder::Created
+    }
     fn routine_synonyms(&self) -> &'static [RoutineSynonyms] {
         MYSQL_ROUTINE_SYNONYMS
     }
     fn builtin_routines(&self) -> &'static [SystemRoutine] {
         MYSQL_BUILTIN_ROUTINES
-    }
-    fn user_functions_run_ddl(&self) -> bool {
-        false // a stored function or trigger runs no statement that commits
     }
     fn unnamed_index_takes_column_name(&self) -> bool {
         true
@@ -5301,6 +6754,45 @@ impl Dialect for MySqlDialect {
             schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
             pivot_column_names: PivotColumnNames::NotStated,
             routine_body_namespace: RoutineBodyNamespace::RoutineDatabase,
+            renamed_object_schema: RenamedObjectSchema::NotStated,
+            drop_table_dependents: DropTableDependents::KeywordsIgnored,
+            implied_not_null: ImpliedNotNull::KeyAndIdentity,
+            bare_clone: BareClone::NotStated,
+        }
+    }
+
+    fn script_flow(&self) -> ScriptFlow {
+        ScriptFlow {
+            exception_block: ExceptionBlockChanges::Kept,
+            loop_query: LoopQueryRuns::NotStated,
+            definition_in_transaction: InTransaction::CommitsIt,
+            truncate_in_transaction: InTransaction::CommitsIt,
+            access_in_transaction: InTransaction::CommitsIt,
+            temporary_in_transaction: InTransaction::OutsideIt,
+            routine_transactions: RoutineTransactions::NotStated,
+            raised_end: RaisedEnd::NotStated,
+            raised_warning: RaisedWarning::GoesOn,
+            nested_begin: NestedBegin::CommitsPending,
+            script_return: ScriptReturn::NotStated,
+            dynamic_sql_variables: DynamicSqlVariables::SessionOnly,
+            error_in_transaction: ErrorInTransaction::NotStated,
+            end_below_call: EndBelowCall::NotStated,
+            atomic_routines: AtomicRoutines::NotStated,
+            trigger_transaction: TriggerTransaction::NotStated,
+            session_rollback: SessionRollback::Kept,
+            trigger_names: TriggerNames::Schema,
+            scheduled_bodies: ScheduledBodies {
+                events: ScheduledSession::OwnSession,
+                ..ScheduledBodies::NOT_STATED
+            },
+            chain_outside: ChainOutside::NotStated,
+            missing_savepoint: MissingSavepoint::Raises,
+            // MySQL runs SQL text only as a prepared statement, which may
+            // hold only what "SQL Syntax Permitted in Prepared Statements"
+            // lists ("Other statements are not supported"): no `USE`.
+            text_use: TextUse::Refused,
+            run_session: RunSession::LASTS,
+            owners_rights_session: OwnersRightsSession::NotStated,
         }
     }
 
@@ -5310,6 +6802,32 @@ impl Dialect for MySqlDialect {
     }
     fn procedure_param_grammar(&self) -> ProcedureParamGrammar {
         ProcedureParamGrammar::LeadingModeRequiredName
+    }
+    fn routine_signature(&self) -> RoutineSignature {
+        // CREATE PROCEDURE: "IF NOT EXISTS prevents an error from occurring
+        // if there already exists a routine with the same name"; "DROP
+        // {PROCEDURE | FUNCTION} [IF EXISTS] sp_name".
+        RoutineSignature::NameOnly
+    }
+    fn parameter_binding(&self, mode: crate::ast::ProcedureParamMode) -> ParameterBinding {
+        // CREATE PROCEDURE: "For a FUNCTION, parameters are always regarded
+        // as IN parameters"; "An OUT parameter ... Its initial value is NULL
+        // within the procedure"; "An INOUT parameter is initialized by the
+        // caller"; "For each OUT or INOUT parameter, pass a user-defined
+        // variable in the CALL statement".
+        match mode {
+            crate::ast::ProcedureParamMode::In => ParameterBinding::IN,
+            crate::ast::ProcedureParamMode::InOut => ParameterBinding {
+                function_place: ArgumentPlace::NotStated,
+                ..ParameterBinding::IN
+            },
+            crate::ast::ProcedureParamMode::Out => ParameterBinding {
+                statement_place: ArgumentPlace::Taken,
+                function_place: ArgumentPlace::NotStated,
+                entry: EntryValue::Other,
+            },
+            crate::ast::ProcedureParamMode::Variadic => ParameterBinding::NOT_STATED,
+        }
     }
     fn supports_insert_modifiers(&self) -> bool {
         true
@@ -5700,6 +7218,25 @@ impl Dialect for BigQueryDialect {
     fn principal_as_string(&self) -> bool {
         true // GRANT … TO 'user:a@example.com'
     }
+    fn routine_signature(&self) -> RoutineSignature {
+        // "DROP FUNCTION [IF EXISTS] [[project_name.]dataset_name.]
+        // function_name", "DROP PROCEDURE [IF EXISTS] [[project_name.]
+        // dataset_name.]procedure_name": a name alone names the routine.
+        RoutineSignature::NameOnly
+    }
+    fn operand_evaluation(&self) -> OperandEvaluation {
+        // Operators: "The order of evaluation of operands to AND and OR can
+        // vary, and evaluation can be skipped if unnecessary"; "X BETWEEN Y
+        // AND Z is equivalent to Y <= X AND X <= Z".
+        OperandEvaluation::AnyMaySkip
+    }
+
+    // GoogleSQL lexical structure: "triple-quoted with groups of three
+    // single (''') or three double (""") quotation marks"; "Embedded
+    // newlines and quotes are allowed without escaping".
+    fn supports_triple_quoted_strings(&self) -> bool {
+        true
+    }
     fn delete_from_optional(&self) -> bool {
         true
     }
@@ -5709,6 +7246,16 @@ impl Dialect for BigQueryDialect {
     }
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         BIGQUERY_TYPE_SYNONYMS
+    }
+    // Data types: "ARRAY<T>", "STRUCT<T>", "RANGE<T>", "GRAPH_ELEMENT<T>",
+    // "GRAPH_PATH<NODE_TYPE, EDGE_TYPE>".
+    fn angle_bracket_types(&self) -> &'static [&'static str] {
+        &["ARRAY", "STRUCT", "RANGE", "GRAPH_ELEMENT", "GRAPH_PATH"]
+    }
+    // "STRUCT<[field_name] field_type, ...>( expr1 [, ... ])" (typed struct
+    // syntax), "SELECT ARRAY<FLOAT64>[1, 2, 3] AS floats;".
+    fn angle_bracket_constructors(&self) -> &'static [&'static str] {
+        &["ARRAY", "STRUCT"]
     }
     fn routine_synonyms(&self) -> &'static [RoutineSynonyms] {
         BIGQUERY_ROUTINE_SYNONYMS
@@ -5740,6 +7287,39 @@ impl Dialect for BigQueryDialect {
             schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
             pivot_column_names: PivotColumnNames::AggregateThenValue,
             routine_body_namespace: RoutineBodyNamespace::NotStated,
+            renamed_object_schema: RenamedObjectSchema::OwnSchema,
+            drop_table_dependents: DropTableDependents::AsWritten,
+            implied_not_null: ImpliedNotNull::NoColumn,
+            bare_clone: BareClone::Standard,
+        }
+    }
+
+    fn script_flow(&self) -> ScriptFlow {
+        ScriptFlow {
+            exception_block: ExceptionBlockChanges::NotStated,
+            loop_query: LoopQueryRuns::OnceAtStart,
+            definition_in_transaction: InTransaction::NotStated,
+            truncate_in_transaction: InTransaction::NotStated,
+            access_in_transaction: InTransaction::NotStated,
+            temporary_in_transaction: InTransaction::NotStated,
+            routine_transactions: RoutineTransactions::NotStated,
+            raised_end: RaisedEnd::NotStated,
+            raised_warning: RaisedWarning::NotStated,
+            nested_begin: NestedBegin::NotStated,
+            script_return: ScriptReturn::EndsBatch,
+            dynamic_sql_variables: DynamicSqlVariables::NoneOfTheScripts,
+            error_in_transaction: ErrorInTransaction::NotStated,
+            end_below_call: EndBelowCall::NotStated,
+            atomic_routines: AtomicRoutines::NotStated,
+            trigger_transaction: TriggerTransaction::NotStated,
+            session_rollback: SessionRollback::NotStated,
+            trigger_names: TriggerNames::NotStated,
+            scheduled_bodies: ScheduledBodies::NOT_STATED,
+            chain_outside: ChainOutside::NotStated,
+            missing_savepoint: MissingSavepoint::NotStated,
+            text_use: TextUse::Runs,
+            run_session: RunSession::LASTS,
+            owners_rights_session: OwnersRightsSession::NotStated,
         }
     }
 
@@ -5748,7 +7328,29 @@ impl Dialect for BigQueryDialect {
         GrantGrammar::IamRole
     }
     fn procedure_param_grammar(&self) -> ProcedureParamGrammar {
+        // CREATE PROCEDURE: "procedure_argument: [procedure_argument_mode]
+        // argument_name argument_type", "procedure_argument_mode: IN | OUT
+        // | INOUT".
         ProcedureParamGrammar::OptionalNameThenType
+    }
+    fn parameter_binding(&self, mode: crate::ast::ProcedureParamMode) -> ParameterBinding {
+        // CREATE PROCEDURE: "An OUT argument is initialized to NULL when the
+        // procedure starts"; an `OUT` or `INOUT` argument is a variable the
+        // call passes; "INOUT indicates that the argument is both an input
+        // to and an output from the procedure". No function takes either.
+        match mode {
+            crate::ast::ProcedureParamMode::In => ParameterBinding::IN,
+            crate::ast::ProcedureParamMode::Out => ParameterBinding {
+                statement_place: ArgumentPlace::Taken,
+                function_place: ArgumentPlace::NotStated,
+                entry: EntryValue::Other,
+            },
+            crate::ast::ProcedureParamMode::InOut => ParameterBinding {
+                function_place: ArgumentPlace::NotStated,
+                ..ParameterBinding::IN
+            },
+            crate::ast::ProcedureParamMode::Variadic => ParameterBinding::NOT_STATED,
+        }
     }
 
     fn format_function_builds_sql(&self) -> bool {
@@ -6012,7 +7614,62 @@ pub fn bigquery() -> DialectRef {
 pub struct DatabricksDialect;
 
 impl Dialect for DatabricksDialect {
+    fn reads_optimizer_hints(&self) -> bool {
+        true
+    }
+    fn external_table_is_create_table(&self) -> bool {
+        true
+    }
+
     fn reads_files_at_data_source_paths(&self) -> bool {
+        true
+    }
+    fn drop_database_drops_contents(&self) -> bool {
+        // DROP CATALOG: "RESTRICT … restricts dropping a non-empty catalog.
+        // Enabled by default".
+        false
+    }
+    fn routine_signature(&self) -> RoutineSignature {
+        // "DROP [ TEMPORARY ] FUNCTION [ IF EXISTS ] function_name": "The
+        // name of an existing function".
+        RoutineSignature::NameOnly
+    }
+    fn procedure_param_grammar(&self) -> ProcedureParamGrammar {
+        // CREATE PROCEDURE: "[ IN | OUT | INOUT ] parameter_name data_type".
+        ProcedureParamGrammar::LeadingModeRequiredName
+    }
+    fn parameter_binding(&self, mode: crate::ast::ProcedureParamMode) -> ParameterBinding {
+        // CREATE PROCEDURE: OUT "Defines an output parameter. The parameter
+        // is initialized to NULL."; INOUT "Defines a parameter that accepts
+        // an input-output argument"; its `CALL add(1, 2, sum, total)` passes
+        // a variable for each. No function takes either.
+        match mode {
+            crate::ast::ProcedureParamMode::In => ParameterBinding::IN,
+            crate::ast::ProcedureParamMode::Out => ParameterBinding {
+                statement_place: ArgumentPlace::Taken,
+                function_place: ArgumentPlace::NotStated,
+                entry: EntryValue::Other,
+            },
+            crate::ast::ProcedureParamMode::InOut => ParameterBinding {
+                function_place: ArgumentPlace::NotStated,
+                ..ParameterBinding::IN
+            },
+            crate::ast::ProcedureParamMode::Variadic => ParameterBinding::NOT_STATED,
+        }
+    }
+    // "CREATE TABLE words(fr STRING COLLATE FR, de STRING COLLATE DE, en
+    // STRING COLLATE EN);"; a cast to "STRING COLLATE UTF8_BINARY".
+    fn collated_types(&self) -> &'static [&'static str] {
+        &["STRING"]
+    }
+    // "DROP [COLUMN | COLUMNS] [ IF EXISTS ] ( { {column_identifier |
+    // field_name} [, ...] )".
+    fn table_drop_name(&self) -> TableDropName {
+        TableDropName::Column
+    }
+
+    // A load matches by name unless `BY POSITION` or a column list is written.
+    fn load_matches_columns_by_name(&self) -> bool {
         true
     }
 
@@ -6068,6 +7725,11 @@ impl Dialect for DatabricksDialect {
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         DATABRICKS_TYPE_SYNONYMS
     }
+    // Data types: "ARRAY < elementType >", "MAP < keyType,valueType >",
+    // "STRUCT < [fieldName : fieldType [NOT NULL][COMMENT str][, …]] >".
+    fn angle_bracket_types(&self) -> &'static [&'static str] {
+        &["ARRAY", "MAP", "STRUCT"]
+    }
     fn routine_synonyms(&self) -> &'static [RoutineSynonyms] {
         DATABRICKS_ROUTINE_SYNONYMS
     }
@@ -6108,6 +7770,39 @@ impl Dialect for DatabricksDialect {
             schema_after_catalog_change: SchemaAfterCatalogChange::Named("default"),
             pivot_column_names: PivotColumnNames::ValueThenAggregates,
             routine_body_namespace: RoutineBodyNamespace::NotStated,
+            renamed_object_schema: RenamedObjectSchema::CurrentExceptVolumes,
+            drop_table_dependents: DropTableDependents::DroppedUnlessRestrict,
+            implied_not_null: ImpliedNotNull::Key,
+            bare_clone: BareClone::Deep,
+        }
+    }
+
+    fn script_flow(&self) -> ScriptFlow {
+        ScriptFlow {
+            exception_block: ExceptionBlockChanges::Kept,
+            loop_query: LoopQueryRuns::OnceForDelta,
+            definition_in_transaction: InTransaction::NotStated,
+            truncate_in_transaction: InTransaction::NotStated,
+            access_in_transaction: InTransaction::NotStated,
+            temporary_in_transaction: InTransaction::NotStated,
+            routine_transactions: RoutineTransactions::NotStated,
+            raised_end: RaisedEnd::NotStated,
+            raised_warning: RaisedWarning::NotStated,
+            nested_begin: NestedBegin::NotStated,
+            script_return: ScriptReturn::NotStated,
+            dynamic_sql_variables: DynamicSqlVariables::NotStated,
+            error_in_transaction: ErrorInTransaction::NotStated,
+            end_below_call: EndBelowCall::NotStated,
+            atomic_routines: AtomicRoutines::NotStated,
+            trigger_transaction: TriggerTransaction::NotStated,
+            session_rollback: SessionRollback::NotStated,
+            trigger_names: TriggerNames::NotStated,
+            scheduled_bodies: ScheduledBodies::NOT_STATED,
+            chain_outside: ChainOutside::NotStated,
+            missing_savepoint: MissingSavepoint::NotStated,
+            text_use: TextUse::Runs,
+            run_session: RunSession::LASTS,
+            owners_rights_session: OwnersRightsSession::NotStated,
         }
     }
 
@@ -6578,7 +8273,7 @@ const MSSQL_SYSTEM_ROUTINES: &[SystemRoutine] = &[
     SystemRoutine {
         name: "openquery",
         forms: &[exactly(&[
-            value("linked_server"),
+            reads("linked_server", ArgumentUse::Server),
             reads("query", ArgumentUse::RunsSqlRemotely),
         ])],
     },
@@ -6683,6 +8378,41 @@ const MSSQL_SYSTEM_ROUTINES: &[SystemRoutine] = &[
         forms: &[procedure(
             &[reads("stmt", ArgumentUse::RunsSql), value("params")],
             Some(ArgumentUse::Value),
+        )],
+    },
+    // Database Mail: `@query` runs in a session of its own, in the database
+    // `@execute_query_database` names; `@file_attachments` names server
+    // files it attaches ("sp_send_dbmail").
+    SystemRoutine {
+        name: "sp_send_dbmail",
+        forms: &[procedure(
+            &[
+                value("profile_name"),
+                value("recipients"),
+                value("copy_recipients"),
+                value("blind_copy_recipients"),
+                value("subject"),
+                value("body"),
+                value("body_format"),
+                value("importance"),
+                value("sensitivity"),
+                name("file_attachments"),
+                reads("query", ArgumentUse::RunsSqlInOwnSession),
+                name("execute_query_database"),
+                flag("attach_query_result_as_file"),
+                value("query_attachment_filename"),
+                flag("query_result_header"),
+                value("query_result_width"),
+                value("query_result_separator"),
+                flag("exclude_query_output"),
+                flag("append_query_error"),
+                flag("query_no_truncate"),
+                flag("query_result_no_padding"),
+                value("mailitem_id"),
+                value("from_address"),
+                value("reply_to"),
+            ],
+            None,
         )],
     },
     SystemRoutine {
@@ -6967,6 +8697,53 @@ const REMOTE_SQL: SystemParameter = reads("sql", ArgumentUse::RunsSqlRemotely);
 /// dblink's connection: a connection's name or a connection string.
 const CONNECTION: SystemParameter = reads("connname", ArgumentUse::ConnectionString);
 const FAIL_ON_ERROR: SystemParameter = flag("fail_on_error");
+
+/// pg_cron's job SQL: the command a job runs on its schedule, in a
+/// connection of its own, in the database it names or the one it was
+/// scheduled from.
+const CRON_COMMAND: SystemParameter = reads("command", ArgumentUse::RunsSqlInJob);
+
+/// The functions of the pg_cron extension that schedule SQL, each named with
+/// its `cron` schema, as a call writes it (pg_cron's `pg_cron.sql` and
+/// README): `schedule`'s two forms, and the two that take a job's database,
+/// user and switch, which `alter_job` may each leave out.
+const POSTGRES_BUILTIN_ROUTINES: &[SystemRoutine] = &[
+    SystemRoutine {
+        name: "cron.schedule",
+        forms: &[
+            exactly(&[value("schedule"), CRON_COMMAND]),
+            exactly(&[name("job_name"), value("schedule"), CRON_COMMAND]),
+        ],
+    },
+    SystemRoutine {
+        name: "cron.schedule_in_database",
+        forms: &[taking(
+            &[
+                name("job_name"),
+                value("schedule"),
+                CRON_COMMAND,
+                name("database"),
+                name("username"),
+                flag("active"),
+            ],
+            4,
+        )],
+    },
+    SystemRoutine {
+        name: "cron.alter_job",
+        forms: &[taking(
+            &[
+                value("job_id"),
+                value("schedule"),
+                CRON_COMMAND,
+                name("database"),
+                name("username"),
+                flag("active"),
+            ],
+            1,
+        )],
+    },
+];
 
 /// The functions of PostgreSQL and of its dblink extension that the engine
 /// reads, with what each does with each argument (PostgreSQL documentation,
@@ -8405,17 +10182,34 @@ const MSSQL_SHOWN_SETTINGS: &[ShownSetting] = &[
 ];
 
 impl Dialect for MsSqlDialect {
+    // "Specifies whether to include all groups in the results, regardless
+    // of whether they meet the search criteria in the WHERE clause."
+    fn group_by_all_keeps_every_group(&self) -> bool {
+        true
+    }
+    fn supports_full_text_predicates(&self) -> bool {
+        true
+    }
+    // "SYSTEM … is the only sampling method available and is applied by
+    // default."
+    fn samples_by_system_by_default(&self) -> bool {
+        true
+    }
     fn calls_procedure_by_name_at_batch_start(&self) -> bool {
         true
+    }
+    // A recursive CTE is written without a keyword: anchor members, UNION
+    // ALL, then members that name the CTE.
+    fn cte_recursion_needs_keyword(&self) -> bool {
+        false
+    }
+    // "xml [ ( [ CONTENT | DOCUMENT ] xml_schema_collection ) ]".
+    fn schema_collection_types(&self) -> &'static [&'static str] {
+        &["XML"]
     }
 
     fn delete_from_optional(&self) -> bool {
         true
-    }
-    // "Changes in database context last only until the end of the EXECUTE
-    // statement."
-    fn executed_namespace_change_lasts(&self) -> bool {
-        false
     }
     fn type_synonyms(&self) -> &'static [TypeSynonyms] {
         MSSQL_TYPE_SYNONYMS
@@ -8476,6 +10270,15 @@ impl Dialect for MsSqlDialect {
     fn routine_language_is_sql(&self, _name: &str) -> bool {
         false // a T-SQL routine names no language
     }
+    fn operand_evaluation(&self) -> OperandEvaluation {
+        // AND says only "When more than one logical operator is used in a
+        // statement, the AND operators are evaluated first"; Expressions,
+        // "The sequence in which the expressions are combined is defined
+        // by the precedence of the operators": an order of combining, none
+        // of evaluating. Neither, nor OR's or Logical Operators, says an
+        // operand is or is not evaluated.
+        OperandEvaluation::NotStated
+    }
     fn syntax_meaning(&self) -> SyntaxMeaning {
         SyntaxMeaning {
             using_column_order: UsingColumnOrder::NotStated,
@@ -8488,7 +10291,44 @@ impl Dialect for MsSqlDialect {
             default_search_path: DefaultSearchPath::Schemas(&["dbo"]),
             schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
             pivot_column_names: PivotColumnNames::ValueThenAggregates,
-            routine_body_namespace: RoutineBodyNamespace::NotStated,
+            routine_body_namespace: RoutineBodyNamespace::RoutineDatabaseOnly,
+            renamed_object_schema: RenamedObjectSchema::NotStated,
+            drop_table_dependents: DropTableDependents::AsWritten,
+            implied_not_null: ImpliedNotNull::KeyAndIdentity,
+            bare_clone: BareClone::NotStated,
+        }
+    }
+
+    fn script_flow(&self) -> ScriptFlow {
+        ScriptFlow {
+            exception_block: ExceptionBlockChanges::NotStated,
+            loop_query: LoopQueryRuns::NotStated,
+            definition_in_transaction: InTransaction::PartOfIt,
+            truncate_in_transaction: InTransaction::PartOfIt,
+            access_in_transaction: InTransaction::PartOfIt,
+            temporary_in_transaction: InTransaction::PartOfIt,
+            routine_transactions: RoutineTransactions::Shared,
+            raised_end: RaisedEnd::Unchanged,
+            raised_warning: RaisedWarning::NotStated,
+            nested_begin: NestedBegin::Counted,
+            script_return: ScriptReturn::EndsBatch,
+            dynamic_sql_variables: DynamicSqlVariables::NoneOfTheScripts,
+            error_in_transaction: ErrorInTransaction::XactAbort,
+            end_below_call: EndBelowCall::Ends,
+            atomic_routines: AtomicRoutines::NotStated,
+            trigger_transaction: TriggerTransaction::Statements,
+            session_rollback: SessionRollback::Kept,
+            trigger_names: TriggerNames::Schema,
+            scheduled_bodies: ScheduledBodies::NOT_STATED,
+            chain_outside: ChainOutside::NotStated,
+            missing_savepoint: MissingSavepoint::Rejected,
+            text_use: TextUse::Runs,
+            run_session: RunSession {
+                statement_text: SessionChangesKept::End,
+                routine_text: SessionChangesKept::ContextLasts,
+                routine_body: SessionChangesKept::End,
+            },
+            owners_rights_session: OwnersRightsSession::NotStated,
         }
     }
 
@@ -8544,6 +10384,11 @@ impl Dialect for MsSqlDialect {
     fn trigger_lists_table_before_timing(&self) -> bool {
         true
     }
+    fn statistics_named_by_table(&self) -> bool {
+        // "CREATE STATISTICS statistics_name ON { table_or_indexed_view_name } ( column [ ,...n ] )",
+        // "DROP STATISTICS table.statistics_name | view.statistics_name [ ,...n ]"
+        true
+    }
     fn vector_index_uses_with_options_clause(&self) -> bool {
         true
     }
@@ -8572,6 +10417,12 @@ impl Dialect for MsSqlDialect {
     fn select_into_creates_table(&self) -> bool {
         true
     }
+    fn insert_takes_top(&self) -> bool {
+        true // INSERT TOP (n) [PERCENT] [INTO] t
+    }
+    fn insert_takes_bulk(&self) -> bool {
+        true
+    }
     fn select_into_supports_filegroup(&self) -> bool {
         true
     }
@@ -8580,6 +10431,27 @@ impl Dialect for MsSqlDialect {
     }
     fn procedure_param_grammar(&self) -> ProcedureParamGrammar {
         ProcedureParamGrammar::AtPrefixedTrailingMode
+    }
+    fn routine_signature(&self) -> RoutineSignature {
+        // CREATE PROCEDURE: "Procedure names must comply with the rules for
+        // identifiers and must be unique within the schema."
+        RoutineSignature::NameOnly
+    }
+    fn parameter_binding(&self, mode: crate::ast::ProcedureParamMode) -> ParameterBinding {
+        match mode {
+            crate::ast::ProcedureParamMode::In => ParameterBinding::IN,
+            // "Return data from a stored procedure": "Input values can also
+            // be specified for output parameters when the procedure is
+            // executed"; the call passes the variable's value into it. No
+            // function takes one.
+            crate::ast::ProcedureParamMode::Out => ParameterBinding {
+                function_place: ArgumentPlace::NotStated,
+                ..ParameterBinding::IN
+            },
+            crate::ast::ProcedureParamMode::InOut | crate::ast::ProcedureParamMode::Variadic => {
+                ParameterBinding::NOT_STATED
+            }
+        }
     }
 
     // ========================================================================
@@ -8874,11 +10746,20 @@ impl Dialect for MsSqlDialect {
 
     fn number_literal_grammar(&self) -> NumberLiteralGrammar {
         // "Constants (Transact-SQL)": a binary constant is `0x` and
-        // hexadecimal digits.
+        // hexadecimal digits, `0x` alone the empty binary string.
         NumberLiteralGrammar {
             hexadecimal: RadixPrefix::AnyCase,
+            empty_hexadecimal: true,
             ..NumberLiteralGrammar::DECIMAL
         }
+    }
+
+    fn spaced_comparison_operators(&self) -> bool {
+        true
+    }
+
+    fn static_method_calls(&self) -> bool {
+        true
     }
 
     fn supports_national_string_literals(&self) -> bool {
@@ -8935,6 +10816,25 @@ impl Dialect for RedshiftDialect {
     fn declare_starts_block(&self) -> bool {
         false // a top-level DECLARE is the SQL cursor command
     }
+    // "The ~~ operator is equivalent to LIKE, and ~~* is equivalent to ILIKE.
+    // Also the !~~ and !~~* operators are equivalent to NOT LIKE and NOT ILIKE."
+    fn supports_tilde_like_operators(&self) -> bool {
+        true
+    }
+    // "[ table1.column1 = table2.column1(+) ]".
+    fn supports_outer_join_marker(&self) -> bool {
+        true
+    }
+    // "DROP [ COLUMN ] column_name [ RESTRICT | CASCADE ]".
+    fn table_drop_name(&self) -> TableDropName {
+        TableDropName::Column
+    }
+    fn end_commits_transaction(&self) -> bool {
+        true
+    }
+    fn abort_rolls_back(&self) -> bool {
+        true
+    }
     fn delete_from_optional(&self) -> bool {
         true
     }
@@ -8963,6 +10863,39 @@ impl Dialect for RedshiftDialect {
             schema_after_catalog_change: SchemaAfterCatalogChange::NotStated,
             pivot_column_names: PivotColumnNames::AliasedValueThenAggregate,
             routine_body_namespace: RoutineBodyNamespace::NotStated,
+            renamed_object_schema: RenamedObjectSchema::NotStated,
+            drop_table_dependents: DropTableDependents::RestrictedUnlessCascade,
+            implied_not_null: ImpliedNotNull::KeyAndIdentity,
+            bare_clone: BareClone::NotStated,
+        }
+    }
+
+    fn script_flow(&self) -> ScriptFlow {
+        ScriptFlow {
+            exception_block: ExceptionBlockChanges::RolledBackAndRaisedAgain,
+            loop_query: LoopQueryRuns::NotStated,
+            definition_in_transaction: InTransaction::NotStated,
+            truncate_in_transaction: InTransaction::CommitsIt,
+            access_in_transaction: InTransaction::NotStated,
+            temporary_in_transaction: InTransaction::NotStated,
+            routine_transactions: RoutineTransactions::Chained,
+            raised_end: RaisedEnd::CurrentRolledBack,
+            raised_warning: RaisedWarning::NotStated,
+            nested_begin: NestedBegin::NotStated,
+            script_return: ScriptReturn::NotStated,
+            dynamic_sql_variables: DynamicSqlVariables::NoneOfTheScripts,
+            error_in_transaction: ErrorInTransaction::NotStated,
+            end_below_call: EndBelowCall::FailsInDynamicSql,
+            atomic_routines: AtomicRoutines::SetOptions,
+            trigger_transaction: TriggerTransaction::NotStated,
+            session_rollback: SessionRollback::NotStated,
+            trigger_names: TriggerNames::NotStated,
+            scheduled_bodies: ScheduledBodies::NOT_STATED,
+            chain_outside: ChainOutside::NotStated,
+            missing_savepoint: MissingSavepoint::NotStated,
+            text_use: TextUse::Runs,
+            run_session: RunSession::LASTS,
+            owners_rights_session: OwnersRightsSession::NotStated,
         }
     }
 
@@ -8976,6 +10909,17 @@ impl Dialect for RedshiftDialect {
     }
     fn supports_plpgsql_dynamic_execute(&self) -> bool {
         true // Stored procedures use PL/pgSQL: EXECUTE <expr> [INTO [STRICT] tgt] [USING …]
+    }
+    fn expressions_run_as_queries(&self) -> bool {
+        // Not stated by Redshift, and not checked: its "Supported PL/pgSQL
+        // statements" gives only `identifier := expression;` ("The
+        // expression must return a single value"). Its procedures are
+        // `LANGUAGE plpgsql`, which runs an expression as a SELECT; read so,
+        // a value written with clauses is read, not a gap.
+        true
+    }
+    fn keyword_labels(&self) -> bool {
+        true // PL/pgSQL: `EXIT [ label ]`, `END LOOP [ label ]` take any word
     }
     fn raise_severity_levels(&self) -> &'static [&'static str] {
         &["DEBUG", "LOG", "INFO", "NOTICE", "WARNING", "EXCEPTION"] // inherits PG PL/pgSQL RAISE
@@ -9011,6 +10955,35 @@ impl Dialect for RedshiftDialect {
         // Redshift PL/pgSQL procedures: the common shape is `name TYPE`, and the
         // optional-leading-mode grammar parses that plus `[IN|OUT|INOUT] name TYPE`.
         ProcedureParamGrammar::LeadingModeOptionalName
+    }
+    fn routine_signature(&self) -> RoutineSignature {
+        // DROP PROCEDURE: "OUT arguments are optional because they aren't
+        // used to identify a stored procedure."
+        RoutineSignature::InputTypes
+    }
+    fn unmarked_procedure_drop(&self) -> UnmarkedProcedureDrop {
+        // DROP PROCEDURE: "both the procedure name and input argument data
+        // types (signature), are required. Optionally, you can include the
+        // full argument data types, including OUT arguments."
+        UnmarkedProcedureDrop::SignatureOrEveryType
+    }
+    fn parameter_binding(&self, mode: crate::ast::ProcedureParamMode) -> ParameterBinding {
+        // CREATE PROCEDURE: "OUT arguments aren't specified as part of the
+        // CALL statement. Specify INOUT arguments in the stored procedure
+        // CALL statement." No function takes either.
+        match mode {
+            crate::ast::ProcedureParamMode::In => ParameterBinding::IN,
+            crate::ast::ProcedureParamMode::Out => ParameterBinding {
+                statement_place: ArgumentPlace::NotTaken,
+                function_place: ArgumentPlace::NotStated,
+                entry: EntryValue::Other,
+            },
+            crate::ast::ProcedureParamMode::InOut => ParameterBinding {
+                function_place: ArgumentPlace::NotStated,
+                ..ParameterBinding::IN
+            },
+            crate::ast::ProcedureParamMode::Variadic => ParameterBinding::NOT_STATED,
+        }
     }
     // Redshift has no CLUSTER statement (it uses sort keys), so the inherited
     // `supports_cluster_statement()` default of `false` is correct.
@@ -9225,6 +11198,10 @@ impl Dialect for RedshiftDialect {
 
     fn hash_is_line_comment(&self) -> bool {
         false // # is not a comment delimiter in Redshift
+    }
+
+    fn hash_is_identifier_prefix(&self) -> bool {
+        true // `#t` names a temporary table
     }
 
     fn supports_escape_string_literals(&self) -> bool {

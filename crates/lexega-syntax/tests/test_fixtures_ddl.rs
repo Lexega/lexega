@@ -442,10 +442,15 @@ fn an_option_word_inside_parentheses_opens_no_clause() {
     let mssql = dialect::mssql();
     let sql = "CREATE TABLE t (a INT) WITH (DATA_COMPRESSION = ROW)";
     let table = table_in(&mssql, sql);
+    // The table's options, each a property.
     assert_eq!(
-        text(sql, table.with_contact_span),
-        "WITH (DATA_COMPRESSION = ROW)"
+        texts(
+            sql,
+            &table.properties.iter().map(|p| p.span).collect::<Vec<_>>()
+        ),
+        ["DATA_COMPRESSION = ROW"]
     );
+    assert_eq!(table.with_contact_span, None, "{sql}");
     assert_eq!(table.row_access_policy_span, None, "{sql}");
     formats_token_safe(&mssql, sql);
 }

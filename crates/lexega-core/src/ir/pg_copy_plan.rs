@@ -30,6 +30,9 @@ pub struct PgCopyPlan {
     /// `None` for `COPY (<query>) TO …` — that form lowers through
     /// the Rel path and surfaces tables via `query.reads_table`.
     pub subject_table: Option<PgCopySubjectTable>,
+    /// The file's path string of a `COPY … FROM/TO 'file'`, quotes
+    /// included; `None` for any other endpoint.
+    pub file: Option<Span>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -80,6 +83,13 @@ pub fn lower_pg_copy_to_pg_copy_plan(s: &AstPgCopy, source: &str) -> PgCopyPlan 
         direction: lower_pg_copy_direction(s.direction),
         target: lower_pg_copy_target(&s.target),
         subject_table: lower_pg_copy_subject_table(&s.subject, source),
+        file: match s.target {
+            PgCopyTarget::File(span) => Some(span),
+            PgCopyTarget::Program(_)
+            | PgCopyTarget::Stdin(_)
+            | PgCopyTarget::Stdout(_)
+            | PgCopyTarget::Placeholder(_) => None,
+        },
         node_id: s.node_id,
         span: s.span,
     }

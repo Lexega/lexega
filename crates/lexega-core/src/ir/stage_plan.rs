@@ -89,6 +89,11 @@ pub struct StagePlan {
     /// `COPY INTO <table>` or Redshift `COPY` loads. `None` for the other
     /// actions.
     pub target: Option<DdlTarget>,
+    /// The named stage a `COPY INTO <table>` loads its files from (`FROM
+    /// @stage/path`); `None` for the other actions and other sources.
+    pub source_stage: Option<DdlTarget>,
+    /// The name `ALTER STAGE … RENAME TO` gives the stage.
+    pub renamed_to: Option<DdlTarget>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -234,6 +239,8 @@ pub fn lower_create_stage_to_stage_plan(
         None => (false, false),
     };
     StagePlan {
+        renamed_to: None,
+        source_stage: None,
         clone_origin: s
             .clone_source
             .as_ref()
@@ -241,7 +248,7 @@ pub fn lower_create_stage_to_stage_plan(
         action: StageAction::Create,
         copy_options: Vec::new(),
         target: super::lower_ddl::target_from(s.name_span, source),
-        disposition: CreateDisposition::of(s.or_clause, false),
+        disposition: CreateDisposition::of(s.or_clause, s.if_not_exists_span.is_some()),
         credentials,
         url_span: s
             .url_clause
@@ -288,6 +295,7 @@ pub fn lower_alter_stage_to_stage_plan(
     let mut set_tag = false;
     let mut unset_tag = false;
     let mut set_storage_integration = false;
+    let mut renamed_to = None;
 
     for action in std::iter::once(&s.action).chain(s.additional_actions.iter()) {
         match &action.kind {
@@ -318,7 +326,16 @@ pub fn lower_alter_stage_to_stage_plan(
             }
             AstAlterStageActionKind::SetTag(_) => set_tag = true,
             AstAlterStageActionKind::UnsetTag(_) => unset_tag = true,
-            _ => {}
+            AstAlterStageActionKind::RenameTo { new_name_span, .. } => {
+                renamed_to = super::lower_ddl::target_from(*new_name_span, source);
+            }
+            AstAlterStageActionKind::SetFileFormat(_)
+            | AstAlterStageActionKind::SetComment { .. }
+            | AstAlterStageActionKind::SetUsePrivatelink { .. }
+            | AstAlterStageActionKind::SetDirectory(_)
+            | AstAlterStageActionKind::RefreshDirectory(_)
+            | AstAlterStageActionKind::Set { .. }
+            | AstAlterStageActionKind::Unknown { .. } => {}
         }
     }
 
@@ -335,6 +352,8 @@ pub fn lower_alter_stage_to_stage_plan(
     };
 
     StagePlan {
+        renamed_to,
+        source_stage: None,
         clone_origin: None,
         action: StageAction::Alter,
         copy_options: Vec::new(),
@@ -359,6 +378,8 @@ pub fn lower_alter_stage_to_stage_plan(
 /// Lower a generic `AstStmt::Drop` of a `STAGE` into a [`StagePlan`].
 pub fn lower_drop_stage_to_stage_plan(s: &AstDrop, source: &str) -> StagePlan {
     StagePlan {
+        renamed_to: None,
+        source_stage: None,
         clone_origin: None,
         action: StageAction::Drop,
         copy_options: Vec::new(),
@@ -444,6 +465,8 @@ pub fn lower_copy_into_location_to_stage_plan(
     let url_password_literals = location.url_password_literals(source);
     let unbounded_export = classify_copy_into_location_unbounded(source, from_span);
     StagePlan {
+        renamed_to: None,
+        source_stage: None,
         clone_origin: None,
         action: StageAction::CopyToLocation,
         disposition: CreateDisposition::Create,
@@ -479,11 +502,11 @@ pub fn lower_copy_into_location_to_stage_plan(
 pub fn lower_copy_into_table_to_stage_plan(
     span: Span,
     node_id: NodeId,
-    table_name_span: Span,
     source: &str,
     location: StageLocation<'_>,
     credentials: &[AstStageCredentialOption],
     copy_options: &[AstCopyOption],
+    from_stage: Option<&crate::ast::AstStageRef>,
 ) -> StagePlan {
     let creds = if credentials.is_empty() {
         StageCredentials::None
@@ -495,7 +518,10 @@ pub fn lower_copy_into_table_to_stage_plan(
     let url_literal = location.url_literal();
     let url_password_literals = location.url_password_literals(source);
     StagePlan {
+        renamed_to: None,
         clone_origin: None,
+        source_stage: from_stage
+            .and_then(|stage| super::lower_ddl::target_from_name(&stage.name, source)),
         action: StageAction::CopyToTable,
         disposition: CreateDisposition::Create,
         credentials: creds,
@@ -510,9 +536,8 @@ pub fn lower_copy_into_table_to_stage_plan(
         unbounded_export: false,
         has_unknown_clauses: false,
         copy_options: copy_options.to_vec(),
-        // Preserve the loaded table as the DDL target — the same identity the
-        // generic DDL path carried before COPY INTO <table> routed here.
-        target: super::lower_ddl::target_from(table_name_span, source),
+        // The table a load writes is its query's write target.
+        target: None,
         node_id,
         span,
     }
@@ -544,6 +569,8 @@ pub fn lower_unload_to_stage_plan(
     let url_literal = location.url_literal();
     let url_password_literals = location.url_password_literals(source);
     StagePlan {
+        renamed_to: None,
+        source_stage: None,
         clone_origin: None,
         action: StageAction::Unload,
         copy_options: Vec::new(),
@@ -589,6 +616,8 @@ pub fn lower_redshift_copy_to_stage_plan(
     let url_literal = location.url_literal();
     let url_password_literals = location.url_password_literals(source);
     StagePlan {
+        renamed_to: None,
+        source_stage: None,
         clone_origin: None,
         action: StageAction::Load,
         copy_options: Vec::new(),

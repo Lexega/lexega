@@ -172,14 +172,14 @@ fn each_table_a_multi_table_delete_names_is_written() {
             "DELETE b, a FROM b RIGHT JOIN a ON a.id = b.id;",
             lexega_core::dialect::mysql()
         ),
-        BTreeSet::from(["A".to_string(), "B".to_string()])
+        BTreeSet::from(["a".to_string(), "b".to_string()])
     );
     assert_eq!(
         written_tables(
             "DELETE a FROM b JOIN a ON a.id = b.id;",
             lexega_core::dialect::mysql()
         ),
-        BTreeSet::from(["A".to_string()])
+        BTreeSet::from(["a".to_string()])
     );
 }
 
@@ -487,7 +487,7 @@ fn a_mysql_delete_target_names_the_item_of_its_table_written_with_more_parts() {
     let sql = "DELETE a, b FROM db1.a JOIN db1.b ON a.id = b.id;";
     assert_eq!(
         written_tables(sql, mysql()),
-        BTreeSet::from(["A".to_string(), "B".to_string()])
+        BTreeSet::from(["a".to_string(), "b".to_string()])
     );
     assert_bounded(sql, mysql());
     assert_unbounded(
@@ -504,7 +504,7 @@ fn a_mysql_delete_from_a_target_list_using_a_from_list_writes_each_target() {
             "DELETE FROM b, a USING b RIGHT JOIN a ON a.id = b.id;",
             mysql()
         ),
-        BTreeSet::from(["A".to_string(), "B".to_string()])
+        BTreeSet::from(["a".to_string(), "b".to_string()])
     );
     // `a` is the preserved side: every row of it.
     assert_unbounded(
@@ -543,7 +543,12 @@ fn a_tsql_write_with_two_output_clauses_keeps_its_where() {
         "INSERT INTO dbo.Orders (Id) OUTPUT inserted.Id INTO @a OUTPUT inserted.Id VALUES (1);",
     ] {
         let (ids, skipped) = findings_and_skipped(sql, lexega_core::dialect::mssql());
-        assert!(ids.is_empty(), "{sql}: {ids:?}");
+        // `OUTPUT … INTO @t` writes a second table; no write is unbounded.
+        assert_eq!(
+            ids,
+            BTreeSet::from(["DML-WRITE-MULTITBL".to_string()]),
+            "{sql}"
+        );
         assert_eq!(skipped, 0, "{sql}");
     }
 }

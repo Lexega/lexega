@@ -237,7 +237,12 @@ fn collect_body_statement_kinds(stmt: &AstStmt, kinds: &mut Vec<HandlerBodyState
         | AstStmt::AlterVolume(_)
         | AstStmt::AlterWarehouse(_)
         | AstStmt::AnalyzeStmt(_)
+        | AstStmt::UpdateStatistics(_)
+        | AstStmt::CreateStatistics(_)
+        | AstStmt::DropStatistics(_)
+        | AstStmt::AlterStatistics(_)
         | AstStmt::Assign { .. }
+        | AstStmt::Async { .. }
         | AstStmt::Await { .. }
         | AstStmt::BeginTransaction { .. }
         | AstStmt::BqAlterModel(_)
@@ -306,6 +311,7 @@ fn collect_body_statement_kinds(stmt: &AstStmt, kinds: &mut Vec<HandlerBodyState
         | AstStmt::CreatePasswordPolicy(_)
         | AstStmt::CreatePgPolicy(_)
         | AstStmt::CreatePgTrigger(_)
+        | AstStmt::PgCreateEventTrigger(_)
         | AstStmt::CreatePipe(_)
         | AstStmt::CreateProcedure(_)
         | AstStmt::CreateProjectionPolicy(_)
@@ -389,6 +395,7 @@ fn collect_body_statement_kinds(stmt: &AstStmt, kinds: &mut Vec<HandlerBodyState
         | AstStmt::MysqlUnlockTables(_)
         | AstStmt::MssqlThrow(_)
         | AstStmt::MssqlWaitfor(_)
+        | AstStmt::MssqlReceive(_)
         | AstStmt::Null { .. }
         | AstStmt::OpenCursor { .. }
         | AstStmt::Optimize(_)
@@ -412,6 +419,7 @@ fn collect_body_statement_kinds(stmt: &AstStmt, kinds: &mut Vec<HandlerBodyState
         | AstStmt::PgDeallocate(_)
         | AstStmt::PgDiscard(_)
         | AstStmt::PgDropExtension(_)
+        | AstStmt::PgAlterExtension(_)
         | AstStmt::PgDropIndex(_)
         | AstStmt::PgDropOwned(_)
         | AstStmt::DropPrincipal(_)

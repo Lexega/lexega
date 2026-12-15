@@ -407,7 +407,7 @@ pub(crate) fn connection_string_secret_values(text: &str) -> Vec<std::ops::Range
     secret_values_of(text, connection_string_entries(text))
 }
 
-/// [`connection_string_secret_values`] of `text` where it reads as a
+/// `connection_string_secret_values` of `text` where it reads as a
 /// connection string wherever it is written, and none otherwise. Each key
 /// is a keyword (words of ASCII letters, digits, `_`, `.`, `-` or `:`, one
 /// space between two), no value opens with `'` (a value that does is a SQL
@@ -418,6 +418,19 @@ pub(crate) fn connection_string_secret_values(text: &str) -> Vec<std::ops::Range
 /// only white space, and no value written without delimiters writes a `=`
 /// past its first word: SQL text read as entries fails one or the other
 /// (`BEGIN SET password = p; END`, `UPDATE t SET password = ? WHERE k = 2`).
+/// The secrets a literal's text writes, whatever statement holds it: the
+/// password of each URL it holds with user information
+/// ([`url_password_ranges`]), and, where the text reads as a connection
+/// string, each value written under a key that names a password or a
+/// secret; none empty.
+pub fn written_secret_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    url_password_ranges(text)
+        .into_iter()
+        .chain(written_connection_string_secret_values(text))
+        .filter(|secret| !secret.is_empty())
+        .collect()
+}
+
 pub(crate) fn written_connection_string_secret_values(text: &str) -> Vec<std::ops::Range<usize>> {
     let entries = connection_string_entries(text);
     let is_word = |word: &str| {

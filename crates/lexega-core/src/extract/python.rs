@@ -65,26 +65,38 @@ pub(crate) fn extract_placed(
             .into_values()
             .map(|sql| {
                 let map = OffsetMap::starting_at(sql.at as usize).then(placed, sql.text.len());
-                let text = match sql.parameterized {
-                    true => driver_markers_read(&sql.text),
-                    false => sql.text,
+                let (text, holes) = match sql.formatted {
+                    true => spark_format_fields(&sql.text, &sql.holes),
+                    false => (sql.text, sql.holes),
                 };
-                ExtractedSql::placed_in(
-                    text,
-                    file_path,
-                    host,
-                    &map,
-                    sql.embedding,
-                    sql.has_interpolation,
-                )
+                let (text, mut stand_ins) = match sql.parameterized {
+                    true => driver_markers_read(&text),
+                    false => (text, Vec::new()),
+                };
+                // Each placeholder is a value the analysis does not know,
+                // quoted as the module writes it
+                stand_ins.extend(holes.iter().cloned());
+                stand_ins.sort_by_key(|(span, _)| span.start);
+                ExtractedSql {
+                    stand_ins,
+                    placeholders: holes.iter().map(|(span, _)| *span).collect(),
+                    ..ExtractedSql::placed_in(
+                        text,
+                        file_path,
+                        host,
+                        &map,
+                        sql.embedding,
+                        !holes.is_empty(),
+                    )
+                }
             })
             .collect(),
         unread: unread
             .into_iter()
-            .map(|(at, call)| UnreadSql {
+            .map(|(at, cause)| UnreadSql {
                 origin_file: file_path.to_path_buf(),
                 at: place(at),
-                cause: UnreadCause::SqlNotWritten { call },
+                cause,
             })
             .collect(),
     }
@@ -109,12 +121,12 @@ pub(crate) fn unparsed(
 
 /// A string assignment: the string's text (an f-string's with each
 /// interpolation a placeholder), where that text begins in the module, and
-/// whether it interpolates.
+/// each placeholder's span in the text with what the module writes there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StringValue {
     text: String,
     at: u32,
-    has_interpolation: bool,
+    holes: Vec<(crate::lexer::token::Span, String)>,
 }
 
 /// The values that may be bound to a name at a point: each string
@@ -203,10 +215,15 @@ struct FoundSql {
     text: String,
     at: u32,
     embedding: super::SqlEmbedding,
-    has_interpolation: bool,
+    /// Each placeholder of an f-string's interpolation: its span in `text`
+    /// and what the module writes there.
+    holes: Vec<(crate::lexer::token::Span, String)>,
     /// A DB-API `execute` call runs it with parameters, so the driver
     /// fills its `%s` and `%(name)s` markers.
     parameterized: bool,
+    /// A `spark.sql` call formats it with keyword arguments, filling each
+    /// `{…}` field.
+    formatted: bool,
 }
 
 /// What the walk found: the SQL by where its text begins, and the calls
@@ -215,7 +232,7 @@ struct FoundSql {
 #[derive(Default)]
 struct Found {
     fragments: BTreeMap<u32, FoundSql>,
-    unread: BTreeMap<u32, String>,
+    unread: BTreeMap<u32, UnreadCause>,
 }
 
 /// Walks a module's code in the order it runs, keeping what each name may
@@ -441,9 +458,28 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// What an element of `iter`, the iterable a `for` loop reads, may be:
+    /// each item of a list, tuple or set written there, else any value.
+    fn element_of(&self, iter: &Expr) -> Reaching {
+        let items = match iter {
+            Expr::List(list) => &list.elts,
+            Expr::Tuple(tuple) => &tuple.elts,
+            Expr::Set(set) => &set.elts,
+            _ => return Reaching::other(),
+        };
+        let mut element = Reaching {
+            strings: BTreeMap::new(),
+            other: false,
+        };
+        for item in items {
+            element.merge(&self.value_of(item));
+        }
+        element
+    }
+
     /// What an assigned value may be: a string, a name's values, or any.
     fn value_of(&self, expr: &Expr) -> Reaching {
-        if let Some(value) = string_value(expr) {
+        if let Some(value) = string_value(expr, self.module) {
             return Reaching::string(value);
         }
         if let Expr::Name(name) = expr {
@@ -540,9 +576,10 @@ impl<'a> Walker<'a> {
             }
             Stmt::For(for_stmt) => {
                 self.visit_expr(&for_stmt.iter);
+                let element = self.element_of(&for_stmt.iter);
                 self.looping(
                     None,
-                    Some(&for_stmt.target),
+                    Some((&for_stmt.target, element)),
                     &for_stmt.body,
                     &for_stmt.orelse,
                 );
@@ -671,7 +708,7 @@ impl<'a> Walker<'a> {
     fn looping(
         &mut self,
         test: Option<&'a Expr>,
-        target: Option<&'a Expr>,
+        target: Option<(&'a Expr, Reaching)>,
         body: &'a [Stmt],
         orelse: &'a [Stmt],
     ) {
@@ -680,7 +717,7 @@ impl<'a> Walker<'a> {
         self.recording = false;
         let mut head = entry.clone();
         loop {
-            let (end, exits) = self.loop_pass(&head, test, target, body);
+            let (end, exits) = self.loop_pass(&head, test, target.as_ref(), body);
             let mut next = entry.clone();
             merge_into(&mut next, &end);
             merge_into(&mut next, &exits.continues);
@@ -690,7 +727,7 @@ impl<'a> Walker<'a> {
             head = next;
         }
         self.recording = recording;
-        let (_, exits) = self.loop_pass(&head, test, target, body);
+        let (_, exits) = self.loop_pass(&head, test, target.as_ref(), body);
         self.set_state(head);
         if let Some(test) = test {
             self.visit_expr(test);
@@ -707,15 +744,15 @@ impl<'a> Walker<'a> {
         &mut self,
         head: &State,
         test: Option<&'a Expr>,
-        target: Option<&'a Expr>,
+        target: Option<&(&'a Expr, Reaching)>,
         body: &'a [Stmt],
     ) -> (State, LoopExits) {
         self.set_state(head.clone());
         if let Some(test) = test {
             self.visit_expr(test);
         }
-        if let Some(target) = target {
-            self.assign(target, &Reaching::other());
+        if let Some((target, element)) = target {
+            self.assign(target, element);
         }
         self.loops.push(LoopExits::default());
         self.block(body);
@@ -792,14 +829,25 @@ impl<'a> Walker<'a> {
             SqlArgument::Absent => return,
             SqlArgument::Hidden(at) => {
                 let call = callee();
-                self.found.unread.entry(at).or_insert(call);
+                self.found
+                    .unread
+                    .entry(at)
+                    .or_insert(UnreadCause::SqlUnpacked { call });
+                return;
+            }
+            SqlArgument::KeywordNotKnown(at) => {
+                let call = callee();
+                self.found
+                    .unread
+                    .entry(at)
+                    .or_insert(UnreadCause::SqlKeywordNotKnown { call });
                 return;
             }
             SqlArgument::Written(argument) => argument,
         };
         let reaching = match argument {
             Expr::Name(name) => self.resolve(name.id.as_str()),
-            other => match string_value(other) {
+            other => match string_value(other, self.module) {
                 Some(value) => Reaching::string(value),
                 None => Reaching::other(),
             },
@@ -811,6 +859,23 @@ impl<'a> Walker<'a> {
             | super::SqlEmbedding::NotebookMagicSql
             | super::SqlEmbedding::DatabricksMagicSql => false,
         };
+        // `spark.sql(text, args=…, **kwargs)`: `args` binds markers; any
+        // other keyword argument is formatted into the text's `{…}` fields
+        let formatted = match pattern.embedding {
+            super::SqlEmbedding::SparkSqlCall => call.arguments.keywords.iter().any(|kw| {
+                kw.arg.as_ref().is_none_or(|arg| {
+                    arg.as_str() != "args"
+                        && !pattern
+                            .sql_kwarg_names
+                            .iter()
+                            .any(|name| name == arg.as_str())
+                })
+            }),
+            super::SqlEmbedding::StandaloneFile
+            | super::SqlEmbedding::ExecuteCall
+            | super::SqlEmbedding::NotebookMagicSql
+            | super::SqlEmbedding::DatabricksMagicSql => false,
+        };
         for value in reaching.strings.values() {
             if value.text.trim().is_empty() {
                 continue;
@@ -818,13 +883,17 @@ impl<'a> Walker<'a> {
             self.found
                 .fragments
                 .entry(value.at)
-                .and_modify(|found| found.parameterized |= parameterized)
+                .and_modify(|found| {
+                    found.parameterized |= parameterized;
+                    found.formatted |= formatted;
+                })
                 .or_insert(FoundSql {
                     text: value.text.clone(),
                     at: value.at,
                     embedding: pattern.embedding,
-                    has_interpolation: value.has_interpolation,
+                    holes: value.holes.clone(),
                     parameterized,
+                    formatted,
                 });
         }
         if reaching.other || reaching.strings.is_empty() {
@@ -832,7 +901,7 @@ impl<'a> Walker<'a> {
             self.found
                 .unread
                 .entry(argument.range().start().to_u32())
-                .or_insert(call);
+                .or_insert(UnreadCause::SqlNotWritten { call });
         }
     }
 
@@ -921,6 +990,9 @@ enum SqlArgument<'e> {
     Absent,
     /// It may be in a `*args` or `**kwargs` argument beginning here.
     Hidden(u32),
+    /// It passes keyword arguments, from here, none the pattern reads the
+    /// SQL from.
+    KeywordNotKnown(u32),
     Written(&'e Expr),
 }
 
@@ -928,20 +1000,36 @@ enum SqlArgument<'e> {
 /// SQL's, or a keyword argument other than the SQL's.
 fn passes_parameters(call: &ast::ExprCall, pattern: &SqlCallPattern) -> bool {
     call.arguments.args.len() > pattern.sql_arg_position + 1
-        || call
-            .arguments
-            .keywords
-            .iter()
-            .any(|kw| kw.arg.as_ref().map(|arg| arg.as_str()) != pattern.sql_kwarg_name.as_deref())
+        || call.arguments.keywords.iter().any(|kw| {
+            kw.arg.as_ref().is_none_or(|arg| {
+                !pattern
+                    .sql_kwarg_names
+                    .iter()
+                    .any(|name| name == arg.as_str())
+            })
+        })
 }
 
 /// `text`, run by a DB-API driver with parameters, with each of the
 /// driver's markers outside a quoted string or a comment written as one
 /// the SQL reader reads, at the same length: `%s` as ` ?`, `%(name)s` as
-/// `:name` and two spaces, and `%%`, a literal `%`, as `% `.
-fn driver_markers_read(text: &str) -> String {
+/// `:name` and three spaces, and `%%`, a literal `%`, as `% `; with each
+/// marker so written and its text as the host wrote it.
+fn driver_markers_read(text: &str) -> (String, Vec<(crate::lexer::token::Span, String)>) {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
+    let mut stand_ins = Vec::new();
+    // The marker written from `from` to `to`, read as the text from `from`
+    // to `read_to`
+    let mut written = |from: usize, to: usize, read_to: usize| {
+        stand_ins.push((
+            crate::lexer::token::Span {
+                start: from as u32,
+                end: read_to as u32,
+            },
+            text[from..to].to_string(),
+        ));
+    };
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -977,10 +1065,12 @@ fn driver_markers_read(text: &str) -> String {
             b'%' => match bytes.get(i + 1) {
                 Some(b's') => {
                     out.push_str(" ?");
+                    written(i, i + 2, i + 2);
                     i += 2;
                 }
                 Some(b'%') => {
                     out.push_str("% ");
+                    written(i, i + 2, i + 1);
                     i += 2;
                 }
                 Some(b'(') => {
@@ -995,7 +1085,10 @@ fn driver_markers_read(text: &str) -> String {
                         Some(end) => {
                             out.push(':');
                             out.push_str(&text[i + 2..end]);
-                            out.push_str("  ");
+                            out.push_str("   ");
+                            // `:name` stands for the marker; the spaces after
+                            // it keep the text's length
+                            written(i, end + 2, end - 1);
                             i = end + 2;
                         }
                         None => {
@@ -1016,7 +1109,7 @@ fn driver_markers_read(text: &str) -> String {
             }
         }
     }
-    out
+    (out, stand_ins)
 }
 
 /// The argument of `call` that holds its SQL, as `pattern` places it.
@@ -1033,16 +1126,24 @@ fn sql_argument<'e>(call: &'e ast::ExprCall, pattern: &SqlCallPattern) -> SqlArg
         return SqlArgument::Written(arg);
     }
     let keywords = &call.arguments.keywords;
-    if let Some(name) = &pattern.sql_kwarg_name {
-        let named = keywords
-            .iter()
-            .find(|kw| kw.arg.as_ref().is_some_and(|arg| arg.as_str() == name));
-        if let Some(kw) = named {
-            return SqlArgument::Written(&kw.value);
-        }
+    let named = keywords.iter().find(|kw| {
+        kw.arg.as_ref().is_some_and(|arg| {
+            pattern
+                .sql_kwarg_names
+                .iter()
+                .any(|name| name == arg.as_str())
+        })
+    });
+    if let Some(kw) = named {
+        return SqlArgument::Written(&kw.value);
     }
-    match keywords.iter().find(|kw| kw.arg.is_none()) {
-        Some(kw) => SqlArgument::Hidden(kw.range().start().to_u32()),
+    if let Some(kw) = keywords.iter().find(|kw| kw.arg.is_none()) {
+        return SqlArgument::Hidden(kw.range().start().to_u32());
+    }
+    // A call that passes arguments, none of them where its SQL goes, passes
+    // the SQL by a keyword not read.
+    match keywords.first() {
+        Some(kw) => SqlArgument::KeywordNotKnown(kw.range().start().to_u32()),
         None => SqlArgument::Absent,
     }
 }
@@ -1050,10 +1151,10 @@ fn sql_argument<'e>(call: &'e ast::ExprCall, pattern: &SqlCallPattern) -> SqlArg
 /// The string a string literal or f-string `expr` is, and where its text
 /// begins: after the prefix and opening quotes of its first part. An
 /// f-string's interpolations are placeholders.
-fn string_value(expr: &Expr) -> Option<StringValue> {
-    let (text, has_interpolation) = match expr {
-        Expr::StringLiteral(s) => (s.value.to_str().to_string(), false),
-        Expr::FString(f) => fstring_skeleton(f),
+fn string_value(expr: &Expr, module: &str) -> Option<StringValue> {
+    let (text, holes) = match expr {
+        Expr::StringLiteral(s) => (s.value.to_str().to_string(), Vec::new()),
+        Expr::FString(f) => fstring_skeleton(f, module),
         _ => return None,
     };
     let at = ast::StringLike::try_from(expr)
@@ -1063,17 +1164,17 @@ fn string_value(expr: &Expr) -> Option<StringValue> {
         .content_range()
         .start()
         .to_u32();
-    Some(StringValue {
-        text,
-        at,
-        has_interpolation,
-    })
+    Some(StringValue { text, at, holes })
 }
 
-/// An f-string's text, each interpolated part a placeholder, and whether it
-/// has one.
-fn fstring_skeleton(fstring: &ast::ExprFString) -> (String, bool) {
+/// An f-string's text, each interpolated part a placeholder, with each
+/// placeholder's span in the text and what `module` writes there (`{a}`).
+fn fstring_skeleton(
+    fstring: &ast::ExprFString,
+    module: &str,
+) -> (String, Vec<(crate::lexer::token::Span, String)>) {
     let mut sql = String::new();
+    let mut holes = Vec::new();
     let mut placeholder_count = 0u32;
     for part in fstring.value.as_slice() {
         match part {
@@ -1082,16 +1183,92 @@ fn fstring_skeleton(fstring: &ast::ExprFString) -> (String, bool) {
                 for element in f.elements.iter() {
                     match element {
                         InterpolatedStringElement::Literal(lit) => sql.push_str(&lit.value),
-                        InterpolatedStringElement::Interpolation(_) => {
+                        InterpolatedStringElement::Interpolation(interpolation) => {
                             placeholder_count += 1;
+                            let start = sql.len();
                             sql.push_str(&format!("__INTERP_{}__", placeholder_count));
+                            let range = interpolation.range();
+                            let written = module
+                                .get(range.start().to_usize()..range.end().to_usize())
+                                .unwrap_or_default();
+                            holes.push((
+                                crate::lexer::token::Span {
+                                    start: start as u32,
+                                    end: sql.len() as u32,
+                                },
+                                written.to_string(),
+                            ));
                         }
                     }
                 }
             }
         }
     }
-    (sql, placeholder_count > 0)
+    (sql, holes)
+}
+
+/// `text`, which `spark.sql` formats with keyword arguments as Python's
+/// `str.format` does: each `{…}` field a placeholder, `{{` and `}}` a
+/// brace; with each placeholder's span in the new text and the field as
+/// written, and `holes`, spans of `text`, moved to where they stand in the
+/// new text. Placeholders are numbered after `holes`.
+fn spark_format_fields(
+    text: &str,
+    holes: &[(crate::lexer::token::Span, String)],
+) -> (String, Vec<(crate::lexer::token::Span, String)>) {
+    let mut out = String::with_capacity(text.len());
+    // Where each byte of `text` begins in `out`, and where `text` ends
+    let mut moved = Vec::with_capacity(text.len() + 1);
+    let mut fields = Vec::new();
+    let mut count = holes.len();
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            moved.extend([out.len(), out.len()]);
+            out.push_str(&rest[..1]);
+            i += 2;
+        } else if let Some(close) = rest.strip_prefix('{').and_then(|after| after.find('}')) {
+            let end = i + 1 + close + 1;
+            count += 1;
+            let start = out.len();
+            moved.extend(std::iter::repeat_n(start, end - i));
+            out.push_str(&format!("__INTERP_{count}__"));
+            fields.push((
+                crate::lexer::token::Span {
+                    start: start as u32,
+                    end: out.len() as u32,
+                },
+                text[i..end].to_string(),
+            ));
+            i = end;
+        } else {
+            let len = rest.chars().next().map_or(1, char::len_utf8);
+            moved.extend(std::iter::repeat_n(out.len(), len));
+            out.push_str(&rest[..len]);
+            for at in 1..len {
+                moved[i + at] = out.len() - len + at;
+            }
+            i += len;
+        }
+    }
+    moved.push(out.len());
+    let at = |offset: u32| moved.get(offset as usize).copied().unwrap_or(out.len()) as u32;
+    let mut all: Vec<(crate::lexer::token::Span, String)> = holes
+        .iter()
+        .map(|(span, written)| {
+            (
+                crate::lexer::token::Span {
+                    start: at(span.start),
+                    end: at(span.end),
+                },
+                written.clone(),
+            )
+        })
+        .collect();
+    all.extend(fields);
+    all.sort_by_key(|(span, _)| span.start);
+    (out, all)
 }
 
 /// The names a block binds as its own, and the names it declares `global`

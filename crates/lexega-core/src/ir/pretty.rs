@@ -336,6 +336,11 @@ fn write_plan(f: &mut fmt::Formatter<'_>, plan: &RelPlan, depth: usize) -> fmt::
                     f.write_str("default_values")?;
                     writeln!(f)
                 }
+                crate::ir::plan::InsertSource::FromClient => {
+                    indent(f, depth + 1)?;
+                    f.write_str("from_client")?;
+                    writeln!(f)
+                }
             }
         }
 
@@ -771,6 +776,10 @@ fn write_scalar(f: &mut fmt::Formatter<'_>, expr: &ScalarExpr) -> fmt::Result {
             f.write_str("unop")?;
             write!(f, "[{}]", op)
         }
+        ScalarExpr::Row { elements, .. } => {
+            f.write_str("row")?;
+            write!(f, "/{}", elements.len())
+        }
         ScalarExpr::FuncCall { func, args, .. } => {
             f.write_str("func")?;
             write!(f, "[{}]/{}", func.display_hint(), args.len())
@@ -843,7 +852,10 @@ fn write_scalar(f: &mut fmt::Formatter<'_>, expr: &ScalarExpr) -> fmt::Result {
             // one surfaces here.
             for step in path {
                 match step {
-                    FieldStep::Field(_) | FieldStep::Index(_) | FieldStep::IndexExpr(_) => {}
+                    FieldStep::Field(_)
+                    | FieldStep::Index(_)
+                    | FieldStep::IndexExpr(_)
+                    | FieldStep::Slice { .. } => {}
                 }
             }
             if cast.is_some() {
@@ -1055,6 +1067,8 @@ mod tests {
                 select_span: sp(),
                 span: sp(),
                 hints: Vec::new(),
+                select_as: None,
+                tail: None,
             },
         ];
         for p in &plans {

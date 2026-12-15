@@ -120,6 +120,24 @@ pub(crate) fn literal_value_or_text(text: &str) -> String {
     string_literal_value(text).unwrap_or_else(|| text.trim().to_string())
 }
 
+/// The span of the value `properties` give the key `key`, compared
+/// without case and without a string key's quotes.
+pub(crate) fn property_value_span(
+    properties: &[crate::ast::AstTableProperty],
+    key: &str,
+    source: &str,
+) -> Option<crate::lexer::token::Span> {
+    properties
+        .iter()
+        .find(|property| {
+            source
+                .get(property.key_span.start as usize..property.key_span.end as usize)
+                .is_some_and(|text| literal_value_or_text(text).eq_ignore_ascii_case(key))
+        })
+        .and_then(|property| property.value.as_ref())
+        .map(|value| value.span())
+}
+
 /// [`literal_value_or_text`], with a quoted name read without its quotes.
 pub(crate) fn literal_value_or_name(text: &str) -> String {
     string_literal_value(text).unwrap_or_else(|| {
@@ -166,6 +184,19 @@ impl WrittenValue {
         };
         placeholders.iter().any(|p| p.overlaps(written))
     }
+}
+
+/// The value of the closed string literal written at `span`, decoded; `None`
+/// where it is no such literal, or a placeholder overlaps what writes its
+/// value (a render, a substitution, or a value the run does not know).
+pub(crate) fn literal_value_unfilled(
+    span: Span,
+    source: &str,
+    placeholders: &[Span],
+) -> Option<String> {
+    let written = WrittenValue::read(span, source)?;
+    let whole = 0..written.value.len();
+    (!written.filled(&whole, placeholders)).then_some(written.value)
 }
 
 /// The password of each URL the string literal written at `span` holds with

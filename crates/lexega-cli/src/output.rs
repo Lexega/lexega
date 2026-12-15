@@ -210,9 +210,10 @@ impl Thresholds {
         }
     }
 
-    /// Whether `finding` is at or above the level it is shown at.
+    /// Whether `finding` is shown: at or above the level it is shown at,
+    /// or one a policy blocks at a place, whatever its level.
     pub fn shows(&self, finding: &analyzer::RuleMatch) -> bool {
-        finding.risk_level() >= self.of(finding)
+        finding.risk_level() >= self.of(finding) || finding.policy_blocks()
     }
 }
 
@@ -236,24 +237,29 @@ impl Default for BelowThresholds {
 impl BelowThresholds {
     /// Count each of `report`'s findings and context entries below the
     /// level `thresholds` shows it at.
+    /// A finding a policy blocks is shown whatever its level.
     pub fn count(&mut self, report: &analyzer::AnalysisReport, thresholds: Thresholds) {
-        self.findings.count(
+        let findings = || {
             report
                 .findings
                 .iter()
-                .filter(|finding| !finding.is_change()),
+                .filter(|finding| !finding.policy_blocks())
+        };
+        let context = || report.context.iter().filter(|entry| !entry.policy_blocks());
+        self.findings.count(
+            findings().filter(|finding| !finding.is_change()),
             thresholds.findings,
         );
         self.change.count(
-            report.findings.iter().filter(|finding| finding.is_change()),
+            findings().filter(|finding| finding.is_change()),
             thresholds.change,
         );
         self.findings.count_context(
-            report.context.iter().filter(|entry| !entry.is_change()),
+            context().filter(|entry| !entry.is_change()),
             thresholds.findings,
         );
         self.change.count_context(
-            report.context.iter().filter(|entry| entry.is_change()),
+            context().filter(|entry| entry.is_change()),
             thresholds.change,
         );
     }
@@ -325,6 +331,15 @@ pub(crate) fn already_at_base_sentences(left_out: analyzer::AlreadyAtBase) -> Ve
 }
 
 /// The Markdown marker of a level.
+/// `findings` entries listed at `places` places, as a total says it: the
+/// places named where an entry is listed at more than one.
+pub fn findings_and_places(findings: usize, places: usize) -> String {
+    match places > findings {
+        true => format!("{findings} ({places} places)"),
+        false => findings.to_string(),
+    }
+}
+
 pub fn risk_icon(level: analyzer::RiskLevel) -> &'static str {
     match level {
         analyzer::RiskLevel::Critical => "🔴",
@@ -1068,7 +1083,10 @@ pub fn print_fact_explanation(report: &analyzer::AnalysisReport, _source: &str, 
             if !ctes.is_empty() {
                 println!("  CTEs Defined ({}):", ctes.len());
                 for scope in &ctes {
-                    if let ScopeKind::Cte { name, recursive } = &scope.kind {
+                    if let ScopeKind::Cte {
+                        name, recursive, ..
+                    } = &scope.kind
+                    {
                         let rec = if *recursive { " (RECURSIVE)" } else { "" };
                         println!("    - {}{}", name.raw, rec);
                         let bases: Vec<String> = scope
@@ -1118,6 +1136,8 @@ pub fn print_fact_explanation(report: &analyzer::AnalysisReport, _source: &str, 
                     ScopeKind::InSubquery => "in_subquery".to_string(),
                     ScopeKind::ExistsSubquery => "exists_subquery".to_string(),
                     ScopeKind::LateralSubquery => "lateral_subquery".to_string(),
+                    ScopeKind::QuantifiedSubquery => "quantified_subquery".to_string(),
+                    ScopeKind::FunctionInputSubquery => "function_input_subquery".to_string(),
                 };
                 println!("    - {}:", kind_label);
                 if !scope.tables.is_empty() {
@@ -1212,8 +1232,8 @@ pub fn print_fact_explanation(report: &analyzer::AnalysisReport, _source: &str, 
             if let Some(target) = priv_facts.target.as_ref() {
                 println!("    target: {:?} {}", target.kind, target.name.canonical);
             }
-            if !priv_facts.grantees.is_empty() {
-                println!("    grantees: {}", priv_facts.grantees.len());
+            for grantee in &priv_facts.grantees {
+                println!("    grantee: {:?} {}", grantee.kind, grantee.name.raw);
             }
         }
         if let Some(policy) = facts.policy.as_ref() {

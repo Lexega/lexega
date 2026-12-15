@@ -190,6 +190,18 @@ pub struct SarifResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub partial_fingerprints: Option<BTreeMap<String, String>>,
+    /// The exception that lifts the policy's block at the result's place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppressions: Option<Vec<SarifSuppression>>,
+}
+
+/// A result suppressed outside the SARIF file: by an exception the run's
+/// policy granted.
+#[derive(Debug, Clone, Serialize)]
+pub struct SarifSuppression {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub justification: Option<String>,
 }
 
 /// Message with text
@@ -352,7 +364,7 @@ impl SarifMessage {
 /// identity. SARIF consumers (GitHub Code Scanning in particular) match
 /// alerts across uploads on these values — bump the version suffix if the
 /// hash inputs ever change, so old and new fingerprints don't false-match.
-const FINDING_FINGERPRINT_KEY: &str = "lexegaFinding/v1";
+const FINDING_FINGERPRINT_KEY: &str = "lexegaFinding/v2";
 
 /// Collapse whitespace runs to single spaces so reformatting a statement
 /// doesn't change its identity.
@@ -360,10 +372,13 @@ fn normalize_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Stable identity for a finding: rule + file + normalized statement text.
-/// Line/column are deliberately excluded — the point of the fingerprint is
-/// that alerts survive code moving up or down the file. Two findings with
-/// the same inputs are disambiguated later by an ordinal suffix.
+/// Stable identity for a finding's place: rule + file + the place's
+/// `identity` (the routine whose body holds its statement and the
+/// statement's whole quoted text), else its normalized preview, else the
+/// message. Line/column are deliberately excluded — the point of the
+/// fingerprint is that alerts survive code moving up or down the file. Two
+/// places with the same inputs are disambiguated later by an ordinal
+/// suffix.
 ///
 /// `pub`: this is the canonical finding identity, shared by the SARIF and
 /// GitLab emitters and by anything that ingests their output — never
@@ -374,6 +389,7 @@ fn normalize_whitespace(s: &str) -> String {
 pub fn finding_fingerprint(
     rule_id: &str,
     file_path: &str,
+    identity: Option<&str>,
     statement: Option<&str>,
     message: &str,
 ) -> String {
@@ -384,9 +400,10 @@ pub fn finding_fingerprint(
     hasher.update([0u8]);
     // Statement text is the most stable witness; the message (which carries
     // object names and specifics) is the fallback when no preview exists.
-    let body = match statement {
-        Some(s) => normalize_whitespace(s),
-        None => normalize_whitespace(message),
+    let body = match (identity, statement) {
+        (Some(identity), _) => identity.to_string(),
+        (None, Some(s)) => normalize_whitespace(s),
+        (None, None) => normalize_whitespace(message),
     };
     hasher.update(body.as_bytes());
     format!("{:x}", hasher.finalize())
@@ -490,6 +507,10 @@ pub(super) struct EvidencePlace {
     pub(super) line: usize,
     pub(super) utf16_column: Option<usize>,
     pub(super) preview: Option<String>,
+    /// What the run's policy did there, where it decided it.
+    pub(super) action: Option<super::PlaceAction>,
+    /// The place's identity beside its rule and file.
+    pub(super) identity: Option<String>,
 }
 
 /// Where `evidence` points, read from its `location` (`path:line:column`)
@@ -499,6 +520,8 @@ fn evidence_place(evidence: &super::RiskEvidence) -> Option<EvidencePlace> {
         location: Some(location),
         position,
         statement_preview,
+        policy_action,
+        identity,
         ..
     } = evidence
     else {
@@ -512,7 +535,56 @@ fn evidence_place(evidence: &super::RiskEvidence) -> Option<EvidencePlace> {
         line,
         utf16_column: position.map(|at| at.utf16_column),
         preview: statement_preview.clone(),
+        action: policy_action.clone(),
+        identity: identity.clone(),
     })
+}
+
+/// What the run's policy did at the first rule-match place of `finding`
+/// that says, where one does.
+pub(super) fn first_action(finding: &RuleMatch) -> Option<super::PlaceAction> {
+    finding
+        .evidence()
+        .iter()
+        .find_map(|evidence| match evidence {
+            super::RiskEvidence::RuleMatch { policy_action, .. } => policy_action.clone(),
+            super::RiskEvidence::TableReference { .. }
+            | super::RiskEvidence::PredicateInfo { .. } => None,
+        })
+}
+
+/// A result's level: what the run's policy did at its place, where it
+/// decided it (a place it blocks is an error, one it warns on a warning,
+/// one it allows a note); else, and for a place an exception lifts, the
+/// finding's severity.
+fn result_level(level: RiskLevel, action: Option<&super::PlaceAction>) -> &'static str {
+    match action {
+        Some(super::PlaceAction::Blocked) => "error",
+        Some(super::PlaceAction::Warned) => "warning",
+        Some(super::PlaceAction::Allowed) => "note",
+        Some(super::PlaceAction::Excepted { .. }) | None => risk_level_to_sarif_level(level),
+    }
+}
+
+/// A result's suppressions: the exception that lifts the policy's block at
+/// its place, where one does.
+fn suppressions_of(action: Option<&super::PlaceAction>) -> Option<Vec<SarifSuppression>> {
+    match action {
+        Some(super::PlaceAction::Excepted {
+            exception_id,
+            reason,
+        }) => Some(vec![SarifSuppression {
+            kind: "external".to_string(),
+            justification: Some(match reason {
+                Some(reason) => format!("{exception_id}: {reason}"),
+                None => exception_id.clone(),
+            }),
+        }]),
+        Some(
+            super::PlaceAction::Blocked | super::PlaceAction::Warned | super::PlaceAction::Allowed,
+        )
+        | None => None,
+    }
 }
 
 /// Where a finding's first located evidence points.
@@ -564,6 +636,14 @@ pub(super) fn get_statement_preview(finding: &RuleMatch) -> Option<String> {
         }
     }
     None
+}
+
+/// The identity of the first place of `finding` that has one.
+pub(super) fn get_identity(finding: &RuleMatch) -> Option<&str> {
+    finding
+        .evidence()
+        .iter()
+        .find_map(super::RiskEvidence::identity)
 }
 
 /// Get tags for a finding type
@@ -675,17 +755,25 @@ pub fn to_sarif(report: &AnalysisReport, run: &ToolRun<'_>) -> SarifReport {
                 line,
                 utf16_column,
                 preview,
+                action,
+                identity,
             } in all_locations
             {
                 // Fingerprint the raw path, before any URI formatting: the
                 // GitLab emitter hashes the path as recorded in evidence,
                 // and identity must match across surfaces.
-                let fingerprint =
-                    finding_fingerprint(&rule_id, &path, preview.as_deref(), finding.message());
+                let fingerprint = finding_fingerprint(
+                    &rule_id,
+                    &path,
+                    identity.as_deref(),
+                    preview.as_deref(),
+                    finding.message(),
+                );
 
                 results.push(SarifResult {
                     rule_id: rule_id.clone(),
-                    level: risk_level_to_sarif_level(level).to_string(),
+                    level: result_level(level, action.as_ref()).to_string(),
+                    suppressions: suppressions_of(action.as_ref()),
                     message: SarifMessage::new(finding.message()),
                     locations: vec![SarifLocation {
                         physical_location: SarifPhysicalLocation {
@@ -733,13 +821,16 @@ pub fn to_sarif(report: &AnalysisReport, run: &ToolRun<'_>) -> SarifReport {
             let fingerprint = finding_fingerprint(
                 &rule_id,
                 &finding_file_path,
+                get_identity(finding),
                 get_statement_preview(finding).as_deref(),
                 finding.message(),
             );
 
+            let action = first_action(finding);
             results.push(SarifResult {
                 rule_id: rule_id.clone(),
-                level: risk_level_to_sarif_level(level).to_string(),
+                level: result_level(level, action.as_ref()).to_string(),
+                suppressions: suppressions_of(action.as_ref()),
                 message: SarifMessage::new(finding.message()),
                 locations: vec![SarifLocation {
                     physical_location: SarifPhysicalLocation {
@@ -859,10 +950,17 @@ pub fn to_sarif(report: &AnalysisReport, run: &ToolRun<'_>) -> SarifReport {
             // Statements of the report that were not read whole (sqlcmd
             // commands apart), each at its line where the report names its
             // file.
-            let unread: Vec<usize> = report
+            // Each with why, where the analysis says.
+            let unread: Vec<(usize, Option<String>)> = report
                 .not_read()
                 .iter()
-                .map(|not_read| not_read.line_number())
+                .map(|not_read| {
+                    let why = match not_read {
+                        super::NotRead::Incomplete(incomplete) => incomplete.causes_said(),
+                        super::NotRead::Skipped(_) => None,
+                    };
+                    (not_read.line_number(), why)
+                })
                 .collect();
             (!unread.is_empty()).then(|| SarifNotification {
                 descriptor: SarifNotificationDescriptor {
@@ -876,8 +974,8 @@ pub fn to_sarif(report: &AnalysisReport, run: &ToolRun<'_>) -> SarifReport {
                     .flat_map(|path| {
                         unread
                             .iter()
-                            .filter(|line| **line > 0)
-                            .map(|line| SarifLocation {
+                            .filter(|(line, _)| *line > 0)
+                            .map(|(line, why)| SarifLocation {
                                 physical_location: SarifPhysicalLocation {
                                     artifact_location: artifact_location(path.clone(), &uri_base),
                                     region: Some(SarifRegion {
@@ -888,7 +986,7 @@ pub fn to_sarif(report: &AnalysisReport, run: &ToolRun<'_>) -> SarifReport {
                                         snippet: None,
                                     }),
                                 },
-                                message: None,
+                                message: why.as_deref().map(SarifMessage::new),
                             })
                     })
                     .collect(),
@@ -996,9 +1094,7 @@ mod tests {
             scope: Some("statement".to_string()),
             statement_line_number: Some(15),
             statement_lines: None,
-            topic_key: Some("correctness.null_logic_not_in".to_string()),
             source: None,
-            contributors: None,
             parent_context: None,
             evidence: vec![RiskEvidence::RuleMatch {
                 finding_type: "SelectStatement".to_string(),
@@ -1018,6 +1114,9 @@ mod tests {
                 subject: None,
                 assumed_role: None, // Test doesn't need role context
                 message: None,
+                policy_action: None,
+                within: None,
+                identity: None,
             }],
             scan_type: None,
             affected_tables: None,
@@ -1289,9 +1388,7 @@ mod tests {
             scope: Some("statement".to_string()),
             statement_line_number: Some(line),
             statement_lines: None,
-            topic_key: None,
             source: None,
-            contributors: None,
             parent_context: None,
             evidence: vec![RiskEvidence::RuleMatch {
                 finding_type: "SelectStatement".to_string(),
@@ -1311,6 +1408,9 @@ mod tests {
                 subject: None,
                 assumed_role: None,
                 message: None,
+                policy_action: None,
+                within: None,
+                identity: None,
             }],
             scan_type: None,
             affected_tables: None,

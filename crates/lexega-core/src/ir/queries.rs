@@ -1048,9 +1048,11 @@ mod tests {
             columns: Vec::new(),
             alias_columns: Vec::new(),
             body_columns: Vec::new(),
+            lateral: false,
             hints: Vec::new(),
             node_id: nid(3),
             span: span(),
+            piped: false,
         };
         assert!(!outer.some_branch_has_where());
     }
@@ -1073,6 +1075,7 @@ mod tests {
                 complete: false,
                 unordered: 0,
                 unplaced: 0,
+                produced: 0,
                 span: span(),
             })],
             distinct: true,
@@ -1081,6 +1084,8 @@ mod tests {
             node_id: nid(2),
             select_span: span(),
             span: span(),
+            select_as: None,
+            tail: None,
         };
         let sorted = RelPlan::Sort {
             input: Box::new(project),
@@ -1111,6 +1116,7 @@ mod tests {
             node_id: nid(3),
             span: span(),
             clause_span: span(),
+            written: None,
         };
         assert!(join.has_implicit_cross_join());
 
@@ -1130,6 +1136,7 @@ mod tests {
             node_id: nid(3),
             span: span(),
             clause_span: span(),
+            written: None,
         };
         assert!(!explicit.has_implicit_cross_join());
     }

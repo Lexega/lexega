@@ -41,8 +41,8 @@ fn test_cross_database_multiple_statements() {
 
     let db_names: Vec<String> = report.summary.databases_accessed.iter().cloned().collect();
     assert!(
-        db_names.contains(&"DB1".to_string()) && db_names.contains(&"DB2".to_string()),
-        "Should contain both DB1 and DB2, got: {:?}",
+        db_names.contains(&"db1".to_string()) && db_names.contains(&"db2".to_string()),
+        "Should contain both databases as written, got: {:?}",
         db_names
     );
 }

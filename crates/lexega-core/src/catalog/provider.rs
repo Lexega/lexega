@@ -70,6 +70,13 @@ pub trait CatalogProvider: Send + Sync + fmt::Debug {
         }
     }
 
+    /// Normalize a column's name according to this platform's rules: as
+    /// [`Self::normalize_identifier`] does, where the platform compares a
+    /// column's name as it compares a table's.
+    fn normalize_column(&self, ident: &str) -> String {
+        self.normalize_identifier(ident)
+    }
+
     /// Whether the platform uses a three-level `database.schema.table` hierarchy.
     ///
     /// If `false`, the "database" level is typically called "project" (BigQuery)
@@ -162,6 +169,10 @@ impl CatalogProvider for BigQueryCatalogProvider {
     fn name(&self) -> &str {
         "bigquery"
     }
+    /// Column names are case-insensitive, quoted or not.
+    fn normalize_column(&self, ident: &str) -> String {
+        strip_quoting(ident.trim()).0.to_ascii_uppercase()
+    }
     fn display_name(&self) -> &str {
         "BigQuery"
     }
@@ -219,6 +230,10 @@ pub struct MySqlCatalogProvider;
 impl CatalogProvider for MySqlCatalogProvider {
     fn name(&self) -> &str {
         "mysql"
+    }
+    /// Column names are case-insensitive on every platform, quoted or not.
+    fn normalize_column(&self, ident: &str) -> String {
+        strip_quoting(ident.trim()).0.to_ascii_uppercase()
     }
     fn display_name(&self) -> &str {
         "MySQL"

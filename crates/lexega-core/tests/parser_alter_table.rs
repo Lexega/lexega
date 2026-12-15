@@ -1663,7 +1663,13 @@ fn an_action_kept_as_written_is_named_by_its_leading_words() {
         ),
         ("ENABLE KEYS", N::KeysState, mysql()),
         ("DISABLE KEYS", N::KeysState, mysql()),
-        ("DROP FEATURE deletionVectors", N::DropFeature, databricks()),
+        (
+            "DROP FEATURE deletionVectors",
+            N::DropFeature {
+                truncates_history: false,
+            },
+            databricks(),
+        ),
         (
             "ENABLE PREDICTIVE OPTIMIZATION",
             N::PredictiveOptimization,

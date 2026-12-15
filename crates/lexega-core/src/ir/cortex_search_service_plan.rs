@@ -80,7 +80,7 @@ pub fn lower_create_cortex_search_service_to_plan(
             if_exists: false,
         },
         embedding_model: dequote_text(source, s.embedding_model_span).zip(s.embedding_model_span),
-        has_source_query: s.source_query_span.is_some(),
+        has_source_query: s.query.is_some(),
         actions: Vec::new(),
         node_id: s.node_id,
         span: s.span,

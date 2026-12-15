@@ -2392,12 +2392,12 @@ fn parse_create_table_with_or_replace_temp_and_comment() {
 
 #[test]
 fn parse_create_table_persistence_follows_its_modifiers() {
-    use lexega_syntax::ast::AstTablePersistence::{Temporary, Transient};
+    use lexega_syntax::ast::AstTablePersistence::{Temporary, Transient, Volatile};
     let snowflake = [
         ("CREATE TABLE t (a INT)", None),
         ("CREATE TEMP TABLE t (a INT)", Some(Temporary)),
         ("CREATE TEMPORARY TABLE t (a INT)", Some(Temporary)),
-        ("CREATE VOLATILE TABLE t (a INT)", Some(Temporary)),
+        ("CREATE VOLATILE TABLE t (a INT)", Some(Volatile)),
         ("CREATE LOCAL TEMPORARY TABLE t (a INT)", Some(Temporary)),
         ("CREATE GLOBAL TEMP TABLE t (a INT)", Some(Temporary)),
         (

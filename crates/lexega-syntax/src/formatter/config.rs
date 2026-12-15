@@ -306,6 +306,12 @@ pub struct FormatterConfig {
 
     /// Skip formatting verification (for debugging)
     pub skip_verification: bool,
+
+    /// How the source's `{{`, `{%` and `{#` read: as Jinja, or as text
+    /// where the source is not a template. Set by the caller, never read
+    /// from a configuration file.
+    #[serde(skip)]
+    pub jinja: crate::lexer::JinjaDelimiters,
 }
 
 impl Default for FormatterConfig {
@@ -401,6 +407,7 @@ impl Default for FormatterConfig {
             jinja_content_indent_level: 1,
             jinja_preserve_original: false,
             skip_verification: false,
+            jinja: crate::lexer::JinjaDelimiters::Blocks,
         }
     }
 }

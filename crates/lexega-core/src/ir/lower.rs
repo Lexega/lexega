@@ -148,10 +148,10 @@ use super::plan::{
     OnConflict, Ordinality, OverridingValue, PivotValues, ProjectExpr, ProjectItem, ProjectStar,
     RelPlan, RelationAlias, RepeatedGroupKey, ResolvedFunc, ResolvedModel, ReturnedMerge,
     ReturnedStar, ReturnedStarRange, Returning, ReturningItem, RowsPerMatch, SampleKeyword,
-    SampleSize, ScanModifier, ScanTableHint, ScanTableHintKind, SetColumn, SetOpKind,
-    SetPairingKind, SlotColumn, SortKey, StarExclude, StarPathPart, StarQualifier, StarRename,
-    StarReplace, TableSample, TimeTravel, UnpivotColumn, UsingColumn, WindowCall, WindowFrame,
-    WithOffset,
+    SampleSize, ScanModifier, ScanTableHint, ScanTableHintKind, SetColumn, SetColumnMode,
+    SetOpKind, SetPairingKind, SlotColumn, SortKey, StarExclude, StarPathPart, StarQualifier,
+    StarRename, StarReplace, TableSample, TimeTravel, UnpivotColumn, UsingColumn, WindowCall,
+    WindowFrame, WithOffset,
 };
 use super::queries::RowStep;
 use super::scalar::{
@@ -1851,6 +1851,8 @@ enum ExprHead {
         distinct: bool,
         non_values: Vec<NonValueArg>,
     },
+    /// Operands: the elements.
+    Row,
     /// Operands: the operand of a simple `CASE`, each branch's condition
     /// and result, the `ELSE`.
     Case {
@@ -1888,7 +1890,8 @@ enum ExprHead {
         all: bool,
         negated: bool,
     },
-    /// Operands: the base, then each index expression of the path.
+    /// Operands: the base, then each index expression and slice bound of
+    /// the path.
     FieldAccess {
         path: Vec<PathStep>,
         cast: Option<SqlType>,
@@ -1914,8 +1917,10 @@ impl CalledFunc {
                 namespace,
                 ..
             } => CalledFunc::Unresolved {
-                name: IdentKey::new(raw_name),
-                namespace: namespace.as_deref().map(IdentKey::new),
+                name: IdentKey::new_as(raw_name, crate::dialect::NameKind::Routine),
+                namespace: namespace
+                    .as_deref()
+                    .map(|s| IdentKey::new_as(s, crate::dialect::NameKind::Relation)),
             },
         }
     }
@@ -1927,6 +1932,11 @@ enum PathStep {
     Field(String),
     Index(i64),
     Expr,
+    /// A slice, and which of its bounds are written: each is an operand.
+    Slice {
+        lower: bool,
+        upper: bool,
+    },
 }
 
 /// One expression node: what it is, and the class of each operand.
@@ -2140,6 +2150,10 @@ impl KeyExprs {
                 operands: self.operands([arg.as_mut()], walk)?,
                 head: ExprHead::UnaryOp(*op),
             },
+            ScalarExpr::Row { elements, .. } => ExprNode {
+                operands: self.operands(elements.iter_mut(), walk)?,
+                head: ExprHead::Row,
+            },
             ScalarExpr::FuncCall {
                 func,
                 args,
@@ -2276,9 +2290,15 @@ impl KeyExprs {
             ScalarExpr::FieldAccess {
                 base, path, cast, ..
             } => {
-                let indexes = path.iter_mut().filter_map(|step| match step {
-                    FieldStep::IndexExpr(index) => Some(index.as_mut()),
-                    FieldStep::Field(_) | FieldStep::Index(_) => None,
+                let indexes = path.iter_mut().flat_map(|step| {
+                    let (first, second) = match step {
+                        FieldStep::IndexExpr(index) => (Some(index.as_mut()), None),
+                        FieldStep::Slice { lower, upper } => {
+                            (lower.as_deref_mut(), upper.as_deref_mut())
+                        }
+                        FieldStep::Field(_) | FieldStep::Index(_) => (None, None),
+                    };
+                    first.into_iter().chain(second)
                 });
                 let operands =
                     self.operands(std::iter::once(base.as_mut()).chain(indexes), walk)?;
@@ -2288,6 +2308,10 @@ impl KeyExprs {
                         FieldStep::Field(name) => PathStep::Field(name.clone()),
                         FieldStep::Index(index) => PathStep::Index(*index),
                         FieldStep::IndexExpr(_) => PathStep::Expr,
+                        FieldStep::Slice { lower, upper } => PathStep::Slice {
+                            lower: lower.is_some(),
+                            upper: upper.is_some(),
+                        },
                     })
                     .collect();
                 ExprNode {
@@ -2500,6 +2524,9 @@ pub(crate) struct LowerCtx<'src> {
     /// written: a field, a precision, a modifier. Such an expression is
     /// never the same expression as another.
     partly_held: HashSet<Span>,
+    /// Each column lowered with a `(+)` after it, and the `(+)`'s span:
+    /// its table is an outer join's inner table.
+    outer_join_marks: Vec<(ColumnId, Span)>,
     allocator: ColumnIdAllocator,
     /// What the currently-lowered block binds an unqualified name to in
     /// every clause: a lambda parameter, a join's merged column, a
@@ -2634,6 +2661,13 @@ pub(crate) struct LowerCtx<'src> {
     /// Node ids of the `VALUES` lists in FROM whose every column is
     /// named: a name such a list does not give is no column of it.
     named_values: BTreeSet<crate::ast::NodeId>,
+    /// The scopes of the CTEs a FROM item has read by name.
+    cte_reads: BTreeSet<ScopeId>,
+    /// Node ids of the FROM items a `MATCH_RECOGNIZE` giving one row per
+    /// match wraps: the item's columns are the match's partition keys and
+    /// measures, each listed; a name it does not list is no column of it,
+    /// nor of the source it wraps, whose node it shares.
+    one_row_matches: BTreeSet<crate::ast::NodeId>,
     /// Node ids of the listing references whose body places only some of
     /// their columns: a star over one places its columns as far as
     /// `placed_columns` records them.
@@ -2743,6 +2777,9 @@ pub(crate) struct LowerCtx<'src> {
     /// The right sides of the joins written with `LATERAL` before their
     /// right side's reference (`LATERAL VIEW explode(…)`), by node.
     lateral_join_rights: BTreeSet<crate::ast::NodeId>,
+    /// The right sides of the joins written `CROSS APPLY` / `OUTER APPLY`,
+    /// by node.
+    apply_join_rights: BTreeSet<crate::ast::NodeId>,
     /// The FROM items whose `PIVOT` yields value columns the plan cannot
     /// name: its `IN` list is `ANY`, a subquery or templated.
     open_pivots: BTreeSet<crate::ast::NodeId>,
@@ -3971,8 +4008,8 @@ struct VersionNames {
 impl Default for VersionNames {
     fn default() -> Self {
         VersionNames {
-            stored: IdentKey::new("old"),
-            written: IdentKey::new("new"),
+            stored: IdentKey::new_as("old", crate::dialect::NameKind::TableAlias),
+            written: IdentKey::new_as("new", crate::dialect::NameKind::TableAlias),
         }
     }
 }
@@ -4128,6 +4165,8 @@ enum SetPairing {
     Names {
         kept: PairedNames,
         padded: bool,
+        /// The mode written before the operator.
+        mode: Option<SetColumnMode>,
     },
 }
 
@@ -4370,6 +4409,7 @@ impl<'src> LowerCtx<'src> {
             expr_depth: 0,
             alias_expansion_nodes: 0,
             partly_held: HashSet::new(),
+            outer_join_marks: Vec::new(),
             allocator: ColumnIdAllocator::new(),
             bindings: HashMap::new(),
             remembered: HashMap::new(),
@@ -4396,6 +4436,8 @@ impl<'src> LowerCtx<'src> {
             model_known_columns: BTreeMap::new(),
             listing_references: BTreeSet::new(),
             named_values: BTreeSet::new(),
+            cte_reads: BTreeSet::new(),
+            one_row_matches: BTreeSet::new(),
             unordered_references: BTreeSet::new(),
             pending_demands: Vec::new(),
             demand_slots: BTreeMap::new(),
@@ -4425,6 +4467,7 @@ impl<'src> LowerCtx<'src> {
             result_alias_columns: HashMap::new(),
             function_columns: HashMap::new(),
             lateral_join_rights: BTreeSet::new(),
+            apply_join_rights: BTreeSet::new(),
             open_pivots: BTreeSet::new(),
             positional: HashMap::new(),
             star_passages: HashMap::new(),
@@ -4499,7 +4542,7 @@ impl<'src> LowerCtx<'src> {
             node: target_node,
             table: target.clone(),
             alias,
-            name: IdentKey::new(&target.name),
+            name: IdentKey::new_as(&target.name, crate::dialect::NameKind::TableAlias),
             one_name,
             level: self.outer_alias_frames.len(),
             sources,
@@ -7667,6 +7710,7 @@ impl<'src> LowerCtx<'src> {
         let result = match stmt {
             AstStmt::Select(sel) => self.lower_select(sel),
             AstStmt::Perform(p) => self.lower_stmt(&p.query),
+            AstStmt::MssqlReceive(receive) => self.lower_receive(receive),
             AstStmt::SetSelect(set) => self.lower_set_select(set),
             AstStmt::Insert(ins) => self.lower_insert(ins),
             AstStmt::ReplaceInto(rep) => self.lower_replace_into(rep),
@@ -7697,6 +7741,87 @@ impl<'src> LowerCtx<'src> {
             AstStmt::AlterPgPolicy(p) => self.lower_alter_pg_policy(p),
             // A query psql's `\gexec` sends is read as the query.
             AstStmt::PsqlGexec(gexec) => self.lower_stmt(&gexec.query),
+            // The query an unload, an export, a cache or a directory write
+            // reads (a table's is `SELECT * FROM` it).
+            AstStmt::CopyIntoLocation {
+                source: Ok(source), ..
+            }
+            | AstStmt::Unload {
+                source: Ok(source), ..
+            } => match source {
+                crate::ast::AstUnloadSource::Subquery(query)
+                | crate::ast::AstUnloadSource::Table { query, .. } => self.lower_stmt(query),
+            },
+            AstStmt::BqExportData(export) => self.lower_stmt(&export.query),
+            // The query a Cortex search service indexes.
+            AstStmt::CreateCortexSearchService(service) => match &service.query {
+                Some(Ok(query)) => self.lower_stmt(query),
+                Some(Err(_)) | None => Err(LowerError::opaque(
+                    stmt.span(),
+                    OpaqueReason::NonSelectTopLevel,
+                )),
+            },
+            AstStmt::CopyIntoTable {
+                node_id,
+                span,
+                table_name,
+                load,
+                ..
+            } => self.lower_load(LoadParts {
+                table_name,
+                columns: &load.columns,
+                columns_span: load.columns_span,
+                column_match: load.column_match,
+                source: &load.source,
+                validate_span: load.validate_span,
+                schema_evolution_span: load.schema_evolution_span,
+                node_id: *node_id,
+                span: *span,
+            }),
+            AstStmt::CacheTable(cache) => match &cache.query {
+                Some(query) => self.lower_stmt(query),
+                None => Err(LowerError::opaque(
+                    stmt.span(),
+                    OpaqueReason::NonSelectTopLevel,
+                )),
+            },
+            // A Databricks `CACHE SELECT` reads its query, and a directory
+            // write the rows it writes.
+            AstStmt::DbxCommand(command) => {
+                use crate::ast::AstDbxCommandKind as K;
+                match &command.kind {
+                    K::CacheSelect { query } => self.lower_stmt(query),
+                    K::InsertDirectory {
+                        source: Some(query),
+                        ..
+                    } => self.lower_stmt(query),
+                    K::InsertDirectory { source: None, .. }
+                    | K::Tag { .. }
+                    | K::CreateWidget { .. }
+                    | K::RemoveWidget { .. }
+                    | K::ClearCache
+                    | K::ConvertToDelta { .. }
+                    | K::Reorg { .. }
+                    | K::Sync { .. }
+                    | K::Generate { .. }
+                    | K::CreateBloomFilterIndex { .. }
+                    | K::DropBloomFilterIndex { .. }
+                    | K::CreateRecipient { .. }
+                    | K::AlterRecipient { .. }
+                    | K::AlterProvider { .. }
+                    | K::Analyze { .. }
+                    | K::FsckRepair { .. }
+                    | K::RepairPrivileges { .. }
+                    | K::LoadData { .. }
+                    | K::CreatePolicy { .. }
+                    | K::DropPolicy { .. }
+                    | K::ListResources { .. }
+                    | K::AddResource { .. } => Err(LowerError::opaque(
+                        stmt.span(),
+                        OpaqueReason::NonSelectTopLevel,
+                    )),
+                }
+            }
             // PostgreSQL `COPY (<query>) TO ...` — the subquery
             // form recurses into the inner query so its `tables_read`
             // surfaces through the IR fold. The `COPY <table> FROM
@@ -7899,7 +8024,7 @@ impl<'src> LowerCtx<'src> {
         &mut self,
         p: &crate::ast::AstCreateRowAccessPolicy,
     ) -> Result<RelPlan, LowerError> {
-        let policy_name = self.ident_at(p.policy_name_span);
+        let policy_name = self.ident_at(p.policy_name_span, crate::dialect::NameKind::Relation);
         // Snowflake form: `(params) RETURNS BOOLEAN -> body`.
         // BigQuery form: `... FILTER USING (filter_expr)`.
         // `parameters` is the typed Snowflake signature; BigQuery
@@ -7932,7 +8057,7 @@ impl<'src> LowerCtx<'src> {
         p: &crate::ast::AstAlterRowAccessPolicy,
     ) -> Result<RelPlan, LowerError> {
         use crate::ast::AstAlterRowAccessPolicyActionKind;
-        let policy_name = self.ident_at(p.name_span);
+        let policy_name = self.ident_at(p.name_span, crate::dialect::NameKind::Relation);
         // ALTER ROW ACCESS POLICY does not restate the signature,
         // so the body's column refs lower without a parameter
         // scope. Parameter binding is empty; refs fall through
@@ -7966,7 +8091,7 @@ impl<'src> LowerCtx<'src> {
         &mut self,
         p: &crate::ast::AstCreateMaskingPolicy,
     ) -> Result<RelPlan, LowerError> {
-        let policy_name = self.ident_at(p.policy_name_span);
+        let policy_name = self.ident_at(p.policy_name_span, crate::dialect::NameKind::Relation);
         let parameters: Vec<(IdentKey, Span)> = p
             .parameters
             .iter()
@@ -7990,7 +8115,7 @@ impl<'src> LowerCtx<'src> {
         p: &crate::ast::AstAlterMaskingPolicy,
     ) -> Result<RelPlan, LowerError> {
         use crate::ast::AstAlterMaskingPolicyActionKind;
-        let policy_name = self.ident_at(p.name_span);
+        let policy_name = self.ident_at(p.name_span, crate::dialect::NameKind::Relation);
         let parameters: Vec<(IdentKey, Span)> = Vec::new();
         let body = match &p.action.kind {
             AstAlterMaskingPolicyActionKind::SetBody { body, .. } => {
@@ -8019,7 +8144,7 @@ impl<'src> LowerCtx<'src> {
         &mut self,
         p: &crate::ast::AstCreatePgPolicy,
     ) -> Result<RelPlan, LowerError> {
-        let policy_name = self.ident_at(p.policy_name);
+        let policy_name = self.ident_at(p.policy_name, crate::dialect::NameKind::Relation);
         let table_ref = self.pg_policy_table_ref(p.table_name);
         let parameters = self.pg_policy_target_columns(&table_ref);
         // PG POLICY USING / WITH CHECK predicates share the
@@ -8030,7 +8155,10 @@ impl<'src> LowerCtx<'src> {
         let saved_from_source_order = self.from_source_order.clone();
 
         let mut param_ids = Vec::with_capacity(parameters.len());
-        let table_alias = Some(IdentKey::new(&table_ref.name));
+        let table_alias = Some(IdentKey::new_as(
+            &table_ref.name,
+            crate::dialect::NameKind::TableAlias,
+        ));
         for (name, span) in &parameters {
             let cid = self.alloc_table_col(p.node_id, name.as_str(), *span);
             param_ids.push(cid);
@@ -8081,7 +8209,7 @@ impl<'src> LowerCtx<'src> {
         p: &crate::ast::AstAlterPgPolicy,
     ) -> Result<RelPlan, LowerError> {
         use crate::ast::AlterPgPolicyAction;
-        let policy_name = self.ident_at(p.policy_name);
+        let policy_name = self.ident_at(p.policy_name, crate::dialect::NameKind::Relation);
         let table_ref = self.pg_policy_table_ref(p.table_name);
         match &p.action {
             AlterPgPolicyAction::Modify {
@@ -8095,7 +8223,10 @@ impl<'src> LowerCtx<'src> {
                 let saved_from_source_order = self.from_source_order.clone();
 
                 let mut param_ids = Vec::with_capacity(parameters.len());
-                let table_alias = Some(IdentKey::new(&table_ref.name));
+                let table_alias = Some(IdentKey::new_as(
+                    &table_ref.name,
+                    crate::dialect::NameKind::TableAlias,
+                ));
                 for (name, span) in &parameters {
                     let cid = self.alloc_table_col(p.node_id, name.as_str(), *span);
                     param_ids.push(cid);
@@ -8221,6 +8352,7 @@ impl<'src> LowerCtx<'src> {
                 kind: CreateAsKind::Table {
                     transient: false,
                     temp,
+                    select_into: true,
                 },
                 columns: None,
                 body: Some(Box::new(inner)),
@@ -8244,6 +8376,11 @@ impl<'src> LowerCtx<'src> {
     /// [`Self::lower_select_from`] only: the clauses before and after the
     /// FROM are lowered in frames of their own.
     fn lower_select_body(&mut self, sel: &AstSelect) -> Result<RelPlan, LowerError> {
+        // The plan holds no privacy clause: the noise it adds and the groups
+        // it drops are not read.
+        if sel.privacy.is_some() {
+            self.partly_held.insert(sel.span);
+        }
         self.enter_select_body(sel)?;
         let from_plan = self.lower_select_from(sel)?;
         self.finish_written_select(sel, from_plan)
@@ -8269,20 +8406,10 @@ impl<'src> LowerCtx<'src> {
         // carries a dedicated OpaqueReason.
         self.reject_unsupported_select_features(sel)?;
 
-        // Lower non-relational sibling-tier facts
-        // before any rejection that consumes them, so a partially-
-        // populated `StatementFacts` survives an OpaqueContent
-        // fallback. Populated here:
-        // for_update, output_format, into_vars,
-        // select_as, pre_limit_extensions,
-        // post_locking_extensions, jinja_fragments.
-        self.extract_for_update_facts(sel)?;
-        self.extract_output_format_fact(sel);
-        self.extract_into_vars_facts(sel);
+        // Lower the file export and the clause-level template fragments,
+        // which bind the statement and no relation, before any rejection
+        // that consumes them, so they survive an OpaqueContent fallback.
         self.extract_file_export_fact(sel);
-        self.extract_select_as_fact(sel.select_as_qualifier);
-        self.extract_pre_limit_extensions_fact(sel);
-        self.extract_post_locking_extensions_fact(sel);
         self.extract_statement_fragments_fact(sel);
 
         // Clear `from_scope` at SELECT-body entry so a sibling CTE
@@ -8372,18 +8499,44 @@ impl<'src> LowerCtx<'src> {
     }
 
     /// A FROM list, `first` and the `rest`: each item lowered, the items
-    /// joined as a comma joins them.
+    /// joined as a comma joins them. Databricks writes `LATERAL VIEW`s after
+    /// the whole list, and the parser keeps them on the last item's chain:
+    /// they join the rows of every item.
     fn lower_from_list(
         &mut self,
         first: &FromItem,
         rest: &[FromItem],
     ) -> Result<RelPlan, LowerError> {
         {
-            let mut plan = self.lower_from_item(first)?;
-            for item in rest {
-                let right = self.lower_from_item(item)?;
+            let list_start = ScopeMark {
+                entries: self.from_scope.len(),
+                sources: self.from_source_order.len(),
+            };
+            let views: &[Box<AstJoin>] = match rest.last().map(|item| &item.kind) {
+                Some(FromItemKind::TableRef(last)) => {
+                    let trailing = last
+                        .joins
+                        .iter()
+                        .rev()
+                        .take_while(|join| join.lateral_view_span.is_some())
+                        .count();
+                    &last.joins[last.joins.len() - trailing..]
+                }
+                Some(FromItemKind::JinjaBlock(_) | FromItemKind::JinjaTableName(_)) | None => &[],
+            };
+            let mut plan = self.lower_from_item(first, None)?;
+            for (at, item) in rest.iter().enumerate() {
+                let before_views = (at + 1 == rest.len()).then_some(views.len());
+                let right = self.lower_from_item(item, before_views)?;
                 let span = merge_spans(plan.span(), right.span());
                 let clause_span = right.span();
+                // `, LATERAL ( … )` / `, LATERAL f( … )` reads the items
+                // before it: no cartesian product.
+                let lateral = matches!(
+                    &right,
+                    RelPlan::DerivedTable { lateral: true, .. }
+                        | RelPlan::TableFunction { lateral: true, .. }
+                );
                 plan = RelPlan::Join {
                     left: Box::new(plan),
                     right: Box::new(right),
@@ -8394,13 +8547,17 @@ impl<'src> LowerCtx<'src> {
                     merges: JoinMerges::none(),
                     natural: false,
                     directed: false,
-                    lateral: false,
+                    lateral,
                     origin: crate::ir::JoinOrigin::Comma,
                     node_id: item.node_id,
                     span,
                     clause_span,
                     hints: Vec::new(),
+                    written: None,
                 };
+            }
+            for view in views {
+                plan = self.lower_join(plan, list_start, view, false, true)?;
             }
             Ok(plan)
         }
@@ -8462,7 +8619,10 @@ impl<'src> LowerCtx<'src> {
             let mut scope: HashMap<IdentKey, crate::ast::AstWindowSpec> =
                 HashMap::with_capacity(wc.definitions.len());
             for def in &wc.definitions {
-                let key = IdentKey::new(slice_span(self.source, def.name_span).unwrap_or(""));
+                let key = IdentKey::new_as(
+                    slice_span(self.source, def.name_span).unwrap_or(""),
+                    crate::dialect::NameKind::Column,
+                );
                 scope.insert(key, def.window_spec.clone());
             }
             self.named_window_defs.push(scope);
@@ -8534,13 +8694,14 @@ impl<'src> LowerCtx<'src> {
                 let mut sort_aliases = alias_map.clone();
                 let mut keys: Vec<SortKey> = Vec::with_capacity(order_by.items.len());
                 for item in &order_by.items {
-                    let aliases = sort_aliases.for_sort_key(&item.expr);
-                    keys.push(SortKey {
-                        expr: self.lower_expr(&item.expr, Some(aliases))?,
-                        ascending: item.asc.unwrap_or(true),
-                        nulls_first: item.nulls_first,
-                        span: item.span,
-                    });
+                    let expr = match self.sort_key_position(&item.expr, &select_items) {
+                        Some(read) => read,
+                        None => {
+                            let aliases = sort_aliases.for_sort_key(&item.expr);
+                            self.lower_expr(&item.expr, Some(aliases))?
+                        }
+                    };
+                    keys.push(self.sort_key(item, expr));
                 }
                 Some(keys)
             }
@@ -8550,6 +8711,7 @@ impl<'src> LowerCtx<'src> {
 
         self.push_no_agg_frame();
         self.push_no_window_frame();
+        let enclosing_marks = std::mem::take(&mut self.outer_join_marks);
         let where_predicate = match block.where_clause {
             Some(where_clause) => Some(self.lower_expr(
                 where_clause.expr,
@@ -8557,6 +8719,9 @@ impl<'src> LowerCtx<'src> {
             )?),
             None => None,
         };
+        let where_marks = std::mem::replace(&mut self.outer_join_marks, enclosing_marks);
+        let (where_predicate, from_plan) =
+            place_outer_joins(where_predicate, from_plan, &where_marks, &self.columns);
         self.pop_no_window_frame();
         self.pop_no_agg_frame();
         debug_assert!(self.aggregate_sinks.is_empty());
@@ -8831,6 +8996,11 @@ impl<'src> LowerCtx<'src> {
             RelPlan::Aggregate {
                 input: Box::new(after_where),
                 grouping,
+                written_grouping: match block.group_by {
+                    Some(BlockGrouping::Written(gb)) => self.written_grouping(gb).map(Box::new),
+                    Some(BlockGrouping::LeadingItems { .. } | BlockGrouping::Exprs { .. })
+                    | None => None,
+                },
                 aggregates,
                 having: having_in_place,
                 output_columns,
@@ -8928,6 +9098,7 @@ impl<'src> LowerCtx<'src> {
                         span,
                         clause_span,
                         hints: Vec::new(),
+                        written: None,
                     }
                 });
 
@@ -8939,6 +9110,23 @@ impl<'src> LowerCtx<'src> {
             })
             .collect();
         projection_items.splice(0..0, key_items);
+        let select_as = self.select_as_of(block.select_as_qualifier);
+        let tail = match block.written {
+            Some(sel) => self.block_tail(sel)?,
+            None => None,
+        };
+        let written = |span: Span| slice_span(self.source, span).unwrap_or("").to_string();
+        let hints = block
+            .written
+            .into_iter()
+            .flat_map(|sel| &sel.optimizer_hints)
+            .map(|hint| super::plan::Hint {
+                text: written(hint.span),
+                name: written(hint.name),
+                arguments: hint.arguments.iter().map(|at| written(*at)).collect(),
+                span: hint.span,
+            })
+            .collect();
         let project_plan = RelPlan::Project {
             input: Box::new(after_generators),
             items: projection_items,
@@ -8947,7 +9135,9 @@ impl<'src> LowerCtx<'src> {
             node_id: block.node_id,
             select_span: block.select_span,
             span: block.span,
-            hints: Vec::new(),
+            hints,
+            select_as,
+            tail,
         };
 
         // Stack lifted Filters (alias-bearing WHERE / HAVING /
@@ -9465,6 +9655,7 @@ impl<'src> LowerCtx<'src> {
                 ctes,
                 body: Box::new(body),
                 recursive: first.recursive_span.is_some(),
+                xml_namespaces: self.xml_namespaces_of(first),
                 node_id: first.node_id,
                 span: chain.root.span(),
                 hints: Vec::new(),
@@ -9641,8 +9832,15 @@ impl<'src> LowerCtx<'src> {
         let alias = alias
             .or(wrapper_alias)
             .map(|alias| self.relation_alias(alias.span));
-        let derived =
-            self.derived_table_source(inner, alias, Vec::new(), from_item_node, column_node, span);
+        let derived = self.derived_table_source(
+            inner,
+            alias,
+            Vec::new(),
+            from_item_node,
+            column_node,
+            span,
+            DerivedOrigin::Piped,
+        );
         let mut carried = Vec::with_capacity(names.len());
         for (qualifier, source) in names {
             carried.push(NameToCarry {
@@ -9686,10 +9884,12 @@ impl<'src> LowerCtx<'src> {
                 this.with_own_names(|this| this.lower_pipe_node(&call.below, ctes))
             })
             .unwrap_or_else(|e| e.into_terminal(crate::ast::NodeId::new(0)));
+        // The rows before `|> CALL` are the function's input.
         let first = ScalarExpr::ScalarSubquery {
             subquery: Box::new(input),
             correlates_with: vec![],
             span: call.below.span(),
+            function_input: true,
         };
         let lowered = self.lower_function_call(call.call, None, Some(first))?;
         let tail = crate::ast::AstTableFunctionTail::default();
@@ -9770,6 +9970,7 @@ impl<'src> LowerCtx<'src> {
         let mut order_by = block.order_by.map(BlockOrder::Written);
         let mut group_by = None;
         let mut window_clause = None;
+        let mut select_as_qualifier = None;
         let projection = match &block.projection {
             None => BlockProjection::Star(ImpliedStar {
                 node_id: self.synthetic_nodes.next(),
@@ -9778,7 +9979,7 @@ impl<'src> LowerCtx<'src> {
             }),
             Some(PipeProjection::Select(select)) => {
                 window_clause = select.window.as_ref();
-                self.extract_select_as_fact(select.as_qualifier);
+                select_as_qualifier = select.as_qualifier;
                 group_by = match &select.group_by {
                     None => None,
                     Some(AstPipeGrouping::Keys { keys, span, .. }) => {
@@ -9839,6 +10040,8 @@ impl<'src> LowerCtx<'src> {
             None => (None, None),
         };
         let select = SelectBlock {
+            written: None,
+            select_as_qualifier,
             node_id,
             span: block.span,
             select_span: block.select_span,
@@ -9948,11 +10151,11 @@ impl<'src> LowerCtx<'src> {
                 SetPairingKind::Position,
                 self.set_columns_by_position(&branches),
             ),
-            SetPairing::Names { kept, padded } => {
+            SetPairing::Names { kept, padded, mode } => {
                 let known = self.branch_names(&branches);
                 let names = kept_names(&branches, &known, kept);
                 (
-                    SetPairingKind::Name,
+                    SetPairingKind::Name { mode: *mode },
                     self.set_columns_named(&branches, &known, &names, *padded),
                 )
             }
@@ -10015,12 +10218,7 @@ impl<'src> LowerCtx<'src> {
             let mut key_err: Option<LowerError> = None;
             for item in &order_by.items {
                 match self.lower_expr(&item.expr, Some(&alias_map)) {
-                    Ok(expr) => keys.push(SortKey {
-                        expr,
-                        ascending: item.asc.unwrap_or(true),
-                        nulls_first: item.nulls_first,
-                        span: item.span,
-                    }),
+                    Ok(expr) => keys.push(self.sort_key(item, expr)),
                     Err(e) => {
                         key_err = Some(e);
                         break;
@@ -10129,6 +10327,7 @@ impl<'src> LowerCtx<'src> {
                 ctes,
                 body: Box::new(body),
                 recursive,
+                xml_namespaces: self.xml_namespaces_of(with_clause),
                 node_id: with_clause.node_id,
                 span,
                 hints: Vec::new(),
@@ -10209,6 +10408,11 @@ impl<'src> LowerCtx<'src> {
         else {
             return SetPairing::Position;
         };
+        let written = mode.map(|mode| match mode.kind {
+            AstSetModeKind::Inner => SetColumnMode::Inner,
+            AstSetModeKind::Full => SetColumnMode::Full,
+            AstSetModeKind::Left => SetColumnMode::Left,
+        });
         // A `BY NAME` (or `STRICT CORRESPONDING`, which pairs as it does)
         // with no mode takes the dialect's.
         let plain_by_name = mode.is_none()
@@ -10243,7 +10447,11 @@ impl<'src> LowerCtx<'src> {
             Some(AstSetModeKind::Full | AstSetModeKind::Left) => true,
             Some(AstSetModeKind::Inner) | None => false,
         };
-        SetPairing::Names { kept, padded }
+        SetPairing::Names {
+            kept,
+            padded,
+            mode: written,
+        }
     }
 
     /// The columns each of `branches` knows, with their names.
@@ -10379,6 +10587,7 @@ impl<'src> LowerCtx<'src> {
                 ctes,
                 body: Box::new(body),
                 recursive,
+                xml_namespaces: self.xml_namespaces_of(with_clause),
                 node_id: with_clause.node_id,
                 span,
                 hints: Vec::new(),
@@ -10420,8 +10629,15 @@ impl<'src> LowerCtx<'src> {
                     // slots and a sibling CteRef resolve onto
                     // the wrong binding.
                     let scope = self.alloc_scope();
-                    let binding = self.lower_cte(cte, scope, recursive)?;
-                    let name_key = self.ident_at(cte.name.span);
+                    let binding = self.lower_cte(CteParts::of(cte), scope, recursive)?;
+                    // The plan holds no recursion limit, search order or
+                    // cycle check of a CTE.
+                    if cte.recursion_limit.is_some() || cte.search.is_some() || cte.cycle.is_some()
+                    {
+                        self.partly_held.insert(cte.span);
+                    }
+                    let name_key =
+                        self.ident_at(cte.name.span, crate::dialect::NameKind::TableAlias);
                     let declared_column_names = binding
                         .declared_columns
                         .as_ref()
@@ -10468,6 +10684,283 @@ impl<'src> LowerCtx<'src> {
         Ok(())
     }
 
+    /// The CTE `cte` whose body is the `UNION` `set`, at `scope`, its
+    /// declared columns `declared_columns`: recursive, its anchor lowered
+    /// without its name visible and its step with it, under `WITH
+    /// RECURSIVE` or, where the dialect needs no keyword
+    /// (`keyword_free`), where its step reads it; else the union.
+    fn lower_union_cte(
+        &mut self,
+        cte: CteParts<'_>,
+        set: &AstSetSelect,
+        scope: ScopeId,
+        declared_columns: Option<Vec<IdentKey>>,
+        keyword_free: bool,
+    ) -> Result<UnionCte, LowerError> {
+        // Lower the anchor WITHOUT the CTE name visible — the
+        // anchor must not self-reference (SQL:2003). Fresh
+        // scope: the anchor is a distinct SELECT boundary. Where the
+        // dialect needs no keyword, the anchor's branches are lowered as a
+        // union's are, and kept for the union the body is where the step
+        // does not read the CTE.
+        let branches = match keyword_free {
+            true => {
+                let op = make_set_op_kind(&set.op, set.modifier);
+                let pairing = self.set_pairing(set.pairing.as_deref());
+                let mut left = Vec::new();
+                self.in_nested_frame(false, None, |this| {
+                    this.collect_set_branches(&set.left, op, &pairing, &mut left)
+                })?;
+                Some((op, pairing, left))
+            }
+            false => None,
+        };
+        let anchor = match &branches {
+            Some((op, pairing, left)) => {
+                self.branches_as_one(left, *op, pairing, set.left.node_id(), set.left.span())
+            }
+            None => self.lower_stmt_in_fresh_scope(&set.left)?,
+        };
+        // The body is not known closed before its step is lowered, so
+        // a star in the step never enumerates a reference to it.
+        self.open_bodies.insert(scope);
+
+        // Pre-register the binding so the step can self-reference
+        // via `CteRef`. The slots are the declared names, each the
+        // anchor's column at its position; with no declared list,
+        // the anchor's placed columns and then the columns it lists
+        // without placing, each under its own name. Declared columns
+        // must agree with the anchor's arity but the lowerer does
+        // not enforce the match here (parser-permissive /
+        // lexer-dialect split — shape enforcement belongs in a
+        // dedicated validator).
+        let anchor_positions = anchor.positional_columns();
+        let mut slot_columns: Vec<SlotColumn> = match declared_columns.as_ref() {
+            Some(declared) => (0..declared.len())
+                .map(|i| slot_at(&anchor_positions, i))
+                .collect(),
+            None => listed_slots(&anchor_positions, anchor.output_schema(), 0),
+        };
+        let named = declared_columns.as_ref().map_or(0, Vec::len);
+        self.slots_through_star(&anchor, &mut slot_columns, named, cte.column_list, cte.span);
+        let arity = slot_columns.len();
+        let name_key = self.ident_at(cte.name.span, crate::dialect::NameKind::TableAlias);
+        let declared_column_names: Vec<String> = declared_columns
+            .as_ref()
+            .map(|d| d.iter().map(|k| k.as_str().to_string()).collect())
+            .unwrap_or_default();
+        // For the recursive forward-declaration the step hasn't
+        // lowered yet, so we cannot populate body-derived names.
+        // Fall back to the anchor's columns: the anchor has lowered
+        // above and its per-slot display_names are already in the
+        // binding table.
+        let body_column_names: Vec<String> = slot_columns
+            .iter()
+            .map(|slot| {
+                slot.column()
+                    .and_then(|id| self.allocator.bindings().get(id))
+                    .map(|b| b.display_name.clone())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let forward_placed = super::pairing::recursive_placed_slots(
+            declared_columns.as_ref().map(Vec::len),
+            &anchor_positions,
+        );
+        let forward_renamed = self.renamed_body_slots(
+            &anchor,
+            declared_columns.as_ref().map_or(0, Vec::len),
+            forward_placed,
+        );
+        self.cte_scopes
+            .last_mut()
+            .expect_invariant("cte_scopes frame pushed by caller")
+            .insert(
+                name_key.clone(),
+                CteScopeEntry {
+                    scope,
+                    arity,
+                    placed: forward_placed,
+                    renamed: forward_renamed,
+                    // Not known before the step is lowered.
+                    lists_every_column: false,
+                    unplaced_body: false,
+                    declared_column_names,
+                    body_column_names,
+                    rows_of: None,
+                },
+            );
+
+        // Lower the step with the CTE name visible. Any
+        // self-reference inside the step resolves to `CteRef`.
+        // On step-lowering failure we must remove the partial
+        // forward-declaration so subsequent sibling CTEs don't
+        // see a half-built binding. Fresh SELECT-level scope
+        // so the step does not inherit the anchor's bindings.
+        // Where the dialect needs no keyword, a step that did not read the
+        // CTE makes the body the union of its branches.
+        let lowered_step = match branches {
+            Some((op, pairing, left)) => {
+                let mut right = Vec::new();
+                let lowered = self.in_nested_frame(false, None, |this| {
+                    this.collect_set_branches(&set.right, op, &pairing, &mut right)
+                });
+                match lowered {
+                    Ok(()) if self.cte_reads.contains(&scope) => Ok(self.branches_as_one(
+                        &right,
+                        op,
+                        &pairing,
+                        set.right.node_id(),
+                        set.right.span(),
+                    )),
+                    Ok(()) => {
+                        self.open_bodies.remove(&scope);
+                        if let Some(frame) = self.cte_scopes.last_mut() {
+                            frame.remove(&name_key);
+                        }
+                        let body = self.in_nested_frame(false, None, |this| {
+                            this.with_own_names(|this| {
+                                this.union_of_branches(set, op, &pairing, left, right)
+                            })
+                        })?;
+                        return Ok(UnionCte::Plain(body));
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            None => self.lower_stmt_in_fresh_scope(&set.right),
+        };
+        let step = match lowered_step {
+            Ok(step) => step,
+            Err(e) => {
+                if let Some(frame) = self.cte_scopes.last_mut() {
+                    frame.remove(&name_key);
+                }
+                return Err(e);
+            }
+        };
+
+        if !self.body_root_is_open(&anchor) && !self.body_root_is_open(&step) {
+            self.open_bodies.remove(&scope);
+        }
+
+        // Remove the forward declaration; the caller will
+        // re-register the finalized binding after this function
+        // returns. Keeping only one registration at a time makes
+        // the frame's invariant simple: each key maps to the
+        // most recently completed binding.
+        if let Some(frame) = self.cte_scopes.last_mut() {
+            frame.remove(&name_key);
+        }
+
+        let mut output_columns: Vec<ColumnId> = Vec::with_capacity(arity);
+        // Per-slot SetOp inputs: recursive-CTE anchor + recursive
+        // step outputs share the CTE's output slot. Display name
+        // for slot `i` is taken in priority order:
+        //   1. `WITH cte(a, b) AS …` declared name at index `i`,
+        //   2. anchor branch's binding display name at index `i`
+        //      (the documented convention for `alloc_setop_col`),
+        //   3. empty (anonymous) only when neither is available.
+        let step_columns = super::pairing::recursive_step_columns(
+            declared_columns.as_ref().map(Vec::len),
+            &anchor,
+            &step,
+            &slot_columns,
+        );
+        for i in 0..arity {
+            let branch_inputs: Vec<ColumnId> = [slot_columns[i].column(), step_columns[i]]
+                .into_iter()
+                .flatten()
+                .collect();
+            let display: String = if let Some(name) = declared_columns
+                .as_ref()
+                .and_then(|d| d.get(i))
+                .map(|k| k.as_str().to_string())
+            {
+                name
+            } else {
+                branch_inputs
+                    .first()
+                    .and_then(|id| self.allocator.bindings().get(*id))
+                    .map(|b| b.display_name.clone())
+                    .unwrap_or_default()
+            };
+            let column = self.alloc_setop_col(branch_inputs, display);
+            if let Some(declared) = cte.column_list.get(i) {
+                self.allocator.name_written_at(column, declared.span);
+            }
+            output_columns.push(column);
+        }
+
+        let union_kind = make_set_op_kind(&set.op, set.modifier);
+        let options = self.cte_options(cte.written)?;
+        Ok(UnionCte::Recursive(Box::new(CteBinding {
+            options,
+            name: self.ident_at(cte.name.span, crate::dialect::NameKind::TableAlias),
+            name_span: cte.name.span,
+            scope,
+            declared_columns,
+            body: CteBody::Recursive {
+                anchor: Box::new(anchor),
+                step: Box::new(step),
+                union_kind,
+            },
+            output_columns,
+            slot_columns,
+            node_id: cte.node_id,
+            span: cte.span,
+        })))
+    }
+
+    /// `inputs`, a set operation's branches lowered, as one plan: the
+    /// branch, or the set operation `op` over them at `node_id`.
+    fn branches_as_one(
+        &mut self,
+        inputs: &[Box<RelPlan>],
+        op: SetOpKind,
+        pairing: &SetPairing,
+        node_id: crate::ast::NodeId,
+        span: Span,
+    ) -> RelPlan {
+        match inputs {
+            [only] => (**only).clone(),
+            [] | [_, _, ..] => {
+                self.set_op_over(inputs.to_vec(), op, pairing, node_id, span)
+                    .0
+            }
+        }
+    }
+
+    /// The set operation `set` over its branches `left` and `right`,
+    /// lowered, as [`Self::lower_set_select`] builds it.
+    #[allow(clippy::vec_box)] // `RelPlan::SetOp::inputs` is a `Vec<Box<RelPlan>>`
+    fn union_of_branches(
+        &mut self,
+        set: &AstSetSelect,
+        op: SetOpKind,
+        pairing: &SetPairing,
+        mut left: Vec<Box<RelPlan>>,
+        right: Vec<Box<RelPlan>>,
+    ) -> Result<RelPlan, LowerError> {
+        let span = merge_spans(set.left.span(), set.right.span());
+        left.extend(right);
+        let (set_op, output_columns) = self.set_op_over(left, op, pairing, set.node_id, span);
+        let plan = self.wrap_query_tail(
+            set_op,
+            QueryTail {
+                order_by: set.order_by.as_deref(),
+                limit: set.limit.as_deref(),
+                offset: set.offset.as_deref(),
+                fetch_clause_span: set.fetch_clause_span,
+                with_ties: set.fetch_with_ties_span.is_some(),
+            },
+            &output_columns,
+            set.node_id,
+            span,
+        )?;
+        self.wrap_outer_tail(plan, set.outer_tail.as_deref(), set.node_id)
+    }
+
     /// Lower a single CTE definition. Produces a [`CteBinding`] whose
     /// body is [`CteBody::NonRecursive`] or [`CteBody::Recursive`]
     /// depending on whether the body matches the anchor/step shape.
@@ -10478,7 +10971,7 @@ impl<'src> LowerCtx<'src> {
     /// Otherwise the body's output schema determines arity.
     fn lower_cte(
         &mut self,
-        cte: &AstCte,
+        cte: CteParts<'_>,
         scope: ScopeId,
         parent_recursive: bool,
     ) -> Result<CteBinding, LowerError> {
@@ -10501,184 +10994,33 @@ impl<'src> LowerCtx<'src> {
         // not actually reference the CTE name still lowers as
         // Recursive in this shape, and downstream analyses treat that
         // degenerate case the same as a non-recursive union.
-        let recursive_union_shape = parent_recursive
+        // Where the dialect needs no keyword, a CTE whose body is a `UNION`
+        // reads itself where its step reads its name: the body is lowered as
+        // a union's branches are, the step with the name visible, and is
+        // recursive only where the step read it.
+        let keyword_free = !parent_recursive
+            && !super::normalize::dialect_in_force().cte_recursion_needs_keyword();
+        let recursive_union_shape = (parent_recursive || keyword_free)
             && matches!(
-                &*cte.query,
+                cte.query,
                 AstStmt::SetSelect(s)
                     if matches!(s.op, AstSetOpKind::Union)
+                        && (parent_recursive || strip_leftmost_with_clause(s).is_none())
             );
 
-        if recursive_union_shape {
-            let set = match &*cte.query {
+        let lowered_body = if recursive_union_shape {
+            let set = match cte.query {
                 AstStmt::SetSelect(s) => s,
                 // The match above guarantees this branch.
                 _ => unreachable!("recursive_union_shape implies SetSelect"),
             };
-            // Lower the anchor WITHOUT the CTE name visible — the
-            // anchor must not self-reference (SQL:2003). Fresh
-            // scope: the anchor is a distinct SELECT boundary.
-            let anchor = self.lower_stmt_in_fresh_scope(&set.left)?;
-            // The body is not known closed before its step is lowered, so
-            // a star in the step never enumerates a reference to it.
-            self.open_bodies.insert(scope);
-
-            // Pre-register the binding so the step can self-reference
-            // via `CteRef`. The slots are the declared names, each the
-            // anchor's column at its position; with no declared list,
-            // the anchor's placed columns and then the columns it lists
-            // without placing, each under its own name. Declared columns
-            // must agree with the anchor's arity but the lowerer does
-            // not enforce the match here (parser-permissive /
-            // lexer-dialect split — shape enforcement belongs in a
-            // dedicated validator).
-            let anchor_positions = anchor.positional_columns();
-            let mut slot_columns: Vec<SlotColumn> = match declared_columns.as_ref() {
-                Some(declared) => (0..declared.len())
-                    .map(|i| slot_at(&anchor_positions, i))
-                    .collect(),
-                None => listed_slots(&anchor_positions, anchor.output_schema(), 0),
-            };
-            let named = declared_columns.as_ref().map_or(0, Vec::len);
-            self.slots_through_star(
-                &anchor,
-                &mut slot_columns,
-                named,
-                &cte.column_list,
-                cte.span,
-            );
-            let arity = slot_columns.len();
-            let name_key = self.ident_at(cte.name.span);
-            let declared_column_names: Vec<String> = declared_columns
-                .as_ref()
-                .map(|d| d.iter().map(|k| k.as_str().to_string()).collect())
-                .unwrap_or_default();
-            // For the recursive forward-declaration the step hasn't
-            // lowered yet, so we cannot populate body-derived names.
-            // Fall back to the anchor's columns: the anchor has lowered
-            // above and its per-slot display_names are already in the
-            // binding table.
-            let body_column_names: Vec<String> = slot_columns
-                .iter()
-                .map(|slot| {
-                    slot.column()
-                        .and_then(|id| self.allocator.bindings().get(id))
-                        .map(|b| b.display_name.clone())
-                        .unwrap_or_default()
-                })
-                .collect();
-            let forward_placed = super::pairing::recursive_placed_slots(
-                declared_columns.as_ref().map(Vec::len),
-                &anchor_positions,
-            );
-            let forward_renamed = self.renamed_body_slots(
-                &anchor,
-                declared_columns.as_ref().map_or(0, Vec::len),
-                forward_placed,
-            );
-            self.cte_scopes
-                .last_mut()
-                .expect_invariant("cte_scopes frame pushed by caller")
-                .insert(
-                    name_key.clone(),
-                    CteScopeEntry {
-                        scope,
-                        arity,
-                        placed: forward_placed,
-                        renamed: forward_renamed,
-                        // Not known before the step is lowered.
-                        lists_every_column: false,
-                        unplaced_body: false,
-                        declared_column_names,
-                        body_column_names,
-                        rows_of: None,
-                    },
-                );
-
-            // Lower the step with the CTE name visible. Any
-            // self-reference inside the step resolves to `CteRef`.
-            // On step-lowering failure we must remove the partial
-            // forward-declaration so subsequent sibling CTEs don't
-            // see a half-built binding. Fresh SELECT-level scope
-            // so the step does not inherit the anchor's bindings.
-            let step = match self.lower_stmt_in_fresh_scope(&set.right) {
-                Ok(plan) => plan,
-                Err(e) => {
-                    if let Some(frame) = self.cte_scopes.last_mut() {
-                        frame.remove(&name_key);
-                    }
-                    return Err(e);
-                }
-            };
-
-            if !self.body_root_is_open(&anchor) && !self.body_root_is_open(&step) {
-                self.open_bodies.remove(&scope);
+            match self.lower_union_cte(cte, set, scope, declared_columns.clone(), keyword_free)? {
+                UnionCte::Recursive(binding) => return Ok(*binding),
+                UnionCte::Plain(body) => Some(body),
             }
-
-            // Remove the forward declaration; the caller will
-            // re-register the finalized binding after this function
-            // returns. Keeping only one registration at a time makes
-            // the frame's invariant simple: each key maps to the
-            // most recently completed binding.
-            if let Some(frame) = self.cte_scopes.last_mut() {
-                frame.remove(&name_key);
-            }
-
-            let mut output_columns: Vec<ColumnId> = Vec::with_capacity(arity);
-            // Per-slot SetOp inputs: recursive-CTE anchor + recursive
-            // step outputs share the CTE's output slot. Display name
-            // for slot `i` is taken in priority order:
-            //   1. `WITH cte(a, b) AS …` declared name at index `i`,
-            //   2. anchor branch's binding display name at index `i`
-            //      (the documented convention for `alloc_setop_col`),
-            //   3. empty (anonymous) only when neither is available.
-            let step_columns = super::pairing::recursive_step_columns(
-                declared_columns.as_ref().map(Vec::len),
-                &anchor,
-                &step,
-                &slot_columns,
-            );
-            for i in 0..arity {
-                let branch_inputs: Vec<ColumnId> = [slot_columns[i].column(), step_columns[i]]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                let display: String = if let Some(name) = declared_columns
-                    .as_ref()
-                    .and_then(|d| d.get(i))
-                    .map(|k| k.as_str().to_string())
-                {
-                    name
-                } else {
-                    branch_inputs
-                        .first()
-                        .and_then(|id| self.allocator.bindings().get(*id))
-                        .map(|b| b.display_name.clone())
-                        .unwrap_or_default()
-                };
-                let column = self.alloc_setop_col(branch_inputs, display);
-                if let Some(declared) = cte.column_list.get(i) {
-                    self.allocator.name_written_at(column, declared.span);
-                }
-                output_columns.push(column);
-            }
-
-            let union_kind = make_set_op_kind(&set.op, set.modifier);
-            return Ok(CteBinding {
-                name: self.ident_at(cte.name.span),
-                name_span: cte.name.span,
-                scope,
-                declared_columns,
-                body: CteBody::Recursive {
-                    anchor: Box::new(anchor),
-                    step: Box::new(step),
-                    union_kind,
-                },
-                output_columns,
-                slot_columns,
-                node_id: cte.node_id,
-                span: cte.span,
-            });
-        }
+        } else {
+            None
+        };
 
         if parent_recursive {
             // `WITH RECURSIVE` with a non-UNION body shape is not an
@@ -10699,7 +11041,10 @@ impl<'src> LowerCtx<'src> {
         // writable CTEs and ride on the DML lowering). Fresh
         // SELECT-level scope so sibling CTEs don't contaminate the
         // binding cache.
-        let body = self.lower_stmt_in_fresh_scope(&cte.query)?;
+        let body = match lowered_body {
+            Some(body) => body,
+            None => self.lower_stmt_in_fresh_scope(cte.query)?,
+        };
         if self.body_root_is_open(&body) {
             self.open_bodies.insert(scope);
         }
@@ -10725,7 +11070,7 @@ impl<'src> LowerCtx<'src> {
             declared_columns.as_ref().map_or(0, Vec::len),
         );
         let named = declared_columns.as_ref().map_or(0, Vec::len);
-        self.slots_through_star(&body, &mut body_schema, named, &cte.column_list, cte.span);
+        self.slots_through_star(&body, &mut body_schema, named, cte.column_list, cte.span);
         let arity = body_schema.len();
         let mut output_columns: Vec<ColumnId> = Vec::with_capacity(arity);
         let cte_span = cte.span;
@@ -10758,8 +11103,10 @@ impl<'src> LowerCtx<'src> {
             output_columns.push(column);
         }
         let slot_columns = body_schema;
+        let options = self.cte_options(cte.written)?;
         Ok(CteBinding {
-            name: self.ident_at(cte.name.span),
+            options,
+            name: self.ident_at(cte.name.span, crate::dialect::NameKind::TableAlias),
             name_span: cte.name.span,
             scope,
             declared_columns,
@@ -10790,50 +11137,139 @@ impl<'src> LowerCtx<'src> {
     fn lower_insert(&mut self, ins: &AstInsert) -> Result<RelPlan, LowerError> {
         if let Some(with) = ins.with_clause.as_ref() {
             return self.lower_dml_with_ctes(with, ins.span, ins.node_id, |ctx| {
-                ctx.lower_insert_body(ins)
+                ctx.lower_insert_using(ins)
             });
         }
-        self.lower_insert_body(ins)
+        self.lower_insert_using(ins)
     }
 
-    fn lower_insert_body(&mut self, ins: &AstInsert) -> Result<RelPlan, LowerError> {
-        let target =
-            self.lower_dml_target(ins.target_table.as_ref(), ins.target_node_id, ins.span)?;
+    /// `ins`, with the query its `USING (…) [AS] name DELETING WHERE` names
+    /// in scope under the name.
+    fn lower_insert_using(&mut self, ins: &AstInsert) -> Result<RelPlan, LowerError> {
+        use crate::ast::AstInsertReplace;
+        match &ins.replace {
+            Some(AstInsertReplace::Deleting {
+                using: Some(using), ..
+            }) => {
+                let query = CteParts {
+                    written: None,
+                    node_id: using.node_id,
+                    name: &using.name,
+                    column_list: &[],
+                    query: &using.query,
+                    span: using.span,
+                };
+                self.lower_in_cte_scope(
+                    [Ok(query)],
+                    Vec::new(),
+                    false,
+                    ins.span,
+                    ins.node_id,
+                    |ctx| ctx.lower_insert_body(ins),
+                )
+            }
+            Some(
+                AstInsertReplace::Deleting { using: None, .. }
+                | AstInsertReplace::Where { .. }
+                | AstInsertReplace::Using { .. }
+                | AstInsertReplace::On { .. },
+            )
+            | None => self.lower_insert_body(ins),
+        }
+    }
 
-        // Declared column list; empty when the user omitted the list
-        // (positional by target schema).
-        let listed = self.declared_insert_columns(
-            &ins.columns,
-            ins.columns_span,
-            matches!(ins.source_kind, AstInsertSourceKind::SetAssignments)
-                .then_some(&ins.set_assignments[..]),
-        );
-        let mut declared = self.declared_column_names(&listed);
+    /// The table an insert-shaped write (`INSERT`, a load) writes, the
+    /// columns it writes and their names, and its source, lowered by
+    /// `lower_source` once the listed columns are bound: the columns
+    /// listed, empty where none is (positional by the target's schema), or
+    /// under `BY NAME` the columns the source names.
+    fn lower_insert_target(
+        &mut self,
+        write: InsertWrite<'_>,
+        lower_source: impl FnOnce(&mut Self) -> Result<InsertSource, LowerError>,
+    ) -> Result<InsertTarget, LowerError> {
+        let target = self.lower_dml_target(write.target, write.target_node, write.span)?;
+        let mut declared = self.declared_column_names(&write.listed);
         let mut target_columns =
-            self.bind_declared_target_columns(&listed, &declared, ins.node_id, ins.span);
+            self.bind_declared_target_columns(&write.listed, &declared, write.node_id, write.span);
 
-        let source = self.lower_insert_source(ins)?;
+        let source = lower_source(self)?;
         // `BY NAME` stands for the list of the source's column names.
-        if ins.by_name_span.is_some() {
+        if write.by_name {
             if let Some(names) = self.by_name_columns(&source) {
                 target_columns = self.bind_declared_target_columns(
                     &DeclaredColumns::Text(names.clone()),
                     &names,
-                    ins.node_id,
-                    ins.span,
+                    write.node_id,
+                    write.span,
                 );
                 declared = names;
             }
         }
-        let alias = ins.target_alias_span.map(|s| self.ident_at(s));
         self.name_dml_target(
             &target,
-            written_as_one_name(ins.target_table.as_ref()),
-            alias,
-            ins.target_node_id,
+            written_as_one_name(write.target),
+            write.alias,
+            write.target_node,
             TargetSources::BesideTarget,
         );
-        self.note_declared_of_target(&listed, &target_columns, ins.target_node_id);
+        let target = self.target_through_cte(target, write.target, write.target_node);
+        self.note_declared_of_target(&write.listed, &target_columns, write.target_node);
+        Ok(InsertTarget {
+            target,
+            target_columns,
+            declared,
+            source,
+        })
+    }
+
+    fn lower_insert_body(&mut self, ins: &AstInsert) -> Result<RelPlan, LowerError> {
+        // Declared column list; empty when the user omitted the list
+        // (positional by target schema). `INSERT BULK` writes the columns
+        // it defines.
+        let listed = match ins.bulk.as_deref() {
+            Some(bulk) => DeclaredColumns::Text(
+                bulk.columns
+                    .iter()
+                    .map(|column| {
+                        column
+                            .name_span
+                            .and_then(|name| slice_span(self.source, name))
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                    .collect(),
+            ),
+            None => self.declared_insert_columns(
+                &ins.columns,
+                ins.columns_span,
+                matches!(ins.source_kind, AstInsertSourceKind::SetAssignments)
+                    .then_some(&ins.set_assignments[..]),
+            ),
+        };
+        if let (Some(name), Some(alias)) = (ins.target_table.as_ref(), ins.target_alias_span) {
+            self.note_table_alias(name.span, alias);
+        }
+        let alias = ins
+            .target_alias_span
+            .map(|s| self.ident_at(s, crate::dialect::NameKind::TableAlias));
+        let InsertTarget {
+            target,
+            target_columns,
+            declared,
+            source,
+        } = self.lower_insert_target(
+            InsertWrite {
+                target: ins.target_table.as_ref(),
+                target_node: ins.target_node_id,
+                listed,
+                by_name: ins.by_name_span.is_some(),
+                alias,
+                node_id: ins.node_id,
+                span: ins.span,
+            },
+            |ctx| ctx.lower_insert_source(ins),
+        )?;
         let declared: Vec<(IdentKey, ColumnId)> = declared
             .iter()
             .map(|name| IdentKey::new_as(name, NameKind::Column))
@@ -10846,7 +11282,8 @@ impl<'src> LowerCtx<'src> {
         // is proposed.
         let replaced = ins.replace.as_ref().map(|clause| {
             self.with_target_row(TargetRow::AfterSources, |ctx| match clause {
-                crate::ast::AstInsertReplace::Where { condition, .. } => ctx
+                crate::ast::AstInsertReplace::Where { condition, .. }
+                | crate::ast::AstInsertReplace::Deleting { condition, .. } => ctx
                     .lower_expr_no_aggs(condition, None)
                     .map(|condition| super::plan::OverwriteScope::Matching {
                         condition: Box::new(condition),
@@ -10867,10 +11304,19 @@ impl<'src> LowerCtx<'src> {
         });
         let reads_the_row = ins.on_conflict.is_some()
             || ins.on_duplicate_key_update.is_some()
-            || ins.returning.is_some();
+            || ins.returning.is_some()
+            || ins.output.as_ref().is_some_and(|o| !o.items.is_empty());
         if reads_the_row {
             self.proposed = Some(self.proposed_row(ins, &target, declared.clone()));
         }
+        // T-SQL's `OUTPUT inserted.…` reads the row proposed, as `RETURNING` does.
+        let output = ins.output.as_ref().map(|o| {
+            let versions = RowVersions {
+                stored: false,
+                written: true,
+            };
+            self.lower_output_clause(o, ins.node_id, declared.clone(), versions)
+        });
         let lowered = self.lower_conflict_and_returning(ins, declared);
         let proposed = std::mem::replace(&mut self.proposed, enclosing);
         let (on_conflict, returning) = lowered?;
@@ -10888,7 +11334,7 @@ impl<'src> LowerCtx<'src> {
         if let Some(kept) = self.returned_rows.get_mut(&ins.node_id) {
             kept.proposed = proposed;
         }
-        let output = ins.output.as_ref().map(lower_output_clause);
+        let output = output.transpose()?;
         let overriding = ins
             .overriding_value_span
             .and_then(|s| slice_span(self.source, s))
@@ -10897,8 +11343,16 @@ impl<'src> LowerCtx<'src> {
             Some(clause) => self.lower_scan_table_hints(clause),
             None => Vec::new(),
         };
+        let top = match ins.top.as_ref() {
+            Some(top) => Some(self.lower_dml_top(top)?),
+            None => None,
+        };
 
         let replace_into = ins.replace_span.is_some();
+        let with_schema_evolution = ins.with_schema_evolution_span.is_some();
+        if with_schema_evolution {
+            self.target_written.remove(&ins.target_node_id);
+        }
 
         Ok(RelPlan::Insert {
             target,
@@ -10922,6 +11376,8 @@ impl<'src> LowerCtx<'src> {
             replace_into,
             by_name: ins.by_name_span.is_some(),
             overriding,
+            with_schema_evolution,
+            top,
             returning,
             returned_merges,
             output,
@@ -10968,9 +11424,15 @@ impl<'src> LowerCtx<'src> {
         declared: Vec<(IdentKey, ColumnId)>,
     ) -> ProposedRow {
         let (name, column_aliases) = match (ins.on_conflict.is_some(), ins.row_alias.as_ref()) {
-            (true, _) => (Some(IdentKey::new("EXCLUDED")), Vec::new()),
+            (true, _) => (
+                Some(IdentKey::new_as(
+                    "EXCLUDED",
+                    crate::dialect::NameKind::TableAlias,
+                )),
+                Vec::new(),
+            ),
             (false, Some(row_alias)) => (
-                Some(self.ident_at(row_alias.alias.span)),
+                Some(self.ident_at(row_alias.alias.span, crate::dialect::NameKind::TableAlias)),
                 row_alias
                     .columns
                     .iter()
@@ -11152,9 +11614,10 @@ impl<'src> LowerCtx<'src> {
     /// Notes each of `columns`, the columns `listed` declares, as written
     /// of the DML target `target_node` where its entry names a column of
     /// the target ([`Self::names_target_column`]): it is checked against
-    /// the target's catalog columns as a read of the target's column is.
-    /// A name of a `SET` list is the target's column. A list read as text
-    /// is not checked.
+    /// the target's catalog columns as a read of the target's column is,
+    /// and the catalog's tags for it are recorded
+    /// ([`Self::record_written_column_tags`]). A name of a `SET` list is
+    /// the target's column. A list read as text is not checked.
     fn note_declared_of_target(
         &mut self,
         listed: &DeclaredColumns<'_>,
@@ -11181,6 +11644,7 @@ impl<'src> LowerCtx<'src> {
             DeclaredColumns::Text(_) => Vec::new(),
         };
         for (column, name) in noted {
+            self.note_written_by_name(target_node, column, name.clone());
             self.note_written_of_target(target_node, column, name);
         }
     }
@@ -11195,7 +11659,7 @@ impl<'src> LowerCtx<'src> {
     ) -> Result<ScalarExpr, LowerError> {
         let start = self.from_scope.len();
         if let (InsertSource::Query(plan), Some(alias)) = (source, ins.source_alias_name_span) {
-            let alias = self.ident_at(alias);
+            let alias = self.ident_at(alias, crate::dialect::NameKind::TableAlias);
             self.append_scope_columns(&plan.output_schema(), Some(alias), None);
         }
         let lowered = self.lower_expr_no_aggs(condition, None);
@@ -11276,6 +11740,7 @@ impl<'src> LowerCtx<'src> {
                 )),
             },
             AstInsertSourceKind::DefaultValues => Ok(InsertSource::DefaultValues),
+            AstInsertSourceKind::Bulk => Ok(InsertSource::FromClient),
             // MySQL SET form: one row whose columns carry the assignment
             // names (the declared target columns mirror the same list).
             AstInsertSourceKind::SetAssignments => {
@@ -11397,7 +11862,12 @@ impl<'src> LowerCtx<'src> {
             values_node_id: rep.values_node_id,
             span: rep.span,
         })?;
-        let alias = rep.target_alias_span.map(|s| self.ident_at(s));
+        if let (Some(name), Some(alias)) = (rep.target_table.as_ref(), rep.target_alias_span) {
+            self.note_table_alias(name.span, alias);
+        }
+        let alias = rep
+            .target_alias_span
+            .map(|s| self.ident_at(s, crate::dialect::NameKind::TableAlias));
         self.name_dml_target(
             &target,
             written_as_one_name(rep.target_table.as_ref()),
@@ -11420,6 +11890,8 @@ impl<'src> LowerCtx<'src> {
             replace_into: true,
             by_name: false,
             overriding: None,
+            with_schema_evolution: false,
+            top: None,
             returning: None,
             returned_merges: Vec::new(),
             output: None,
@@ -11440,9 +11912,9 @@ impl<'src> LowerCtx<'src> {
         use crate::ast::{AstConflictAction, AstConflictTarget, AstConflictTargetItemKind};
         let target = match oc.target.as_ref() {
             None => ConflictTarget::Unspecified,
-            Some(AstConflictTarget::Constraint(name)) => {
-                ConflictTarget::Constraint(IdentKey::new(name))
-            }
+            Some(AstConflictTarget::Constraint(name)) => ConflictTarget::Constraint(
+                IdentKey::new_as(name, crate::dialect::NameKind::Relation),
+            ),
             Some(AstConflictTarget::Columns { items, .. }) => {
                 let any_expr = items
                     .iter()
@@ -11558,7 +12030,36 @@ impl<'src> LowerCtx<'src> {
         written: Vec<(IdentKey, ColumnId)>,
         versions: RowVersions,
     ) -> Result<Returning, LowerError> {
-        let mut items = Vec::with_capacity(r.items.len());
+        let aliases = r.with_aliases.as_ref();
+        let named = |alias: Option<&crate::ast::AstIdentifier>, default: &str| {
+            alias
+                .and_then(|alias| slice_span(self.source, alias.span))
+                .map_or_else(
+                    || IdentKey::new_as(default, crate::dialect::NameKind::TableAlias),
+                    |s| IdentKey::new_as(s, crate::dialect::NameKind::TableAlias),
+                )
+        };
+        let names = VersionNames {
+            stored: named(aliases.and_then(|a| a.old.as_ref()), "old"),
+            written: named(aliases.and_then(|a| a.new.as_ref()), "new"),
+        };
+        self.lower_returned_items(&r.items, r.span, names, statement, written, versions)
+    }
+
+    /// [`Self::lower_returning`] of the items `items` of a list at `span`,
+    /// whose versions of the row `names` name: `old` and `new` (or the names
+    /// `WITH` gives) for PostgreSQL's `RETURNING`, `deleted` and `inserted`
+    /// for T-SQL's `OUTPUT`.
+    fn lower_returned_items(
+        &mut self,
+        returned: &[crate::ast::AstReturningItem],
+        span: Span,
+        names: VersionNames,
+        statement: crate::ast::NodeId,
+        written: Vec<(IdentKey, ColumnId)>,
+        versions: RowVersions,
+    ) -> Result<Returning, LowerError> {
+        let mut items = Vec::with_capacity(returned.len());
         let mut qualifiers: BTreeMap<usize, Option<Span>> = BTreeMap::new();
         let saved_written = std::mem::replace(&mut self.returned_written, written);
         let saved_hidden = std::mem::take(&mut self.returned_hidden);
@@ -11566,23 +12067,13 @@ impl<'src> LowerCtx<'src> {
             std::mem::replace(&mut self.returned_frames, self.outer_alias_frames.len());
         let saved_returning = std::mem::replace(&mut self.in_returning, true);
         let saved_versions = std::mem::replace(&mut self.returned_versions, versions);
-        let aliases = r.with_aliases.as_ref();
-        let named = |alias: Option<&crate::ast::AstIdentifier>, default: &str| {
-            alias
-                .and_then(|alias| slice_span(self.source, alias.span))
-                .map_or_else(|| IdentKey::new(default), IdentKey::new)
-        };
-        let names = VersionNames {
-            stored: named(aliases.and_then(|a| a.old.as_ref()), "old"),
-            written: named(aliases.and_then(|a| a.new.as_ref()), "new"),
-        };
         let saved_names = std::mem::replace(&mut self.returned_version_names, names);
         // The list returns the target's rows.
         let saved_target = std::mem::replace(&mut self.clause.target, TargetRow::Returned);
         self.push_no_agg_frame();
         self.push_no_window_frame();
         let result = (|| -> Result<(), LowerError> {
-            for it in &r.items {
+            for it in returned {
                 let star = if let AstExpr::UnqualifiedStar {
                     exclude,
                     replace,
@@ -11687,10 +12178,7 @@ impl<'src> LowerCtx<'src> {
                 self.returned_rows.insert(statement, kept);
             }
         }
-        Ok(Returning {
-            items,
-            span: r.span,
-        })
+        Ok(Returning { items, span })
     }
 
     /// What the star qualified by the text at `qualifier` ranges over in
@@ -11718,7 +12206,9 @@ impl<'src> LowerCtx<'src> {
     /// at `qualifier`.
     fn qualifier_key(&self, qualifier: Span) -> Option<IdentKey> {
         let raw = slice_span(self.source, qualifier)?;
-        split_object_ref(raw).last().map(|part| IdentKey::new(part))
+        split_object_ref(raw)
+            .last()
+            .map(|part| IdentKey::new_as(part, crate::dialect::NameKind::TableAlias))
     }
 
     /// The star at `span` of the `RETURNING` list being lowered, written
@@ -11861,7 +12351,13 @@ impl<'src> LowerCtx<'src> {
                 .item_aliased_as(target_tr, upd.from.iter().map(|tr| tr.as_ref()))
                 .map_or(target_tr, |(item, _)| item),
         };
-        let alias = target_ref.alias.as_ref().map(|a| self.ident_at(a.span));
+        if let (Some(name), Some(alias)) = (target_ref.source.named(), target_ref.alias.as_ref()) {
+            self.note_table_alias(name.span, alias.span);
+        }
+        let alias = target_ref
+            .alias
+            .as_ref()
+            .map(|a| self.ident_at(a.span, crate::dialect::NameKind::TableAlias));
         // The alias of a derived table names it until the table its
         // query reads is known.
         let mut target = self.lower_table_ref(target_ref).unwrap_or_else(|| {
@@ -11975,8 +12471,8 @@ impl<'src> LowerCtx<'src> {
         self.pop_no_agg_frame();
         set_result?;
 
-        let predicate = match upd.where_clause.as_deref() {
-            Some(w) => {
+        let predicate = match (upd.where_clause.as_deref(), upd.current_of) {
+            (Some(w), _) => {
                 self.push_no_agg_frame();
                 self.push_no_window_frame();
                 let p =
@@ -11985,7 +12481,12 @@ impl<'src> LowerCtx<'src> {
                 self.pop_no_agg_frame();
                 Some(p?)
             }
-            None => None,
+            // `WHERE CURRENT OF cursor`: the row the cursor is on.
+            (None, Some(current_of)) => Some(ScalarExpr::Opaque {
+                span: current_of.span,
+                reason: super::scalar::OpaqueScalarReason::CursorPosition,
+            }),
+            (None, None) => None,
         };
 
         let top = self.lower_write_cap(
@@ -12000,11 +12501,26 @@ impl<'src> LowerCtx<'src> {
                     stored: true,
                     written: true,
                 };
-                Some(self.lower_returning(r, upd.node_id, written, versions)?)
+                Some(self.lower_returning(r, upd.node_id, written.clone(), versions)?)
             }
             None => None,
         };
-        let output = upd.output.as_ref().map(lower_output_clause);
+        let output = upd
+            .output
+            .as_ref()
+            .map(|o| {
+                let versions = RowVersions {
+                    stored: true,
+                    written: true,
+                };
+                self.lower_output_clause(o, upd.node_id, written, versions)
+            })
+            .transpose()?;
+        // The target's hints, where its reference is no FROM item.
+        let target_hints = match (upd.target_node_id, target_tr.table_hints.as_deref()) {
+            (None, Some(clause)) => self.lower_scan_table_hints(clause),
+            (Some(_), _) | (None, None) => Vec::new(),
+        };
 
         Ok(RelPlan::Update {
             target,
@@ -12021,6 +12537,7 @@ impl<'src> LowerCtx<'src> {
             node_id: upd.node_id,
             span: upd.span,
             hints: Vec::new(),
+            target_hints,
         })
     }
 
@@ -12074,7 +12591,13 @@ impl<'src> LowerCtx<'src> {
             }
             self.note_session_table(name);
         }
-        let alias = target_ref.alias.as_ref().map(|a| self.ident_at(a.span));
+        if let (Some(name), Some(alias)) = (target_ref.source.named(), target_ref.alias.as_ref()) {
+            self.note_table_alias(name.span, alias.span);
+        }
+        let alias = target_ref
+            .alias
+            .as_ref()
+            .map(|a| self.ident_at(a.span, crate::dialect::NameKind::TableAlias));
         // A target written before `FROM` that names a derived table
         // (`DELETE x FROM (SELECT …) x`) is written through it; its alias
         // names it until the table its query reads is known, as it names a
@@ -12182,6 +12705,7 @@ impl<'src> LowerCtx<'src> {
                     span,
                     clause_span,
                     hints: Vec::new(),
+                    written: None,
                 }))
             }
             (Some(a), None) => Some(Box::new(a)),
@@ -12210,8 +12734,8 @@ impl<'src> LowerCtx<'src> {
             }
         }
         // The `WHERE` reads the target's row; a `USING` item reads none.
-        let predicate = match del.where_clause.as_deref() {
-            Some(w) => {
+        let predicate = match (del.where_clause.as_deref(), del.current_of) {
+            (Some(w), _) => {
                 self.push_no_agg_frame();
                 self.push_no_window_frame();
                 let p =
@@ -12220,7 +12744,12 @@ impl<'src> LowerCtx<'src> {
                 self.pop_no_agg_frame();
                 Some(p?)
             }
-            None => None,
+            // `WHERE CURRENT OF cursor`: the row the cursor is on.
+            (None, Some(current_of)) => Some(ScalarExpr::Opaque {
+                span: current_of.span,
+                reason: super::scalar::OpaqueScalarReason::CursorPosition,
+            }),
+            (None, None) => None,
         };
         let top = self.lower_write_cap(
             del.top.as_ref(),
@@ -12238,7 +12767,22 @@ impl<'src> LowerCtx<'src> {
             }
             None => None,
         };
-        let output = del.output.as_ref().map(lower_output_clause);
+        let output = del
+            .output
+            .as_ref()
+            .map(|o| {
+                let versions = RowVersions {
+                    stored: true,
+                    written: false,
+                };
+                self.lower_output_clause(o, del.node_id, Vec::new(), versions)
+            })
+            .transpose()?;
+        // The target's hints, where its reference is no source of its own.
+        let target_hints = match (first_is_source, target_tr.table_hints.as_deref()) {
+            (false, Some(clause)) => self.lower_scan_table_hints(clause),
+            (true, _) | (false, None) => Vec::new(),
+        };
 
         Ok(RelPlan::Delete {
             target,
@@ -12254,6 +12798,7 @@ impl<'src> LowerCtx<'src> {
             node_id: del.node_id,
             span: del.span,
             hints: Vec::new(),
+            target_hints,
         })
     }
 
@@ -12300,6 +12845,7 @@ impl<'src> LowerCtx<'src> {
                     mrg.using_node_id,
                     mrg.using_node_id,
                     span,
+                    DerivedOrigin::Written,
                 );
                 self.collect_scope_entries(&derived, None);
                 derived
@@ -12316,7 +12862,12 @@ impl<'src> LowerCtx<'src> {
                 }
             },
         };
-        let alias = mrg.target_alias_span.map(|s| self.ident_at(s));
+        if let (Some(name), Some(alias)) = (mrg.target_table.as_ref(), mrg.target_alias_span) {
+            self.note_table_alias(name.span, alias);
+        }
+        let alias = mrg
+            .target_alias_span
+            .map(|s| self.ident_at(s, crate::dialect::NameKind::TableAlias));
         self.name_dml_target(
             &target,
             written_as_one_name(mrg.target_table.as_ref()),
@@ -12324,6 +12875,7 @@ impl<'src> LowerCtx<'src> {
             mrg.target_node_id,
             TargetSources::BesideTarget,
         );
+        let target = self.target_through_cte(target, mrg.target_table.as_ref(), mrg.target_node_id);
 
         // `ON` pairs a source row with a target row.
         let on = match mrg.on_condition.as_deref() {
@@ -12385,7 +12937,32 @@ impl<'src> LowerCtx<'src> {
             self.target_written.remove(&mrg.target_node_id);
         }
 
-        let output = mrg.output.as_ref().map(lower_output_clause);
+        let merge_written: Vec<(IdentKey, ColumnId)> = self
+            .written_by_name
+            .get(&mrg.target_node_id)
+            .map(|written| {
+                written
+                    .iter()
+                    .map(|(column, name)| (name.clone(), *column))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let output = mrg
+            .output
+            .as_ref()
+            .map(|o| {
+                let versions = RowVersions {
+                    stored: true,
+                    written: true,
+                };
+                self.lower_output_clause(o, mrg.node_id, merge_written, versions)
+            })
+            .transpose()?;
+        let target_hints = mrg
+            .target_hints
+            .as_deref()
+            .map(|clause| self.lower_scan_table_hints(clause))
+            .unwrap_or_default();
         let (returning, returned_merges) = match mrg.returning.as_ref() {
             Some(r) => {
                 // The list reads a name a branch writes through
@@ -12434,12 +13011,14 @@ impl<'src> LowerCtx<'src> {
             on,
             branches,
             with_schema_evolution: mrg.with_schema_evolution_span.is_some(),
+            remove_duplicates: mrg.remove_duplicates_span.is_some(),
             output,
             returning,
             returned_merges,
             node_id: mrg.node_id,
             span: mrg.span,
             hints: Vec::new(),
+            target_hints,
         })
     }
 
@@ -12725,6 +13304,11 @@ impl<'src> LowerCtx<'src> {
                 target_columns: Vec::new(),
                 values: Vec::new(),
             }),
+            // Every column its default: no value of the source is written.
+            AstMergeActionKind::InsertDefaultValues { .. } => Ok(MergeAction::Insert {
+                target_columns: Vec::new(),
+                values: Vec::new(),
+            }),
             AstMergeActionKind::InsertAllByName { insert_span, .. } => {
                 Ok(MergeAction::InsertAllByName {
                     columns: self.merge_star_columns(
@@ -12804,6 +13388,9 @@ impl<'src> LowerCtx<'src> {
         }
         Ok(RelPlan::MultiInsert {
             mode,
+            overwrite: mi
+                .overwrite_span
+                .map(|_| crate::ir::plan::OverwriteScope::Table),
             unconditional_clauses,
             when_clauses,
             else_clauses,
@@ -12982,12 +13569,7 @@ impl<'src> LowerCtx<'src> {
             let mut key_err: Option<LowerError> = None;
             for item in &order_by.items {
                 match self.lower_expr(&item.expr, None) {
-                    Ok(expr) => keys.push(SortKey {
-                        expr,
-                        ascending: item.asc.unwrap_or(true),
-                        nulls_first: item.nulls_first,
-                        span: item.span,
-                    }),
+                    Ok(expr) => keys.push(self.sort_key(item, expr)),
                     Err(e) => {
                         key_err = Some(e);
                         break;
@@ -13054,9 +13636,16 @@ impl<'src> LowerCtx<'src> {
     /// side-option entry.
     fn lower_create_view(&mut self, cv: &AstCreateView) -> Result<RelPlan, LowerError> {
         let target = self.lower_target_name(Some(&cv.name), cv.span)?;
-        let body = match &cv.query {
-            Some(query) => Some(Box::new(self.lower_create_as_body(query, cv.span)?)),
-            None => None,
+        // The query; a replica's rows are those of the view it replicates.
+        let body = match (&cv.query, cv.replica_of.as_deref()) {
+            (Some(query), _) => Some(Box::new(self.lower_create_as_body(query, cv.span)?)),
+            (None, Some(source)) => Some(Box::new(self.lower_table_ref_with_joins(
+                source,
+                source.node_id,
+                false,
+                ChainSide::FromItem,
+            )?)),
+            (None, None) => None,
         };
 
         let kind = CreateAsKind::View {
@@ -13174,12 +13763,23 @@ impl<'src> LowerCtx<'src> {
 
     /// Lower `CREATE TABLE` to the appropriate typed `RelPlan`.
     ///
-    /// - `Ctas` → [`RelPlan::CreateAsQuery`] (query-bearing).
+    /// - `Ctas`, and `FromArchive` whose source is read → [`RelPlan::CreateAsQuery`]
+    ///   (query-bearing).
     /// - All other variants (`Plain`, `Like`, `Clone`, `UsingTemplate`,
     ///   `FromArchive`, `FromSnapshotSet`) → [`RelPlan::CreateTableForm`]
     ///   (non-query-bearing typed terminal).
     fn lower_create_table(&mut self, ct: &AstCreateTable) -> Result<RelPlan, LowerError> {
-        if ct.variant != AstCreateTableVariant::Ctas {
+        let archive = match ct.variant {
+            AstCreateTableVariant::FromArchive => ct.from_archive.as_ref(),
+            AstCreateTableVariant::Plain
+            | AstCreateTableVariant::Copy
+            | AstCreateTableVariant::Like
+            | AstCreateTableVariant::Clone
+            | AstCreateTableVariant::Ctas
+            | AstCreateTableVariant::UsingTemplate
+            | AstCreateTableVariant::FromSnapshotSet => None,
+        };
+        if ct.variant != AstCreateTableVariant::Ctas && archive.is_none() {
             // A change flow clause fills the table from what it reads.
             let change_source = ct.flow.as_ref().and_then(|flow| match &flow.kind {
                 crate::ast::AstTableFlowKind::AutoCdc { changes, .. } => Some(&changes.source),
@@ -13227,24 +13827,34 @@ impl<'src> LowerCtx<'src> {
                 kind: form_kind,
                 columns,
                 source,
-                disposition: CreateDisposition::of(ct.or_clause, false),
+                disposition: CreateDisposition::of(ct.or_clause, ct.if_not_exists_span.is_some()),
                 hints: Vec::new(),
                 stmt_node_id: ct.node_id,
                 span: ct.span,
             });
         }
-        let query = ct.ctas_query.as_ref().ok_or_else(|| {
-            LowerError::invalid(
-                ct.span,
-                InvalidInputKind::Dml(DmlShapeCategory::CreateTableCtasWithoutQuery),
-            )
-        })?;
         let target = self.lower_target_name(Some(&ct.name), ct.span)?;
-        let body = self.lower_create_as_body(query, ct.span)?;
+        let body = match (ct.ctas_query.as_ref(), archive) {
+            (Some(query), _) => self.lower_create_as_body(query, ct.span)?,
+            (None, Some(archive)) => self.lower_archive_rows(archive)?,
+            (None, None) => {
+                return Err(LowerError::invalid(
+                    ct.span,
+                    InvalidInputKind::Dml(DmlShapeCategory::CreateTableCtasWithoutQuery),
+                ))
+            }
+        };
 
         let kind = CreateAsKind::Table {
+            select_into: false,
             transient: ct.persistence == Some(crate::ast::AstTablePersistence::Transient),
-            temp: ct.persistence == Some(crate::ast::AstTablePersistence::Temporary),
+            temp: matches!(
+                ct.persistence,
+                Some(
+                    crate::ast::AstTablePersistence::Temporary
+                        | crate::ast::AstTablePersistence::Volatile
+                )
+            ),
         };
 
         let columns = lower_create_table_columns(self.source, ct);
@@ -13351,6 +13961,7 @@ impl<'src> LowerCtx<'src> {
                 crate::ast::AstTimeTravelClause::SnowflakeAtBefore(x) => x.span,
                 crate::ast::AstTimeTravelClause::ForSystemTime(x) => x.span,
                 crate::ast::AstTimeTravelClause::DatabricksAsOf(x) => x.span,
+                crate::ast::AstTimeTravelClause::AsOfTimestamp(x) => x.span,
             };
             side_options.push(CreateSideOption {
                 kind: CreateSideOptionKind::TimeTravel,
@@ -13363,7 +13974,7 @@ impl<'src> LowerCtx<'src> {
             kind,
             columns,
             body: Some(Box::new(body)),
-            disposition: CreateDisposition::of(ct.or_clause, false),
+            disposition: CreateDisposition::of(ct.or_clause, ct.if_not_exists_span.is_some()),
             copy_grants: ct.copy_grants_span.is_some(),
             side_options,
             node_id: ct.node_id,
@@ -13506,23 +14117,135 @@ impl<'src> LowerCtx<'src> {
     ) -> Result<RelPlan, LowerError> {
         match query {
             Ok(stmt) => self.lower_stmt(stmt),
-            Err(crate::ast::UnreadText { span: body_span }) => {
-                let span = if body_span.end > body_span.start {
-                    *body_span
-                } else {
-                    outer_span
-                };
-                if self.strict.forbids_opaque() {
-                    Err(LowerError::parse_upstream(span))
-                } else {
-                    Ok(RelPlan::ParseRecovery {
-                        stmt_node_id: crate::ast::NodeId::new(0),
-                        span,
-                        hints: Vec::new(),
-                    })
-                }
-            }
+            Err(text) => self.unread_body(text, outer_span),
         }
+    }
+
+    /// The rows Snowflake's `FROM ARCHIVE OF source [AS a] WHERE condition`
+    /// fills a table with: the source's, under its alias, that meet the
+    /// condition.
+    fn lower_archive_rows(
+        &mut self,
+        archive: &crate::ast::AstArchiveSource,
+    ) -> Result<RelPlan, LowerError> {
+        let source = self.lower_table_ref_with_joins(
+            &archive.source,
+            archive.source.node_id,
+            false,
+            ChainSide::FromItem,
+        )?;
+        self.collect_scope_entries(&source, None);
+        let predicate = self.lower_expr_no_aggs(&archive.condition, None)?;
+        Ok(RelPlan::Filter {
+            input: Box::new(source),
+            computed: Vec::new(),
+            predicate,
+            kind: FilterKind::Where,
+            node_id: archive.node_id,
+            span: archive.span,
+            hints: Vec::new(),
+        })
+    }
+
+    /// The body of a statement spanning `outer_span` whose text `text` did
+    /// not parse: a [`RelPlan::ParseRecovery`], so the statement around it
+    /// is kept; under strictness that forbids unread text, the error.
+    fn unread_body(
+        &self,
+        text: &crate::ast::UnreadText,
+        outer_span: Span,
+    ) -> Result<RelPlan, LowerError> {
+        let span = if text.span.end > text.span.start {
+            text.span
+        } else {
+            outer_span
+        };
+        if self.strict.forbids_opaque() {
+            Err(LowerError::parse_upstream(span))
+        } else {
+            Ok(RelPlan::ParseRecovery {
+                stmt_node_id: crate::ast::NodeId::new(0),
+                span,
+                hints: Vec::new(),
+            })
+        }
+    }
+
+    /// Lower `COPY INTO <table>`: the insert of the rows its source reads
+    /// into its target. A load that only validates its files writes
+    /// nothing: it is its source alone.
+    fn lower_load(&mut self, load: LoadParts<'_>) -> Result<RelPlan, LowerError> {
+        let source = match load.source {
+            Ok(
+                crate::ast::AstLoadSource::Query(query)
+                | crate::ast::AstLoadSource::Files(query)
+                | crate::ast::AstLoadSource::TableStage(query),
+            ) => Ok(&**query),
+            Err(text) => Err(text),
+        };
+        let lower_source = |ctx: &mut Self| match source {
+            Ok(query) => ctx.lower_stmt_in_fresh_scope(query),
+            Err(text) => ctx.unread_body(text, load.span),
+        };
+        if load.validate_span.is_some() {
+            return lower_source(self);
+        }
+        let listed = self.declared_insert_columns(load.columns, load.columns_span, None);
+        let by_name = match load.column_match {
+            crate::ast::AstLoadColumnMatch::Name(_) => true,
+            crate::ast::AstLoadColumnMatch::Position(_) => false,
+            crate::ast::AstLoadColumnMatch::Unstated => {
+                load.columns_span.is_none()
+                    && super::normalize::dialect_in_force().load_matches_columns_by_name()
+            }
+        };
+        let target_node = load.table_name.node_id;
+        let InsertTarget {
+            target,
+            target_columns,
+            declared: _,
+            source,
+        } = self.lower_insert_target(
+            InsertWrite {
+                target: Some(load.table_name),
+                target_node,
+                listed,
+                by_name,
+                alias: None,
+                node_id: load.node_id,
+                span: load.span,
+            },
+            |ctx| lower_source(ctx).map(|plan| InsertSource::Query(Box::new(plan))),
+        )?;
+        // A load that may add its files' columns writes none checked
+        // against the target's catalog columns.
+        let with_schema_evolution = load.schema_evolution_span.is_some();
+        if with_schema_evolution {
+            self.target_written.remove(&target_node);
+        }
+        Ok(RelPlan::Insert {
+            target,
+            target_node,
+            target_columns,
+            unplaced_columns: Vec::new(),
+            defaulted_columns: Vec::new(),
+            target_read_columns: Vec::new(),
+            source,
+            on_conflict: None,
+            overwrite: None,
+            replace_into: false,
+            by_name,
+            overriding: None,
+            with_schema_evolution,
+            top: None,
+            returning: None,
+            returned_merges: Vec::new(),
+            output: None,
+            target_hints: Vec::new(),
+            node_id: load.node_id,
+            span: load.span,
+            hints: Vec::new(),
+        })
     }
 
     // ── DML helpers ────────────────────────────────────────────────────
@@ -13542,70 +14265,92 @@ impl<'src> LowerCtx<'src> {
     where
         F: FnOnce(&mut Self) -> Result<RelPlan, LowerError>,
     {
-        let recursive = with_clause.recursive_span.is_some();
+        let ctes = with_clause.ctes.iter().map(|item| match item {
+            CteItem::JinjaBlock(blk) => Err(LowerError::opaque(
+                blk.span,
+                OpaqueReason::UnresolvedJinja { macro_name: None },
+            )),
+            CteItem::Cte(cte) => Ok(CteParts::of(cte)),
+        });
+        let xml_namespaces = self.xml_namespaces_of(with_clause);
+        self.lower_in_cte_scope(
+            ctes,
+            xml_namespaces,
+            with_clause.recursive_span.is_some(),
+            outer_span,
+            outer_node,
+            body,
+        )
+    }
+
+    /// `body` lowered with `ctes` in scope, each by its name, as a
+    /// `WithScope` over it.
+    fn lower_in_cte_scope<'c, F>(
+        &mut self,
+        ctes: impl IntoIterator<Item = Result<CteParts<'c>, LowerError>>,
+        xml_namespaces: Vec<super::plan::XmlNamespace>,
+        recursive: bool,
+        outer_span: Span,
+        outer_node: crate::ast::NodeId,
+        body: F,
+    ) -> Result<RelPlan, LowerError>
+    where
+        F: FnOnce(&mut Self) -> Result<RelPlan, LowerError>,
+    {
         self.cte_scopes.push(HashMap::new());
 
         let result: Result<RelPlan, LowerError> = (|| {
-            let mut ctes: Vec<CteBinding> = Vec::with_capacity(with_clause.ctes.len());
-            for item in &with_clause.ctes {
-                match item {
-                    CteItem::JinjaBlock(blk) => {
-                        return Err(LowerError::opaque(
-                            blk.span,
-                            OpaqueReason::UnresolvedJinja { macro_name: None },
-                        ));
-                    }
-                    CteItem::Cte(cte) => {
-                        // Per-binding scope; see
-                        // `lower_select_with_ctes` for the
-                        // ScopeId-uniqueness rationale.
-                        let scope = self.alloc_scope();
-                        let binding = self.lower_cte(cte, scope, recursive)?;
-                        let name_key = self.ident_at(cte.name.span);
-                        let declared_column_names = binding
-                            .declared_columns
-                            .as_ref()
-                            .map(|d| d.iter().map(|k| k.as_str().to_string()).collect())
-                            .unwrap_or_default();
-                        let body_column_names: Vec<String> = binding
-                            .output_columns
-                            .iter()
-                            .map(|id| {
-                                self.allocator
-                                    .bindings()
-                                    .get(*id)
-                                    .map(|b| b.display_name.clone())
-                                    .unwrap_or_default()
-                            })
-                            .collect();
-                        let rows_of = self.cte_rows_of(&binding);
-                        let renamed = self.renamed_slots(&binding);
-                        self.cte_scopes
-                            .last_mut()
-                            .expect_invariant("cte_scopes frame pushed above")
-                            .insert(
-                                name_key,
-                                CteScopeEntry {
-                                    scope,
-                                    arity: binding.output_columns.len(),
-                                    placed: super::pairing::placed_slots(&binding),
-                                    renamed,
-                                    lists_every_column: binding_lists_every_column(&binding),
-                                    unplaced_body: binding_leaves_columns_unplaced(&binding),
-                                    declared_column_names,
-                                    body_column_names,
-                                    rows_of,
-                                },
-                            );
-                        ctes.push(binding);
-                    }
-                }
+            let mut bindings: Vec<CteBinding> = Vec::new();
+            for cte in ctes {
+                let cte = cte?;
+                // Per-binding scope; see `lower_select_with_ctes` for the
+                // ScopeId-uniqueness rationale.
+                let scope = self.alloc_scope();
+                let binding = self.lower_cte(cte, scope, recursive)?;
+                let name_key = self.ident_at(cte.name.span, crate::dialect::NameKind::TableAlias);
+                let declared_column_names = binding
+                    .declared_columns
+                    .as_ref()
+                    .map(|d| d.iter().map(|k| k.as_str().to_string()).collect())
+                    .unwrap_or_default();
+                let body_column_names: Vec<String> = binding
+                    .output_columns
+                    .iter()
+                    .map(|id| {
+                        self.allocator
+                            .bindings()
+                            .get(*id)
+                            .map(|b| b.display_name.clone())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                let rows_of = self.cte_rows_of(&binding);
+                let renamed = self.renamed_slots(&binding);
+                self.cte_scopes
+                    .last_mut()
+                    .expect_invariant("cte_scopes frame pushed above")
+                    .insert(
+                        name_key,
+                        CteScopeEntry {
+                            scope,
+                            arity: binding.output_columns.len(),
+                            placed: super::pairing::placed_slots(&binding),
+                            renamed,
+                            lists_every_column: binding_lists_every_column(&binding),
+                            unplaced_body: binding_leaves_columns_unplaced(&binding),
+                            declared_column_names,
+                            body_column_names,
+                            rows_of,
+                        },
+                    );
+                bindings.push(binding);
             }
             let inner = body(self)?;
             Ok(RelPlan::WithScope {
-                ctes,
+                ctes: bindings,
                 body: Box::new(inner),
                 recursive,
+                xml_namespaces,
                 node_id: outer_node,
                 span: outer_span,
                 hints: Vec::new(),
@@ -13652,6 +14397,7 @@ impl<'src> LowerCtx<'src> {
                 span,
                 clause_span,
                 hints: Vec::new(),
+                written: None,
             };
         }
         Ok(Some(Box::new(plan)))
@@ -13753,16 +14499,8 @@ impl<'src> LowerCtx<'src> {
     /// Record `name` among the statement's session tables where it names a
     /// temporary table or a table variable.
     fn note_session_table(&mut self, name: &AstObjectRef) {
-        match name.name_kind {
-            AstTableNameKind::LocalTemp
-            | AstTableNameKind::GlobalTemp
-            | AstTableNameKind::TableVariable => {
-                self.statement_facts.session_tables.push(name.span);
-            }
-            AstTableNameKind::Catalog
-            | AstTableNameKind::Stage
-            | AstTableNameKind::Rowset
-            | AstTableNameKind::Templated => {}
+        if names_a_session_table(name.name_kind) {
+            self.statement_facts.session_tables.push(name.span);
         }
     }
 
@@ -13796,13 +14534,15 @@ impl<'src> LowerCtx<'src> {
         span: Span,
     ) -> Result<(IdentKey, ColumnId), LowerError> {
         // The column is named as written, as a listed column of an INSERT
-        // is.
+        // is; a field's column where the target writes a field of one.
         let (key, written) =
             if let Some(AstExpr::Ident { column_ref, .. }) = assigned_reference(expr) {
-                let written = slice_span(self.source, column_ref.name.span)
-                    .unwrap_or("")
-                    .to_string();
-                (self.column_at(column_ref.name.span), written)
+                let written = self.field_written_column(column_ref).unwrap_or_else(|| {
+                    slice_span(self.source, column_ref.name.span)
+                        .unwrap_or("")
+                        .to_string()
+                });
+                (IdentKey::new_as(&written, NameKind::Column), written)
             } else {
                 (IdentKey::new_as("", NameKind::Column), String::new())
             };
@@ -13831,9 +14571,9 @@ impl<'src> LowerCtx<'src> {
 
     /// Whether the written column reference `reference` names a column of
     /// the DML target `target_node`: a bare name, or one qualified by a
-    /// name the target, or the source that is its row, is read under. A
-    /// variable, a field of a column and a target that is no column
-    /// reference name none.
+    /// name the target, or the source that is its row, is read under, or a
+    /// field of one of its columns ([`Self::field_written_column`]). A
+    /// variable and a target that is no column reference name none.
     fn names_target_column(&self, reference: &AstExpr, target_node: crate::ast::NodeId) -> bool {
         let Some(AstExpr::Ident { column_ref, .. }) = assigned_reference(reference) else {
             return false;
@@ -13843,12 +14583,43 @@ impl<'src> LowerCtx<'src> {
             (crate::ast::AstIdentifierKind::Name, None) => true,
             (crate::ast::AstIdentifierKind::Name, Some(qualifier)) => {
                 let read_under = self.qualifier_alias(qualifier.span);
-                self.qualified_source(&read_under)
-                    .is_some_and(|(depth, node)| {
+                match self.qualified_source(&read_under) {
+                    Some((depth, node)) => {
                         depth == 0
                             && (node == target_node || Some(node) == self.target_row_source())
-                    })
+                    }
+                    None => self.field_written_column(column_ref).is_some(),
+                }
             }
+        }
+    }
+
+    /// The column an assignment target that writes a field of one names,
+    /// where its qualifier is no source in scope: `col.field…`, or
+    /// `alias.col.field…` where the first part names the target or the
+    /// source that is its row.
+    fn field_written_column(&self, column_ref: &crate::ast::AstColumnRef) -> Option<String> {
+        let qualifier = column_ref.qualifier.as_ref()?;
+        if self
+            .qualified_source(&self.qualifier_alias(qualifier.span))
+            .is_some()
+        {
+            return None;
+        }
+        // The qualifier's parts, read as `qualifier_alias` reads its last.
+        let parts = split_object_ref(slice_span(self.source, qualifier.span)?);
+        let names_target = |part: &str| {
+            self.qualified_source(&IdentKey::new_as(part, NameKind::TableAlias))
+                .is_some_and(|(depth, node)| {
+                    depth == 0
+                        && (self.dml_targets.iter().any(|target| target.node == node)
+                            || Some(node) == self.target_row_source())
+                })
+        };
+        match parts.as_slice() {
+            [first, column, ..] if names_target(first) => Some(column.clone()),
+            [column, ..] if !column.is_empty() => Some(column.clone()),
+            [..] => None,
         }
     }
 
@@ -13936,17 +14707,42 @@ impl<'src> LowerCtx<'src> {
     /// Whether `target`, the reference a write names its target by, is one
     /// unqualified name of a CTE in scope that the dialect writes through.
     fn names_cte_written_through(&self, target: &AstTableRef) -> bool {
+        target.alias.is_none()
+            && read_name(target).is_some_and(|name| self.cte_written_through(name).is_some())
+    }
+
+    /// The CTE in scope that `name`, one unqualified name a write names its
+    /// target by, names, where the dialect writes through one.
+    fn cte_written_through(&self, name: &AstObjectRef) -> Option<&CteScopeEntry> {
         match self.meaning.cte_write_target {
             CteWriteTarget::WritesThroughCte => {}
-            CteWriteTarget::NotStated => return false,
+            CteWriteTarget::NotStated => return None,
         }
-        if target.alias.is_some() {
-            return false;
-        }
-        let Some([Some(part)]) = read_name(target).and_then(|name| name.parts.as_deref()) else {
-            return false;
+        let [Some(part)] = name.parts.as_deref()? else {
+            return None;
         };
-        self.lookup_cte(&self.ident_at(part.span())).is_some()
+        self.lookup_cte(&self.ident_at(part.span(), crate::dialect::NameKind::TableAlias))
+    }
+
+    /// `target`, the table a write whose target is written `name` writes;
+    /// where `name` is a CTE the dialect writes through, the one table its
+    /// rows are, the DML target of `node` named so.
+    fn target_through_cte(
+        &mut self,
+        target: TableRef,
+        name: Option<&AstObjectRef>,
+        node: crate::ast::NodeId,
+    ) -> TableRef {
+        let table = name
+            .and_then(|name| self.cte_written_through(name))
+            .and_then(|cte| cte.rows_of.clone());
+        match table {
+            Some(table) => {
+                self.retarget_dml(node, &table);
+                table
+            }
+            None => target,
+        }
     }
 
     /// The table a write's target is written through: the one table the
@@ -13977,10 +14773,7 @@ impl<'src> LowerCtx<'src> {
         if !through_cte {
             return None;
         }
-        let [Some(part)] = read_name(target)?.parts.as_deref()? else {
-            return None;
-        };
-        self.lookup_cte(&self.ident_at(part.span()))?
+        self.cte_written_through(read_name(target)?)?
             .rows_of
             .clone()
     }
@@ -14015,13 +14808,12 @@ impl<'src> LowerCtx<'src> {
         let [Some(part)] = read_name(target)?.parts.as_deref()? else {
             return None;
         };
-        let written = self.ident_at(part.span());
+        let written = self.ident_at(part.span(), crate::dialect::NameKind::TableAlias);
         let aliased = |tr: &AstTableRef| {
             (names_a_table(tr) || tr.source.subquery().is_some())
-                && tr
-                    .alias
-                    .as_ref()
-                    .is_some_and(|alias| self.ident_at(alias.span) == written)
+                && tr.alias.as_ref().is_some_and(|alias| {
+                    self.ident_at(alias.span, crate::dialect::NameKind::TableAlias) == written
+                })
         };
         from.into_iter()
             .find_map(|tr| item_in_chain(tr, tr.node_id, &aliased))
@@ -14050,16 +14842,16 @@ impl<'src> LowerCtx<'src> {
         }
         let table = self.lower_table_ref(written)?;
         let written_table = self.catalogued_table(&table);
-        let name = IdentKey::new(&table.name);
+        let name = IdentKey::new_as(&table.name, crate::dialect::NameKind::Relation);
         let reads = |tr: &AstTableRef, answers: bool| {
             self.lower_table_ref(tr)
                 .is_some_and(|read| self.reads_target_table(&read, &table, written_table, answers))
         };
         let answering = |tr: &AstTableRef| {
             tr.alias.is_none()
-                && self
-                    .lower_table_ref(tr)
-                    .is_some_and(|read| IdentKey::new(&read.name) == name)
+                && self.lower_table_ref(tr).is_some_and(|read| {
+                    IdentKey::new_as(&read.name, crate::dialect::NameKind::Relation) == name
+                })
                 && reads(tr, true)
         };
         from.clone()
@@ -14165,8 +14957,13 @@ impl<'src> LowerCtx<'src> {
 
     // ── FROM items and joins ────────────────────────────────────────────
 
-    /// Lower one FROM clause item, including any trailing join chain.
-    fn lower_from_item(&mut self, item: &FromItem) -> Result<RelPlan, LowerError> {
+    /// Lower one FROM clause item, including its join chain; with
+    /// `views_left`, that many joins at the chain's end are left out.
+    fn lower_from_item(
+        &mut self,
+        item: &FromItem,
+        views_left: Option<usize>,
+    ) -> Result<RelPlan, LowerError> {
         let table_ref = match &item.kind {
             FromItemKind::TableRef(tr) => tr.as_ref(),
             FromItemKind::JinjaBlock(blk) => {
@@ -14182,7 +14979,8 @@ impl<'src> LowerCtx<'src> {
                 ));
             }
         };
-        self.lower_table_ref_with_joins(table_ref, item.node_id, false, ChainSide::FromItem)
+        let joins = &table_ref.joins[..table_ref.joins.len() - views_left.unwrap_or(0)];
+        self.lower_table_ref_with_chain(table_ref, joins, item.node_id, false, ChainSide::FromItem)
     }
 
     /// Lower a table reference plus its `joins` chain, left-folding each
@@ -14209,6 +15007,19 @@ impl<'src> LowerCtx<'src> {
         lateral: bool,
         side: ChainSide,
     ) -> Result<RelPlan, LowerError> {
+        self.lower_table_ref_with_chain(tr, &tr.joins, from_item_node, lateral, side)
+    }
+
+    /// As [`Self::lower_table_ref_with_joins`], folding `joins`, a leading
+    /// run of `tr`'s.
+    fn lower_table_ref_with_chain(
+        &mut self,
+        tr: &AstTableRef,
+        joins: &[Box<AstJoin>],
+        from_item_node: crate::ast::NodeId,
+        lateral: bool,
+        side: ChainSide,
+    ) -> Result<RelPlan, LowerError> {
         let Some(_frame) = enter_nested() else {
             return Err(LowerError::opaque(
                 tr.span,
@@ -14226,18 +15037,19 @@ impl<'src> LowerCtx<'src> {
             sources: self.from_source_order.len(),
         };
         let left = self.lower_base_table_ref(tr, from_item_node, lateral || base_lateral)?;
-        self.lower_joins_onto(left, tr, from_item_node, chain_start, side)
+        self.lower_joins_onto(left, tr, joins, from_item_node, chain_start, side)
     }
 
-    /// The joins of `tr` folded onto `left`, its base reference lowered,
-    /// as [`Self::lower_table_ref_with_joins`] folds them: in a frame
-    /// outside the one a nested query recurses through. `chain_start` is
-    /// where the chain's scope entries and sources begin.
+    /// `joins`, a leading run of `tr`'s, folded onto `left`, its base
+    /// reference lowered, as [`Self::lower_table_ref_with_joins`] folds
+    /// them: in a frame outside the one a nested query recurses through.
+    /// `chain_start` is where the chain's scope entries and sources begin.
     #[inline(never)]
     fn lower_joins_onto(
         &mut self,
         mut left: RelPlan,
         tr: &AstTableRef,
+        joins: &[Box<AstJoin>],
         from_item_node: crate::ast::NodeId,
         chain_start: ScopeMark,
         side: ChainSide,
@@ -14255,7 +15067,7 @@ impl<'src> LowerCtx<'src> {
             ChainSide::FromItem => true,
             ChainSide::JoinRight => false,
         };
-        for join in tr.joins.iter() {
+        for join in joins {
             left = self.lower_join(left, chain_start, join, base_lateral, then_earlier)?;
         }
         Ok(left)
@@ -14278,7 +15090,7 @@ impl<'src> LowerCtx<'src> {
             self.positional.insert(from_item_node, positions);
         }
         if let Some((alias, columns)) = wrapper_alias {
-            let alias = self.ident_at(alias.span);
+            let alias = self.ident_at(alias.span, crate::dialect::NameKind::TableAlias);
             self.result_aliases.insert(from_item_node, alias);
             if let Some(columns) = columns {
                 let names = columns.iter().map(|c| self.column_at(c.span)).collect();
@@ -14585,6 +15397,7 @@ impl<'src> LowerCtx<'src> {
                     complete: false,
                     unordered: 0,
                     unplaced: 0,
+                    produced: 0,
                     span,
                 })),
             }
@@ -14621,6 +15434,8 @@ impl<'src> LowerCtx<'src> {
             node_id: producing_node,
             select_span: rows_from.span,
             span: rows_from.span,
+            select_as: None,
+            tail: None,
         })
     }
 
@@ -14670,6 +15485,11 @@ impl<'src> LowerCtx<'src> {
         let alias_columns: Vec<IdentKey> = alias_columns_src
             .map(|cols| cols.iter().map(|c| self.column_at(c.span)).collect())
             .unwrap_or_default();
+        // Written `LATERAL`, or the right side of a `JOIN LATERAL` or an
+        // `APPLY`.
+        let lateral = tr.lateral_keyword_span.is_some()
+            || self.lateral_join_rights.contains(&from_item_node)
+            || self.apply_join_rights.contains(&from_item_node);
         let derived = self.derived_table_source(
             inner_plan,
             alias,
@@ -14677,6 +15497,11 @@ impl<'src> LowerCtx<'src> {
             from_item_node,
             tr.node_id,
             tr.span,
+            if lateral {
+                DerivedOrigin::Lateral
+            } else {
+                DerivedOrigin::Written
+            },
         );
         self.maybe_wrap_match_recognize(derived, tr, from_item_node)
             .and_then(|r| self.maybe_wrap_table_sample(r, tr, from_item_node))
@@ -14724,6 +15549,7 @@ impl<'src> LowerCtx<'src> {
         from_item_node: crate::ast::NodeId,
         column_node: crate::ast::NodeId,
         span: Span,
+        origin: DerivedOrigin,
     ) -> RelPlan {
         self.register_from_source(alias.as_ref().map(|a| a.name.clone()), from_item_node);
         self.reference_nodes.insert(from_item_node);
@@ -14772,6 +15598,8 @@ impl<'src> LowerCtx<'src> {
             columns,
             alias_columns,
             body_columns,
+            lateral: origin == DerivedOrigin::Lateral,
+            piped: origin == DerivedOrigin::Piped,
             node_id: from_item_node,
             span,
             hints: Vec::new(),
@@ -14899,6 +15727,20 @@ impl<'src> LowerCtx<'src> {
                 .map(|hints| self.lower_scan_table_hints(hints))
                 .unwrap_or_default(),
             tvf_schema: tail.schema_span,
+            column_list: match (written.alias_columns, tail.columns.as_deref()) {
+                (Some(listed), _) => listed.iter().map(|c| c.span).collect::<Vec<_>>(),
+                (None, Some(declared)) => declared.iter().map(|c| c.name.span).collect(),
+                (None, None) => Vec::new(),
+            }
+            .into_iter()
+            .map(|span| {
+                (
+                    slice_span(self.source, span).unwrap_or("").to_string(),
+                    span,
+                )
+            })
+            .collect(),
+            with_ordinality: tail.with_ordinality_span,
             ..ScanModifier::default()
         };
         let tvf = RelPlan::TableFunction {
@@ -14949,7 +15791,11 @@ impl<'src> LowerCtx<'src> {
         for idx in 0..arity {
             let written = tr.alias_columns.as_ref().and_then(|names| names.get(idx));
             let display = written
-                .map(|ident| self.ident_at(ident.span).as_str().to_string())
+                .map(|ident| {
+                    self.ident_at(ident.span, crate::dialect::NameKind::Column)
+                        .as_str()
+                        .to_string()
+                })
                 .unwrap_or_default();
             let column = self.alloc_tuple_col(from_item_node, values.span, display);
             if let Some(ident) = written {
@@ -14957,7 +15803,10 @@ impl<'src> LowerCtx<'src> {
             }
             columns.push(column);
         }
-        let alias = tr.alias.as_ref().map(|a| self.ident_at(a.span));
+        let alias = tr
+            .alias
+            .as_ref()
+            .map(|a| self.ident_at(a.span, crate::dialect::NameKind::TableAlias));
         self.register_from_source(alias.clone(), from_item_node);
         let values_plan = RelPlan::Values {
             rows,
@@ -14982,6 +15831,10 @@ impl<'src> LowerCtx<'src> {
         from_item_node: crate::ast::NodeId,
         lateral: bool,
     ) -> Result<RelPlan, LowerError> {
+        // The plan holds no resampling: the rows it adds are not read.
+        if tr.resample.is_some() {
+            self.partly_held.insert(tr.span);
+        }
         // Two-phase build:
         //
         // 1. Lower the *inner* source — `DerivedTable` (subquery),
@@ -15016,15 +15869,65 @@ impl<'src> LowerCtx<'src> {
             AstTableSource::Named(name) => {
                 self.lower_base_table_ref_named(tr, name, from_item_node)
             }
+            // A stage is read as the stage its name names.
             AstTableSource::Stage(stage) => self.lower_base_table_ref_scan_branch(
                 tr,
-                &stage.name,
-                stage.options.as_ref().map(|options| options.span),
+                &stage.stage.name,
+                Some(stage),
                 from_item_node,
             ),
             AstTableSource::Joined(joined) => {
                 self.lower_base_table_ref_joined_branch(tr, joined, from_item_node, lateral)
             }
+            // A semantic view is read as the view, with what is asked of it.
+            AstTableSource::SemanticView(semantic) => {
+                let request = self.semantic_request(semantic);
+                self.lower_base_table_ref_scan_branch_with(
+                    tr,
+                    &semantic.view,
+                    None,
+                    Some(Box::new(request)),
+                    from_item_node,
+                )
+            }
+        }
+    }
+
+    /// What the query of a semantic view `semantic` asks of it.
+    fn semantic_request(
+        &self,
+        semantic: &crate::ast::AstSemanticViewSource,
+    ) -> super::plan::SemanticRequest {
+        let written = |span: Span| {
+            (
+                slice_span(self.source, span).unwrap_or("").to_string(),
+                span,
+            )
+        };
+        let items = |items: &[crate::ast::AstSemanticItem]| {
+            items
+                .iter()
+                .map(|item| super::plan::SemanticItem {
+                    name: if let AstExpr::Ident { column_ref, .. } = &item.expr {
+                        Some(written(column_ref.name.span))
+                    } else {
+                        None
+                    },
+                    written: written(item.expr.span()),
+                    alias: item.alias.as_ref().map(|alias| written(alias.span)),
+                })
+                .collect()
+        };
+        super::plan::SemanticRequest {
+            metrics: items(&semantic.metrics),
+            facts: items(&semantic.facts),
+            dimensions: items(&semantic.dimensions),
+            filtered: semantic.filter.is_some(),
+            variables: semantic
+                .variables
+                .iter()
+                .map(|variable| written(variable.name.span))
+                .collect(),
         }
     }
 
@@ -15212,10 +16115,11 @@ impl<'src> LowerCtx<'src> {
         if !single_segment {
             return Ok(None);
         }
-        let key = self.ident_at(name.span);
+        let key = self.ident_at(name.span, crate::dialect::NameKind::TableAlias);
         let Some(entry) = self.lookup_cte(&key).cloned() else {
             return Ok(None);
         };
+        self.cte_reads.insert(entry.scope);
         let mut columns: Vec<ColumnId> = Vec::with_capacity(entry.arity);
         let cte_ref_span = tr.span;
         let cte_ref_node = tr.node_id;
@@ -15253,7 +16157,10 @@ impl<'src> LowerCtx<'src> {
             }
             columns.push(column);
         }
-        let alias = tr.alias.as_ref().map(|a| self.ident_at(a.span));
+        let alias = tr
+            .alias
+            .as_ref()
+            .map(|a| self.ident_at(a.span, crate::dialect::NameKind::TableAlias));
         self.register_source(from_item_node, alias.clone(), Some(key.clone()));
         self.reference_nodes.insert(from_item_node);
         if self.open_bodies.contains(&entry.scope) {
@@ -15284,6 +16191,32 @@ impl<'src> LowerCtx<'src> {
         Ok(Some(wrapped))
     }
 
+    /// The path and options `stage`, a stage read, writes.
+    fn stage_read(&self, stage: &crate::ast::AstStageSource) -> super::plan::StageRead {
+        let written = |span: Span| slice_span(self.source, span).unwrap_or("").trim();
+        let option = |key: &str| {
+            stage
+                .options
+                .as_ref()?
+                .entries
+                .iter()
+                .find(|entry| written(entry.key).eq_ignore_ascii_case(key))
+                .map(|entry| {
+                    let at = entry.value.span();
+                    (super::span_extract::literal_value_or_name(written(at)), at)
+                })
+        };
+        super::plan::StageRead {
+            // The path within the stage starts after its `/`.
+            path: stage.stage.path.map(|at| {
+                let path = written(at);
+                (path.strip_prefix('/').unwrap_or(path).to_string(), at)
+            }),
+            file_format: option("FILE_FORMAT"),
+            pattern: option("PATTERN"),
+        }
+    }
+
     /// Scan/ModelRef terminal branch of [`Self::lower_base_table_ref`]:
     /// the relation `name` names, a table or a stage with its options
     /// `stage_options`, where no CTE answers it. Resolves to
@@ -15295,17 +16228,32 @@ impl<'src> LowerCtx<'src> {
         &mut self,
         tr: &AstTableRef,
         name: &AstObjectRef,
-        stage_options: Option<Span>,
+        stage: Option<&crate::ast::AstStageSource>,
+        from_item_node: crate::ast::NodeId,
+    ) -> Result<RelPlan, LowerError> {
+        self.lower_base_table_ref_scan_branch_with(tr, name, stage, None, from_item_node)
+    }
+
+    /// [`Self::lower_base_table_ref_scan_branch`], the scan carrying what a
+    /// query of a semantic view asks of it.
+    fn lower_base_table_ref_scan_branch_with(
+        &mut self,
+        tr: &AstTableRef,
+        name: &AstObjectRef,
+        stage: Option<&crate::ast::AstStageSource>,
+        semantic: Option<Box<super::plan::SemanticRequest>>,
         from_item_node: crate::ast::NodeId,
     ) -> Result<RelPlan, LowerError> {
         let scan_node_id = from_item_node;
         let scan_span = tr.span;
-        let scan_table = self.table_ref_of_name(name);
-        if !names_a_catalog_object(name.name_kind) || scan_table.is_unknown() {
-            self.uncatalogued_sources.insert(scan_node_id);
+        let scan_table = self.scan_table_named(name, scan_node_id);
+        if let Some(alias) = tr.alias.as_ref() {
+            self.note_table_alias(name.span, alias.span);
         }
-        self.note_session_table(name);
-        let scan_alias = tr.alias.as_ref().map(|a| self.ident_at(a.span));
+        let scan_alias = tr
+            .alias
+            .as_ref()
+            .map(|a| self.ident_at(a.span, crate::dialect::NameKind::TableAlias));
         if let Some(names) = tr.alias_columns.as_deref() {
             let names = names.iter().map(|name| self.column_at(name.span)).collect();
             self.alias_column_names.insert(scan_node_id, names);
@@ -15332,7 +16280,10 @@ impl<'src> LowerCtx<'src> {
             self.register_source(
                 scan_node_id,
                 scan_alias.clone(),
-                Some(IdentKey::new(&scan_table.name)),
+                Some(IdentKey::new_as(
+                    &scan_table.name,
+                    crate::dialect::NameKind::TableAlias,
+                )),
             );
             // The reference as written, the parts it omits the model's.
             let named = TableRef {
@@ -15405,8 +16356,41 @@ impl<'src> LowerCtx<'src> {
             .as_deref()
             .map(|s| self.lower_sample_clause(s))
             .transpose()?;
+        let stage_options = stage
+            .and_then(|stage| stage.options.as_ref())
+            .map(|options| options.span);
+        let stage_read = stage.map(|stage| self.stage_read(stage)).filter(|read| {
+            read.path.is_some() || read.file_format.is_some() || read.pattern.is_some()
+        });
+        let resample = match tr.resample.as_deref() {
+            Some(resample) => {
+                let written = |span: Span| {
+                    (
+                        slice_span(self.source, span)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                        span,
+                    )
+                };
+                Some(Box::new(super::plan::Resample {
+                    using: written(resample.using.span),
+                    increment: self.lower_expr(&resample.increment, None)?,
+                    partition_by: resample
+                        .partition_by
+                        .iter()
+                        .map(|column| written(column.span()))
+                        .collect(),
+                    span: resample.span,
+                }))
+            }
+            None => None,
+        };
         let modifier = ScanModifier {
             stage_options,
+            stage_read: stage_read.map(Box::new),
+            resample,
+            semantic,
             credential: tr.options.as_deref().and_then(|options| {
                 options
                     .entries
@@ -15432,24 +16416,81 @@ impl<'src> LowerCtx<'src> {
                 .as_deref()
                 .map(|hints| self.lower_scan_table_hints(hints))
                 .unwrap_or_default(),
+            options: tr
+                .options
+                .as_deref()
+                .map(|options| {
+                    options
+                        .entries
+                        .iter()
+                        .map(|entry| {
+                            let key = slice_span(self.source, entry.key_span).unwrap_or("");
+                            super::plan::ReadOption {
+                                key: (
+                                    super::span_extract::literal_value_or_name(key.trim()),
+                                    entry.key_span,
+                                ),
+                                value_literal: entry.value.as_ref().and_then(|value| {
+                                    super::ddl_plan::written_literal(value, self.source)
+                                }),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            partitions: tr
+                .partition_selection
+                .as_deref()
+                .map(|selection| {
+                    selection
+                        .partition_name_spans
+                        .iter()
+                        .map(|span| {
+                            (
+                                slice_span(self.source, *span).unwrap_or("").to_string(),
+                                *span,
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            streaming: tr.stream_span,
+            index_hints: tr
+                .index_hints
+                .as_deref()
+                .into_iter()
+                .flatten()
+                .map(|hint| super::plan::IndexHint {
+                    kind: match hint.kind {
+                        crate::ast::AstIndexHintKind::Use => super::plan::IndexHintKind::Use,
+                        crate::ast::AstIndexHintKind::Force => super::plan::IndexHintKind::Force,
+                        crate::ast::AstIndexHintKind::Ignore => super::plan::IndexHintKind::Ignore,
+                    },
+                    scope: hint.scope.map(|(scope, _)| match scope {
+                        crate::ast::AstIndexHintScope::Join => super::plan::IndexHintScope::Join,
+                        crate::ast::AstIndexHintScope::OrderBy => {
+                            super::plan::IndexHintScope::OrderBy
+                        }
+                        crate::ast::AstIndexHintScope::GroupBy => {
+                            super::plan::IndexHintScope::GroupBy
+                        }
+                    }),
+                    indexes: hint
+                        .index_name_spans
+                        .iter()
+                        .map(|span| {
+                            (
+                                slice_span(self.source, *span).unwrap_or("").to_string(),
+                                *span,
+                            )
+                        })
+                        .collect(),
+                    span: hint.span,
+                })
+                .collect(),
             ..ScanModifier::default()
         };
-        self.register_source(
-            scan_node_id,
-            scan_alias.clone(),
-            Some(IdentKey::new(&scan_table.name)),
-        );
-        self.scan_table_refs
-            .insert(scan_node_id, scan_table.clone());
-        let scan = RelPlan::Scan {
-            table: scan_table,
-            columns: Vec::new(),
-            modifier,
-            alias: scan_alias,
-            node_id: scan_node_id,
-            span: scan_span,
-            hints: Vec::new(),
-        };
+        let scan = self.registered_scan(scan_table, scan_alias, modifier, scan_node_id, scan_span);
         let result = self.maybe_wrap_match_recognize(scan, tr, from_item_node)?;
         let result = if let Some(ts) = lowered_sample {
             RelPlan::TableSample {
@@ -15465,6 +16506,134 @@ impl<'src> LowerCtx<'src> {
         let result = self.maybe_wrap_pivot(result, tr, from_item_node)?;
         let result = self.maybe_wrap_unpivot(result, tr, from_item_node)?;
         Ok(result)
+    }
+
+    /// The table `name` names, as a scan of it at `node_id` reads it: noted
+    /// uncatalogued where it names no catalog object, and a session table
+    /// where it names one.
+    fn scan_table_named(&mut self, name: &AstObjectRef, node_id: crate::ast::NodeId) -> TableRef {
+        let table = self.table_ref_of_name(name);
+        if !names_a_catalog_object(name.name_kind) || table.is_unknown() {
+            self.uncatalogued_sources.insert(node_id);
+        }
+        self.note_session_table(name);
+        table
+    }
+
+    /// A scan of `table` at `node_id`, registered as a source under
+    /// `alias`, else its name.
+    fn registered_scan(
+        &mut self,
+        table: TableRef,
+        alias: Option<IdentKey>,
+        modifier: ScanModifier,
+        node_id: crate::ast::NodeId,
+        span: Span,
+    ) -> RelPlan {
+        self.register_source(
+            node_id,
+            alias.clone(),
+            Some(IdentKey::new_as(
+                &table.name,
+                crate::dialect::NameKind::TableAlias,
+            )),
+        );
+        self.scan_table_refs.insert(node_id, table.clone());
+        RelPlan::Scan {
+            table,
+            columns: Vec::new(),
+            modifier,
+            alias,
+            node_id,
+            span,
+            hints: Vec::new(),
+        }
+    }
+
+    /// T-SQL `RECEIVE`: a `DELETE` of the messages it takes from its queue,
+    /// which it reads as the row of each, with its `TOP` and its `WHERE`;
+    /// what its column specifiers return, its `OUTPUT`, goes `INTO` its
+    /// table variable as an `OUTPUT … INTO` does. A `*` returns each column
+    /// and names none.
+    fn lower_receive(
+        &mut self,
+        receive: &crate::ast::AstMssqlReceive,
+    ) -> Result<RelPlan, LowerError> {
+        self.from_scope.clear();
+        self.from_aliases.clear();
+        self.from_source_order.clear();
+        let queue = &receive.queue;
+        let read = self.scan_table_named(queue, queue.node_id);
+        let target = self.scan_table_named(queue, receive.queue_written);
+        let scan = self.registered_scan(
+            read,
+            None,
+            ScanModifier::default(),
+            queue.node_id,
+            queue.span,
+        );
+        let predicate = receive
+            .where_clause
+            .as_ref()
+            .map(|expr| self.lower_expr(expr, None))
+            .transpose()?;
+        let top = receive
+            .top
+            .as_ref()
+            .map(|top| self.lower_dml_top(top))
+            .transpose()?;
+        let specifiers: Vec<&crate::ast::AstSelectItem> = match &receive.columns.kind {
+            crate::ast::AstProjectionKind::Columns(items) => items
+                .iter()
+                .filter_map(|item| match &item.kind {
+                    crate::ast::ProjectionItemKind::SelectItem(si) => Some(si),
+                    crate::ast::ProjectionItemKind::JinjaBlock(_) => None,
+                })
+                .collect(),
+            crate::ast::AstProjectionKind::Star(_) => Vec::new(),
+        };
+        self.push_no_agg_frame();
+        self.push_no_window_frame();
+        let items = specifiers
+            .into_iter()
+            .map(|si| {
+                Ok(ReturningItem::Expr {
+                    expr: self.lower_expr(&si.expr, None)?,
+                    alias: None,
+                    output: None,
+                })
+            })
+            .collect::<Result<Vec<_>, LowerError>>();
+        self.pop_no_window_frame();
+        self.pop_no_agg_frame();
+        let output = Some(DmlOutput {
+            items: items?,
+            into_target: receive
+                .into
+                .as_ref()
+                .map(|into| self.table_ref_of_name(into)),
+            into_columns: Vec::new(),
+            // `RECEIVE` returns its rows to the caller unless it puts them
+            // `INTO` a table variable.
+            to_caller: receive.into.is_none(),
+            span: receive.columns.span,
+        });
+        Ok(RelPlan::Delete {
+            target,
+            target_node: receive.queue_written,
+            target_read_columns: Vec::new(),
+            using: Some(Box::new(scan)),
+            target_row: Some(queue.node_id),
+            deleted_sources: Vec::new(),
+            predicate,
+            top,
+            returning: None,
+            output,
+            hints: Vec::new(),
+            target_hints: Vec::new(),
+            node_id: receive.node_id,
+            span: receive.span,
+        })
     }
 
     /// Set the block's name-resolution state aside for the body of a
@@ -15541,12 +16710,7 @@ impl<'src> LowerCtx<'src> {
                     let mut keys = Vec::with_capacity(ob.items.len());
                     for item in &ob.items {
                         let expr = self.lower_expr_or_opaque_local(&item.expr, None)?;
-                        keys.push(SortKey {
-                            expr,
-                            ascending: item.asc.unwrap_or(true),
-                            nulls_first: item.nulls_first,
-                            span: item.span,
-                        });
+                        keys.push(self.sort_key(item, expr));
                     }
                     keys
                 }
@@ -15583,7 +16747,7 @@ impl<'src> LowerCtx<'src> {
 
             // 2. Intern every DEFINE'd symbol (idempotent; first-seen wins).
             for d in &mr.define {
-                let key = IdentKey::new(&d.symbol);
+                let key = IdentKey::new_as(&d.symbol, crate::dialect::NameKind::TableAlias);
                 let span = d.span;
                 symbols.intern(key, d.symbol.clone(), span);
             }
@@ -15597,12 +16761,12 @@ impl<'src> LowerCtx<'src> {
                 }
                 Some(crate::ast::AstAfterMatchSkip::ToNextRow) => AfterMatchSkip::ToNextRow,
                 Some(crate::ast::AstAfterMatchSkip::ToFirstSymbol(s)) => {
-                    let key = IdentKey::new(s);
+                    let key = IdentKey::new_as(s, crate::dialect::NameKind::TableAlias);
                     let id = symbols.intern(key, s.clone(), mr.match_recognize_span);
                     AfterMatchSkip::ToFirst(id)
                 }
                 Some(crate::ast::AstAfterMatchSkip::ToLastSymbol(s)) => {
-                    let key = IdentKey::new(s);
+                    let key = IdentKey::new_as(s, crate::dialect::NameKind::TableAlias);
                     let id = symbols.intern(key, s.clone(), mr.match_recognize_span);
                     AfterMatchSkip::ToLast(id)
                 }
@@ -15666,7 +16830,7 @@ impl<'src> LowerCtx<'src> {
             let define_lowering: Result<Vec<MatchRecognizeDefine>, LowerError> = (|| {
                 let mut out = Vec::with_capacity(mr.define.len());
                 for d in &mr.define {
-                    let key = IdentKey::new(&d.symbol);
+                    let key = IdentKey::new_as(&d.symbol, crate::dialect::NameKind::TableAlias);
                     // Already interned above; lookup is infallible.
                     let symbol = self
                         .match_recognize_symbols
@@ -15754,6 +16918,13 @@ impl<'src> LowerCtx<'src> {
             "MatchRecognize.output_columns contains duplicates"
         );
 
+        match body.rows_per_match {
+            RowsPerMatch::OneRow => {
+                self.one_row_matches.insert(from_item_node);
+            }
+            // Every row of the input passes through, with its columns.
+            RowsPerMatch::AllRows(_) => {}
+        }
         Ok(RelPlan::MatchRecognize {
             input: Box::new(inner),
             body,
@@ -15821,6 +16992,8 @@ impl<'src> LowerCtx<'src> {
                         null_treatment: NullTreatment::Default,
                         output,
                         span: agg_item.expr.span(),
+                        limit: None,
+                        having: None,
                     });
                 } else {
                     // Multiple aggregates collected from one item — treat
@@ -16036,7 +17209,8 @@ impl<'src> LowerCtx<'src> {
                 | AstLiteral::Adjacent { .. }
                 | AstLiteral::StringWithJinja { .. }
                 | AstLiteral::Boolean { .. }
-                | AstLiteral::Null { .. } => None,
+                | AstLiteral::Null { .. }
+                | AstLiteral::Interval { .. } => None,
             }
         });
         // The value's own name: its alias, a string's text, else as written.
@@ -16053,7 +17227,11 @@ impl<'src> LowerCtx<'src> {
             PivotColumnNames::QuotedValue => match (value_alias, &string_value) {
                 (None, Some(string)) => {
                     let suffix = match aggregate {
-                        Some(span) => format!("_{}", self.ident_at(span).as_str()),
+                        Some(span) => format!(
+                            "_{}",
+                            self.ident_at(span, crate::dialect::NameKind::Column)
+                                .as_str()
+                        ),
                         None => String::new(),
                     };
                     let name = format!("'{string}{suffix}'").replace('"', "\"\"");
@@ -16138,7 +17316,7 @@ impl<'src> LowerCtx<'src> {
                     };
                     out.push(match named {
                         Some(span) => {
-                            let name = self.ident_at(span);
+                            let name = self.ident_at(span, crate::dialect::NameKind::Column);
                             ScalarExpr::Lit {
                                 value: Lit::Str(format!("'{}'", name.as_str().replace('\'', "''"))),
                                 span,
@@ -16290,152 +17468,68 @@ impl<'src> LowerCtx<'src> {
         &mut self,
         tt: &crate::ast::AstTimeTravelClause,
     ) -> Result<TimeTravel, LowerError> {
-        use crate::ast::{AstTimeTravelClause, AstTimeTravelKind, DatabricksTimeTravelKind};
-        match tt {
-            AstTimeTravelClause::SnowflakeAtBefore(sf) => {
-                let is_before = sf.is_before;
-                match &sf.kind {
-                    AstTimeTravelKind::Timestamp(e) => {
-                        let e = self.lower_expr(e, None)?;
-                        Ok(if is_before {
-                            TimeTravel::BeforeTimestamp(e)
-                        } else {
-                            TimeTravel::AtTimestamp(e)
-                        })
-                    }
-                    AstTimeTravelKind::Offset(e) => {
-                        let e = self.lower_expr(e, None)?;
-                        Ok(if is_before {
-                            TimeTravel::BeforeOffset(e)
-                        } else {
-                            TimeTravel::AtOffset(e)
-                        })
-                    }
-                    AstTimeTravelKind::Statement(e) => {
-                        let e = self.lower_expr(e, None)?;
-                        Ok(if is_before {
-                            TimeTravel::BeforeStatement(e)
-                        } else {
-                            TimeTravel::AtStatement(e)
-                        })
-                    }
-                    AstTimeTravelKind::Stream(e) => {
-                        let e = self.lower_expr(e, None)?;
-                        Ok(if is_before {
-                            TimeTravel::BeforeStream(e)
-                        } else {
-                            TimeTravel::AtStream(e)
-                        })
-                    }
-                }
-            }
-            AstTimeTravelClause::ForSystemTime(bq) => match bq.expr.as_deref() {
-                Some(e) => {
-                    let e = self.lower_expr(e, None)?;
-                    Ok(TimeTravel::ForSystemTimeAsOf(e))
-                }
-                None => Ok(TimeTravel::ForSystemTimeBare { span: bq.span }),
-            },
-            AstTimeTravelClause::DatabricksAsOf(db) => {
-                let e = self.lower_expr(&db.expr, None)?;
-                Ok(match db.kind {
-                    DatabricksTimeTravelKind::Timestamp => TimeTravel::DatabricksTimestampAsOf(e),
-                    DatabricksTimeTravelKind::Version => TimeTravel::DatabricksVersionAsOf(e),
-                    DatabricksTimeTravelKind::AtSign => TimeTravel::DatabricksAtSign(e),
-                })
-            }
-        }
+        let form = super::ddl_plan::time_travel_form(tt, self.source);
+        self.lower_time_travel_form(form)
+    }
+
+    fn lower_time_travel_form(
+        &mut self,
+        form: super::ddl_plan::TimeTravelForm<'_>,
+    ) -> Result<TimeTravel, LowerError> {
+        Ok(TimeTravel {
+            position: form.position,
+            point: form.point,
+            range: form.range,
+            values: form
+                .values
+                .into_iter()
+                .map(|value| self.lower_time_value(value))
+                .collect::<Result<_, _>>()?,
+            span: form.span,
+        })
     }
 
     /// Lower `AstChangesClause` to `ChangesClause`.
     ///
     /// Snowflake `CHANGES(INFORMATION => { DEFAULT | APPEND_ONLY })` clause.
     /// The `at_before` field is required in the AST; the `end` field is
-    /// optional. Both AT|BEFORE sub-clauses use the Snowflake
-    /// `AstTimeTravelKind` discriminants already established in
-    /// `lower_time_travel_clause`.
+    /// optional and always an `AT`-style upper bound.
     fn lower_changes_clause(
         &mut self,
         cc: &crate::ast::AstChangesClause,
     ) -> Result<ChangesClause, LowerError> {
-        use crate::ast::{AstChangesInformation, AstTimeTravelKind};
-
+        use super::ddl_plan::at_before_form;
+        use crate::ast::AstChangesInformation;
         let information = match cc.information {
             AstChangesInformation::Default => ChangesInformation::Default,
             AstChangesInformation::AppendOnly => ChangesInformation::AppendOnly,
         };
-
-        // Lower the mandatory AT|BEFORE clause.  The AST uses the same
-        // `AstTimeTravelKind` discriminants as the Snowflake AT|BEFORE
-        // time-travel clause; we reuse the same mapping here.
-        let at = {
-            let sf = &cc.at_before;
-            let is_before = sf.is_before;
-            let tt = match &sf.kind {
-                AstTimeTravelKind::Timestamp(e) => {
-                    let e = self.lower_expr(e, None)?;
-                    if is_before {
-                        TimeTravel::BeforeTimestamp(e)
-                    } else {
-                        TimeTravel::AtTimestamp(e)
-                    }
-                }
-                AstTimeTravelKind::Offset(e) => {
-                    let e = self.lower_expr(e, None)?;
-                    if is_before {
-                        TimeTravel::BeforeOffset(e)
-                    } else {
-                        TimeTravel::AtOffset(e)
-                    }
-                }
-                AstTimeTravelKind::Statement(e) => {
-                    let e = self.lower_expr(e, None)?;
-                    if is_before {
-                        TimeTravel::BeforeStatement(e)
-                    } else {
-                        TimeTravel::AtStatement(e)
-                    }
-                }
-                AstTimeTravelKind::Stream(e) => {
-                    let e = self.lower_expr(e, None)?;
-                    if is_before {
-                        TimeTravel::BeforeStream(e)
-                    } else {
-                        TimeTravel::AtStream(e)
-                    }
-                }
-            };
-            Some(tt)
-        };
-
-        // Lower the optional END clause.  END has no `is_before` concept —
-        // it is always an AT-style upper bound.
+        let at_before = &cc.at_before;
+        let at = Some(self.lower_time_travel_form(at_before_form(
+            &at_before.kind,
+            at_before.is_before,
+            at_before.span,
+        ))?);
         let end = cc
             .end
             .as_ref()
-            .map(|e| {
-                let tt = match &e.kind {
-                    AstTimeTravelKind::Timestamp(expr) => {
-                        TimeTravel::AtTimestamp(self.lower_expr(expr, None)?)
-                    }
-                    AstTimeTravelKind::Offset(expr) => {
-                        TimeTravel::AtOffset(self.lower_expr(expr, None)?)
-                    }
-                    AstTimeTravelKind::Statement(expr) => {
-                        TimeTravel::AtStatement(self.lower_expr(expr, None)?)
-                    }
-                    AstTimeTravelKind::Stream(expr) => {
-                        TimeTravel::AtStream(self.lower_expr(expr, None)?)
-                    }
-                };
-                Ok(tt)
-            })
+            .map(|e| self.lower_time_travel_form(at_before_form(&e.kind, false, e.span)))
             .transpose()?;
-
         Ok(ChangesClause {
             information,
             at,
             end,
+        })
+    }
+
+    /// One value of a time-travel clause, with its literal.
+    fn lower_time_value(
+        &mut self,
+        expr: &crate::ast::AstExpr,
+    ) -> Result<super::plan::TimeValue, LowerError> {
+        Ok(super::plan::TimeValue {
+            expr: self.lower_expr(expr, None)?,
+            literal: super::ddl_plan::written_literal(expr, self.source),
         })
     }
 
@@ -16448,10 +17542,13 @@ impl<'src> LowerCtx<'src> {
         sample: &crate::ast::AstSampleClause,
     ) -> Result<TableSample, LowerError> {
         use crate::ast::{AstSampleMethod, AstSampleSize};
-        let method_keyword = sample.method.as_ref().map(|m| match m {
-            AstSampleMethod::Bernoulli => SampleKeyword::Bernoulli,
-            AstSampleMethod::System => SampleKeyword::System,
-        });
+        let method_keyword = match sample.method.as_ref() {
+            Some(AstSampleMethod::Bernoulli) => Some(SampleKeyword::Bernoulli),
+            Some(AstSampleMethod::System) => Some(SampleKeyword::System),
+            None => super::normalize::dialect_in_force()
+                .samples_by_system_by_default()
+                .then_some(SampleKeyword::System),
+        };
         let size = match &sample.size {
             AstSampleSize::Probability(e) => SampleSize::Probability(self.lower_expr(e, None)?),
             AstSampleSize::Rows(e) => SampleSize::Rows(self.lower_expr(e, None)?),
@@ -16481,6 +17578,7 @@ impl<'src> LowerCtx<'src> {
                 .alias
                 .as_ref()
                 .map(|alias| self.column_at(alias.span)),
+            alias_span: with_offset.alias.as_ref().map(|alias| alias.span),
             span: with_offset.span,
         }
     }
@@ -16608,7 +17706,13 @@ impl<'src> LowerCtx<'src> {
             AstJoinKind::LeftAnti => (JoinKind::LeftAnti, false),
         };
 
-        if join.apply_keyword_span.is_some() && matches!(kind, JoinKind::Cross) {
+        // `CROSS APPLY`, and a `CROSS JOIN` written with a condition
+        // (MySQL's `CROSS JOIN … ON`), keep the rows the condition matches.
+        let conditioned = match &join.constraint {
+            AstJoinConstraint::On(_) | AstJoinConstraint::Using(_) => true,
+            AstJoinConstraint::None => false,
+        };
+        if (join.apply_keyword_span.is_some() || conditioned) && matches!(kind, JoinKind::Cross) {
             kind = JoinKind::Inner;
         }
 
@@ -16617,6 +17721,14 @@ impl<'src> LowerCtx<'src> {
             || join.apply_keyword_span.is_some();
         if join.lateral_keyword_span.is_some() {
             self.lateral_join_rights.insert(join.node_id);
+        }
+        // The plan holds no nearest-neighbour join: which right rows each
+        // left row keeps is not read.
+        if join.nearest.is_some() {
+            self.partly_held.insert(join.span);
+        }
+        if join.apply_keyword_span.is_some() {
+            self.apply_join_rights.insert(join.node_id);
         }
         let right_start = ScopeMark {
             entries: self.from_scope.len(),
@@ -16696,6 +17808,14 @@ impl<'src> LowerCtx<'src> {
                     }
                     cols.push(column);
                 }
+                // `USING (…) AS j`: `j` names the merged columns.
+                if let Some(alias) = &using.alias {
+                    let alias =
+                        self.ident_at(alias.name.span, crate::dialect::NameKind::TableAlias);
+                    for column in &cols {
+                        self.push_scope_column(column.merged, Some(alias.clone()), None);
+                    }
+                }
                 (None, cols)
             }
         };
@@ -16763,6 +17883,7 @@ impl<'src> LowerCtx<'src> {
             (false, _) => JoinMerges::Unknown,
         };
         let span = merge_spans(left.span(), join.span);
+        let written = self.join_written(join)?;
         Ok(RelPlan::Join {
             left: Box::new(left),
             right: Box::new(right_plan),
@@ -16773,6 +17894,7 @@ impl<'src> LowerCtx<'src> {
             merges,
             natural,
             directed: join.directed_keyword_span.is_some(),
+            written,
             lateral,
             origin: crate::ir::JoinOrigin::Keyword,
             node_id: join.node_id,
@@ -17021,133 +18143,6 @@ impl<'src> LowerCtx<'src> {
         self.policy_facts.take()
     }
 
-    /// Lower every `FOR UPDATE` / `FOR SHARE` / `FOR NO KEY UPDATE` /
-    /// `FOR KEY SHARE` clause attached to `sel` into a typed
-    /// [`super::statement_facts::ForUpdateFact`] and append it to
-    /// `self.statement_facts.for_update`.
-    ///
-    /// The AST's [`AstLockStrength`] and [`AstForUpdateWaitPolicy`]
-    /// closed enums are isomorphic to the IR's
-    /// [`super::statement_facts::LockStrength`] and
-    /// [`super::statement_facts::WaitPolicy`] — translation is a
-    /// total exhaustive match. The `WAIT n` duration is lowered
-    /// through [`Self::lower_expr`] so subqueries / arithmetic /
-    /// session-variables in the duration position propagate
-    /// through the normal scalar-lowering path.
-    fn extract_for_update_facts(&mut self, sel: &AstSelect) -> Result<(), LowerError> {
-        use super::statement_facts::{
-            ForUpdateFact, LockStrength as IrLockStrength, WaitPolicy as IrWaitPolicy,
-        };
-        let Some(clauses) = sel.for_update.as_deref() else {
-            return Ok(());
-        };
-        for clause in clauses.iter() {
-            let strength = match clause.lock_strength {
-                AstLockStrength::Update => IrLockStrength::Update,
-                AstLockStrength::NoKeyUpdate => IrLockStrength::NoKeyUpdate,
-                AstLockStrength::Share => IrLockStrength::Share,
-                AstLockStrength::KeyShare => IrLockStrength::KeyShare,
-            };
-            let wait = match clause.wait_policy.as_ref() {
-                None => None,
-                Some(AstForUpdateWaitPolicy::NoWait { nowait_span }) => {
-                    Some(IrWaitPolicy::NoWait { span: *nowait_span })
-                }
-                Some(AstForUpdateWaitPolicy::Wait {
-                    wait_span,
-                    duration,
-                }) => {
-                    let lowered = self.lower_expr(duration, None)?;
-                    Some(IrWaitPolicy::Wait {
-                        duration: lowered,
-                        span: *wait_span,
-                    })
-                }
-                Some(AstForUpdateWaitPolicy::SkipLocked { skip_locked_span }) => {
-                    Some(IrWaitPolicy::SkipLocked {
-                        span: *skip_locked_span,
-                    })
-                }
-            };
-            self.statement_facts.for_update.push(ForUpdateFact {
-                strength,
-                wait,
-                of_tables: clause.of_tables.clone(),
-                span: clause.span,
-            });
-        }
-        Ok(())
-    }
-
-    /// Lower a T-SQL `FOR JSON …` / `FOR XML …` tail into a typed
-    /// [`super::statement_facts::OutputFormat`].
-    ///
-    /// The AST stores only an `Option<Span>` — the JSON-vs-XML
-    /// distinction is recovered by source-slicing the span. The
-    /// span starts at the `FOR` keyword and includes the
-    /// `JSON` / `XML` discriminator (see
-    /// `parser::select::parse_for_json_xml_clause`), so a
-    /// case-insensitive substring match on the slice is total
-    /// over the AST's accepted shapes.
-    ///
-    /// If the span cannot be sliced (out-of-bounds — only possible
-    /// on a synthetic AST that doesn't match its source) or the
-    /// discriminator keyword cannot be found, the field is left
-    /// `None`. This is not a parse-time error: the formatter still
-    /// reproduces the clause via `push_span`. The strictness
-    /// harness in `src/ir/strict.rs` does not reject the
-    /// SELECT as opaque on this clause, because the fact is
-    /// captured.
-    fn extract_output_format_fact(&mut self, sel: &AstSelect) {
-        use super::statement_facts::OutputFormat;
-        let Some(span) = sel.for_json_xml else {
-            return;
-        };
-        let Some(slice) = slice_span(self.source, span) else {
-            return;
-        };
-        // The clause text is `FOR JSON …` or `FOR XML …`.
-        // Case-insensitive search distinguishes the two; whichever
-        // discriminator appears first in the slice wins. Both
-        // appearing in a single clause is impossible per the
-        // parser, but if the slice is malformed we leave the fact
-        // unset rather than guessing.
-        let upper = slice.to_ascii_uppercase();
-        let json_at = upper.find("JSON");
-        let xml_at = upper.find("XML");
-        let format = match (json_at, xml_at) {
-            (Some(j), Some(x)) if j < x => OutputFormat::ForJson { span },
-            (Some(_), Some(_)) => OutputFormat::ForXml { span },
-            (Some(_), None) => OutputFormat::ForJson { span },
-            (None, Some(_)) => OutputFormat::ForXml { span },
-            (None, None) => return,
-        };
-        self.statement_facts.output_format = Some(format);
-    }
-
-    /// Lower T-SQL / PostgreSQL `SELECT … INTO @var, @var2`
-    /// variable-assignment targets into typed
-    /// [`super::statement_facts::IntoVarTarget`] entries.
-    ///
-    /// The AST stores the targets as a `Vec<Span>` over each
-    /// target-variable identifier; the relational shape is
-    /// unchanged (the SELECT still produces tuples), only the
-    /// non-relational binding side moves to `StatementFacts`.
-    fn extract_into_vars_facts(&mut self, sel: &AstSelect) {
-        use super::statement_facts::IntoVarTarget;
-        // NewTable form is lowered into RelPlan::CreateAsQuery by lower_select;
-        // only the ScriptingVars variant produces non-relational var-binding facts.
-        if let Some(crate::ast::AstSelectIntoTarget::ScriptingVars { vars, .. }) =
-            sel.into_target.as_deref()
-        {
-            for span in vars.iter() {
-                self.statement_facts
-                    .into_vars
-                    .push(IntoVarTarget { span: *span });
-            }
-        }
-    }
-
     /// Lower a MySQL `INTO OUTFILE / DUMPFILE` target into
     /// [`super::statement_facts::FileExportFact`]. The file-path
     /// literal value is sliced from source as written (including
@@ -17170,55 +18165,6 @@ impl<'src> LowerCtx<'src> {
             file_span: of.file_span,
             span: of.span,
         });
-    }
-
-    /// Lower BigQuery `SELECT AS STRUCT` / `SELECT AS VALUE`
-    /// projection-shape qualifier into the closed
-    /// [`super::statement_facts::SelectAsKind`] enum.
-    ///
-    /// The AST stores only `Option<Span>` covering `AS
-    /// STRUCT` / `AS VALUE`; the discriminator is recovered
-    /// by source-slicing the span and case-insensitive
-    /// keyword search. If the slice cannot be obtained or the
-    /// discriminator is missing the field is left `None`.
-    fn extract_select_as_fact(&mut self, qualifier: Option<Span>) {
-        use super::statement_facts::SelectAsKind;
-        let Some(span) = qualifier else {
-            return;
-        };
-        let Some(slice) = slice_span(self.source, span) else {
-            return;
-        };
-        let upper = slice.to_ascii_uppercase();
-        let kind = if upper.contains("STRUCT") {
-            SelectAsKind::Struct
-        } else if upper.contains("VALUE") {
-            SelectAsKind::Value
-        } else {
-            return;
-        };
-        self.statement_facts.select_as = Some(kind);
-    }
-
-    /// Lower PostgreSQL pre-LIMIT extension clauses into
-    /// `StatementFacts.pre_limit_extensions`. Carried as
-    /// preserved-text spans.
-    fn extract_pre_limit_extensions_fact(&mut self, sel: &AstSelect) {
-        for span in sel.pre_limit_extension_clauses.iter() {
-            self.statement_facts.pre_limit_extensions.push(*span);
-        }
-    }
-
-    /// Lower post-locking extension clauses into
-    /// `StatementFacts.post_locking_extensions`.
-    /// Same span-only shape as
-    /// [`Self::extract_pre_limit_extensions_fact`].
-    fn extract_post_locking_extensions_fact(&mut self, sel: &AstSelect) {
-        for clause in sel.post_locking_extension_clauses.iter() {
-            self.statement_facts
-                .post_locking_extensions
-                .push(clause.span);
-        }
     }
 
     /// Lower clause-level Jinja statement fragments into
@@ -17254,32 +18200,105 @@ impl<'src> LowerCtx<'src> {
         read_name(tr).map(|name| self.table_ref_of_name(name))
     }
 
+    /// A T-SQL `OUTPUT` clause: the table its `INTO` puts the rows in, a
+    /// session table where it names a temporary table or a table variable.
+    /// Its list's items are read as its span only, so `items` and the
+    /// `INTO` columns they pair with are empty.
+    fn lower_output_clause(
+        &mut self,
+        o: &AstOutputClause,
+        statement: crate::ast::NodeId,
+        written: Vec<(IdentKey, ColumnId)>,
+        versions: RowVersions,
+    ) -> Result<DmlOutput, LowerError> {
+        let into_target = o.into.as_ref().map(|into| {
+            self.note_session_table(&into.target);
+            self.table_ref_of_name(&into.target)
+        });
+        // The list's items, read as a `RETURNING` list's are: `deleted.`
+        // names the row before the statement, `inserted.` the row after it.
+        let items = match o.items.is_empty() {
+            true => Vec::new(),
+            false => {
+                let names = VersionNames {
+                    stored: IdentKey::new_as("deleted", crate::dialect::NameKind::TableAlias),
+                    written: IdentKey::new_as("inserted", crate::dialect::NameKind::TableAlias),
+                };
+                self.lower_returned_items(&o.items, o.span, names, statement, written, versions)?
+                    .items
+            }
+        };
+        Ok(DmlOutput {
+            items,
+            into_target,
+            into_columns: Vec::new(),
+            to_caller: o.to_caller.is_some(),
+            span: o.span,
+        })
+    }
+
     /// The table `name` names, with the session's defaults for the parts
     /// it omits. A stage, or a rowset function's call, is its reference as
     /// written.
     fn table_ref_of_name(&self, name: &AstObjectRef) -> TableRef {
+        use crate::context::node_metadata::UnknownName;
         let raw = slice_span(self.source, name.span).unwrap_or("");
-        match name.name_kind {
-            AstTableNameKind::Stage | AstTableNameKind::Rowset => {
+        // An earlier statement's result in a flow (`FROM $1`).
+        if name.name_kind == AstTableNameKind::StatementResult {
+            if let Ok(position) = raw.trim().trim_start_matches('$').parse::<u32>() {
+                let mut tref = TableRef::new(raw.trim().to_string());
+                tref.span = Some(name.span);
+                tref.unknown = Some(UnknownName::StatementResult { position });
+                return tref;
+            }
+        }
+        // A stage named by its parts is those parts, read as no table.
+        let stage = match name.name_kind {
+            AstTableNameKind::Stage if name.parts.is_some() => Some(UnknownName::Stage),
+            AstTableNameKind::TableStage => Some(UnknownName::TableStage),
+            AstTableNameKind::Stage | AstTableNameKind::Rowset | AstTableNameKind::UserStage => {
                 let mut tref = TableRef::new(raw.to_string());
                 tref.span = Some(name.span);
+                tref.unknown = match name.name_kind {
+                    AstTableNameKind::Stage => Some(UnknownName::Stage),
+                    AstTableNameKind::UserStage => Some(UnknownName::UserStage),
+                    AstTableNameKind::Rowset
+                    | AstTableNameKind::Catalog
+                    | AstTableNameKind::LocalTemp
+                    | AstTableNameKind::GlobalTemp
+                    | AstTableNameKind::TableVariable
+                    | AstTableNameKind::Templated
+                    | AstTableNameKind::Location
+                    | AstTableNameKind::TableStage
+                    | AstTableNameKind::StatementResult => None,
+                };
                 return tref;
+            }
+            // The files at a location written as a string.
+            AstTableNameKind::Location => {
+                let path =
+                    crate::ir::span_extract::extract_string_literal_value(name.span, self.source)
+                        .unwrap_or_else(|| raw.to_string());
+                return TableRef::location(path, name.span);
             }
             AstTableNameKind::Catalog
             | AstTableNameKind::LocalTemp
             | AstTableNameKind::GlobalTemp
             | AstTableNameKind::TableVariable
-            | AstTableNameKind::Templated => {}
-        }
-        // A name the statement computes when it runs is no name of the
-        // session's or the catalog's.
-        if crate::ir::utils::names_at_run_time(self.source, name) {
-            return TableRef::named_when_run(raw.to_string(), name.span);
-        }
-        // The files at a path, read as a table: no table of the catalog,
-        // and no part from the session.
-        if let Some((format, path)) = crate::ir::utils::file_path_table(raw) {
-            return TableRef::file_path(format, path, name.span);
+            | AstTableNameKind::Templated
+            | AstTableNameKind::StatementResult => None,
+        };
+        if stage.is_none() {
+            // A name the statement computes when it runs is no name of the
+            // session's or the catalog's.
+            if crate::ir::utils::names_at_run_time(self.source, name) {
+                return TableRef::named_when_run(raw.to_string(), name.span);
+            }
+            // The files at a path, read as a table: no table of the catalog,
+            // and no part from the session.
+            if let Some((format, path)) = crate::ir::utils::file_path_table(raw) {
+                return TableRef::file_path(format, path, name.span);
+            }
         }
 
         // Decompose the qualified name into (db, schema, name) parts.
@@ -17363,7 +18382,15 @@ impl<'src> LowerCtx<'src> {
             _ => TableRef::new(raw.to_string()),
         };
 
-        tref.place_in(self.session);
+        // A T-SQL temporary table or table variable is the session's own,
+        // whatever database, user or schema is in force: no part comes
+        // from the session.
+        if !names_a_session_table(name.name_kind) {
+            tref.place_in(self.session);
+        }
+        if stage.is_some() {
+            tref.unknown = stage;
+        }
 
         tref.span = Some(name.span);
         tref
@@ -17638,6 +18665,7 @@ impl<'src> LowerCtx<'src> {
             complete: false,
             unordered: 0,
             unplaced: 0,
+            produced: 0,
             span: star.span,
         })
     }
@@ -17901,6 +18929,7 @@ impl<'src> LowerCtx<'src> {
                     complete: false,
                     unordered: 0,
                     unplaced: 0,
+                    produced: 0,
                     span: item.span,
                 })];
             }
@@ -17974,6 +19003,7 @@ impl<'src> LowerCtx<'src> {
             complete: false,
             unordered: 0,
             unplaced: 0,
+            produced: 0,
             span: star.star_span,
         })
     }
@@ -18006,6 +19036,7 @@ impl<'src> LowerCtx<'src> {
                 complete: false,
                 unordered: 0,
                 unplaced: 0,
+                produced: 0,
                 span: item_span,
             })),
             AstExpr::QualifiedStar {
@@ -18026,6 +19057,7 @@ impl<'src> LowerCtx<'src> {
                 complete: false,
                 unordered: 0,
                 unplaced: 0,
+                produced: 0,
                 span: item_span,
             })),
             AstExpr::QualifiedStarFromExpr { base, .. } => {
@@ -18046,6 +19078,7 @@ impl<'src> LowerCtx<'src> {
                     complete: false,
                     unordered: 0,
                     unplaced: 0,
+                    produced: 0,
                     span: item_span,
                 }))
             }
@@ -18083,7 +19116,7 @@ impl<'src> LowerCtx<'src> {
             };
             let rel_end = rel_start + part.len();
             cursor = rel_end;
-            let name = IdentKey::new(&part);
+            let name = IdentKey::new_as(&part, crate::dialect::NameKind::TableAlias);
             out.push(StarPathPart {
                 name,
                 span: Span {
@@ -18229,6 +19262,7 @@ impl<'src> LowerCtx<'src> {
             let marks = star_marks(merges, leaves_out, own, places);
             (star.complete, star.unordered, star.unplaced) =
                 (marks.complete, marks.unordered, marks.unplaced);
+            star.produced = own;
         }
         items
     }
@@ -19086,8 +20120,426 @@ impl<'src> LowerCtx<'src> {
             .is_some_and(|written| written.start <= span.start && span.end <= written.end)
     }
 
+    /// The namespaces `with` declares in `XMLNAMESPACES ( … )`.
+    fn xml_namespaces_of(&self, with: &AstWithClause) -> Vec<super::plan::XmlNamespace> {
+        let written = |span: Span| {
+            (
+                slice_span(self.source, span).unwrap_or("").to_string(),
+                span,
+            )
+        };
+        let uri = |span: Span| {
+            let text = slice_span(self.source, span).unwrap_or("");
+            (
+                super::span_extract::literal_value_or_name(text.trim()),
+                span,
+            )
+        };
+        with.xml_namespaces
+            .iter()
+            .flat_map(|namespaces| namespaces.items.iter())
+            .map(|item| match item {
+                crate::ast::AstXmlNamespace::Prefixed { uri: at, prefix } => {
+                    super::plan::XmlNamespace {
+                        prefix: Some(written(*prefix)),
+                        uri: uri(*at),
+                    }
+                }
+                crate::ast::AstXmlNamespace::Default { uri: at } => super::plan::XmlNamespace {
+                    prefix: None,
+                    uri: uri(*at),
+                },
+            })
+            .collect()
+    }
+
+    /// BigQuery `AS STRUCT | AS VALUE`, written at `qualifier`.
+    fn select_as_of(&self, qualifier: Option<Span>) -> Option<super::plan::SelectAs> {
+        // The qualifier is `AS` and one word.
+        let word = slice_span(self.source, qualifier?)?
+            .split_whitespace()
+            .last()?;
+        if word.eq_ignore_ascii_case("STRUCT") {
+            Some(super::plan::SelectAs::Struct)
+        } else if word.eq_ignore_ascii_case("VALUE") {
+            Some(super::plan::SelectAs::Value)
+        } else {
+            None
+        }
+    }
+
+    /// The clauses `sel` writes after its rows; `None` where it writes none.
+    fn block_tail(
+        &mut self,
+        sel: &AstSelect,
+    ) -> Result<Option<Box<super::plan::BlockTail>>, LowerError> {
+        use super::plan::{
+            BlockTail, QueryHint, ResultFormat, ResultFormatKind, ResultMode, RowLock,
+            RowLockStrength, RowLockWait,
+        };
+        use crate::ast::{AstResultFormatKind, AstResultMode};
+        let written = |span: Span| {
+            (
+                slice_span(self.source, span).unwrap_or("").to_string(),
+                span,
+            )
+        };
+        let mut locking = Vec::new();
+        for clause in sel.for_update.as_deref().into_iter().flatten() {
+            let wait = match clause.wait_policy.as_ref() {
+                None => RowLockWait::Wait,
+                Some(AstForUpdateWaitPolicy::NoWait { .. }) => RowLockWait::NoWait,
+                Some(AstForUpdateWaitPolicy::SkipLocked { .. }) => RowLockWait::SkipLocked,
+                Some(AstForUpdateWaitPolicy::Wait { duration, .. }) => {
+                    RowLockWait::Seconds(self.lower_expr(duration, None)?)
+                }
+            };
+            locking.push(RowLock {
+                strength: match clause.lock_strength {
+                    AstLockStrength::Update => RowLockStrength::Update,
+                    AstLockStrength::NoKeyUpdate => RowLockStrength::NoKeyUpdate,
+                    AstLockStrength::Share => RowLockStrength::Share,
+                    AstLockStrength::KeyShare => RowLockStrength::KeyShare,
+                },
+                of: clause.of_tables.iter().map(|span| written(*span)).collect(),
+                wait,
+                span: clause.span,
+            });
+        }
+        let result_format = sel.for_json_xml.map(|format| ResultFormat {
+            format: match format.kind {
+                AstResultFormatKind::Json => ResultFormatKind::Json,
+                AstResultFormatKind::Xml => ResultFormatKind::Xml,
+                AstResultFormatKind::Browse => ResultFormatKind::Browse,
+            },
+            mode: format.mode.map(|mode| match mode {
+                AstResultMode::Raw => ResultMode::Raw,
+                AstResultMode::Auto => ResultMode::Auto,
+                AstResultMode::Explicit => ResultMode::Explicit,
+                AstResultMode::Path => ResultMode::Path,
+            }),
+            span: format.span,
+        });
+        let into_variables = match sel.into_target.as_deref() {
+            Some(crate::ast::AstSelectIntoTarget::ScriptingVars { vars, .. }) => {
+                vars.iter().map(|span| written(*span)).collect()
+            }
+            Some(
+                crate::ast::AstSelectIntoTarget::NewTable(_)
+                | crate::ast::AstSelectIntoTarget::OutFile(_),
+            )
+            | None => Vec::new(),
+        };
+        let query_hints = sel
+            .post_locking_extension_clauses
+            .iter()
+            .flat_map(|options| options.hints.iter())
+            .map(|hint| QueryHint {
+                name: slice_span(self.source, hint.name)
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .map(str::to_ascii_lowercase)
+                    .collect::<Vec<_>>()
+                    .join("_"),
+                value: hint
+                    .value
+                    .and_then(|span| slice_span(self.source, span))
+                    .and_then(|number| number.trim().parse::<u64>().ok()),
+                span: hint.span,
+            })
+            .collect::<Vec<_>>();
+        let mut partitioning = Vec::new();
+        for clause in sel.pre_limit_extension_clauses.iter() {
+            let mut keys = Vec::with_capacity(clause.items.len());
+            for item in &clause.items {
+                let expr = self.lower_expr(&item.expr, None)?;
+                keys.push(self.sort_key(item, expr));
+            }
+            partitioning.push(super::plan::PartitionClause {
+                kind: match clause.kind {
+                    crate::ast::AstPartitionKind::Distribute => {
+                        super::plan::PartitionKind::Distribute
+                    }
+                    crate::ast::AstPartitionKind::Sort => super::plan::PartitionKind::Sort,
+                    crate::ast::AstPartitionKind::Cluster => super::plan::PartitionKind::Cluster,
+                },
+                keys,
+                span: clause.span,
+            });
+        }
+        // The parser reads no other word as a select option.
+        let options = sel
+            .select_options
+            .iter()
+            .filter_map(|span| {
+                use super::plan::SelectOption;
+                let word = slice_span(self.source, *span).unwrap_or("");
+                [
+                    ("HIGH_PRIORITY", SelectOption::HighPriority),
+                    ("STRAIGHT_JOIN", SelectOption::StraightJoin),
+                    ("SQL_SMALL_RESULT", SelectOption::SqlSmallResult),
+                    ("SQL_BIG_RESULT", SelectOption::SqlBigResult),
+                    ("SQL_BUFFER_RESULT", SelectOption::SqlBufferResult),
+                    ("SQL_NO_CACHE", SelectOption::SqlNoCache),
+                    ("SQL_CALC_FOUND_ROWS", SelectOption::SqlCalcFoundRows),
+                ]
+                .into_iter()
+                .find(|(written, _)| word.eq_ignore_ascii_case(written))
+                .map(|(_, option)| option)
+            })
+            .collect::<Vec<_>>();
+        let privacy = match sel.privacy.as_ref() {
+            Some(privacy) => {
+                let mut options = Vec::with_capacity(privacy.options.len());
+                for option in &privacy.options {
+                    let key = slice_span(self.source, option.key)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let value = self.lower_expr(&option.value, None)?;
+                    options.push((key, value, option.value.span()));
+                }
+                Some(Box::new(super::plan::Privacy {
+                    kind: match privacy.kind {
+                        crate::ast::AstSelectPrivacyKind::DifferentialPrivacy => {
+                            super::plan::PrivacyKind::DifferentialPrivacy
+                        }
+                        crate::ast::AstSelectPrivacyKind::AggregationThreshold => {
+                            super::plan::PrivacyKind::AggregationThreshold
+                        }
+                    },
+                    options,
+                }))
+            }
+            None => None,
+        };
+        let tail = BlockTail {
+            locking,
+            result_format,
+            into_variables,
+            query_hints,
+            partitioning,
+            options,
+            privacy,
+        };
+        let empty = tail.locking.is_empty()
+            && tail.result_format.is_none()
+            && tail.into_variables.is_empty()
+            && tail.query_hints.is_empty()
+            && tail.partitioning.is_empty()
+            && tail.options.is_empty()
+            && tail.privacy.is_none();
+        Ok((!empty).then(|| Box::new(tail)))
+    }
+
+    /// What `join` writes beyond its kind and condition; `None` where it
+    /// writes none of it.
+    fn join_written(
+        &mut self,
+        join: &crate::ast::AstJoin,
+    ) -> Result<Option<Box<super::plan::JoinWritten>>, LowerError> {
+        use super::plan::{JoinNearest, JoinSide, JoinStrategy};
+        use crate::ast::AstJoinHintKind;
+        // The side `FIRST ( x )` reads first, `LAST ( x )` last: `x` is the
+        // right side where it names the right table's alias, else the left.
+        let read_first = join.read_order.as_ref().map(|order| {
+            let named = self.ident_at(order.alias.span, crate::dialect::NameKind::TableAlias);
+            let right = join
+                .right
+                .alias
+                .as_ref()
+                .map(|alias| self.ident_at(alias.span, crate::dialect::NameKind::TableAlias));
+            let names_right = right.is_some_and(|right| right == named);
+            match (order.first, names_right) {
+                (true, true) | (false, false) => JoinSide::Right,
+                (true, false) | (false, true) => JoinSide::Left,
+            }
+        });
+        let strategy = join.join_hint.as_ref().map(|hint| match hint.kind {
+            AstJoinHintKind::Loop => JoinStrategy::Loop,
+            AstJoinHintKind::Hash => JoinStrategy::Hash,
+            AstJoinHintKind::Merge => JoinStrategy::Merge,
+            AstJoinHintKind::Remote => JoinStrategy::Remote,
+        });
+        let nearest = match join.nearest.as_deref() {
+            Some(nearest) => Some(JoinNearest {
+                approximate: !nearest.exact,
+                count: match &nearest.count {
+                    Some(count) => Some(self.lower_expr(count, None)?),
+                    None => None,
+                },
+                by_similarity: nearest.similarity,
+                expr: self.lower_expr(&nearest.expr, None)?,
+            }),
+            None => None,
+        };
+        let using_alias = match &join.constraint {
+            crate::ast::AstJoinConstraint::Using(using) => using.alias.as_ref().map(|alias| {
+                (
+                    slice_span(self.source, alias.name.span)
+                        .unwrap_or("")
+                        .to_string(),
+                    alias.name.span,
+                )
+            }),
+            crate::ast::AstJoinConstraint::On(_) | crate::ast::AstJoinConstraint::None => None,
+        };
+        let any = read_first.is_some()
+            || strategy.is_some()
+            || nearest.is_some()
+            || using_alias.is_some();
+        Ok(any.then(|| {
+            Box::new(super::plan::JoinWritten {
+                read_first,
+                strategy,
+                nearest,
+                using_alias,
+            })
+        }))
+    }
+
+    /// The options `cte` writes; `None` where it writes none.
+    fn cte_options(
+        &mut self,
+        cte: Option<&AstCte>,
+    ) -> Result<Option<Box<super::plan::CteOptions>>, LowerError> {
+        let Some(cte) = cte else {
+            return Ok(None);
+        };
+        let written = |span: Span| {
+            (
+                slice_span(self.source, span).unwrap_or("").to_string(),
+                span,
+            )
+        };
+        let names = |names: &[crate::ast::AstIdentifier]| -> Vec<(String, Span)> {
+            names.iter().map(|name| written(name.span)).collect()
+        };
+        let search = cte.search.as_ref().map(|search| super::plan::CteSearch {
+            depth_first: search.depth_first,
+            by: names(&search.by),
+            set: written(search.set.span),
+        });
+        let cycle = cte.cycle.as_ref().map(|cycle| super::plan::CteCycle {
+            columns: names(&cycle.columns),
+            mark: written(cycle.mark.span),
+            path: written(cycle.path.span),
+        });
+        let max_recursion = match &cte.recursion_limit {
+            Some(limit) => Some(self.lower_expr(&limit.level, None)?),
+            None => None,
+        };
+        let any = cte.materialized.is_some()
+            || search.is_some()
+            || cycle.is_some()
+            || max_recursion.is_some();
+        Ok(any.then(|| {
+            Box::new(super::plan::CteOptions {
+                materialized: cte.materialized,
+                search,
+                cycle,
+                max_recursion,
+            })
+        }))
+    }
+
+    /// What the written `gb` says beyond its keys; `None` for keys alone.
+    fn written_grouping(
+        &self,
+        gb: &crate::ast::AstGroupBy,
+    ) -> Option<super::plan::WrittenGrouping> {
+        use super::plan::GroupingOperator;
+        use crate::ast::{
+            AstGroupByQuantifierKind, AstGroupByVariant, AstGroupByWithModifier,
+            AstGroupElementKind,
+        };
+        let with = gb.with_modifier.map(|modifier| match modifier {
+            AstGroupByWithModifier::Rollup => GroupingOperator::Rollup,
+            AstGroupByWithModifier::Cube => GroupingOperator::Cube,
+        });
+        let (operator, set_count) = match &gb.variant {
+            AstGroupByVariant::Standard(items) => {
+                let keys = u32::try_from(items.len()).ok();
+                let count = match with {
+                    Some(GroupingOperator::Rollup) => {
+                        keys.and_then(|n| u64::from(n).checked_add(1))
+                    }
+                    Some(GroupingOperator::Cube) => keys.and_then(|n| 2u64.checked_pow(n)),
+                    Some(GroupingOperator::Sets) | None => Some(1),
+                };
+                (with, count)
+            }
+            AstGroupByVariant::All => (with, Some(1)),
+            AstGroupByVariant::Elements(elements) => {
+                let operator = elements.iter().find_map(|element| match &element.kind {
+                    AstGroupElementKind::Rollup { .. } => Some(GroupingOperator::Rollup),
+                    AstGroupElementKind::Cube { .. } => Some(GroupingOperator::Cube),
+                    AstGroupElementKind::GroupingSets { .. } => Some(GroupingOperator::Sets),
+                    AstGroupElementKind::Expr(_) | AstGroupElementKind::EmptySet => None,
+                });
+                let count = elements.iter().try_fold(1u64, |count, element| {
+                    count.checked_mul(group_element_sets(&element.kind)?)
+                });
+                (operator.or(with), count)
+            }
+            AstGroupByVariant::JinjaPlaceholder(_) => (with, None),
+        };
+        let quantifier = gb.quantifier.map(|quantifier| quantifier.kind);
+        let distinct = matches!(quantifier, Some(AstGroupByQuantifierKind::Distinct));
+        let every_group = matches!(quantifier, Some(AstGroupByQuantifierKind::All))
+            && super::normalize::dialect_in_force().group_by_all_keeps_every_group();
+        let says_more = operator.is_some() || distinct || every_group;
+        says_more.then_some(super::plan::WrittenGrouping {
+            operator,
+            set_count,
+            distinct,
+            every_group,
+        })
+    }
+
+    /// The sort key of the written `item`, its expression lowered to
+    /// `expr`. A `COLLATE` written over the whole expression is the
+    /// collation the key sorts under; the key is what it applies to.
+    fn sort_key(&mut self, item: &crate::ast::AstOrderItem, expr: ScalarExpr) -> SortKey {
+        let collation = if let AstExpr::Collate { collation, .. } = &item.expr {
+            Some((
+                slice_span(self.source, *collation)
+                    .unwrap_or("")
+                    .to_string(),
+                *collation,
+            ))
+        } else {
+            None
+        };
+        let expr = match expr {
+            ScalarExpr::UnaryOp {
+                op: super::scalar::UnaryOpKind::Collate,
+                arg,
+                ..
+            } if collation.is_some() => *arg,
+            expr => expr,
+        };
+        SortKey {
+            expr,
+            ascending: self.sort_ascending(item),
+            nulls_first: item.nulls_first,
+            span: item.span,
+            collation,
+        }
+    }
+
     /// Marks `expr` as leaving out part of what the query wrote, and
     /// returns it.
+    /// Whether an order item sorts ascending: as its `ASC`, `DESC`, `USING <`
+    /// or `USING >` says, else ascending. One ordered by another operator's
+    /// `USING` sorts as that operator's family does, which the plan does not
+    /// know: the item is held in part.
+    fn sort_ascending(&mut self, item: &crate::ast::AstOrderItem) -> bool {
+        if item.using.is_some() && item.asc.is_none() {
+            self.partly_held.insert(item.span);
+        }
+        item.asc.unwrap_or(true)
+    }
+
     fn partly_held(&mut self, expr: ScalarExpr) -> ScalarExpr {
         self.partly_held.insert(expr.span());
         expr
@@ -19126,7 +20578,11 @@ impl<'src> LowerCtx<'src> {
             AstDataType::WithPrecision { .. } | AstDataType::WithPrecisionScale { .. } => false,
             AstDataType::Simple { name_span } => {
                 let name = slice_span(self.source, *name_span).unwrap_or("");
-                IdentKey::new(name) == IdentKey::new(&name.to_ascii_uppercase())
+                IdentKey::new_as(name, crate::dialect::NameKind::Column)
+                    == IdentKey::new_as(
+                        &name.to_ascii_uppercase(),
+                        crate::dialect::NameKind::Column,
+                    )
             }
             AstDataType::Parameterized { .. } | AstDataType::CompoundInterval { .. } => true,
             AstDataType::Compound {
@@ -19134,7 +20590,11 @@ impl<'src> LowerCtx<'src> {
             } => {
                 let upper = |word: &Span| {
                     let name = slice_span(self.source, *word).unwrap_or("");
-                    IdentKey::new(name) == IdentKey::new(&name.to_ascii_uppercase())
+                    IdentKey::new_as(name, crate::dialect::NameKind::Column)
+                        == IdentKey::new_as(
+                            &name.to_ascii_uppercase(),
+                            crate::dialect::NameKind::Column,
+                        )
                 };
                 params_span.is_none() && words.iter().all(upper)
             }
@@ -19157,7 +20617,8 @@ impl<'src> LowerCtx<'src> {
                     | AstLiteral::Adjacent { .. }
                     | AstLiteral::StringWithJinja { .. }
                     | AstLiteral::Boolean { .. }
-                    | AstLiteral::Null { .. } => lowered,
+                    | AstLiteral::Null { .. }
+                    | AstLiteral::Interval { .. } => lowered,
                 })
             }
             // A name the stand-in of a macro call the render could not
@@ -19210,7 +20671,15 @@ impl<'src> LowerCtx<'src> {
                     OpaqueReason::UnresolvedJinja { macro_name: None },
                 ))
             }
-            AstExpr::Ident { column_ref, .. } => Ok(self.lower_column_ref(column_ref, aliases)),
+            AstExpr::Ident { column_ref, .. } => {
+                let lowered = self.lower_column_ref(column_ref, aliases);
+                if let (Some(marker), ScalarExpr::Column { column, .. }) =
+                    (column_ref.outer_join_marker, &lowered)
+                {
+                    self.outer_join_marks.push((*column, marker));
+                }
+                Ok(lowered)
+            }
             AstExpr::Parenthesized { expr: inner, .. } => self.lower_expr(inner, aliases),
             AstExpr::LogicalChain {
                 operator,
@@ -19380,6 +20849,7 @@ impl<'src> LowerCtx<'src> {
                             pattern: lowered_pattern,
                             escape: None,
                             span: *span,
+                            quantifier: None,
                         })
                     }
                     BinOpClass::Kind(op) => {
@@ -19508,13 +20978,48 @@ impl<'src> LowerCtx<'src> {
                 expr,
                 not_span,
                 like_kind_span,
+                quantifier,
                 pattern,
                 escape_clause,
                 span,
                 ..
             } => {
                 let lowered_expr = Box::new(self.lower_expr(expr, aliases)?);
-                let lowered_pattern = Box::new(self.lower_expr(pattern, aliases)?);
+                let quantifier = quantifier.as_ref().map(|(quantifier, _)| match quantifier {
+                    crate::ast::AstQuantifier::Any => super::scalar::Quantifier::Any,
+                    crate::ast::AstQuantifier::All => super::scalar::Quantifier::All,
+                });
+                // A quantifier's patterns are the list written, one pattern
+                // or several, unless the dialect compares with an array.
+                let listed = quantifier.is_some()
+                    && !crate::ir::normalize::dialect_in_force().compares_array_elements();
+                let lowered_pattern = Box::new(
+                    if let (Some(_), AstExpr::RowConstructor { elements, span, .. }) =
+                        (quantifier, pattern.as_ref())
+                    {
+                        let mut lowered = Vec::with_capacity(elements.len());
+                        for element in elements {
+                            lowered.push(self.lower_expr(element, aliases)?);
+                        }
+                        ScalarExpr::Row {
+                            elements: lowered,
+                            span: *span,
+                        }
+                    } else if let (
+                        true,
+                        AstExpr::Parenthesized {
+                            expr: inner, span, ..
+                        },
+                    ) = (listed, pattern.as_ref())
+                    {
+                        ScalarExpr::Row {
+                            elements: vec![self.lower_expr(inner, aliases)?],
+                            span: *span,
+                        }
+                    } else {
+                        self.lower_expr(pattern, aliases)?
+                    },
+                );
                 let keyword = slice_span(self.source, *like_kind_span)
                     .unwrap_or("LIKE")
                     .trim()
@@ -19524,9 +21029,12 @@ impl<'src> LowerCtx<'src> {
                     None => None,
                 };
                 let kind = super::scalar::LikeKind::from_keyword(&keyword);
+                // `!~~` / `!~~*` negate within the operator.
+                let negated = not_span.is_some() || keyword.starts_with('!');
                 let lowered = ScalarExpr::Like {
                     kind,
-                    negated: not_span.is_some(),
+                    negated,
+                    quantifier,
                     expr: lowered_expr,
                     pattern: lowered_pattern,
                     escape,
@@ -19535,7 +21043,9 @@ impl<'src> LowerCtx<'src> {
                 // A keyword with no kind of its own falls to `LIKE`: not
                 // held.
                 Ok(
-                    if kind != super::scalar::LikeKind::Like || keyword == "LIKE" {
+                    if kind != super::scalar::LikeKind::Like
+                        || matches!(keyword.as_str(), "LIKE" | "~~" | "!~~")
+                    {
                         lowered
                     } else {
                         self.partly_held(lowered)
@@ -19563,6 +21073,7 @@ impl<'src> LowerCtx<'src> {
                     pattern: lowered_pattern,
                     escape,
                     span: *span,
+                    quantifier: None,
                 })
             }
             // ── InList ──────────────────────────────────────────────
@@ -19774,6 +21285,51 @@ impl<'src> LowerCtx<'src> {
                     span: *span,
                 })
             }
+            // SQL Server full-text predicate: a call whose keyword argument
+            // says which, how many of its arguments are the columns, and
+            // whether a language term is last.
+            AstExpr::FullTextPredicate {
+                kind,
+                columns,
+                search,
+                language,
+                span,
+                ..
+            } => {
+                let mut args = Vec::new();
+                let listed = match columns {
+                    crate::ast::AstFullTextColumns::All(_) => None,
+                    crate::ast::AstFullTextColumns::Listed(listed) => {
+                        for column in listed {
+                            args.push(self.lower_expr_or_opaque_local(column, aliases)?);
+                        }
+                        Some(u32::try_from(listed.len()).unwrap_or(u32::MAX))
+                    }
+                };
+                args.push(self.lower_expr_or_opaque_local(search, aliases)?);
+                if let Some(language) = language {
+                    args.push(self.lower_expr_or_opaque_local(language, aliases)?);
+                }
+                let name = match kind {
+                    crate::ast::AstFullTextKind::Contains => "CONTAINS",
+                    crate::ast::AstFullTextKind::Freetext => "FREETEXT",
+                };
+                Ok(ScalarExpr::FuncCall {
+                    func: ResolvedFunc::unresolved(name, None, *span),
+                    args,
+                    distinct: false,
+                    named_args: Vec::new(),
+                    non_values: vec![NonValueArg {
+                        position: 0,
+                        value: NonValue::Keyword(crate::ast::ArgKeyword::FullText {
+                            kind: *kind,
+                            columns: listed,
+                            language: language.is_some(),
+                        }),
+                    }],
+                    span: *span,
+                })
+            }
             // ── TRIM([spec] [chars] FROM source) ─────────────────────
             // Modelled as a FuncCall so inner column refs (chars + source)
             // are tracked by lineage / nullability / taint. The side
@@ -19858,20 +21414,14 @@ impl<'src> LowerCtx<'src> {
                 }
             }
             // ── ROW(e, e, ...) / (e, e, ...) row constructor ─────────
-            // Modelled as a FuncCall so all element column refs are
-            // tracked by IR analyses.
             AstExpr::RowConstructor { elements, span, .. } => {
-                let mut args = Vec::with_capacity(elements.len());
+                let mut lowered = Vec::with_capacity(elements.len());
                 for e in elements {
-                    args.push(self.lower_expr_or_opaque_local(e, aliases)?);
+                    lowered.push(self.lower_expr_or_opaque_local(e, aliases)?);
                 }
-                Ok(ScalarExpr::FuncCall {
-                    func: ResolvedFunc::unresolved("ROW", None, *span),
-                    args,
-                    distinct: false,
-                    named_args: Vec::new(),
+                Ok(ScalarExpr::Row {
+                    elements: lowered,
                     span: *span,
-                    non_values: Vec::new(),
                 })
             }
             // ── expr COLLATE spec ─────────────────────────────────────
@@ -19895,6 +21445,7 @@ impl<'src> LowerCtx<'src> {
                     subquery: Box::new(plan),
                     correlates_with: vec![],
                     span: *span,
+                    function_input: false,
                 })
             }
             // ── EXISTS (subquery) ─────────────────────────────────────
@@ -20053,6 +21604,29 @@ impl<'src> LowerCtx<'src> {
                 Ok(ScalarExpr::FieldAccess {
                     base: Box::new(base_lowered),
                     path: vec![step],
+                    cast: None,
+                    span: *span,
+                })
+            }
+            AstExpr::ArraySlice {
+                base,
+                lower,
+                upper,
+                span,
+                ..
+            } => {
+                let base_lowered = self.lower_expr(base, aliases)?;
+                let mut bound = |written: &Option<Box<AstExpr>>| {
+                    written
+                        .as_deref()
+                        .map(|expr| self.lower_expr(expr, aliases).map(Box::new))
+                        .transpose()
+                };
+                let lower = bound(lower)?;
+                let upper = bound(upper)?;
+                Ok(ScalarExpr::FieldAccess {
+                    base: Box::new(base_lowered),
+                    path: vec![super::scalar::FieldStep::Slice { lower, upper }],
                     cast: None,
                     span: *span,
                 })
@@ -20303,6 +21877,57 @@ impl<'src> LowerCtx<'src> {
                     non_values: Vec::new(),
                 })
             }
+            // `NEXT VALUE FOR seq`: a call that advances the sequence, the
+            // sequence named as PostgreSQL's `nextval('seq')` names it.
+            AstExpr::NextValueFor {
+                keywords_span,
+                sequence,
+                span,
+                ..
+            } => {
+                let written = slice_span(self.source, sequence.span)
+                    .unwrap_or("")
+                    .to_string();
+                let keywords = slice_span(self.source, *keywords_span)
+                    .unwrap_or("NEXT VALUE FOR")
+                    .to_string();
+                Ok(ScalarExpr::FuncCall {
+                    func: ResolvedFunc::unresolved(keywords, None, *keywords_span),
+                    args: vec![ScalarExpr::Lit {
+                        value: Lit::Str(written),
+                        span: sequence.span,
+                    }],
+                    distinct: false,
+                    named_args: Vec::new(),
+                    span: *span,
+                    non_values: Vec::new(),
+                })
+            }
+            // A static method is a function in its type's namespace.
+            AstExpr::StaticMethodCall {
+                type_span,
+                method_name_span,
+                args,
+                span,
+                ..
+            } => {
+                let method_name = slice_span(self.source, *method_name_span)
+                    .unwrap_or("method")
+                    .to_string();
+                let type_name = slice_span(self.source, *type_span).map(str::to_string);
+                let mut lowered_args = Vec::with_capacity(args.len());
+                for a in args {
+                    lowered_args.push(self.lower_expr_or_opaque_local(a, aliases)?);
+                }
+                Ok(ScalarExpr::FuncCall {
+                    func: ResolvedFunc::unresolved(method_name, type_name, *method_name_span),
+                    args: lowered_args,
+                    distinct: false,
+                    named_args: Vec::new(),
+                    span: *span,
+                    non_values: Vec::new(),
+                })
+            }
             // ── Subquery used as function argument ─────────────────────
             AstExpr::SubqueryArg { subquery, span, .. } => {
                 let plan = self
@@ -20312,6 +21937,7 @@ impl<'src> LowerCtx<'src> {
                     subquery: Box::new(plan),
                     correlates_with: vec![],
                     span: *span,
+                    function_input: false,
                 })
             }
             // ── Jinja conditional in expression position ──────────────
@@ -20676,7 +22302,8 @@ impl<'src> LowerCtx<'src> {
         inline_spec: &crate::ast::AstWindowSpec,
         aliases: Option<&AliasMap>,
     ) -> Result<NamedWindowParts, LowerError> {
-        let named_key = slice_span(self.source, name_span).map(IdentKey::new);
+        let named_key = slice_span(self.source, name_span)
+            .map(|s| IdentKey::new_as(s, crate::dialect::NameKind::Column));
 
         let base_spec: Option<crate::ast::AstWindowSpec> = named_key.as_ref().and_then(|key| {
             self.named_window_defs
@@ -20707,22 +22334,12 @@ impl<'src> LowerCtx<'src> {
         if let Some(base) = base_spec.as_ref() {
             for item in &base.order_by {
                 let expr = self.lower_expr(&item.expr, aliases)?;
-                order_by.push(SortKey {
-                    expr,
-                    ascending: item.asc.unwrap_or(true),
-                    nulls_first: item.nulls_first,
-                    span: item.span,
-                });
+                order_by.push(self.sort_key(item, expr));
             }
         }
         for item in &inline_spec.order_by {
             let expr = self.lower_expr(&item.expr, aliases)?;
-            order_by.push(SortKey {
-                expr,
-                ascending: item.asc.unwrap_or(true),
-                nulls_first: item.nulls_first,
-                span: item.span,
-            });
+            order_by.push(self.sort_key(item, expr));
         }
 
         let frame = if let Some(frame) = inline_spec.frame.as_deref() {
@@ -20828,12 +22445,7 @@ impl<'src> LowerCtx<'src> {
         let mut keys = Vec::with_capacity(order_by.len());
         for item in order_by {
             let expr = self.lower_expr(&item.expr, aliases)?;
-            keys.push(SortKey {
-                expr,
-                ascending: item.asc.unwrap_or(true),
-                nulls_first: item.nulls_first,
-                span: item.span,
-            });
+            keys.push(self.sort_key(item, expr));
         }
         Ok((partition_by, keys))
     }
@@ -20846,6 +22458,13 @@ impl<'src> LowerCtx<'src> {
         let mode = match frame.kind {
             AstWindowFrameKind::Rows => FrameMode::Rows,
             AstWindowFrameKind::Range => FrameMode::Range,
+            AstWindowFrameKind::Groups => FrameMode::Groups,
+        };
+        let exclusion = match frame.exclusion.as_ref().map(|e| e.kind) {
+            None | Some(crate::ast::AstFrameExclusionKind::NoOthers) => FrameExclusion::NoOthers,
+            Some(crate::ast::AstFrameExclusionKind::CurrentRow) => FrameExclusion::CurrentRow,
+            Some(crate::ast::AstFrameExclusionKind::Group) => FrameExclusion::Group,
+            Some(crate::ast::AstFrameExclusionKind::Ties) => FrameExclusion::Ties,
         };
         let start = self.lower_window_frame_bound(&frame.start, aliases)?;
         let end = match frame.end.as_ref() {
@@ -20856,7 +22475,7 @@ impl<'src> LowerCtx<'src> {
             mode,
             start,
             end,
-            exclusion: FrameExclusion::NoOthers,
+            exclusion,
         })
     }
 
@@ -20932,6 +22551,9 @@ impl<'src> LowerCtx<'src> {
             args,
             inline_order_by,
             separator_span,
+            having_extreme,
+            null_handling,
+            limit,
             within_group,
             filter,
             span,
@@ -21081,6 +22703,17 @@ impl<'src> LowerCtx<'src> {
                 Some(items) => self.lower_inline_order_by(items, aliases)?,
                 None => Vec::new(),
             };
+            let limit = match limit.as_deref() {
+                Some(limit) => Some(self.lower_expr_no_aggs(&limit.value, aliases)?),
+                None => None,
+            };
+            let having = match having_extreme.as_deref() {
+                Some(having) => Some(Box::new(super::plan::AggregateHaving {
+                    max: having.max,
+                    expr: self.lower_expr_no_aggs(&having.expr, aliases)?,
+                })),
+                None => None,
+            };
             // PG-style inline `ORDER BY` inside the argument list and
             // SQL:2003 `WITHIN GROUP (ORDER BY ...)` are semantically
             // disjoint sorts — one orders the aggregate's input rows,
@@ -21107,12 +22740,13 @@ impl<'src> LowerCtx<'src> {
                 filter: filter_lowered,
                 arg_order,
                 within_group_order,
-                // `IGNORE NULLS` / `RESPECT NULLS` only appears on
-                // window-function calls in the AST (`AstExpr::WindowExpr`),
-                // never on `AstExpr::FunctionCall`. Plain-aggregate null
-                // treatment is therefore complete at `Default` for this
-                // lowering path — it is not a deferred field.
-                null_treatment: NullTreatment::Default,
+                null_treatment: match null_handling {
+                    Some((true, _)) => NullTreatment::Ignore,
+                    Some((false, _)) => NullTreatment::Respect,
+                    None => NullTreatment::Default,
+                },
+                limit,
+                having,
                 output,
                 span,
             };
@@ -21146,12 +22780,16 @@ impl<'src> LowerCtx<'src> {
             non_values: lowered_non_values,
             span,
         };
-        // A scalar call holds neither `APPROXIMATE`, a `SEPARATOR`, the
-        // `BULK` of an argument, a lone `*` argument, nor all of a data
-        // type written with a precision, scale or length.
+        // A scalar call holds neither `APPROXIMATE`, a `SEPARATOR`, null
+        // handling, a `LIMIT`, a `HAVING MAX | MIN`, the `BULK` of an
+        // argument, a lone `*` argument, nor all of a data type written with
+        // a precision, scale or length.
         let modified = approximate
             || is_star_call
             || separator_span.is_some()
+            || null_handling.is_some()
+            || limit.is_some()
+            || having_extreme.is_some()
             || args.iter().any(|arg| match arg.as_ref() {
                 AstFunctionArg::BulkArg { .. } => true,
                 AstFunctionArg::DataType { data_type, .. }
@@ -21289,7 +22927,17 @@ impl<'src> LowerCtx<'src> {
             let position = written + offset;
             match arg.as_ref() {
                 AstFunctionArg::Positional(inner) => {
-                    positional.push(self.lower_expr(inner, aliases)?)
+                    let mut lowered = self.lower_expr(inner, aliases)?;
+                    // A query written as the argument itself, the call's
+                    // parentheses its own: the function takes its rows.
+                    if let (
+                        AstExpr::SubqueryArg { .. },
+                        ScalarExpr::ScalarSubquery { function_input, .. },
+                    ) = (inner.as_ref(), &mut lowered)
+                    {
+                        *function_input = true;
+                    }
+                    positional.push(lowered)
                 }
                 // OPENROWSET(BULK '<file>', …): the `BULK` prefix is recognition
                 // metadata; the lowered argument is the file-path expression, so
@@ -21312,8 +22960,9 @@ impl<'src> LowerCtx<'src> {
                     }
                     crate::ast::AstIntroducedValue::Name(name) => non_values.push(NonValueArg {
                         position,
-                        value: NonValue::Name(IdentKey::new(
+                        value: NonValue::Name(IdentKey::new_as(
                             slice_span(self.source, name.span).unwrap_or(""),
+                            crate::dialect::NameKind::Column,
                         )),
                     }),
                 },
@@ -21332,13 +22981,13 @@ impl<'src> LowerCtx<'src> {
                 )?),
                 AstFunctionArg::Named { name, value, .. } => {
                     let raw = slice_span(self.source, name.span).unwrap_or("");
-                    let key = IdentKey::new(raw);
+                    let key = IdentKey::new_as(raw, crate::dialect::NameKind::Column);
                     let value = self.lower_expr(value, aliases)?;
                     named.push((key, value));
                 }
                 AstFunctionArg::AliasedArg { value, alias, .. } => {
                     let raw = slice_span(self.source, alias.span).unwrap_or("");
-                    let key = IdentKey::new(raw);
+                    let key = IdentKey::new_as(raw, crate::dialect::NameKind::Column);
                     let value = self.lower_expr(value, aliases)?;
                     named.push((key, value));
                 }
@@ -21410,10 +23059,12 @@ impl<'src> LowerCtx<'src> {
                 Ok::<RelPlan, LowerError>(source)
             })
         })?;
+        // The function takes the table's rows.
         Ok(ScalarExpr::ScalarSubquery {
             subquery: Box::new(plan),
             correlates_with: Vec::new(),
             span,
+            function_input: true,
         })
     }
 
@@ -21493,12 +23144,7 @@ impl<'src> LowerCtx<'src> {
         let mut out = Vec::with_capacity(wg.order_by.len());
         for item in &wg.order_by {
             let expr = self.lower_expr_no_aggs(&item.expr, aliases)?;
-            out.push(SortKey {
-                expr,
-                ascending: item.asc.unwrap_or(true),
-                nulls_first: item.nulls_first,
-                span: item.span,
-            });
+            out.push(self.sort_key(item, expr));
         }
         Ok(out)
     }
@@ -21515,12 +23161,7 @@ impl<'src> LowerCtx<'src> {
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             let expr = self.lower_expr_no_aggs(&item.expr, aliases)?;
-            out.push(SortKey {
-                expr,
-                ascending: item.asc.unwrap_or(true),
-                nulls_first: item.nulls_first,
-                span: item.span,
-            });
+            out.push(self.sort_key(item, expr));
         }
         Ok(out)
     }
@@ -21659,7 +23300,13 @@ impl<'src> LowerCtx<'src> {
                 }
                 Ok(GroupingSpec::All { keys, complete })
             }
-            AstGroupByVariant::Elements(elements) => self.lower_group_elements(elements, repeated),
+            AstGroupByVariant::Elements(elements) => {
+                // `GROUP BY DISTINCT`: each grouping set once.
+                let distinct = gb.quantifier.is_some_and(|quantifier| {
+                    quantifier.kind == crate::ast::AstGroupByQuantifierKind::Distinct
+                });
+                self.lower_group_elements(elements, repeated, distinct)
+            }
             AstGroupByVariant::JinjaPlaceholder(span) => Err(LowerError::opaque(
                 *span,
                 OpaqueReason::UnresolvedJinja { macro_name: None },
@@ -21790,6 +23437,7 @@ impl<'src> LowerCtx<'src> {
         &mut self,
         elements: &[AstGroupElement],
         repeated: &mut RepeatedKeys<'_>,
+        distinct: bool,
     ) -> Result<GroupingSpec, LowerError> {
         // A lone `ROLLUP` or `CUBE` keeps its dedicated spec.
         if let [only] = elements {
@@ -21836,7 +23484,17 @@ impl<'src> LowerCtx<'src> {
                 AstGroupElementKind::EmptySet => ElementSets::Sets(vec![Vec::new()]),
             });
         }
-        Ok(GroupingSpec::GroupingSets(columns.into_sets(&written)))
+        let mut sets = columns.into_sets(&written);
+        if distinct {
+            let mut seen = BTreeSet::new();
+            sets.sets.retain(|set| {
+                let (mut keys, mut repeats) = (set.keys.clone(), set.repeats.clone());
+                keys.sort_unstable();
+                repeats.sort_unstable();
+                seen.insert((keys, repeats))
+            });
+        }
+        Ok(GroupingSpec::GroupingSets(sets))
     }
 
     /// Resolve `GROUP BY <integer literal>` against the projection
@@ -21856,6 +23514,39 @@ impl<'src> LowerCtx<'src> {
         Ok(self
             .group_by_ordinal(expr)?
             .and_then(|(idx, span)| ordinals.item_at(idx).map(|item| (item, span))))
+    }
+
+    /// The read a block's `ORDER BY` key written as an integer alone makes:
+    /// the select item at that position, counted as a `GROUP BY` position
+    /// is. A column item with no alias reads its column, as a key naming
+    /// it does; any other item, its output. `None` for any other key, and
+    /// for a position the list cannot be counted to.
+    fn sort_key_position(&self, key: &AstExpr, items: &RepeatedKeys<'_>) -> Option<ScalarExpr> {
+        let AstExpr::Literal {
+            literal: AstLiteral::Number { span },
+            ..
+        } = key
+        else {
+            return None;
+        };
+        let raw = slice_span(self.source, *span)?;
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let position: usize = raw.parse().ok()?;
+        let item = items.items.get(items.ordinals.item_at(position)?)?;
+        let ProjectItem::Expr(item) = item else {
+            return None;
+        };
+        let column = if let (ScalarExpr::Column { column, .. }, None) = (&item.expr, &item.alias) {
+            *column
+        } else {
+            item.output
+        };
+        Some(ScalarExpr::Column {
+            column,
+            span: *span,
+        })
     }
 
     /// The position, counted from 1, a grouping key written as an integer
@@ -22123,7 +23814,8 @@ impl<'src> LowerCtx<'src> {
             | AstLiteral::Adjacent { .. }
             | AstLiteral::StringWithJinja { .. }
             | AstLiteral::Boolean { .. }
-            | AstLiteral::Null { .. } => lit.span(),
+            | AstLiteral::Null { .. }
+            | AstLiteral::Interval { .. } => lit.span(),
         };
         let raw = slice_span(self.source, span).unwrap_or("");
         let value = match lit {
@@ -22136,9 +23828,10 @@ impl<'src> LowerCtx<'src> {
                     Lit::Integer(raw.to_string())
                 }
             }
-            AstLiteral::String { .. } | AstLiteral::StringWithJinja { .. } => {
-                Lit::Str(raw.to_string())
-            }
+            // An interval is held as written, as it was before it was typed.
+            AstLiteral::String { .. }
+            | AstLiteral::StringWithJinja { .. }
+            | AstLiteral::Interval { .. } => Lit::Str(raw.to_string()),
             // Strings the dialect joins: one string of their joined value.
             AstLiteral::Adjacent { parts } => Lit::Str(
                 super::span_extract::joined_string_literal_text(parts, self.source)
@@ -22212,10 +23905,10 @@ impl<'src> LowerCtx<'src> {
             return Some((None, *head, rest.to_vec()));
         }
         let last = rest.last().unwrap_or(head);
-        if self.reads_through(&self.ident_at(*last)) {
+        if self.reads_through(&self.ident_at(*last, crate::dialect::NameKind::TableAlias)) {
             return None;
         }
-        if self.reads_through(&self.ident_at(*head)) {
+        if self.reads_through(&self.ident_at(*head, crate::dialect::NameKind::TableAlias)) {
             let (column, fields) = rest.split_first()?;
             return Some((Some(*head), *column, fields.to_vec()));
         }
@@ -22227,11 +23920,14 @@ impl<'src> LowerCtx<'src> {
             && alone
             && self.dml_targets.is_empty()
             && segments.iter().all(|segment| {
-                segment.start < segment.end && !self.reads_through(&self.ident_at(*segment))
+                segment.start < segment.end
+                    && !self.reads_through(
+                        &self.ident_at(*segment, crate::dialect::NameKind::TableAlias),
+                    )
             })
             && matches!(
                 self.classify_unqualified_column_resolution(
-                    &self.ident_at(*head),
+                    &self.ident_at(*head, crate::dialect::NameKind::Column),
                     &self.from_source_order
                 ),
                 UnqualifiedColumnResolution::Unique(_)
@@ -22956,8 +24652,8 @@ impl<'src> LowerCtx<'src> {
         let source = match q_raw {
             Some(q_raw) => {
                 let q_alias = match split_object_ref(q_raw).last() {
-                    Some(last) => IdentKey::new(last),
-                    None => IdentKey::new(q_raw),
+                    Some(last) => IdentKey::new_as(last, crate::dialect::NameKind::TableAlias),
+                    None => IdentKey::new_as(q_raw, crate::dialect::NameKind::TableAlias),
                 };
                 self.qualified_source(&q_alias)
             }
@@ -23163,7 +24859,7 @@ impl<'src> LowerCtx<'src> {
         let [only] = segments.as_slice() else {
             return None;
         };
-        let key = IdentKey::new(only);
+        let key = IdentKey::new_as(only, crate::dialect::NameKind::TableAlias);
         let version = if key == self.returned_version_names.stored {
             RowVersion::Stored
         } else if key == self.returned_version_names.written {
@@ -23808,14 +25504,21 @@ impl<'src> LowerCtx<'src> {
             .map(|target| target.node)
     }
 
-    fn ident_at(&self, span: Span) -> IdentKey {
-        IdentKey::new(slice_span(self.source, span).unwrap_or(""))
+    /// The name of `kind` written at `span`, normalized.
+    fn ident_at(&self, span: Span, kind: crate::dialect::NameKind) -> IdentKey {
+        IdentKey::new_as(slice_span(self.source, span).unwrap_or(""), kind)
+    }
+
+    /// Record `alias`, the alias the statement gives the table whose name
+    /// it writes at `name`.
+    fn note_table_alias(&mut self, name: Span, alias: Span) {
+        self.statement_facts.table_aliases.push((name, alias));
     }
 
     /// The alias written at `span`, as a FROM item gives it a relation.
     fn relation_alias(&self, span: Span) -> RelationAlias {
         RelationAlias {
-            name: self.ident_at(span),
+            name: self.ident_at(span, crate::dialect::NameKind::TableAlias),
             span,
         }
     }
@@ -23897,8 +25600,14 @@ impl<'src> LowerCtx<'src> {
                 node_id,
                 ..
             } => {
-                let registered =
-                    self.register_source(*node_id, alias.clone(), Some(IdentKey::new(&table.name)));
+                let registered = self.register_source(
+                    *node_id,
+                    alias.clone(),
+                    Some(IdentKey::new_as(
+                        &table.name,
+                        crate::dialect::NameKind::TableAlias,
+                    )),
+                );
                 self.append_scope_columns(columns, override_alias.or(registered), Some(*node_id));
                 self.mark_read_through(start, *node_id);
             }
@@ -23945,8 +25654,11 @@ impl<'src> LowerCtx<'src> {
                 ..
             } => {
                 let name = model.name.rsplit('.').next().unwrap_or(&model.name);
-                let registered =
-                    self.register_source(*node_id, alias.clone(), Some(IdentKey::new(name)));
+                let registered = self.register_source(
+                    *node_id,
+                    alias.clone(),
+                    Some(IdentKey::new_as(name, crate::dialect::NameKind::TableAlias)),
+                );
                 self.append_scope_columns(columns, override_alias.or(registered), Some(*node_id));
                 self.mark_read_through(start, *node_id);
             }
@@ -23986,6 +25698,15 @@ impl<'src> LowerCtx<'src> {
                 self.collect_scope_entries(left, None);
                 self.collect_scope_entries(right, None);
             }
+            // Functions in lockstep, what a `ROWS FROM` item's own block
+            // or a select list's generators read: each function's entries,
+            // as a lone function there gives its own. The row number is a
+            // column no name reaches.
+            RelPlan::Lockstep { functions, .. } => {
+                for function in functions {
+                    self.collect_scope_entries(function, None);
+                }
+            }
             // Pass-through unary operators that appear as FROM
             // wrappers today (MR / ConnectBy) derive their
             // user-visible columns from their own output lists. A
@@ -24000,7 +25721,9 @@ impl<'src> LowerCtx<'src> {
                 node_id,
                 ..
             } => {
-                let alias = override_alias.or_else(|| self.result_aliases.get(node_id).cloned());
+                // The alias written after the match names its rows, as a
+                // source a nested query reaches too.
+                let alias = self.wrapper_alias(override_alias, *node_id);
                 let aliases = std::mem::take(&mut self.from_aliases);
                 let order = std::mem::take(&mut self.from_source_order);
                 let start = self.from_scope.len();
@@ -24167,8 +25890,7 @@ impl<'src> LowerCtx<'src> {
             RelPlan::InvalidInput { .. } => {}
             // The remaining variants are statement-level roots or
             // wrappers that the lowering never places under a FROM
-            // item; functions in lockstep stand under a select list or
-            // a `ROWS FROM` item's own block. A `Project` only appears as the outermost shape
+            // item. A `Project` only appears as the outermost shape
             // of a SELECT body (inside a `DerivedTable` we recurse
             // through `DerivedTable.columns`, not through the
             // inner `Project`); `WithScope` wraps a whole statement
@@ -24181,7 +25903,6 @@ impl<'src> LowerCtx<'src> {
             // before it lands — hence a hard invariant violation
             // here rather than a silent empty scope.
             RelPlan::Project { span, .. }
-            | RelPlan::Lockstep { span, .. }
             | RelPlan::WithScope { span, .. }
             | RelPlan::Insert { span, .. }
             | RelPlan::Update { span, .. }
@@ -24614,10 +26335,13 @@ impl<'src> LowerCtx<'src> {
     /// Whether `source` lists every column it has and stands under no
     /// `PIVOT` whose value columns the plan cannot name: a `CteRef` or
     /// `DerivedTable` whose body places every column it has, each a
-    /// column of the reference, or a `VALUES` list whose every column is
-    /// named.
+    /// column of the reference, a `VALUES` list whose every column is
+    /// named, or an item a `MATCH_RECOGNIZE` giving one row per match
+    /// wraps.
     fn lists_every_column(&self, source: crate::ast::NodeId) -> bool {
-        (self.listing_references.contains(&source) || self.named_values.contains(&source))
+        (self.listing_references.contains(&source)
+            || self.named_values.contains(&source)
+            || self.one_row_matches.contains(&source))
             && !self.open_pivots.contains(&source)
     }
 
@@ -24629,8 +26353,12 @@ impl<'src> LowerCtx<'src> {
         name: &IdentKey,
         sources: &[crate::ast::NodeId],
     ) -> UnqualifiedColumnResolution {
+        // An item a match giving one row per match wraps holds no name it
+        // does not list: the name is no column of the table it wraps.
         if let [only] = sources {
-            return UnqualifiedColumnResolution::Unique(*only);
+            if !self.one_row_matches.contains(only) {
+                return UnqualifiedColumnResolution::Unique(*only);
+            }
         }
         self.classify_unqualified_column_resolution(name, sources)
     }
@@ -24913,6 +26641,7 @@ fn read_name(tr: &AstTableRef) -> Option<&AstObjectRef> {
     match &tr.source {
         AstTableSource::Named(name) => Some(name),
         AstTableSource::Stage(stage) => Some(&stage.name),
+        AstTableSource::SemanticView(semantic) => Some(&semantic.view),
         // A group that is one table is that table.
         AstTableSource::Joined(joined) => match joined.table.joins.is_empty() {
             true => read_name(&joined.table),
@@ -24967,7 +26696,12 @@ fn table_of_named_item(written: &TableRef, read: &TableRef) -> TableRef {
         unknown: match &written.unknown {
             Some(
                 crate::context::node_metadata::UnknownName::AtRunTime
-                | crate::context::node_metadata::UnknownName::FilePath,
+                | crate::context::node_metadata::UnknownName::FilePath
+                | crate::context::node_metadata::UnknownName::Stage
+                | crate::context::node_metadata::UnknownName::TableStage
+                | crate::context::node_metadata::UnknownName::UserStage
+                | crate::context::node_metadata::UnknownName::Location
+                | crate::context::node_metadata::UnknownName::StatementResult { .. },
             ) => written.unknown.clone(),
             Some(crate::context::node_metadata::UnknownName::SessionParts(_)) | None => {
                 read.unknown.clone()
@@ -25003,6 +26737,40 @@ enum PivotNamePart {
 /// Whether `name` is written as one name, no part before it.
 fn written_as_one_name(name: Option<&AstObjectRef>) -> bool {
     matches!(name.and_then(|name| name.parts.as_deref()), Some([Some(_)]))
+}
+
+/// What a CTE whose body is a `UNION` lowers to: its recursive binding, or
+/// the union its body is.
+enum UnionCte {
+    Recursive(Box<CteBinding>),
+    Plain(RelPlan),
+}
+
+/// The parts of a CTE the lowering reads: a `WITH` item, or a query a
+/// statement names for itself (Snowflake's `USING (…) AS d` of an
+/// `INSERT OVERWRITE … DELETING WHERE`).
+#[derive(Clone, Copy)]
+pub(crate) struct CteParts<'a> {
+    /// The CTE as written in a `WITH`, where it is one.
+    written: Option<&'a AstCte>,
+    node_id: crate::ast::NodeId,
+    name: &'a crate::ast::AstIdentifier,
+    column_list: &'a [crate::ast::AstIdentifier],
+    query: &'a AstStmt,
+    span: Span,
+}
+
+impl<'a> CteParts<'a> {
+    fn of(cte: &'a AstCte) -> Self {
+        Self {
+            written: Some(cte),
+            node_id: cte.node_id,
+            name: &cte.name,
+            column_list: &cte.column_list,
+            query: &cte.query,
+            span: cte.span,
+        }
+    }
 }
 
 /// `target`, a write's target that names a CTE, as a FROM item of its
@@ -25157,9 +26925,9 @@ fn ast_binop_to_comparison_op(op: BinaryOperator) -> Option<super::scalar::Compa
         | ArrayContains | ArrayContainedBy | ArrayOverlap | JsonField | JsonFieldText
         | JsonPath | JsonPathText | JsonContains | JsonExists | RegexMatch | RegexMatchI
         | RegexNotMatch | RegexNotMatchI | LeftShift | RightShift | BitwiseXor | BitwiseXorPg
-        | BitwiseAnd | BitwiseOr | Exponent | BitwiseNot | Assign | QueryMatch | JsonExistsAny
-        | JsonExistsAll | StartsWith | Overlaps | SquareRoot | AbsoluteValue | SoundsLike
-        | MemberOf | BinaryCast => None,
+        | BitwiseAnd | BitwiseOr | Exponent | BitwiseNot | Positive | Assign | QueryMatch
+        | JsonExistsAny | JsonExistsAll | StartsWith | Overlaps | SquareRoot | AbsoluteValue
+        | SoundsLike | MemberOf | BinaryCast => None,
     }
 }
 
@@ -25172,7 +26940,7 @@ fn ast_binop_to_comparison_op(op: BinaryOperator) -> Option<super::scalar::Compa
 /// [`ScalarExpr::QuantifiedCmp`]), and so are the other prefix operators
 /// (a unary kind of their right operand) and MySQL's prefix `BINARY` (a
 /// cast to `BINARY`).
-enum BinOpClass {
+pub(crate) enum BinOpClass {
     Kind(super::scalar::BinOpKind),
     Like(super::scalar::LikeKind),
     PrefixNot,
@@ -25182,7 +26950,7 @@ enum BinOpClass {
     AssignedValue,
 }
 
-fn classify_binary_operator(op: BinaryOperator) -> BinOpClass {
+pub(crate) fn classify_binary_operator(op: BinaryOperator) -> BinOpClass {
     use super::scalar::{BinOpKind as K, ComparisonOp as C, LikeKind as L, UnaryOpKind as U};
     use BinaryOperator::*;
     match op {
@@ -25239,6 +27007,7 @@ fn classify_binary_operator(op: BinaryOperator) -> BinOpClass {
         SoundsLike => BinOpClass::Kind(K::SoundsLike),
         MemberOf => BinOpClass::Kind(K::MemberOf),
         BitwiseNot => BinOpClass::Prefix(U::BitwiseNot),
+        Positive => BinOpClass::Prefix(U::Plus),
         SquareRoot => BinOpClass::Prefix(U::SquareRoot),
         AbsoluteValue => BinOpClass::Prefix(U::AbsoluteValue),
         BinaryCast => BinOpClass::PrefixCastToBinary,
@@ -25297,7 +27066,7 @@ fn lower_create_view_columns(source: &str, cv: &AstCreateView) -> Option<Vec<Dec
 /// The name a column list writes at `span`.
 fn declared_column(source: &str, span: Span) -> Option<DeclaredColumn> {
     slice_span(source, span).map(|text| DeclaredColumn {
-        name: IdentKey::new(text),
+        name: IdentKey::new_as(text, crate::dialect::NameKind::Column),
         span,
     })
 }
@@ -25323,8 +27092,8 @@ fn lower_create_table_columns(source: &str, ct: &AstCreateTable) -> Option<Vec<D
 fn qualifier_alias_of(raw: &str) -> IdentKey {
     split_object_ref(raw)
         .last()
-        .map(|s| IdentKey::new(s))
-        .unwrap_or_else(|| IdentKey::new(raw))
+        .map(|s| IdentKey::new_as(s, crate::dialect::NameKind::TableAlias))
+        .unwrap_or_else(|| IdentKey::new_as(raw, crate::dialect::NameKind::TableAlias))
 }
 
 /// Split a possibly-qualified identifier path (`db.schema.table`) on
@@ -25423,7 +27192,7 @@ pub fn unattributed_key(
         .map(split_object_ref)
         .unwrap_or_default()
         .iter()
-        .map(|segment| IdentKey::new(segment))
+        .map(|segment| IdentKey::new_as(segment, crate::dialect::NameKind::TableAlias))
         .collect();
     (segments, column.key())
 }
@@ -25465,8 +27234,12 @@ pub(crate) fn names_a_catalog_object(kind: AstTableNameKind) -> bool {
         | AstTableNameKind::GlobalTemp
         | AstTableNameKind::TableVariable
         | AstTableNameKind::Stage
+        | AstTableNameKind::TableStage
+        | AstTableNameKind::UserStage
         | AstTableNameKind::Rowset
-        | AstTableNameKind::Templated => false,
+        | AstTableNameKind::Templated
+        | AstTableNameKind::Location
+        | AstTableNameKind::StatementResult => false,
     }
 }
 
@@ -25526,6 +27299,42 @@ fn split_parenthesized_ident_list(raw: &str) -> Vec<String> {
 /// value.
 /// Borrowed view over the source-bearing fields shared by [`AstInsert`]
 /// and [`crate::ast::AstReplaceInto`], so both lower through one path.
+/// What a `COPY INTO <table>` writes and reads ([`LowerCtx::lower_load`]).
+struct LoadParts<'e> {
+    table_name: &'e AstObjectRef,
+    columns: &'e [crate::ast::AstExpr],
+    columns_span: Option<Span>,
+    column_match: crate::ast::AstLoadColumnMatch,
+    source: &'e Result<crate::ast::AstLoadSource, crate::ast::UnreadText>,
+    validate_span: Option<Span>,
+    schema_evolution_span: Option<Span>,
+    node_id: crate::ast::NodeId,
+    span: Span,
+}
+
+/// What an insert-shaped write says of its target
+/// ([`LowerCtx::lower_insert_target`]).
+struct InsertWrite<'e> {
+    target: Option<&'e AstObjectRef>,
+    target_node: crate::ast::NodeId,
+    /// The columns it lists.
+    listed: DeclaredColumns<'e>,
+    /// Whether it matches the source's columns by name.
+    by_name: bool,
+    alias: Option<IdentKey>,
+    node_id: crate::ast::NodeId,
+    span: Span,
+}
+
+/// An insert-shaped write's target, the columns it writes and their names,
+/// and its source, lowered ([`LowerCtx::lower_insert_target`]).
+struct InsertTarget {
+    target: TableRef,
+    target_columns: Vec<ColumnId>,
+    declared: Vec<String>,
+    source: InsertSource,
+}
+
 struct InsertSourceParts<'a> {
     source_kind: &'a AstInsertSourceKind,
     values_span: Option<Span>,
@@ -25548,21 +27357,6 @@ fn parse_overriding_value(raw: &str) -> Option<OverridingValue> {
         Some(OverridingValue::User)
     } else {
         None
-    }
-}
-
-/// Build a [`DmlOutput`] from an [`AstOutputClause`]. The AST
-/// currently surfaces OUTPUT as a single clause span without
-/// structured items; the IR preserves the span so renderers can
-/// locate the original text, with `items` / `into_*` left empty.
-/// When the AST gains structured items, populate them here —
-/// consumers already iterate both slots exhaustively.
-fn lower_output_clause(o: &AstOutputClause) -> DmlOutput {
-    DmlOutput {
-        items: Vec::new(),
-        into_target: None,
-        into_columns: Vec::new(),
-        span: o.span,
     }
 }
 
@@ -25597,6 +27391,9 @@ fn expr_refs_any_column(expr: &ScalarExpr, outputs: &HashMap<ColumnId, ()>) -> b
                     .is_some_and(|e| expr_refs_any_column(e, outputs))
         }
         ScalarExpr::UnaryOp { arg, .. } => expr_refs_any_column(arg, outputs),
+        ScalarExpr::Row { elements, .. } => {
+            elements.iter().any(|e| expr_refs_any_column(e, outputs))
+        }
         ScalarExpr::FuncCall {
             args, named_args, ..
         } => {
@@ -25728,6 +27525,11 @@ fn merge_spans(a: Span, b: Span) -> Span {
 /// A select block as the block lowerer reads it: the clauses of a written
 /// `SELECT`, or of a block a pipe query's operators fold into.
 struct SelectBlock<'a> {
+    /// The SELECT as written, where the block is one: its `AS STRUCT`, its
+    /// locking, `FOR JSON | XML`, `INTO` and `OPTION` clauses.
+    written: Option<&'a AstSelect>,
+    /// BigQuery `AS STRUCT | AS VALUE`, where written.
+    select_as_qualifier: Option<Span>,
     node_id: crate::ast::NodeId,
     span: Span,
     /// The word that writes its select list (`RelPlan::Project`'s
@@ -25941,6 +27743,8 @@ impl<'a> SelectBlock<'a> {
     /// The block `sel` writes.
     fn of(sel: &'a AstSelect) -> Self {
         SelectBlock {
+            written: Some(sel),
+            select_as_qualifier: sel.select_as_qualifier,
             node_id: sel.node_id,
             span: sel.span,
             select_span: sel.select_span,
@@ -25996,6 +27800,7 @@ fn item_sort_keys(
             ascending: sort.asc.unwrap_or(true),
             nulls_first: sort.nulls_first,
             span,
+            collation: None,
         };
         match sort.item {
             SortedItem::Item(index) => {
@@ -26669,6 +28474,7 @@ fn sort_keys_of_all(
             ascending: all.asc.unwrap_or(true),
             nulls_first: all.nulls_first,
             span: all.span,
+            collation: None,
         })
         .collect()
 }
@@ -26776,6 +28582,9 @@ fn expr_references_alias(expr: &ScalarExpr, alias_outputs: &HashSet<ColumnId>) -
         }
         ScalarExpr::UnaryOp { arg, .. } => expr_references_alias(arg, alias_outputs),
 
+        ScalarExpr::Row { elements, .. } => elements
+            .iter()
+            .any(|e| expr_references_alias(e, alias_outputs)),
         ScalarExpr::FuncCall {
             args, named_args, ..
         } => {
@@ -26966,6 +28775,192 @@ fn collect_atoms(
     } else {
         in_place.push(pred);
     }
+}
+
+/// `predicate`, a WHERE, and `from`, its FROM, with each conjunct that
+/// reads a column written with `(+)` (`marks`) moved into the comma join of
+/// that column's table: a LEFT join ON those conjuncts, the table joined
+/// after the tables they read. A comma-joined FROM is a cross product, so
+/// its items commute. A conjunct whose `(+)` columns are of more than one
+/// table, or whose table cannot follow the tables it reads, stays in the
+/// WHERE.
+fn place_outer_joins(
+    predicate: Option<ScalarExpr>,
+    from: RelPlan,
+    marks: &[(ColumnId, Span)],
+    registry: &ColumnRegistry,
+) -> (Option<ScalarExpr>, RelPlan) {
+    let predicate = match predicate {
+        Some(predicate) if !marks.is_empty() => predicate,
+        unmarked => return (unmarked, from),
+    };
+    // The comma list's items, first to last, each with the join that
+    // brings it in.
+    struct Item {
+        plan: RelPlan,
+        join: Option<(crate::ast::NodeId, Span, Vec<crate::ir::plan::Hint>)>,
+    }
+    let mut items: Vec<Item> = Vec::new();
+    let mut node = from;
+    let first = loop {
+        match node {
+            RelPlan::Join {
+                left,
+                right,
+                kind: JoinKind::Cross,
+                on: None,
+                origin: crate::ir::JoinOrigin::Comma,
+                node_id,
+                clause_span,
+                hints,
+                ..
+            } => {
+                items.push(Item {
+                    plan: *right,
+                    join: Some((node_id, clause_span, hints)),
+                });
+                node = *left;
+            }
+            other => break other,
+        }
+    };
+    items.push(Item {
+        plan: first,
+        join: None,
+    });
+    items.reverse();
+    // Each item's columns: its output, and every column of a source in it.
+    let columns: Vec<HashMap<ColumnId, ()>> = items
+        .iter()
+        .map(|item| {
+            let mut owned: HashMap<ColumnId, ()> = item
+                .plan
+                .output_schema()
+                .into_iter()
+                .map(|c| (c, ()))
+                .collect();
+            for source in super::correlation::source_nodes(&item.plan) {
+                owned.extend(registry.columns_of(source).map(|(_, id)| (id, ())));
+            }
+            owned
+        })
+        .collect();
+    let item_of = |column: ColumnId| columns.iter().position(|cols| cols.contains_key(&column));
+
+    let mut atoms = Vec::new();
+    collect_atoms(predicate, &HashSet::new(), &mut atoms, &mut Vec::new());
+    // Per inner item: its conditions, and the items they read besides it.
+    let mut inner: BTreeMap<usize, (Vec<ScalarExpr>, BTreeSet<usize>)> = BTreeMap::new();
+    let mut kept = Vec::new();
+    for atom in atoms {
+        let at = atom.span();
+        let marked: BTreeSet<Option<usize>> = marks
+            .iter()
+            .filter(|(_, marker)| at.start <= marker.start && marker.end <= at.end)
+            .map(|(column, _)| item_of(*column))
+            .collect();
+        let target = match marked.into_iter().collect::<Vec<_>>().as_slice() {
+            [Some(target)] => *target,
+            [] | [_] | [_, _, ..] => {
+                kept.push(atom);
+                continue;
+            }
+        };
+        let reads: BTreeSet<usize> = (0..items.len())
+            .filter(|&i| i != target && expr_refs_any_column(&atom, &columns[i]))
+            .collect();
+        let entry = inner.entry(target).or_default();
+        entry.0.push(atom);
+        entry.1.extend(reads);
+    }
+    // Written order, each inner item put off until the items its
+    // conditions read are joined.
+    let mut order: Vec<usize> = Vec::new();
+    let mut waiting: Vec<usize> = Vec::new();
+    for i in 0..items.len() {
+        match inner.get(&i) {
+            Some((_, reads)) if !reads.iter().all(|r| order.contains(r)) => waiting.push(i),
+            Some(_) | None => order.push(i),
+        }
+        while let Some(ready) = waiting.iter().position(|w| {
+            inner
+                .get(w)
+                .is_some_and(|(_, reads)| reads.iter().all(|r| order.contains(r)))
+        }) {
+            order.push(waiting.remove(ready));
+        }
+    }
+    // An item no order lets follow what it reads keeps its conditions in
+    // the WHERE.
+    for w in waiting {
+        if let Some((conditions, _)) = inner.remove(&w) {
+            kept.extend(conditions);
+        }
+        order.push(w);
+    }
+    if let Some((conditions, _)) = order.first().and_then(|first| inner.remove(first)) {
+        kept.extend(conditions);
+    }
+    let mut slots: Vec<Option<Item>> = items.into_iter().map(Some).collect();
+    let mut joined = order
+        .into_iter()
+        .filter_map(|i| slots[i].take().map(|item| (i, item)));
+    let (_, head) = joined
+        .next()
+        .expect_invariant("a FROM list holds its first item");
+    let mut plan = head.plan;
+    for (i, item) in joined {
+        let (node_id, clause_span, hints) = item
+            .join
+            .unwrap_or_else(|| (item.plan.node_id(), item.plan.span(), Vec::new()));
+        let (kind, on) = match inner.remove(&i) {
+            Some((conditions, _)) => (JoinKind::LeftOuter, and_chain(conditions)),
+            None => (JoinKind::Cross, None),
+        };
+        let span = merge_spans(plan.span(), item.plan.span());
+        plan = RelPlan::Join {
+            left: Box::new(plan),
+            right: Box::new(item.plan),
+            kind,
+            on,
+            match_condition: None,
+            using: Vec::new(),
+            merges: JoinMerges::none(),
+            natural: false,
+            directed: false,
+            lateral: false,
+            origin: crate::ir::JoinOrigin::Comma,
+            node_id,
+            span,
+            clause_span,
+            hints,
+            written: None,
+        };
+    }
+    (and_chain(kept), plan)
+}
+
+/// The grouping sets `element` of a GROUP BY list denotes; `None` on
+/// overflow.
+fn group_element_sets(element: &crate::ast::AstGroupElementKind) -> Option<u64> {
+    use crate::ast::AstGroupElementKind as E;
+    match element {
+        E::Expr(_) | E::EmptySet => Some(1),
+        E::Rollup { items, .. } => u64::try_from(items.len()).ok()?.checked_add(1),
+        E::Cube { items, .. } => 2u64.checked_pow(u32::try_from(items.len()).ok()?),
+        E::GroupingSets { sets, .. } => u64::try_from(sets.len()).ok(),
+    }
+}
+
+/// How a derived table comes to be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DerivedOrigin {
+    /// Written as a query in FROM, or a USING clause's.
+    Written,
+    /// Written `LATERAL`, or the right side of a `JOIN LATERAL` or an `APPLY`.
+    Lateral,
+    /// The rows of a pipe query's earlier operators.
+    Piped,
 }
 
 fn and_chain(mut atoms: Vec<ScalarExpr>) -> Option<ScalarExpr> {
@@ -28181,7 +30176,8 @@ fn rebind_walk(plan: &mut RelPlan) -> RenameMap {
                 super::plan::InsertSource::Query(p) | super::plan::InsertSource::Values(p) => {
                     let _ = rebind_walk(p);
                 }
-                super::plan::InsertSource::DefaultValues => {}
+                super::plan::InsertSource::DefaultValues
+                | super::plan::InsertSource::FromClient => {}
             }
             RenameMap::new()
         }
@@ -28275,6 +30271,25 @@ fn ilike_inner(pat: &[char], pi: usize, txt: &[char], ti: usize) -> bool {
                 ilike_inner(pat, pi + 1, txt, ti + 1)
             }
         }
+    }
+}
+
+/// Whether a name of `kind` names a table the session holds whatever its
+/// database, user or schema: a T-SQL temporary table (`#t`, `##t`, which
+/// live in `tempdb`) or table variable (`@t`, which takes no prefix).
+pub(crate) fn names_a_session_table(kind: AstTableNameKind) -> bool {
+    match kind {
+        AstTableNameKind::LocalTemp
+        | AstTableNameKind::GlobalTemp
+        | AstTableNameKind::TableVariable => true,
+        AstTableNameKind::Catalog
+        | AstTableNameKind::Stage
+        | AstTableNameKind::TableStage
+        | AstTableNameKind::UserStage
+        | AstTableNameKind::Rowset
+        | AstTableNameKind::Templated
+        | AstTableNameKind::Location
+        | AstTableNameKind::StatementResult => false,
     }
 }
 
@@ -33542,7 +35557,8 @@ mod tests {
             RelPlan::Insert { source, .. } => match source {
                 crate::ir::plan::InsertSource::Values(p)
                 | crate::ir::plan::InsertSource::Query(p) => plan_contains_cte_ref(p, name),
-                crate::ir::plan::InsertSource::DefaultValues => false,
+                crate::ir::plan::InsertSource::DefaultValues
+                | crate::ir::plan::InsertSource::FromClient => false,
             },
             RelPlan::Update { from, .. } => from
                 .as_deref()
@@ -33606,7 +35622,8 @@ mod tests {
             RelPlan::Insert { source, .. } => match source {
                 crate::ir::plan::InsertSource::Values(p)
                 | crate::ir::plan::InsertSource::Query(p) => plan_contains_scan_named(p, name),
-                crate::ir::plan::InsertSource::DefaultValues => false,
+                crate::ir::plan::InsertSource::DefaultValues
+                | crate::ir::plan::InsertSource::FromClient => false,
             },
             RelPlan::Update { from, .. } => from
                 .as_deref()
@@ -35408,8 +37425,17 @@ mod tests {
         let mut derived = Derived(None);
         derived.visit_rel_plan(&plan);
         let (alias, columns, over_join) = derived.0.expect("a derived table");
-        assert_eq!(alias, Some(IdentKey::new("j")));
-        assert_eq!(columns, vec![IdentKey::new("c1"), IdentKey::new("c2")]);
+        assert_eq!(
+            alias,
+            Some(IdentKey::new_as("j", crate::dialect::NameKind::TableAlias))
+        );
+        assert_eq!(
+            columns,
+            vec![
+                IdentKey::new_as("c1", crate::dialect::NameKind::Column),
+                IdentKey::new_as("c2", crate::dialect::NameKind::Column)
+            ]
+        );
         assert!(over_join, "the body is `SELECT *` over the group's join");
     }
 
@@ -35452,7 +37478,10 @@ mod tests {
             non_values.as_slice(),
             [NonValueArg {
                 position: 1,
-                value: NonValue::Name(IdentKey::new("utf8mb4")),
+                value: NonValue::Name(IdentKey::new_as(
+                    "utf8mb4",
+                    crate::dialect::NameKind::Column
+                )),
             }]
         );
     }
@@ -35830,7 +37859,10 @@ mod tests {
         let _folding = crate::ir::normalize::set_normalization_dialect(snowflake.name());
         let catalog = FunctionCatalog::for_dialect(CatalogDialect::Snowflake);
         let session = SessionContext::default();
-        let declared = DeclaredNames::new(BTreeSet::from([IdentKey::new("current_user")]));
+        let declared = DeclaredNames::new(BTreeSet::from([IdentKey::new_as(
+            "current_user",
+            crate::dialect::NameKind::Column,
+        )]));
         let mut kinds = Vec::new();
         for sql in [
             "SELECT current_user AS x FROM t",
@@ -37038,8 +39070,14 @@ mod tests {
                     } => {
                         assert!(args.is_empty(), "no positional args expected");
                         assert_eq!(named_args.len(), 2);
-                        assert_eq!(named_args[0].0, IdentKey::new("INPUT"));
-                        assert_eq!(named_args[1].0, IdentKey::new("ROWCOUNT"));
+                        assert_eq!(
+                            named_args[0].0,
+                            IdentKey::new_as("INPUT", crate::dialect::NameKind::Column)
+                        );
+                        assert_eq!(
+                            named_args[1].0,
+                            IdentKey::new_as("ROWCOUNT", crate::dialect::NameKind::Column)
+                        );
                     }
                     other => panic!("expected FuncCall, got {:?}", other),
                 }
@@ -37065,8 +39103,14 @@ mod tests {
                     } => {
                         assert!(args.is_empty());
                         assert_eq!(named_args.len(), 2);
-                        assert_eq!(named_args[0].0, IdentKey::new("x"));
-                        assert_eq!(named_args[1].0, IdentKey::new("y"));
+                        assert_eq!(
+                            named_args[0].0,
+                            IdentKey::new_as("x", crate::dialect::NameKind::Column)
+                        );
+                        assert_eq!(
+                            named_args[1].0,
+                            IdentKey::new_as("y", crate::dialect::NameKind::Column)
+                        );
                     }
                     other => panic!("expected FuncCall, got {:?}", other),
                 }
@@ -37092,7 +39136,10 @@ mod tests {
                         match &args[1] {
                             ScalarExpr::Lambda { params, body, .. } => {
                                 assert_eq!(params.len(), 1);
-                                assert_eq!(params[0].name, IdentKey::new("x"));
+                                assert_eq!(
+                                    params[0].name,
+                                    IdentKey::new_as("x", crate::dialect::NameKind::Column)
+                                );
                                 // The body references the lambda param by
                                 // ColumnId — verify the body's leftmost
                                 // column matches the param id.
@@ -37505,32 +39552,19 @@ mod tests {
     }
 
     #[test]
-    fn pre_limit_extension_clauses_lower_to_statement_facts() {
+    fn pre_limit_extension_clauses_lower_to_block_tail() {
         let _folding = crate::ir::normalize::default_folding();
-        // Databricks DISTRIBUTE BY / SORT BY / CLUSTER BY are
-        // captured as preserved-text spans on
-        // `StatementFacts.pre_limit_extensions`. The SELECT itself
-        // is not rejected as opaque.
-        let src = "SELECT a FROM t DISTRIBUTE BY a";
+        // Databricks DISTRIBUTE BY lowers onto the block's tail, with its
+        // key; the SELECT is not rejected as opaque.
         let d = crate::dialect::databricks();
-        let stmt = parse_one_with_dialect(src, d.as_ref());
-        let catalog = FunctionCatalog::for_dialect(CatalogDialect::Default);
-        let session = SessionContext::default();
-        let (_plan, _, _, facts) = lower_query_full_with_bindings(
-            &stmt,
-            src,
-            StrictMode::Permissive,
-            &catalog,
-            &session,
-            None,
-        )
-        .expect("lower");
-        assert!(
-            !facts.pre_limit_extensions.is_empty(),
-            "expected DISTRIBUTE BY captured on pre_limit_extensions; \
-             got: {:?}",
-            facts.pre_limit_extensions
+        let (_, tail) = lowered_block("SELECT a FROM t DISTRIBUTE BY a", d.as_ref());
+        let partitioning = tail.expect("a tail").partitioning;
+        assert_eq!(partitioning.len(), 1, "got: {partitioning:?}");
+        assert_eq!(
+            partitioning[0].kind,
+            super::super::plan::PartitionKind::Distribute
         );
+        assert_eq!(partitioning[0].keys.len(), 1);
     }
 
     // ── Set operations ──────────────────────────────────────────────────
@@ -37845,7 +39879,9 @@ mod tests {
                 kind, body, target, ..
             } => {
                 match kind {
-                    CreateAsKind::Table { transient, temp } => {
+                    CreateAsKind::Table {
+                        transient, temp, ..
+                    } => {
                         assert!(!transient);
                         assert!(!temp);
                     }
@@ -37919,11 +39955,10 @@ mod tests {
         }
     }
 
-    /// `CREATE MATERIALIZED VIEW … AS REPLICA OF …` (BigQuery) has no
-    /// query body, so lowering must preserve that absence explicitly
-    /// instead of synthesizing a fake empty query.
+    /// `CREATE MATERIALIZED VIEW … AS REPLICA OF v` (BigQuery): the
+    /// replica's rows are those of `v`, its body.
     #[test]
-    fn create_view_replica_of_lowers_without_body() {
+    fn create_view_replica_of_reads_the_view_it_replicates() {
         let _folding = crate::ir::normalize::default_folding();
         let plan = lower("CREATE MATERIALIZED VIEW mv AS REPLICA OF primary_db.public.mv");
         match plan {
@@ -37937,7 +39972,7 @@ mod tests {
                     CreateAsKind::View { materialized, .. } => assert!(materialized),
                     other => panic!("expected View kind, got {:?}", other),
                 }
-                assert!(body.is_none());
+                assert!(matches!(body.as_deref(), Some(RelPlan::Scan { .. })));
                 let option_kinds: Vec<CreateSideOptionKind> =
                     side_options.iter().map(|o| o.kind).collect();
                 assert!(option_kinds.contains(&CreateSideOptionKind::ReplicaOf));
@@ -38047,273 +40082,158 @@ mod tests {
         }
     }
 
-    /// Every closed-enum combination of
-    /// `LockStrength` × `WaitPolicy` lowers losslessly into
-    /// [`super::statement_facts::ForUpdateFact`].
-    ///
-    /// PostgreSQL is the dialect used because its grammar exposes
-    /// the full matrix (`FOR UPDATE`, `FOR NO KEY UPDATE`,
-    /// `FOR SHARE`, `FOR KEY SHARE` × `NOWAIT` | `SKIP LOCKED`) at
-    /// the same nesting level. Snowflake's `FOR UPDATE` is parsed by
-    /// the same AST node so the lowering path is dialect-agnostic.
+    /// The row shape and tail of the first SELECT block of `src`, lowered
+    /// in `dialect`.
+    fn lowered_block(
+        src: &str,
+        dialect: &dyn Dialect,
+    ) -> (
+        Option<super::super::plan::SelectAs>,
+        Option<super::super::plan::BlockTail>,
+    ) {
+        struct FirstBlock(
+            Option<(
+                Option<super::super::plan::SelectAs>,
+                Option<super::super::plan::BlockTail>,
+            )>,
+        );
+        impl<'p> RelPlanVisitor<'p> for FirstBlock {
+            fn visit_rel_plan(&mut self, plan: &'p RelPlan) {
+                if self.0.is_some() {
+                    return;
+                }
+                if let RelPlan::Project {
+                    select_as, tail, ..
+                } = plan
+                {
+                    self.0 = Some((*select_as, tail.as_deref().cloned()));
+                    return;
+                }
+                walk_rel_plan(self, plan);
+            }
+        }
+        let stmt = parse_one_with_dialect(src, dialect);
+        let catalog = FunctionCatalog::for_dialect(CatalogDialect::Default);
+        let session = SessionContext::default();
+        let (plan, _, _, _) = lower_query_full_with_bindings(
+            &stmt,
+            src,
+            StrictMode::Permissive,
+            &catalog,
+            &session,
+            None,
+        )
+        .expect("lower");
+        let mut first = FirstBlock(None);
+        first.visit_rel_plan(&plan);
+        first.0.expect("a SELECT block")
+    }
+
+    /// Every lock strength and wait form lowers onto the block's tail.
     #[test]
-    fn for_update_clause_lowers_to_statement_facts() {
+    fn for_update_clause_lowers_to_block_tail() {
         let _folding = crate::ir::normalize::default_folding();
-        use super::super::statement_facts::{
-            LockStrength as IrLockStrength, WaitPolicy as IrWaitPolicy,
-        };
+        use super::super::plan::{RowLockStrength, RowLockWait};
         let pg = postgres();
+        let lock = |src: &str| {
+            let (_, tail) = lowered_block(src, pg.as_ref());
+            let mut locking = tail.expect("a tail").locking;
+            assert_eq!(locking.len(), 1, "{src}");
+            locking.remove(0)
+        };
 
-        // Plain `FOR UPDATE`, no wait policy.
-        let stmt = parse_one_with_dialect("SELECT a FROM t FOR UPDATE", pg.as_ref());
-        let catalog = FunctionCatalog::for_dialect(CatalogDialect::Default);
-        let session = SessionContext::default();
-        let (_, _, _, facts) = lower_query_full_with_bindings(
-            &stmt,
-            "SELECT a FROM t FOR UPDATE",
-            StrictMode::Permissive,
-            &catalog,
-            &session,
-            None,
-        )
-        .expect("lower");
-        assert_eq!(facts.for_update.len(), 1);
-        assert!(matches!(
-            facts.for_update[0].strength,
-            IrLockStrength::Update
-        ));
-        assert!(facts.for_update[0].wait.is_none());
+        let plain = lock("SELECT a FROM t FOR UPDATE");
+        assert_eq!(plain.strength, RowLockStrength::Update);
+        assert!(matches!(plain.wait, RowLockWait::Wait));
 
-        // FOR SHARE NOWAIT.
-        let src = "SELECT a FROM t FOR SHARE NOWAIT";
-        let stmt = parse_one_with_dialect(src, pg.as_ref());
-        let (_, _, _, facts) = lower_query_full_with_bindings(
-            &stmt,
-            src,
-            StrictMode::Permissive,
-            &catalog,
-            &session,
-            None,
-        )
-        .expect("lower");
-        assert_eq!(facts.for_update.len(), 1);
-        assert!(matches!(
-            facts.for_update[0].strength,
-            IrLockStrength::Share
-        ));
-        assert!(matches!(
-            facts.for_update[0].wait,
-            Some(IrWaitPolicy::NoWait { .. })
-        ));
+        let share = lock("SELECT a FROM t FOR SHARE NOWAIT");
+        assert_eq!(share.strength, RowLockStrength::Share);
+        assert!(matches!(share.wait, RowLockWait::NoWait));
 
-        // FOR NO KEY UPDATE SKIP LOCKED.
-        let src = "SELECT a FROM t FOR NO KEY UPDATE SKIP LOCKED";
-        let stmt = parse_one_with_dialect(src, pg.as_ref());
-        let (_, _, _, facts) = lower_query_full_with_bindings(
-            &stmt,
-            src,
-            StrictMode::Permissive,
-            &catalog,
-            &session,
-            None,
-        )
-        .expect("lower");
-        assert!(matches!(
-            facts.for_update[0].strength,
-            IrLockStrength::NoKeyUpdate
-        ));
-        assert!(matches!(
-            facts.for_update[0].wait,
-            Some(IrWaitPolicy::SkipLocked { .. })
-        ));
+        let no_key = lock("SELECT a FROM t FOR NO KEY UPDATE SKIP LOCKED");
+        assert_eq!(no_key.strength, RowLockStrength::NoKeyUpdate);
+        assert!(matches!(no_key.wait, RowLockWait::SkipLocked));
 
-        // FOR KEY SHARE OF table list — verify `of_tables` propagates.
-        let src = "SELECT a FROM t FOR KEY SHARE OF t";
-        let stmt = parse_one_with_dialect(src, pg.as_ref());
-        let (_, _, _, facts) = lower_query_full_with_bindings(
-            &stmt,
-            src,
-            StrictMode::Permissive,
-            &catalog,
-            &session,
-            None,
-        )
-        .expect("lower");
-        assert!(matches!(
-            facts.for_update[0].strength,
-            IrLockStrength::KeyShare
-        ));
+        let key_share = lock("SELECT a FROM t FOR KEY SHARE OF t");
+        assert_eq!(key_share.strength, RowLockStrength::KeyShare);
+        assert_eq!(key_share.of.len(), 1, "OF clause table list must propagate");
+    }
+
+    /// A query that writes no clause after its rows has no tail.
+    #[test]
+    fn for_update_absent_yields_no_tail() {
+        let _folding = crate::ir::normalize::default_folding();
+        let pg = postgres();
+        let (select_as, tail) = lowered_block("SELECT a FROM t", pg.as_ref());
+        assert!(select_as.is_none());
+        assert!(tail.is_none());
+        assert!(lower_facts("SELECT 1").is_empty());
+    }
+
+    /// T-SQL `FOR JSON …` and `FOR XML …` lower onto the block's tail with
+    /// their format and mode.
+    #[test]
+    fn for_json_xml_clause_lowers_to_result_format() {
+        let _folding = crate::ir::normalize::default_folding();
+        use super::super::plan::{ResultFormatKind, ResultMode};
+        let mssql = crate::dialect::mssql();
+        let format = |src: &str| {
+            let (_, tail) = lowered_block(src, mssql.as_ref());
+            let format = tail.expect("a tail").result_format.expect("a format");
+            (format.format, format.mode)
+        };
         assert_eq!(
-            facts.for_update[0].of_tables.len(),
-            1,
-            "OF clause table list must propagate"
+            format("SELECT a FROM t FOR JSON AUTO"),
+            (ResultFormatKind::Json, Some(ResultMode::Auto))
+        );
+        assert_eq!(
+            format("SELECT a FROM t FOR JSON PATH, ROOT('r'), INCLUDE_NULL_VALUES"),
+            (ResultFormatKind::Json, Some(ResultMode::Path))
+        );
+        assert_eq!(
+            format("SELECT a FROM t FOR XML RAW"),
+            (ResultFormatKind::Xml, Some(ResultMode::Raw))
+        );
+        assert_eq!(
+            format("SELECT a FROM t FOR XML PATH('row'), ELEMENTS"),
+            (ResultFormatKind::Xml, Some(ResultMode::Path))
         );
     }
 
-    /// A query with no FOR UPDATE leaves the
-    /// `for_update` field empty (Vec, never None — closed-enum
-    /// discipline says default-empty is the absent state).
+    /// A query with no FOR JSON/XML has no result format.
     #[test]
-    fn for_update_absent_yields_empty_facts() {
-        let _folding = crate::ir::normalize::default_folding();
-        let facts = lower_facts("SELECT 1");
-        assert!(facts.for_update.is_empty());
-        assert!(facts.is_empty());
-    }
-
-    /// T-SQL `FOR JSON …` and `FOR XML …`
-    /// trailing clauses lower into [`super::super::statement_facts::OutputFormat`]
-    /// with the JSON-vs-XML discriminator recovered from the
-    /// source slice. The clause is not rejected as opaque.
-    #[test]
-    fn for_json_xml_clause_lowers_to_output_format() {
-        let _folding = crate::ir::normalize::default_folding();
-        use super::super::statement_facts::OutputFormat;
-        let mssql = crate::dialect::mssql();
-
-        // FOR JSON AUTO.
-        let src = "SELECT a FROM t FOR JSON AUTO";
-        let stmt = parse_one_with_dialect(src, mssql.as_ref());
-        let catalog = FunctionCatalog::for_dialect(CatalogDialect::Default);
-        let session = SessionContext::default();
-        let (_, _, _, facts) = lower_query_full_with_bindings(
-            &stmt,
-            src,
-            StrictMode::Permissive,
-            &catalog,
-            &session,
-            None,
-        )
-        .expect("lower");
-        assert!(matches!(
-            facts.output_format,
-            Some(OutputFormat::ForJson { .. })
-        ));
-
-        // FOR JSON PATH with options.
-        let src = "SELECT a FROM t FOR JSON PATH, ROOT('r'), INCLUDE_NULL_VALUES";
-        let stmt = parse_one_with_dialect(src, mssql.as_ref());
-        let (_, _, _, facts) = lower_query_full_with_bindings(
-            &stmt,
-            src,
-            StrictMode::Permissive,
-            &catalog,
-            &session,
-            None,
-        )
-        .expect("lower");
-        assert!(matches!(
-            facts.output_format,
-            Some(OutputFormat::ForJson { .. })
-        ));
-
-        // FOR XML RAW.
-        let src = "SELECT a FROM t FOR XML RAW";
-        let stmt = parse_one_with_dialect(src, mssql.as_ref());
-        let (_, _, _, facts) = lower_query_full_with_bindings(
-            &stmt,
-            src,
-            StrictMode::Permissive,
-            &catalog,
-            &session,
-            None,
-        )
-        .expect("lower");
-        assert!(matches!(
-            facts.output_format,
-            Some(OutputFormat::ForXml { .. })
-        ));
-
-        // FOR XML PATH('row'), ELEMENTS — verify mode-with-paren and tail options.
-        let src = "SELECT a FROM t FOR XML PATH('row'), ELEMENTS";
-        let stmt = parse_one_with_dialect(src, mssql.as_ref());
-        let (_, _, _, facts) = lower_query_full_with_bindings(
-            &stmt,
-            src,
-            StrictMode::Permissive,
-            &catalog,
-            &session,
-            None,
-        )
-        .expect("lower");
-        assert!(matches!(
-            facts.output_format,
-            Some(OutputFormat::ForXml { .. })
-        ));
-    }
-
-    /// A query with no FOR JSON/XML leaves
-    /// `output_format` as `None` (Option discipline: absent state).
-    #[test]
-    fn for_json_xml_absent_yields_none_output_format() {
-        let _folding = crate::ir::normalize::default_folding();
-        let facts = lower_facts("SELECT 1");
-        assert!(facts.output_format.is_none());
-    }
-
-    /// `SELECT … INTO @v1, @v2` lowers each
-    /// target identifier into an [`super::super::statement_facts::IntoVarTarget`].
-    #[test]
-    fn into_vars_lower_into_statement_facts() {
+    fn for_json_xml_absent_yields_no_result_format() {
         let _folding = crate::ir::normalize::default_folding();
         let mssql = crate::dialect::mssql();
-        let src = "SELECT a, b INTO @v1, @v2 FROM t";
-        let stmt = parse_one_with_dialect(src, mssql.as_ref());
-        let catalog = FunctionCatalog::for_dialect(CatalogDialect::Default);
-        let session = SessionContext::default();
-        let (_, _, _, facts) = lower_query_full_with_bindings(
-            &stmt,
-            src,
-            StrictMode::Permissive,
-            &catalog,
-            &session,
-            None,
-        )
-        .expect("lower");
+        let (_, tail) = lowered_block("SELECT a FROM t", mssql.as_ref());
+        assert!(tail.and_then(|tail| tail.result_format).is_none());
+    }
+
+    /// `SELECT … INTO @v1, @v2` lowers each variable onto the block's tail.
+    #[test]
+    fn into_vars_lower_onto_block_tail() {
+        let _folding = crate::ir::normalize::default_folding();
+        let mssql = crate::dialect::mssql();
+        let (_, tail) = lowered_block("SELECT a, b INTO @v1, @v2 FROM t", mssql.as_ref());
+        let variables = tail.expect("a tail").into_variables;
         assert_eq!(
-            facts.into_vars.len(),
+            variables.len(),
             2,
-            "expected two INTO targets, got: {:?}",
-            facts.into_vars
+            "expected two INTO targets, got: {variables:?}"
         );
     }
 
-    /// BigQuery `SELECT AS STRUCT` /
-    /// `SELECT AS VALUE` lowers into the closed
-    /// [`super::super::statement_facts::SelectAsKind`] enum.
+    /// BigQuery `SELECT AS STRUCT` / `SELECT AS VALUE` lowers onto the
+    /// block.
     #[test]
-    fn select_as_qualifier_lowers_to_select_as_kind() {
+    fn select_as_qualifier_lowers_onto_block() {
         let _folding = crate::ir::normalize::default_folding();
-        use super::super::statement_facts::SelectAsKind;
+        use super::super::plan::SelectAs;
         let bq = crate::dialect::bigquery();
-
-        let src = "SELECT AS STRUCT a, b FROM t";
-        let stmt = parse_one_with_dialect(src, bq.as_ref());
-        let catalog = FunctionCatalog::for_dialect(CatalogDialect::Default);
-        let session = SessionContext::default();
-        let (_, _, _, facts) = lower_query_full_with_bindings(
-            &stmt,
-            src,
-            StrictMode::Permissive,
-            &catalog,
-            &session,
-            None,
-        )
-        .expect("lower");
-        assert_eq!(facts.select_as, Some(SelectAsKind::Struct));
-
-        let src = "SELECT AS VALUE STRUCT(a, b) FROM t";
-        let stmt = parse_one_with_dialect(src, bq.as_ref());
-        let (_, _, _, facts) = lower_query_full_with_bindings(
-            &stmt,
-            src,
-            StrictMode::Permissive,
-            &catalog,
-            &session,
-            None,
-        )
-        .expect("lower");
-        assert_eq!(facts.select_as, Some(SelectAsKind::Value));
+        let (select_as, _) = lowered_block("SELECT AS STRUCT a, b FROM t", bq.as_ref());
+        assert_eq!(select_as, Some(SelectAs::Struct));
+        let (select_as, _) = lowered_block("SELECT AS VALUE STRUCT(a, b) FROM t", bq.as_ref());
+        assert_eq!(select_as, Some(SelectAs::Value));
     }
 
     /// Clause-level Jinja `{% if %} … {% endif %}`
@@ -38352,16 +40272,13 @@ mod tests {
         assert_eq!(facts.jinja_fragments.len(), ast_count);
     }
 
-    /// Pre-LIMIT and post-locking extension clauses propagate as
-    /// preserved-text spans. Tested via direct AST construction is
-    /// impossible without AST mutation helpers, so the
-    /// absent-default path is asserted here.
+    /// A query with neither partitioning nor query hints has none on its
+    /// block.
     #[test]
-    fn pre_limit_and_post_locking_extensions_default_empty() {
+    fn partitioning_and_query_hints_absent_by_default() {
         let _folding = crate::ir::normalize::default_folding();
-        let facts = lower_facts("SELECT 1");
-        assert!(facts.pre_limit_extensions.is_empty());
-        assert!(facts.post_locking_extensions.is_empty());
+        let (_, tail) = lowered_block("SELECT a FROM t", crate::dialect::mssql().as_ref());
+        assert!(tail.is_none());
     }
 
     // ─── Changes clause lowering ─────────────────────────────────────────
@@ -38388,7 +40305,14 @@ mod tests {
                 assert!(c.at.is_some(), "at must be set");
                 assert!(c.end.is_none(), "no END clause expected");
                 assert!(
-                    matches!(c.at, Some(TimeTravel::AtTimestamp(_))),
+                    matches!(
+                        c.at,
+                        Some(TimeTravel {
+                            position: Some(crate::ir::plan::TimePosition::At),
+                            point: Some(crate::ir::plan::TimePoint::Timestamp),
+                            ..
+                        })
+                    ),
                     "expected AtTimestamp, got {:?}",
                     c.at
                 );
@@ -38419,12 +40343,26 @@ mod tests {
                     c.information
                 );
                 assert!(
-                    matches!(c.at, Some(TimeTravel::AtOffset(_))),
+                    matches!(
+                        c.at,
+                        Some(TimeTravel {
+                            position: Some(crate::ir::plan::TimePosition::At),
+                            point: Some(crate::ir::plan::TimePoint::Offset),
+                            ..
+                        })
+                    ),
                     "expected AtOffset, got {:?}",
                     c.at
                 );
                 assert!(
-                    matches!(c.end, Some(TimeTravel::AtStatement(_))),
+                    matches!(
+                        c.end,
+                        Some(TimeTravel {
+                            position: Some(crate::ir::plan::TimePosition::At),
+                            point: Some(crate::ir::plan::TimePoint::Statement),
+                            ..
+                        })
+                    ),
                     "expected AtStatement for end, got {:?}",
                     c.end
                 );
@@ -38447,7 +40385,14 @@ mod tests {
             RelPlan::Scan { modifier, .. } => {
                 let c = modifier.changes.expect("changes must be set");
                 assert!(
-                    matches!(c.at, Some(TimeTravel::BeforeStatement(_))),
+                    matches!(
+                        c.at,
+                        Some(TimeTravel {
+                            position: Some(crate::ir::plan::TimePosition::Before),
+                            point: Some(crate::ir::plan::TimePoint::Statement),
+                            ..
+                        })
+                    ),
                     "expected BeforeStatement, got {:?}",
                     c.at
                 );
@@ -39712,7 +41657,11 @@ mod tests {
             panic!("expected Project at the root, got {plan:#?}");
         };
         let was = items.iter().find_map(|item| match item {
-            ProjectItem::Expr(e) if e.alias == Some(IdentKey::new("was")) => Some(&e.expr),
+            ProjectItem::Expr(e)
+                if e.alias == Some(IdentKey::new_as("was", crate::dialect::NameKind::Column)) =>
+            {
+                Some(&e.expr)
+            }
             ProjectItem::Expr(_) | ProjectItem::Star(_) => None,
         });
         let Some(was) = was else {
@@ -42283,7 +44232,12 @@ mod tests {
         else {
             panic!("expected a Scan, got {input:#?}");
         };
-        assert_eq!(table.name, "@stage/path");
+        // A stage is read as the stage its name names.
+        assert_eq!(table.name, "stage");
+        assert_eq!(
+            table.unknown,
+            Some(crate::context::node_metadata::UnknownName::Stage)
+        );
         assert_eq!(columns, &reads, "{plan:#?}");
         assert_eq!(display_names(&reads, &bindings), vec!["$1"]);
         assert_eq!(table_node_of(reads[0], &bindings), *node_id);
@@ -42441,7 +44395,12 @@ mod tests {
         else {
             panic!("expected a Scan, got {input:#?}");
         };
-        assert_eq!(table.name, "@stage/path/");
+        // A stage is read as the stage its name names.
+        assert_eq!(table.name, "stage");
+        assert_eq!(
+            table.unknown,
+            Some(crate::context::node_metadata::UnknownName::Stage)
+        );
         assert_eq!(alias.as_ref().map(IdentKey::as_str), Some("SRC"));
         assert_eq!(columns, &reads, "{plan:#?}");
         assert_eq!(display_names(&reads, &bindings), vec!["$1"]);
@@ -42842,7 +44801,7 @@ mod tests {
         );
         let RelPlan::SetOp {
             inputs,
-            pairing: SetPairingKind::Name,
+            pairing: SetPairingKind::Name { mode: None },
             columns: paired,
             ..
         } = &plan
@@ -42879,7 +44838,7 @@ mod tests {
         );
         let RelPlan::SetOp {
             inputs,
-            pairing: SetPairingKind::Name,
+            pairing: SetPairingKind::Name { mode: None },
             columns: paired,
             ..
         } = &plan
@@ -45988,7 +47947,11 @@ mod tests {
         let replaced = pairs(&[("ID", "ID"), ("EMAIL", "NAME"), ("NAME", "NAME")]);
         assert_eq!(listed, replaced);
         assert!(star.complete && star.unplaced == 0, "{star:#?}");
-        assert_eq!(star.replaced, vec![IdentKey::new("email")], "{star:#?}");
+        assert_eq!(
+            star.replaced,
+            vec![IdentKey::new_as("email", crate::dialect::NameKind::Column)],
+            "{star:#?}"
+        );
         // A replacement of a name the star does not list is read and is
         // no column: the star's own keep their positions.
         let (listed, star) = modified_star("* REPLACE (name AS nosuch)", true);

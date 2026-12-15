@@ -63,6 +63,8 @@ pub struct StorageCredentialPlan {
     /// The principal `ALTER … CREDENTIAL … [SET] OWNER TO <principal>` makes
     /// the credential's owner; `None` for any other statement.
     pub(crate) new_owner: Option<super::privilege_plan::PrivilegeGrantee>,
+    /// The name `RENAME TO` gives the object.
+    pub renamed_to: Option<super::ddl_plan::DdlTarget>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -140,6 +142,7 @@ pub fn lower_create_storage_credential_to_storage_credential_plan(
     placeholders: &[Span],
 ) -> StorageCredentialPlan {
     StorageCredentialPlan {
+        renamed_to: None,
         action: StorageCredentialAction::Create,
         target: super::lower_ddl::target_from(s.credential_name_span, source),
         credential_kind: lower_credential_kind(s.credential_kind),
@@ -167,6 +170,7 @@ pub fn lower_drop_storage_credential_to_storage_credential_plan(
     source: &str,
 ) -> StorageCredentialPlan {
     StorageCredentialPlan {
+        renamed_to: None,
         action: StorageCredentialAction::Drop,
         target: super::lower_ddl::target_from(s.credential_name_span, source),
         credential_kind: lower_credential_kind(s.credential_kind),
@@ -201,6 +205,13 @@ pub fn lower_alter_storage_credential_to_storage_credential_plan(
         }
     };
     StorageCredentialPlan {
+        renamed_to: match &s.action {
+            AlterStorageCredentialAction::RenameTo { new_name_span, .. } => {
+                super::lower_ddl::target_from(*new_name_span, source)
+            }
+            AlterStorageCredentialAction::SetProvider { .. }
+            | AlterStorageCredentialAction::OwnerTo { .. } => None,
+        },
         action: StorageCredentialAction::Alter,
         target: super::lower_ddl::target_from(s.credential_name_span, source),
         credential_kind: lower_credential_kind(s.credential_kind),

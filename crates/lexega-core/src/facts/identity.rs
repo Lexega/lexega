@@ -196,10 +196,20 @@ impl Serialize for IdentName {
 
 impl IdentName {
     /// The name `raw` spells, made of what `origin` says; its normalized
-    /// form folded as the dialect in force folds a name.
+    /// form folded as the dialect in force folds a relation's name.
     pub fn of(raw: impl Into<String>, origin: TextOrigin) -> Self {
+        Self::of_as(raw, origin, crate::dialect::NameKind::Relation)
+    }
+
+    /// The name of `kind` `raw` spells, made of what `origin` says; its
+    /// normalized form folded as the dialect in force folds such a name.
+    pub fn of_as(
+        raw: impl Into<String>,
+        origin: TextOrigin,
+        kind: crate::dialect::NameKind,
+    ) -> Self {
         let raw = raw.into();
-        let normalized = crate::ir::normalize::normalize_identifier(&raw);
+        let normalized = crate::ir::normalize::normalize_identifier_as(&raw, kind);
         Self {
             raw,
             normalized,
@@ -208,15 +218,53 @@ impl IdentName {
     }
 
     /// The name `raw` spells, which the engine or a catalog makes
-    /// ([`TextOrigin::Plain`]).
+    /// ([`TextOrigin::Plain`]), folded as a relation's name.
     pub fn plain(raw: impl Into<String>) -> Self {
-        Self::of(raw, TextOrigin::Plain)
+        Self::of_as(raw, TextOrigin::Plain, crate::dialect::NameKind::Relation)
     }
 
-    /// The name `raw` spells, which the statement writes at `origin`
-    /// ([`TextOrigin::Name`]).
-    pub(crate) fn written(raw: impl Into<String>, origin: Span) -> Self {
-        Self::of(raw, TextOrigin::Name(origin))
+    /// The name of `kind` `raw` spells, which the engine or a catalog makes
+    /// ([`TextOrigin::Plain`]).
+    pub fn plain_as(raw: impl Into<String>, kind: crate::dialect::NameKind) -> Self {
+        Self::of_as(raw, TextOrigin::Plain, kind)
+    }
+
+    /// The name of `kind` `raw` spells, which the statement writes at
+    /// `origin` ([`TextOrigin::Name`]).
+    pub(crate) fn written_as(
+        raw: impl Into<String>,
+        origin: Span,
+        kind: crate::dialect::NameKind,
+    ) -> Self {
+        Self::of_as(raw, TextOrigin::Name(origin), kind)
+    }
+
+    /// The name of a routine `raw` spells, which the statement writes at
+    /// `origin`: each part folded as the dialect compares a routine's
+    /// reference ([`crate::dialect::normalize_routine_name`]; BigQuery
+    /// keeps a routine's case), joined with `.`.
+    pub(crate) fn routine_written(raw: impl Into<String>, origin: Span) -> Self {
+        Self::qualified_written(raw, origin, crate::dialect::NameKind::Routine)
+    }
+
+    /// The name of an object whose own name is of `own` that `raw` spells,
+    /// which the statement writes at `origin`: its qualifiers folded as a
+    /// database's or schema's, its own name as a name of `own`
+    /// ([`crate::dialect::normalize_qualified_name`]), joined with `.`.
+    pub(crate) fn qualified_written(
+        raw: impl Into<String>,
+        origin: Span,
+        own: crate::dialect::NameKind,
+    ) -> Self {
+        let raw = raw.into();
+        let parts = crate::ir::lower_ddl::split_qualified(&raw);
+        let written: Vec<&str> = parts.iter().map(String::as_str).collect();
+        let normalized = crate::dialect::normalize_qualified_name(&written, own).join(".");
+        Self {
+            raw,
+            normalized,
+            origin: TextOrigin::Name(origin),
+        }
     }
 
     /// The name, which the statement writes at `origin` ([`TextOrigin::Name`]).
@@ -297,7 +345,12 @@ pub(crate) fn canonical_of_written(written: &str) -> String {
         .iter()
         .map(|part| {
             part.as_deref()
-                .map(crate::ir::normalize::normalize_identifier)
+                .map(|s| {
+                    crate::ir::normalize::normalize_identifier_as(
+                        s,
+                        crate::dialect::NameKind::Relation,
+                    )
+                })
                 .unwrap_or_default()
         })
         .collect();
@@ -337,6 +390,10 @@ pub struct TableRef {
     /// ([`TextOrigin`]).
     #[serde(skip, default = "TextOrigin::printed")]
     pub(crate) origin: TextOrigin,
+    /// Where the object is found: a table the session holds takes no part
+    /// from the session ([`Self::placed_in`]).
+    #[serde(skip, default)]
+    pub(crate) scope: crate::ir::ddl_plan::NameScope,
 }
 
 /// Why a table reference names no table the check knows.
@@ -360,6 +417,22 @@ pub enum UnknownTable {
     /// catalog. `schema` is the format and `name` the path, and the session
     /// gives no part.
     FilePath,
+    /// The files of a named stage (Snowflake `@db.s.stg/path`), read as a
+    /// table: `name`, `schema` and `database` are the stage's.
+    Stage,
+    /// The files of a table's own stage (Snowflake `@%t`, or a load with no
+    /// `FROM`): `name`, `schema` and `database` are the table's.
+    TableStage,
+    /// The files of the user's own stage (Snowflake `@~`): `name` is the
+    /// reference as written.
+    UserStage,
+    /// The files at a storage location written as a string (`'s3://…'`):
+    /// `name` is the location, and the session gives no part.
+    Location,
+    /// The result of an earlier statement of a Snowflake flow (`->>`):
+    /// `FROM $1` reads statement `position`'s. `name` is the `$n` as
+    /// written.
+    StatementResult { position: u32 },
 }
 
 /// A part of a relation's name the session may give.
@@ -393,6 +466,13 @@ impl UnknownTable {
                 parts: parts.iter().copied().map(NamePart::of).collect(),
             },
             UnknownName::FilePath => UnknownTable::FilePath,
+            UnknownName::Stage => UnknownTable::Stage,
+            UnknownName::TableStage => UnknownTable::TableStage,
+            UnknownName::UserStage => UnknownTable::UserStage,
+            UnknownName::Location => UnknownTable::Location,
+            UnknownName::StatementResult { position } => UnknownTable::StatementResult {
+                position: *position,
+            },
         }
     }
 
@@ -411,6 +491,13 @@ impl UnknownTable {
                     .collect(),
             ),
             UnknownTable::FilePath => UnknownName::FilePath,
+            UnknownTable::Stage => UnknownName::Stage,
+            UnknownTable::TableStage => UnknownName::TableStage,
+            UnknownTable::UserStage => UnknownName::UserStage,
+            UnknownTable::Location => UnknownName::Location,
+            UnknownTable::StatementResult { position } => UnknownName::StatementResult {
+                position: *position,
+            },
         }
     }
 }
@@ -490,6 +577,7 @@ impl TableRef {
             source_span,
             unknown: None,
             origin,
+            scope: crate::ir::ddl_plan::NameScope::Catalog,
         }
     }
 
@@ -510,7 +598,11 @@ impl TableRef {
     /// and names no table the check knows where `session` does not know one
     /// of them.
     pub(crate) fn placed_in(&self, sql: &str, session: &crate::ir::SessionContext) -> Self {
-        if self.unknown.is_some() {
+        let held = match self.scope {
+            crate::ir::ddl_plan::NameScope::Session => true,
+            crate::ir::ddl_plan::NameScope::Catalog => false,
+        };
+        if self.unknown.is_some() || held {
             return self.clone();
         }
         let written = self
@@ -534,7 +626,9 @@ impl TableRef {
         let unknown = session.unknown_left_out(&database, &schema);
         session.place(&mut database, &mut schema);
         let part = |kept: &Option<IdentName>, placed: Option<String>| {
-            kept.clone().or_else(|| placed.map(IdentName::plain))
+            kept.clone().or_else(|| {
+                placed.map(|s| IdentName::plain_as(s, crate::dialect::NameKind::Relation))
+            })
         };
         let mut placed = Self::new(
             self.name.clone(),
@@ -549,6 +643,105 @@ impl TableRef {
             });
         }
         placed
+    }
+
+    /// `self` with `written` read from `sql`, the text of its statement:
+    /// where a part the statement writes at `source_span` names several
+    /// parts (BigQuery's `` `project.dataset.table` ``), `written` holds it
+    /// as written, after the parts the session gives; any other reference
+    /// keeps the parts joined.
+    pub(crate) fn with_written_in(mut self, sql: &str) -> Self {
+        let Some(span) = self.source_span else {
+            return self;
+        };
+        let Some(text) = crate::ir::utils::slice_span(sql, span) else {
+            return self;
+        };
+        let segments: Vec<String> = crate::ir::utils::dotted_name_segments(text, span.start)
+            .iter()
+            .filter_map(|segment| crate::ir::utils::slice_span(sql, *segment))
+            .map(|segment| segment.trim().to_string())
+            .collect();
+        if segments.is_empty() || segments.iter().any(String::is_empty) {
+            return self;
+        }
+        let pieces =
+            crate::ir::utils::relation_written_parts(segments.iter().cloned().map(Some).collect())
+                .len();
+        let parts: Vec<&IdentName> = [
+            self.server.as_ref(),
+            self.database.as_ref(),
+            self.schema.as_ref(),
+            Some(&self.name),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if pieces == segments.len() || pieces > parts.len() {
+            return self;
+        }
+        let placed = parts.len() - pieces;
+        let mut written: Vec<String> = parts[..placed]
+            .iter()
+            .map(|part| part.raw.clone())
+            .collect();
+        written.extend(segments);
+        self.written = written.join(".");
+        self
+    }
+
+    /// This name in `owner`'s database, where it names none: T-SQL's
+    /// history table is in its table's database. A name written alone takes
+    /// `owner`'s schema too; one written with its database, or unknown, is
+    /// as written.
+    pub(crate) fn placed_in_database_of(&self, owner: &TableRef) -> Self {
+        if self.unknown.is_some() || self.database.is_some() {
+            return self.clone();
+        }
+        Self {
+            unknown: owner.unknown.clone(),
+            ..Self::new(
+                self.name.clone(),
+                self.schema.clone().or_else(|| owner.schema.clone()),
+                owner.database.clone(),
+                self.origin,
+            )
+            .with_server(owner.server.clone())
+        }
+    }
+
+    /// The name a `RENAME TO` gives `owner`, where the dialect keeps the
+    /// renamed object in its schema: a name written alone takes `owner`'s
+    /// server, database and schema, and what of them is unknown; one written
+    /// with a schema is as written.
+    pub(crate) fn placed_beside(&self, owner: &TableRef) -> Self {
+        if self.unknown.is_some() || self.schema.is_some() || self.database.is_some() {
+            return self.clone();
+        }
+        Self {
+            unknown: owner.unknown.clone(),
+            ..Self::new(
+                self.name.clone(),
+                owner.schema.clone(),
+                owner.database.clone(),
+                self.origin,
+            )
+            .with_server(owner.server.clone())
+        }
+    }
+
+    /// `self` with its own name compared as a name of `kind`, as the dialect
+    /// compares one ([`ObjectKind::name_kind`]); its qualifiers stay a
+    /// relation's.
+    pub(crate) fn named_as(mut self, kind: crate::dialect::NameKind) -> Self {
+        self.name = IdentName::of_as(self.name.raw, self.name.origin, kind);
+        self.canonical = Self::compute_canonical(
+            self.server.as_ref(),
+            &self.database,
+            &self.schema,
+            &self.name,
+        );
+        self
     }
 
     /// Attach a linked-server component (T-SQL four-part reference) and
@@ -650,6 +843,17 @@ pub struct ObjectRef {
     pub name: TableRef,
 }
 
+impl ObjectRef {
+    /// The object of `kind` `name` names, its own name compared as the
+    /// dialect compares the name of such an object.
+    pub fn new(kind: ObjectKind, name: TableRef) -> Self {
+        Self {
+            kind,
+            name: name.named_as(kind.name_kind()),
+        }
+    }
+}
+
 /// What sort of object a DDL action targets, or what kind of object a
 /// privilege is granted on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -671,6 +875,10 @@ pub enum ObjectKind {
     Routine,
     Trigger,
     Stage,
+    /// A storage location a statement names by its URL or path
+    /// (`'s3://lake/orders'`, `'/Volumes/main/landing/x.csv'`). It has no
+    /// name a policy matches.
+    StoragePath,
     FileFormat,
     Pipe,
     /// A Databricks pipeline flow (`CREATE FLOW`).
@@ -745,6 +953,9 @@ pub enum ObjectKind {
     Datashare,
     /// Secondary access structure on a relation (`CREATE/ALTER/DROP INDEX`).
     Index,
+    /// A named statistics object on a table's columns (`CREATE/ALTER/DROP
+    /// STATISTICS`).
+    Statistics,
     /// Redshift permission group (`CREATE/ALTER/DROP GROUP`).
     Group,
     /// Redshift Spectrum external schema (`CREATE EXTERNAL SCHEMA`).
@@ -833,6 +1044,127 @@ pub enum ObjectKind {
     Generic,
 }
 
+impl ObjectKind {
+    /// The kind of name an object of this kind's own name is, which says
+    /// how the dialect compares it: a relation's (MySQL and BigQuery keep a
+    /// table's, a view's, a database's or a dataset's case; MySQL a
+    /// trigger's), a routine's, a principal's, or any other object's.
+    pub(crate) fn name_kind(self) -> crate::dialect::NameKind {
+        use crate::dialect::NameKind;
+        match self {
+            ObjectKind::Table
+            | ObjectKind::View
+            | ObjectKind::MaterializedView
+            | ObjectKind::DynamicTable
+            | ObjectKind::ExternalTable
+            | ObjectKind::Schema
+            | ObjectKind::Database
+            | ObjectKind::Catalog
+            | ObjectKind::Dataset
+            | ObjectKind::ExternalSchema
+            | ObjectKind::Sequence
+            | ObjectKind::Synonym
+            | ObjectKind::SemanticView
+            | ObjectKind::Trigger => NameKind::Relation,
+            ObjectKind::Procedure
+            | ObjectKind::Function
+            | ObjectKind::Routine
+            | ObjectKind::DataMetricFunction
+            | ObjectKind::AnonymousFunction => NameKind::Routine,
+            ObjectKind::Role | ObjectKind::User | ObjectKind::Group => NameKind::Principal,
+            ObjectKind::Tag
+            | ObjectKind::Stage
+            | ObjectKind::StoragePath
+            | ObjectKind::FileFormat
+            | ObjectKind::Pipe
+            | ObjectKind::Flow
+            | ObjectKind::Stream
+            | ObjectKind::ApiIntegration
+            | ObjectKind::StorageIntegration
+            | ObjectKind::ExternalAccessIntegration
+            | ObjectKind::NotificationIntegration
+            | ObjectKind::SecurityIntegration
+            | ObjectKind::CatalogIntegration
+            | ObjectKind::Warehouse
+            | ObjectKind::Task
+            | ObjectKind::Alert
+            | ObjectKind::NetworkRule
+            | ObjectKind::ResourceMonitor
+            | ObjectKind::Secret
+            | ObjectKind::Share
+            | ObjectKind::Recipient
+            | ObjectKind::Provider
+            | ObjectKind::AccessPolicy
+            | ObjectKind::Account
+            | ObjectKind::Session
+            | ObjectKind::MaskingPolicy
+            | ObjectKind::RowAccessPolicy
+            | ObjectKind::NetworkPolicy
+            | ObjectKind::SessionPolicy
+            | ObjectKind::PasswordPolicy
+            | ObjectKind::AggregationPolicy
+            | ObjectKind::ProjectionPolicy
+            | ObjectKind::JoinPolicy
+            | ObjectKind::ReplicationGroup
+            | ObjectKind::AuthenticationPolicy
+            | ObjectKind::PgExtension
+            | ObjectKind::PgDomain
+            | ObjectKind::PgType
+            | ObjectKind::PgPublication
+            | ObjectKind::PgSubscription
+            | ObjectKind::PgRule
+            | ObjectKind::BqModel
+            | ObjectKind::Volume
+            | ObjectKind::ExternalLocation
+            | ObjectKind::StorageCredential
+            | ObjectKind::ServiceCredential
+            | ObjectKind::Metastore
+            | ObjectKind::AnyFile
+            | ObjectKind::Datashare
+            | ObjectKind::Index
+            | ObjectKind::Statistics
+            | ObjectKind::FailoverGroup
+            | ObjectKind::Listing
+            | ObjectKind::Notebook
+            | ObjectKind::Workspace
+            | ObjectKind::Agent
+            | ObjectKind::CortexExtension
+            | ObjectKind::CortexSearchService
+            | ObjectKind::DbtProject
+            | ObjectKind::DcmProject
+            | ObjectKind::Experiment
+            | ObjectKind::Gateway
+            | ObjectKind::GitRepository
+            | ObjectKind::ImageRepository
+            | ObjectKind::MaintenancePolicy
+            | ObjectKind::McpServer
+            | ObjectKind::ExternalMcpServer
+            | ObjectKind::Model
+            | ObjectKind::ModelMonitor
+            | ObjectKind::PackagesPolicy
+            | ObjectKind::PrivacyPolicy
+            | ObjectKind::RestrictedSessionScope
+            | ObjectKind::Snapshot
+            | ObjectKind::SnapshotPolicy
+            | ObjectKind::SnapshotSet
+            | ObjectKind::StorageLifecyclePolicy
+            | ObjectKind::ApplicationService
+            | ObjectKind::ArtifactRepository
+            | ObjectKind::Contact
+            | ObjectKind::OrganizationProfile
+            | ObjectKind::Application
+            | ObjectKind::ApplicationPackage
+            | ObjectKind::ComputePool
+            | ObjectKind::ExternalVolume
+            | ObjectKind::Connection
+            | ObjectKind::Service
+            | ObjectKind::Streamlit
+            | ObjectKind::Integration
+            | ObjectKind::Generic => NameKind::Object,
+        }
+    }
+}
+
 impl From<&crate::ast::AstObjectKind> for ObjectKind {
     /// The kind of object the words of a statement name. A kind that is a
     /// table (`ICEBERG TABLE`) is a table; the kind of table it is, where
@@ -860,7 +1192,9 @@ impl From<&crate::ast::AstObjectKind> for ObjectKind {
             A::Stage => ObjectKind::Stage,
             A::Function | A::TableFunction => ObjectKind::Function,
             A::Procedure => ObjectKind::Procedure,
+            A::Routine => ObjectKind::Routine,
             A::Sequence => ObjectKind::Sequence,
+            A::Synonym => ObjectKind::Synonym,
             A::Stream => ObjectKind::Stream,
             A::Task => ObjectKind::Task,
             A::Pipe => ObjectKind::Pipe,
@@ -933,6 +1267,7 @@ impl From<&crate::ast::AstObjectKind> for ObjectKind {
             A::Type => ObjectKind::PgType,
             A::Domain => ObjectKind::PgDomain,
             A::Extension => ObjectKind::PgExtension,
+            A::Statistics => ObjectKind::Statistics,
             A::Publication => ObjectKind::PgPublication,
             A::Subscription => ObjectKind::PgSubscription,
             A::Rule => ObjectKind::PgRule,
@@ -976,6 +1311,7 @@ impl ObjectKind {
             Self::Routine => "routine",
             Self::Trigger => "trigger",
             Self::Stage => "stage",
+            Self::StoragePath => "storage path",
             Self::FileFormat => "file format",
             Self::Pipe => "pipe",
             Self::Flow => "flow",
@@ -1029,6 +1365,7 @@ impl ObjectKind {
             Self::AnonymousFunction => "anonymous function",
             Self::Datashare => "datashare",
             Self::Index => "index",
+            Self::Statistics => "statistics",
             Self::Group => "group",
             Self::ExternalSchema => "external schema",
             Self::FailoverGroup => "failover group",

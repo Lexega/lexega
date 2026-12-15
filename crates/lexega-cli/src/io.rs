@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use lexega_core::analyzer::coverage::{Coverage, CoverageEntry, Unread};
 use lexega_core::analyzer::{FileChange, GoverningFile, GoverningFileChange};
 use lexega_core::catalog::{
     CatalogColumn, CatalogError, CatalogIndex, CatalogProvider, CatalogSnapshot, ColumnTagOverlay,
@@ -30,10 +31,11 @@ use lexega_core::catalog::{
 use lexega_core::dialect::DialectRef;
 use lexega_core::ir::SessionContext;
 use lexega_core::template::context::LexegaConfig;
+use lexega_core::template::profile::ProjectReading;
 use lexega_core::template::{
     lexically_normal, macro_path_owner, project_root_above, CommandLineOnlyKey, MacroPathOwner,
-    ProjectTree, ProjectsOnDisk, SnowsqlConfigRead, SubstitutionConfig, SubstitutionSettings,
-    SubstitutionSyntax, VariableContext, VariableSource, PROJECT_FILE,
+    ProjectPaths, ProjectTree, ProjectsOnDisk, RunHooks, SnowsqlConfigRead, SubstitutionConfig,
+    SubstitutionSettings, SubstitutionSyntax, VariableContext, VariableSource, PROJECT_FILE,
 };
 use serde::de::DeserializeOwned;
 use walkdir::WalkDir;
@@ -118,34 +120,65 @@ pub fn resolve_dialect(name: &str) -> Option<DialectRef> {
     DIALECTS.read(name).map(|dialect| dialect())
 }
 
-/// The dialect a dbt project's SQL is read in where the run gives none:
-/// that of its profile's adapter `adapter`
-/// ([`lexega_core::template::profile::adapter_dialect`]); `None` where no
-/// dialect reads it.
-pub fn dialect_of_adapter(adapter: &str) -> Option<DialectRef> {
-    lexega_core::template::profile::adapter_dialect(adapter).and_then(resolve_dialect)
+/// What the run says as it first reads the dbt project at `root` as
+/// `reading` gives: that it reads it in its profile's adapter's dialect,
+/// where that is not the default, or in the one `--dialect` gives over it.
+pub fn project_reading_note(root: &Path, reading: &ProjectReading) -> Option<String> {
+    match reading {
+        ProjectReading::Adapter { adapter, dialect } => (dialect.name() != dialect_key(&None))
+            .then(|| {
+                format!(
+                    "Reading the dbt project at {} as {}, its profile's adapter `{adapter}`; --dialect reads it as another.",
+                    root.display(),
+                    dialect.name(),
+                )
+            }),
+        ProjectReading::GivenOverAdapter { .. } => project_reading_run_note(root, reading),
+        ProjectReading::Given(_) | ProjectReading::NotKnown { .. } => None,
+    }
 }
 
-/// What the run says of reading the dbt project at `root`, whose profile's
-/// adapter is `adapter`, in `dialect` (`None`: no dialect reads it, so the
-/// default): nothing where its adapter's dialect is the default one, which
-/// the run would read it in anyway.
-pub fn adapter_dialect_note(
-    root: &Path,
-    adapter: &str,
-    dialect: Option<&DialectRef>,
-) -> Option<String> {
-    match dialect {
-        Some(dialect) if dialect.name() == dialect_key(&None) => None,
-        Some(dialect) => Some(format!(
-            "Reading the dbt project at {} as {}, its profile's adapter `{adapter}`; --dialect reads it as another.",
+/// What every report of the run says of reading the dbt project at `root`
+/// as `reading` gives: that `--dialect` reads it in a dialect other than
+/// the one its profile's adapter writes.
+pub fn project_reading_run_note(root: &Path, reading: &ProjectReading) -> Option<String> {
+    match reading {
+        ProjectReading::GivenOverAdapter {
+            given,
+            adapter,
+            written_in,
+        } => Some(format!(
+            "--dialect reads the dbt project at {} as {}. Its profile's adapter `{adapter}` writes {} SQL.",
             root.display(),
-            dialect.name(),
+            given.name(),
+            written_in.name(),
         )),
-        None => Some(format!(
-            "⚠️  The dbt project at {} uses the adapter `{adapter}`, which no dialect of this build reads: its SQL was read as Snowflake. --dialect reads it as another.",
-            root.display(),
+        ProjectReading::Given(_)
+        | ProjectReading::Adapter { .. }
+        | ProjectReading::NotKnown { .. } => None,
+    }
+}
+
+/// The run's gap of the dbt project whose project file reports name
+/// `project_file`, read as `reading` gives: one where no dialect is known
+/// for it, so it was read in the default.
+pub fn project_reading_gap(
+    project_file: String,
+    reading: &ProjectReading,
+) -> Option<CoverageEntry> {
+    match reading {
+        ProjectReading::NotKnown { adapter } => Some(CoverageEntry::new(
+            project_file,
+            Coverage::NotCovered {
+                reason: Unread::DialectNotKnown {
+                    adapter: adapter.clone(),
+                    read_as: dialect_key(&None).to_string(),
+                },
+            },
         )),
+        ProjectReading::Given(_)
+        | ProjectReading::GivenOverAdapter { .. }
+        | ProjectReading::Adapter { .. } => None,
     }
 }
 
@@ -469,9 +502,13 @@ impl SessionCatalogs {
             tag_overlay: tag_overlay.to_vec(),
             default_database: default_database.map(str::to_string),
         };
-        // A catalog made from tags names no provider of its own.
+        // A catalog made from the project's own tags is its warehouse's: read
+        // as the run's dialect reads names, where no provider is named.
         let named = provider_name.map(catalog_provider_named).transpose()?;
-        let provider = index_provider(named, None);
+        let run = dialect
+            .as_ref()
+            .and_then(|dialect| lexega_core::catalog_provider_by_name(dialect.name()));
+        let provider = index_provider(named.or(run), None);
         let loaded = build_index(&source, &provider, dialect_key(dialect), dialect)
             .map_err(|e| format!("Synthesized catalog index error: {}", e))?;
         Ok(Self::loaded(source, provider, loaded, dialect))
@@ -676,6 +713,7 @@ fn remove_added_tags(snapshot: &mut CatalogSnapshot, tagged_columns: &[(ColumnAt
 ///
 /// Cloud URIs require the respective CLI to be installed and authenticated.
 pub fn write_uri(uri: &str, content: &str) -> Result<(), Box<dyn std::error::Error>> {
+    listed_or_written(uri)?;
     // S3 URI: s3://bucket/path/to/file.json
     if uri.starts_with("s3://") {
         let mut child = Command::new("aws")
@@ -806,6 +844,7 @@ pub enum NewObject {
 /// [`write_uri`]; S3 takes a conditional write, Cloud Storage `cp -n`, and
 /// Azure an upload that does not overwrite.
 pub fn write_new_uri(uri: &str, content: &str) -> Result<NewObject, Box<dyn std::error::Error>> {
+    listed_or_written(uri)?;
     if is_web_uri(uri) {
         return Err(format!("'{}' is a web address; nothing is written to one", uri).into());
     }
@@ -1224,6 +1263,27 @@ impl std::io::Read for HttpResponse {
 }
 
 /// Check if a URI is a cloud storage URI (not a local path)
+/// Refuses `uri` where it names a scheme (`ftp://…`) other than the cloud
+/// stores this lists and writes: such a location is no local path.
+pub(crate) fn listed_or_written(uri: &str) -> Result<(), String> {
+    let scheme = uri
+        .split_once("://")
+        .map(|(scheme, _)| scheme)
+        .filter(|scheme| {
+            !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        });
+    match scheme {
+        Some(scheme) if !is_cloud_uri(uri) => Err(format!(
+            "{scheme}:// is not a location Lexega lists or writes: give a local path or an \
+             s3://, gs:// or az:// location"
+        )),
+        Some(_) | None => Ok(()),
+    }
+}
+
 pub fn is_cloud_uri(uri: &str) -> bool {
     uri.starts_with("s3://") || uri.starts_with("gs://") || uri.starts_with("az://")
 }
@@ -1242,6 +1302,7 @@ pub fn list_uri(
     uri: &str,
     suffix_filter: Option<&str>,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    listed_or_written(uri)?;
     // Ensure URI ends with / for directory listing
     let uri = if uri.ends_with('/') {
         uri.to_string()
@@ -1395,6 +1456,7 @@ pub fn list_uri_recursive(
     uri: &str,
     suffix_filter: Option<&str>,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    listed_or_written(uri)?;
     // Normalize URI - ensure no trailing slash for consistent handling
     let base_uri = uri.trim_end_matches('/');
 
@@ -1610,6 +1672,18 @@ pub fn is_yaml_uri(uri: &str) -> bool {
 /// Detect Jinja template syntax — the single detection predicate for every
 /// render surface (see `template::has_jinja_syntax`).
 pub use lexega_core::template::has_jinja_syntax;
+
+/// Whether `text`, read in `dialect`, is a Jinja template, as analysis
+/// decides it: it holds a Jinja delimiter outside its SQL comments
+/// ([`lexega_core::parser::jinja_expr::writes_jinja`]), and its Jinja is
+/// well formed ([`lexega_core::parser::jinja_expr::jinja_syntax`]). A `{{`
+/// in a SQL comment, or one in a string literal that is no Jinja, as in
+/// `LIKE '%{{%'`, makes no template.
+pub fn is_jinja_template(text: &str, dialect: &dyn lexega_core::dialect::Dialect) -> bool {
+    has_jinja_syntax(text)
+        && lexega_core::parser::jinja_expr::writes_jinja(text, dialect)
+        && lexega_core::parser::jinja_expr::jinja_syntax(text, dialect).is_ok()
+}
 
 /// Load variable context from CLI arguments, files, and the environment
 /// allowlist (`--var-env`).
@@ -2439,21 +2513,50 @@ fn walk_sql_files(
         }
     } else if path_obj.is_dir() {
         if recursive {
-            for dir in absolute(path_obj).ancestors().skip(1) {
-                projects.project_at(dir);
+            let walked_dir = absolute(path_obj);
+            let mut within = None;
+            for dir in walked_dir.ancestors().skip(1) {
+                if let Some(paths) = projects.project_at(dir) {
+                    within.get_or_insert((dir.to_path_buf(), paths));
+                }
+            }
+            // A dbt project's run hooks run with every run of its resources:
+            // the project file of the project whose source path the walked
+            // folder lies in, and of each project the walk meets, is read
+            // where it may hold one.
+            let in_source_path = |(root, paths): &(PathBuf, ProjectPaths)| {
+                walked_dir.strip_prefix(root).is_ok_and(|relative| {
+                    let relative = lexically_normal(relative);
+                    paths
+                        .source_paths()
+                        .any(|source| relative.starts_with(lexically_normal(Path::new(source))))
+                })
+            };
+            if let Some((root, _)) = within.filter(in_source_path) {
+                if RunHooks::at(&root).may_run_sql() {
+                    let file = root.join(PROJECT_FILE);
+                    walked_files.push(WalkedFile {
+                        path: file.clone(),
+                        file,
+                    });
+                }
             }
             for entry in WalkDir::new(path).follow_links(false) {
                 let Some(entry) = walked(entry, path_obj, &mut found) else {
                     continue;
                 };
                 let entry_path = entry.path();
-                if entry_path.file_name() == Some(std::ffi::OsStr::new(PROJECT_FILE)) {
-                    if let Some(dir) = entry_path.parent() {
-                        projects.project_at(&absolute(dir));
-                    }
-                    continue;
-                }
-                if !is_sql(entry_path) {
+                let runs_hooks =
+                    if entry_path.file_name() == Some(std::ffi::OsStr::new(PROJECT_FILE)) {
+                        let Some(dir) = entry_path.parent().map(absolute) else {
+                            continue;
+                        };
+                        projects.project_at(&dir);
+                        RunHooks::at(&dir).may_run_sql()
+                    } else {
+                        false
+                    };
+                if !runs_hooks && !is_sql(entry_path) {
                     continue;
                 }
                 let file_type = entry.file_type();

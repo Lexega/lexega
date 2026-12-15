@@ -68,6 +68,9 @@ pub struct SchemaPlan {
     /// metastore). Always `false` on `Alter` and `Drop`. Names the
     /// SQL clause; drives the predicate composition for DBX-SCHEMA-LOC.
     pub location_present: bool,
+    /// The path string of each `[MANAGED] LOCATION '…'` the statement
+    /// writes, quotes included: where the schema's tables' files go.
+    pub locations: Vec<Span>,
     /// Typed list of `ALTER SCHEMA` action variants, in source order.
     /// Empty on `Create` and `Drop`. Rules predicate via
     /// `ddl.schema.actions: { exists: { kind: <variant> } }` — the
@@ -91,6 +94,10 @@ pub struct SchemaPlan {
     /// What a T-SQL `ALTER SCHEMA … TRANSFER` moves into the schema;
     /// `None` for any other statement.
     pub transferred: Option<SchemaTransfer>,
+    /// The name `ALTER SCHEMA … RENAME TO` gives the schema.
+    pub renamed_to: Option<SchemaTarget>,
+    /// The schema `ALTER SCHEMA … SWAP WITH` exchanges this one with.
+    pub swapped_with: Option<SchemaTarget>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -247,11 +254,14 @@ pub fn lower_create_schema_to_schema_plan(s: &AstCreateSchema, source: &str) -> 
         swapped: false,
         managed_location_present: s.managed_location_span.is_some(),
         location_present: s.location_span.is_some(),
+        locations: s.location_strings.clone(),
         actions: Vec::new(),
         create_origin,
         owner: s.authorization,
         new_owner: None,
         transferred: None,
+        renamed_to: None,
+        swapped_with: None,
         node_id: s.node_id,
         span: s.span,
     }
@@ -299,6 +309,29 @@ pub fn lower_alter_schema_to_schema_plan(s: &AstAlterSchema, source: &str) -> Sc
         | AstAlterSchemaActionKind::RenameTo { .. }
         | AstAlterSchemaActionKind::Transfer { .. }
         | AstAlterSchemaActionKind::Unknown(_) => (false, None),
+    };
+    let locations = match &s.action.kind {
+        AstAlterSchemaActionKind::SetManagedLocation { location_span, .. } => vec![*location_span],
+        AstAlterSchemaActionKind::RenameTo { .. }
+        | AstAlterSchemaActionKind::SwapWith { .. }
+        | AstAlterSchemaActionKind::SetProperties { .. }
+        | AstAlterSchemaActionKind::UnsetProperties { .. }
+        | AstAlterSchemaActionKind::SetTag { .. }
+        | AstAlterSchemaActionKind::UnsetTag { .. }
+        | AstAlterSchemaActionKind::SetComment { .. }
+        | AstAlterSchemaActionKind::UnsetComment { .. }
+        | AstAlterSchemaActionKind::EnableManagedAccess { .. }
+        | AstAlterSchemaActionKind::DisableManagedAccess { .. }
+        | AstAlterSchemaActionKind::SetManagedAccess { .. }
+        | AstAlterSchemaActionKind::UnsetManagedAccess { .. }
+        | AstAlterSchemaActionKind::SetDbProperties { .. }
+        | AstAlterSchemaActionKind::OwnerTo { .. }
+        | AstAlterSchemaActionKind::PredictiveOptimization { .. }
+        | AstAlterSchemaActionKind::DefaultCollation { .. }
+        | AstAlterSchemaActionKind::SetTags { .. }
+        | AstAlterSchemaActionKind::UnsetTags { .. }
+        | AstAlterSchemaActionKind::Transfer { .. }
+        | AstAlterSchemaActionKind::Unknown(_) => Vec::new(),
     };
     let transferred = match &s.action.kind {
         AstAlterSchemaActionKind::Transfer {
@@ -363,6 +396,33 @@ pub fn lower_alter_schema_to_schema_plan(s: &AstAlterSchema, source: &str) -> Sc
         | AstAlterSchemaActionKind::Transfer { .. }
         | AstAlterSchemaActionKind::Unknown(_) => None,
     };
+    let (renamed_to, swapped_with) = match &s.action.kind {
+        AstAlterSchemaActionKind::RenameTo { new_name_span, .. } => {
+            (Some(target_from_span(source, *new_name_span)), None)
+        }
+        AstAlterSchemaActionKind::SwapWith {
+            other_schema_span, ..
+        } => (None, Some(target_from_span(source, *other_schema_span))),
+        AstAlterSchemaActionKind::EnableManagedAccess { .. }
+        | AstAlterSchemaActionKind::DisableManagedAccess { .. }
+        | AstAlterSchemaActionKind::SetManagedAccess { .. }
+        | AstAlterSchemaActionKind::UnsetManagedAccess { .. }
+        | AstAlterSchemaActionKind::SetProperties { .. }
+        | AstAlterSchemaActionKind::UnsetProperties { .. }
+        | AstAlterSchemaActionKind::SetTag { .. }
+        | AstAlterSchemaActionKind::UnsetTag { .. }
+        | AstAlterSchemaActionKind::SetComment { .. }
+        | AstAlterSchemaActionKind::UnsetComment { .. }
+        | AstAlterSchemaActionKind::SetDbProperties { .. }
+        | AstAlterSchemaActionKind::SetManagedLocation { .. }
+        | AstAlterSchemaActionKind::OwnerTo { .. }
+        | AstAlterSchemaActionKind::PredictiveOptimization { .. }
+        | AstAlterSchemaActionKind::DefaultCollation { .. }
+        | AstAlterSchemaActionKind::SetTags { .. }
+        | AstAlterSchemaActionKind::UnsetTags { .. }
+        | AstAlterSchemaActionKind::Transfer { .. }
+        | AstAlterSchemaActionKind::Unknown(_) => (None, None),
+    };
     let managed_access_enabled = matches!(action, IrSchemaAlterAction::EnableManagedAccess);
     let managed_access_disabled = matches!(action, IrSchemaAlterAction::DisableManagedAccess);
     let swapped = matches!(action, IrSchemaAlterAction::SwapWith);
@@ -383,11 +443,14 @@ pub fn lower_alter_schema_to_schema_plan(s: &AstAlterSchema, source: &str) -> Sc
         swapped,
         managed_location_present: action == IrSchemaAlterAction::SetManagedLocation,
         location_present: false,
+        locations,
         actions: vec![action],
         create_origin: None,
         owner: None,
         new_owner,
         transferred,
+        renamed_to,
+        swapped_with,
         node_id: s.node_id,
         span: s.span,
     }
@@ -419,11 +482,14 @@ pub fn lower_drop_schema_to_schema_plan(s: &AstDropSchema, source: &str) -> Sche
         swapped: false,
         managed_location_present: false,
         location_present: false,
+        locations: Vec::new(),
         actions: Vec::new(),
         create_origin: None,
         owner: None,
         new_owner: None,
         transferred: None,
+        renamed_to: None,
+        swapped_with: None,
         node_id: s.node_id,
         span: s.span,
     }

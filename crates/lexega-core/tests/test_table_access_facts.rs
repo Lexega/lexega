@@ -188,11 +188,11 @@ fn test_merge_handling() {
 /// QUARTER, AMOUNT)` and `ARCHIVE (ID, NAME)`.
 fn update_catalog() -> lexega_core::catalog::CatalogIndex {
     let snapshot: lexega_core::catalog::CatalogSnapshot = serde_json::from_str(
-        r#"{"schema_version": 2, "databases": [
-            {"name": "ANALYTICS", "schemas": [{"name": "PUBLIC", "tables": [
-                {"name": "USERS", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "EMAIL"}, {"name": "NAME"}]},
-                {"name": "ORDERS", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "USER_ID"}, {"name": "QUARTER"}, {"name": "AMOUNT"}]},
-                {"name": "ARCHIVE", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "NAME"}]}
+        r#"{"schema_version": 2, "provider": "mysql", "databases": [
+            {"name": "analytics", "schemas": [{"name": "public", "tables": [
+                {"name": "users", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "EMAIL"}, {"name": "NAME"}]},
+                {"name": "orders", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "USER_ID"}, {"name": "QUARTER"}, {"name": "AMOUNT"}]},
+                {"name": "archive", "kind": "Table", "columns_in_order": true, "columns": [{"name": "ID"}, {"name": "NAME"}]}
             ]}]}
         ]}"#,
     )
@@ -201,7 +201,7 @@ fn update_catalog() -> lexega_core::catalog::CatalogIndex {
 }
 
 /// What MySQL `sql`, one statement, publishes with [`update_catalog`]:
-/// the tables it writes, each column reference as `TABLE.NAME` (`?NAME`
+/// the tables it writes, each column reference as `table.NAME` (`?NAME`
 /// for a column of no table), the rules that fire and the tables the
 /// catalog lacks.
 fn mysql_update(sql: &str) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
@@ -255,13 +255,13 @@ fn a_multi_table_update_writes_the_table_its_assignment_names() {
         "UPDATE analytics.public.orders o JOIN analytics.public.users u ON u.id = o.user_id \
          SET u.name = o.quarter WHERE o.amount > 1",
     );
-    assert_eq!(written, ["USERS"]);
+    assert_eq!(written, ["users"]);
     assert!(
-        referenced.contains(&"USERS.NAME".to_string()),
+        referenced.contains(&"users.NAME".to_string()),
         "{referenced:?}"
     );
     assert!(
-        !referenced.contains(&"ORDERS.NAME".to_string()),
+        !referenced.contains(&"orders.NAME".to_string()),
         "{referenced:?}"
     );
     // A bare name only the joined table has is that table's.
@@ -269,9 +269,9 @@ fn a_multi_table_update_writes_the_table_its_assignment_names() {
         "UPDATE analytics.public.orders o JOIN analytics.public.users u ON u.id = o.user_id \
          SET email = 'x' WHERE o.amount > 1",
     );
-    assert_eq!(written, ["USERS"]);
+    assert_eq!(written, ["users"]);
     assert!(
-        referenced.contains(&"USERS.EMAIL".to_string()),
+        referenced.contains(&"users.EMAIL".to_string()),
         "{referenced:?}"
     );
     assert!(
@@ -283,7 +283,7 @@ fn a_multi_table_update_writes_the_table_its_assignment_names() {
         "UPDATE analytics.public.orders o, analytics.public.users u \
          SET o.quarter = 'q1', u.name = 'x' WHERE u.id = o.user_id",
     );
-    assert_eq!(written, ["ORDERS", "USERS"]);
+    assert_eq!(written, ["orders", "users"]);
 }
 
 #[test]
@@ -341,7 +341,7 @@ fn a_derived_table_listed_first_is_no_target_and_no_table() {
         "UPDATE (SELECT id, email FROM analytics.public.users) d \
          JOIN analytics.public.orders o ON o.user_id = d.id SET o.quarter = d.email",
     );
-    assert_eq!(written, ["ORDERS"]);
+    assert_eq!(written, ["orders"]);
     assert!(missing.is_empty(), "{missing:?}");
 }
 

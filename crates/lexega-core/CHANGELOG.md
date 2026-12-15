@@ -1,5 +1,137 @@
 # Changelog
 
+## 3.3.0
+
+### Breaking
+
+Code that builds one of these structs as a literal sets its new fields. Code that matches one of these enums exhaustively lists its new variants.
+
+**Query facts**
+- `QueryFacts` has `conflict` (`ConflictFacts`, `ConflictHandling`: `SkipRow`, `UpdateRow`, `ReplaceRow`), `returns_rows`, `multi_insert` (`MultiInsertFacts`, `MultiInsertMode`, `MultiInsertBranchFacts`, `MultiInsertBranchKind`), `assigns_variables`, `query_hints` (`QueryHintEvent`), `hints` (`OptimizerHintEvent`), `xml_namespaces` (`XmlNamespaceEvent`) and `index_hints` (`IndexHintFact`, `IndexHintKind`, `IndexHintScope`). `MergeFacts.remove_duplicates` is Redshift's `REMOVE DUPLICATES`.
+- `ScopeFacts` has `grouping_sets` (`GroupingEvent`, `GroupingKind`), `pivots` (`PivotEvent`, `PivotAggregate`), `unpivots` (`UnpivotEvent`), `match_recognize` (`MatchRecognizeEvent`, `RowsPerMatchKind`, `AfterMatchSkipKind`), `select_as` (`SelectAsKind`), `locking` (`LockingEvent`, `LockStrength`, `LockWait`), `result_format` (`ResultFormatEvent`, `ResultFormat`, `ResultMode`), `partitioning` (`PartitioningEvent`), `modifiers` (`SelectModifier`), `privacy` (`PrivacyEvent`, `PrivacyKind`, `PrivacyOption`) and `connect_by` (`ConnectByEvent`). `LimitEvent` has `percent` and `with_ties`.
+- `QueryFacts.scopes` lists the scope of each subquery in an expression after the statement's own scopes, from the subquery's own facts. `ScopeKind` has `QuantifiedSubquery` and `FunctionInputSubquery`, and a lateral derived table's scope is `LateralSubquery`. `ScopeKind::Cte` has `columns`, `materialized`, `search` (`CteSearchEvent`, `CteSearchOrder`), `cycle` (`CteCycleEvent`) and `max_recursion`: a pattern on it adds `..`.
+- `TableEvent` has `alias`, `time_travel`, `changes` (`ChangesRead`, `ChangesInformation`), `semantic` (`SemanticRead`, `SemanticMember`), `sample` (`SampleRead`, `SampleMethod`, `SampleUnit`), `only`, `partitions`, `options` (`ReadOptionFact`), `streaming`, `stage` (`StageReadFact`) and `resample` (`ResampleFact`).
+- `JoinEvent` has `directed`, `read_first` (`JoinSideFact`), `hint` (`JoinHintKind`), `nearest` (`NearestEvent`, `NearestBy`), `using_alias` and `keeps_unmatched_left`. `JoinSource::Values` is a join with a `VALUES` list.
+- `StarProjectionEvent` has `excluded`, `replacements`, `renames` and `ilike`, each filled where a star has several modifiers. `replace` holds `StarReplacement`s, where it held `StarRename`s.
+- `SetOpEvent` has `by_name` and `column_mode`. `TableFunctionEvent` has `with_offset`, `with_ordinality`, `columns` and `rows_from`. `AggregateEvent` has `order_by`, `limit`, `ignore_nulls`, `having_max`, `having_min` and `approximate`.
+- `Expr::FullTextSearch` (`FullTextSearchExpr`, `FullTextPredicate`) is SQL Server's `CONTAINS` and `FREETEXT`. `BinaryOpExpr.escape` and `QuantifiedCmpExpr.escape` hold a `LIKE`'s `ESCAPE`. `BinaryOp` has `MatchesRegex`, `NotMatchesRegex`, `MatchesRegexInsensitive` and `NotMatchesRegexInsensitive`. `ComparisonOp` has `Like`, `ILike`, `MatchesRegex` and `Similar`, for a quantified comparison such as `LIKE ANY (…)`. `UnaryOp::Prior` is `CONNECT BY`'s `PRIOR`. `SubqueryKind` has `Any`, `All` and `FunctionInput`. A row constructor `(a, b)` is an `Expr::Tuple`, where it was a function call.
+- `ClauseSite` has `MultiInsertWhen` and `ConflictUpdateWhere`.
+
+**Table and DDL facts**
+- `TableFacts` has `unlogged`, `on_commit` (`OnCommitAction`), `with_no_data`, `history_table`, `history_retention`, `rows_moved_remote`, `row_retention` (`RowRetentionFacts`), `ignore_duplicate_keys`, `durability` (`TableDurability`) and `storage_lifecycle_policy`. `ViewFacts` has `with_no_data`. `DataTypeKind::Xml` is new. A column's `DataType` gives its precision, scale, length, element, key and fields from the parsed type.
+- `TimeTravelClause.position` and `point` are `Option`s, and it has `range` (`TimeTravelRange`), `start_literal` and `end_literal`. `TimeTravelPoint` has `VersionTag` and `VersionRef`. CLONE's `at_or_before` and a read's `time_travel` share it.
+- `DynamicSqlCall.server`: the remote server of `OPENQUERY` or `EXEC … AT`.
+- `UnknownName::StatementResult` and `UnknownTable::StatementResult { position }`: a Snowflake flow's `FROM $n`, which has no catalog entry and no subject object.
+- `IdentName::of_as` and `IdentName::plain_as` take the `NameKind` of the name. `IdentKey::new` keys a part of a relation's name only: key a name of any other kind with `IdentKey::new_as`. A public name folds by its kind: in MySQL and BigQuery a relation's name keeps its case, and a column's does not. The rule engine matches a literal against a name under each kind whose folding gives the name's `normalized`.
+- `CatalogProvider::normalize_column`, with a default, folds a column's name. `CatalogIdent::column_key_for` keys a column as a provider folds it. A catalog is asked for a name as the run compares names.
+- `CREATE TABLE … CLONE` projects as `StatementKind::CloneTable`, and a Databricks clone with neither `SHALLOW` nor `DEEP` as `CloneShape::Deep`. A PostgreSQL or SQL Server `SELECT … INTO new_table` projects as `StatementKind::Select`, with the table in `writes_table` as `TableAccessKind::Created` and the facts of the table it creates.
+- The DDL plan of `DROP SCHEMA`, `DROP DATABASE` and `DROP CATALOG` sets `DdlOptions::cascade`, `restrict` and `if_exists`. `CREATE OR REPLACE SCHEMA` and `CREATE OR REPLACE DATABASE` set their disposition. `ALTER SCHEMA` and `ALTER DATABASE … RENAME TO`, `MODIFY NAME` and `SWAP WITH` set the `RenameTo` or `SwapWith` mutation.
+- `DdlOptions::cascade` and `restrict` say what a `DROP` does, by the dialect's `SyntaxMeaning::drop_table_dependents`, not only which keyword is written. `DdlOptions::if_not_exists` is set from the statement on every `CREATE TABLE`, `CREATE TABLE … AS`, `CREATE VIEW`, `CREATE MATERIALIZED VIEW`, `CREATE STAGE`, `CREATE SHARE`, `CREATE SECURITY INTEGRATION` and `CREATE INDEX`. `DdlOptions::like_source` is the table `CREATE TABLE … LIKE` copies. `TableColumnFacts::not_null` is also true for a primary-key column and an identity column, as the dialect's `SyntaxMeaning::implied_not_null` says.
+- `TableFacts::properties` and `ViewFacts::properties` hold vendor `key = value` options for tables, `CREATE TABLE … AS` and views. A value is kept as written: a typed literal keeps its type keyword, an interval sets `value_hours`, and a call such as `secret(…)` is no value.
+- `QueryFacts::written_columns` lists a plain `INSERT`'s column list, each column with the tags of the source column at its position, and the columns a catalog-known table fills where an `INSERT` names none. `QueryFacts::schemas_touched` counts a created table and an `OUTPUT … INTO` table.
+- `FunctionFacts.link_symbol`: the symbol a PostgreSQL `LANGUAGE C` function runs, and `loadable_library` now also holds such a function's object file. `DdlFacts.type_definition` (`TypeDefinitionFacts`): a PostgreSQL base type's settings. `Expr::SliceAccess` (`SliceAccessExpr`): an array slice.
+- `DeclareFacts.cursor` (`CursorFacts`, `CursorHolder`, `CursorOption`, `CursorUpdatability`, `CursorUpdatabilityKind`): the cursor a cursor declaration declares. `DECLARE … CURSOR`, T-SQL's `SET @c = CURSOR …` and Snowflake's `LET c CURSOR` project as `StatementKind::DeclareCursor`, with their query's facts. `DECLARE … CURSOR` projected as `StatementKind::Select`.
+
+**Plan**
+- `TimeTravel` is a struct (`position: Option<TimePosition>`, `point: Option<TimePoint>`, `range: Option<TimeRange>`, `values: Vec<TimeValue>`, `span`), where it was an enum of one variant per dialect form. `IrTimeTravelPoint` is gone: `ir::ddl_plan`'s clone time travel uses the same types.
+- `ScanModifier` has `semantic` (`SemanticRequest`, `SemanticItem`), `column_list`, `with_ordinality`, `options` (`ReadOption`), `partitions`, `streaming`, `index_hints` (`IndexHint`, `IndexHintKind`, `IndexHintScope`), `stage_read` (`StageRead`) and `resample` (`Resample`).
+- `RelPlan::Project` has `select_as` (`SelectAs`) and `tail` (`BlockTail`): row locks (`RowLock`), the result format, `INTO` variables, query hints, partitioning (`PartitionClause`), select options (`SelectOption`) and privacy (`Privacy`). Its `hints` now holds the optimizer hints of a `/*+ … */` comment after `SELECT`. `RelPlan::Aggregate` has `written_grouping` (`WrittenGrouping`, `GroupingOperator`), and an aggregate call has `limit` and `having` (`AggregateHaving`). `RelPlan::DerivedTable` has `lateral` and `piped`, and `RelPlan::WithScope` has `xml_namespaces`.
+- `FieldStep::Slice` is an array slice, projected in a `FieldPath` as `FieldPathSegment::Dynamic`. `FunctionPlan.link_symbol` and `DdlPlan.type_definition` (`IrTypeDefinition`) carry the facts above.
+- `ir::CursorPlan` (`CursorHolder`, `CursorUpdatabilityPlan`), from `lower_declare_cursor_to_cursor_plan` and `lower_let_cursor_to_cursor_plan`: a cursor declaration's cursor. Its query lowers as before.
+- `ScalarExpr::Row` is a row constructor. `OpaqueScalarReason::CursorPosition` is a `WHERE CURRENT OF cursor`: the write is bounded and reads no column. `InsertSource::FromClient` is T-SQL's `INSERT BULK`, whose rows the client sends after the statement.
+- `SetPairingKind::Name` holds `mode: Option<SetColumnMode>`. `ProjectStar.produced` counts the columns a star gives. `SortKey.collation`, `WindowFrame.exclusion` (`FrameExclusion`), `CteBinding.options` (`CteOptions`, `CteSearch`, `CteCycle`), a join's written form (`JoinWritten`) and `ScanModifier.with_offset` (`WithOffset`) are new.
+- A CTE whose body is a `UNION` is recursive, where `Dialect::cte_recursion_needs_keyword` is false (Snowflake, SQL Server), only where its second branch reads it.
+
+**Script context, driver and reasoning**
+- `facts::reasoning::ParameterRun.binding` (`ParameterBinding`): how the parameter's mode takes a call's argument.
+- `Reasoning::render_template` takes the dialect (`Option<&DialectRef>`, Snowflake where `None`). Outside a dbt project, a source is a template only where it holds a Jinja delimiter outside its SQL comments (`parser::jinja_expr::writes_jinja`). `RecognitionOnly` returns any other source as written, not as a template it can't render.
+- `ir::dynamic_sql::value_choices` and `ir::dynamic_sql::assigned_values` take the dialect (`&dyn Dialect`). `assigned_values` returns `VariableWrites`, gives each value as an `AssignedValue` (`Written`, `Selected` with `SelectedRows`, or `Read(ValueRead)`), and lists MySQL's `@v := …` inside an expression. `ValueRead::Status` is new, and `ValueRead::Routine` has `marked`. `TextPiece::is_value` says whether a piece is a value whose text is not known.
+- `context::node_metadata::PredicateFact.disjunct` (`Option<OrOperand>`, `OperandStanding`) says where an atom stands in the innermost `OR` around it. `or_branch_id` now names one conjunction: each operand of an `OR` has its own id, and a `NOT` is read through De Morgan. `ir::constraint_types::detect_tautologies_in_scope` takes as witnesses only atoms that are whole operands of one `OR`.
+- `facts::extract::PgDdlKind` is renamed `DdlPlanKind`, and `derive_facts_from_pg_ddl_plan` is renamed `derive_facts_from_ddl_plan`.
+- `StatementKind::DropRoutine` and `FunctionAction::DropRoutine`: PostgreSQL's `DROP ROUTINE`. `ir::lower_drop_function_to_function_plan` takes the `FunctionAction` it lowers to.
+- `StatementKind::CreateStatistics`, `AlterStatistics` and `DropStatistics`, `ObjectKind::Statistics`, and `DdlFacts::statistics` (`StatisticsFacts`). `ir::ddl_plan::DdlPlan.statistics` (`IrStatisticsDetail`, `IrStatisticsObject`).
+- `ir::ddl_plan::DdlTarget.scope` (`NameScope`): `Catalog` or `Session`. A T-SQL temporary table or table variable is `Session`, and takes no database or schema from the session.
+- `rules::RuleOrigin` (`BuiltIn`, `Custom`), `rules::Rule.origin` and `rules::Finding.rule_origin`. `load_v1_rules`, `load_v1_rules_from_json` and `load_v1_rules_from_toml` mark a file's rules `Custom`, and so is a built-in rule a file's partial entry changes. A finding's JSON requires `rule_origin`: JSON written without it no longer reads back. `From<rules::RuleOrigin> for analyzer::FindingSource` maps it.
+- `StatementKind::Async`, `StatementKind::MssqlReceive` and `StatementKind::PgCreateEventTrigger` are new. `RECEIVE … INTO table_variable` is the plan's `DmlOutput::into_target`.
+- `ir::dynamic_sql::SqlRun` holds `source: RunSource`, and is no longer `Copy`. `RunSource` is `Text(TextRun)` or `StagedFile`. A `TextRun`'s `RunText` is `Expr`, `ArgumentNotRead` or `QueryRows`. `TextRun::place` (`ir::dynamic_sql::RunPlace`) is the session the text starts in. `ir::dynamic_sql::sql_run`, `lower_create_procedure_to_procedure_plan`, `lower_create_function_to_function_plan` and `lower_create_table_function_to_function_plan` take the `ScriptSynonyms` in force. `is_sp_executesql` is no longer public.
+- `DynamicBodies::analyze_literal`, `analyze_built`, `built` and `built_around` return `Result<_, BodyNotRead>`.
+- `facts::reasoning::Reasoning::for_body`, `ScriptReasoning::run_answer` and `ScriptReasoning::read_relay` are new required methods. `ScriptReasoning::dynamic_sql_literal_bodies` is gone, and `DynamicBodyOutcome` is no longer public.
+- `DynamicBodies::routine_runs` and the crate-root `RoutineRun` are gone. `facts::reasoning::RoutineRun` stays.
+- `template::RenderArtifacts::unknown_choices` (`UnknownChoice`, `ChoiceKind`) replaces `undecided_branches` and `UndecidedBranch`. A choice inside a rendered statement reads the statement in part (`IncompleteCause::TemplateChoice`). One outside every statement stays a skipped `TemplateBranch`.
+- `analyzer::IncompleteStatement.causes` lists `analyzer::IncompleteCause`s (`RunNotRead { run }`, `TemplateChoice`, `UnresolvedMacro`, `NameNotKnown`, `OwnTextKept`), strongest first, and `causes_said` words them. The coverage ledger's `StatementGap` serializes the same causes. `AnalysisReport::unread_statements` holds `UnreadStatement { at, extent }` (`UnreadExtent::OwnText` or `RunOnly`).
+- `extract::SqlCallPattern::sql_kwarg_name: Option<String>` is now `sql_kwarg_names: Vec<String>`, and `SqlCallPattern::spark_defaults` reads `execute(operation=…)`. `extract::UnreadCause` has `SqlUnpacked` and `SqlKeywordNotKnown`.
+- `PlaceholderRecord` gives `emissions: Vec<Span>`, `stand_in` and `written`, in place of `render_start`, `render_end` and `placeholder_text`. `classify_placeholders` reads every emission and keeps the worst zone.
+- `StageFileCommandPlan.locations` replaces `stage_ref` and `stage_ref_span`.
+- `COPY INTO <table>` routes `Relational` and lowers to `RelPlan::Insert` of its source, or to `RelPlan::ParseRecovery` where the source did not parse. `Insert.by_name` is true for a load that matches columns by name. `lower_ddl_stmt` gives no plan for it, and `lower_copy_into_table_to_stage_plan` no longer takes the table name's span: `ddl.target` is the table the query writes.
+- `RelPlan::Insert` has `top` (`DmlTop`, T-SQL's `INSERT TOP (n) [PERCENT]`) and `with_schema_evolution`.
+- `context::node_metadata::UnknownName` and `facts::identity::UnknownTable` have `Stage`, `TableStage`, `UserStage` and `Location`. A stage scan's `TableRef` names the stage by its parts.
+- `facts::DdlAction::Lock` and `ir::ddl_plan::DdlAction::Maintenance`, `Lock` and `Export` are new. `Export` is a statement that writes files from rows it reads, and projects to `facts::DdlAction::BulkLoad`.
+- `facts::extract::derive_facts_from_command` takes the statement's source text. `CommandKind::DbxAlterRecipient` and `DbxAlterProvider` carry the span of the principal `OWNER TO` names, given as `ddl.new_owner`. `facts::extract::project_file_export_into` takes the whole `StatementFacts`. `derive_facts_from_view_ddl_plan` takes the source.
+- `Dialect::executed_namespace_change_lasts`, re-exported from `lexega-syntax`, is removed: `ScriptFlow::run_session` replaces it.
+- `QueryFacts.insert_schema_evolution`, `TableFacts.history_truncated`, `ViewFacts.properties` (`ViewAlterActionKind::SetTblProperties`, `UnsetTblProperties`) and `SecretFacts.properties` (`SettingFacts`).
+- `facts::NamedLocation`, `facts::LocationAccess`, `StatementFacts.locations`, `ObjectKind::StoragePath`, `StageDdlFacts.source_stage` and `DdlFacts.also_changes`. `ir::DdlPlan.renamed_to` and `ir::DdlPlan.locations`. `DdlAction::acts_on_its_target` and `changes_its_target`. `facts::extract::project_ir_ddl_action` is public.
+- `AnalysisConfig.relations_before` and `AnalysisReport.relations_left`: the relations a run of texts carries from one text to the next, such as the calls of one session.
+- `RiskEvidence::RuleMatch` carries `within` (`WithinObject`), `identity` and `policy_action` (`PlaceAction`, not serialized). `AnalysisReport::identify_places`, `AnalysisReport::set_place_actions`, `RiskEvidence::identity` and `RiskEvidence::column_number`. `sarif::finding_fingerprint` hashes the place's identity, and SARIF writes it under `lexegaFinding/v2`. `to_sarif` picks a result's level from the policy action and writes `SarifResult.suppressions`, and `to_gl_sast` leaves out a place where an exception applies.
+- `extract::ExtractedSql.placeholders` and `stand_ins`, `RenderArtifacts.stand_ins`, `PlaceholderRecord::written_spans`, `RenderArtifacts::hook_text` and `placed_at_hook`.
+
+### Added
+
+- `ScriptState` builds a script's state in the stages the engine's own analysis uses, each returning state and no findings. `ScriptState::read` builds the script's fold (`RunsReading`, `RunsReading::session_effects()`, `RunsReading::holding_parses()`, `FoldStart`). `ScriptState::with_functions` adds the function catalogs (`FunctionCatalogs`) and returns a `ScriptWithFunctions`. `ScriptWithFunctions::reading` reads the tables and views the script creates, alters and drops, with `RelationInputs` and `RunColumns`, and returns a `ScriptReading`. `FoldStart::Under.routines` holds the routines in force where the scripts run before ended, which the engine carries in `CarriedRelations`. A caller outside the engine passes `None`.
+- `driver::Summary::NoBody` is code the run does not read, which the driver reads as part of the transaction. `driver::ContextTree` holds a body with its own text once per body.
+- `session_context_at` and `enter_statement` answer for the context a statement is written in. `AnalysisReport::namespace_left` and `assumed_role` read what the script leaves on the paths that ran to its end.
+- The `driver` module walks a script's paths for state that depends on the order statements run in. `driver::run` hands a `driver::ScriptDomain` each statement in the order it may run, in phases (`driver::Phase`). `driver::PathStates` gives the state before and after every statement of every context, `driver::PathStates::completed` what the script leaves on the paths that ran to its end, and `driver::PathIndex` the statement a span names. The crate depends on `im` 15.1.
+- `driver::ScriptDomain::summarised_call` takes `&mut self`. `driver::CallSite` has `text`, the text its statement is written in, and `body`, the body's own text for SQL text. `driver::ContextEntry` has `site_text`.
+- `driver::Summary::Cycle` is a call of a routine whose body the walk is already in, directly or through other calls. The driver walks it again until the state the call starts with and the state it ends with stop changing, as it settles a loop. `Summary::PastDepth` means the walk has used up the stack it may nest contexts on.
+- Under a provider whose `Reasoning::provides_analysis()` is true, a call runs its routine's body where the call runs, and a trigger or rule runs its body at the write that fires it (`ContextKind::Trigger`, `ContextKind::Rule`). A call that runs no context leaves unknown each value its routine's body may set, and keeps the others.
+- `driver::ContextRequest.order` (`SiteOrder`, `SiteRuns`: `Once`, `MayNotRun`, `PerRow`) says when a site runs among its statement's others and how often. Use `SiteOrder::ONCE` for a site that runs once.
+- The driver widens a loop's head, a jump back and a resuming handler until a pass brings nothing new, and merges transactions that differ only in state, depth and savepoints. Where an engine doesn't state a rule, it takes every reading. It keeps no failure state for a `ContextKind::Definition` context.
+- `RunUnread::RelationsNotFollowed` (`relations_not_followed`) and `RunUnread::RoutineRelationsNotFollowed` (`routine_relations_not_followed`): what SQL text, or a routine a statement runs, does to tables is not followed. `RunUnread::depends_on_context` says which reasons depend on the files beside the script.
+- `driver::ScriptDomain::callees`, `site_callees` (`driver::Callee`, `driver::BodyEffect`) and `carries_routines`, with defaults. `BodyEffect::not_read` leaves the transaction unknown. `PathStates::routine_effect`, `PathStates::body_runs` (`BodyRun`), `Step::context`, `Step::text_of` (`TextOf`), `Step::transaction` (`Transaction`), `Step::past_budget`, `ContextEntry::within`, `CallSite::text_of`, `PathIndex::holders` and `PathIndex::preceding`.
+- `dialect::DropRestricts` and `Dialect::drop_restricts`. `CatalogConstraint::ref_table` keeps the table a foreign key references.
+- `ir::dynamic_sql::sql_run_named` gives the SQL a T-SQL `EXEC @p …` runs where `@p` names a given procedure, such as `sp_executesql`. `ir::dynamic_sql::session_variables_called` gives the session variables the routines a statement calls may set.
+- `ScriptContextFold::call_gives_back` and `CalledBack`, `ScriptContextFold::session_variables_called`, `ScriptContextFold::routine_session_writes`, and `defining_reading` (`DefiningReading`), which gives them with `columns_run`. `CalledBack.defined_at` is the span of the statement that defines the routine.
+- `bound_argument`, `BoundArgument` and `ParameterPlace`: the argument a call binds to a routine's parameter. Where the paths may reach more than one routine of the call's name, the argument's run is `RoutineNotKnown`.
+- `ScriptContext::routine_calls` (`RoutineCallFacts`: `name`, `definition`, `reading`) with `RoutineDefinition` (`this_file`, `another_file`, `read_text`, `not_found`) and `CallReading`. `reading` says how the run read a routine call, once for each way a path reaches it: `walked`, `past_depth`, `past_budget`, `not_found`, `not_run`, `body_not_read` or `summarised`. A reasoning provider supplies it, and `REASONING_FIELDS` lists it. Under `RecognitionOnly` it is empty.
+- `ir::dynamic_sql::VariableWrites::child_job` (`ChildJob`): the Snowflake child job a statement runs as.
+- `ir::dynamic_sql::session_variables_assigned`, `set_assignment_variables`, `executed_variables` and `ExecutedVariable`, and `SessionVariables` with `of`, `session_reference`, `set_by_functions`, `names_session` and `marks_assigned`.
+- `ir::dynamic_sql::ScriptSynonyms` and `Synonym`: the synonyms a script creates, each in force from its `CREATE` until a `DROP SYNONYM` or the end of the body that holds it. `script_synonyms`, `ScriptContextFold::synonyms` and `DynamicBodies::synonyms` give them.
+- `run_bodies::{BodyRead, RunAt, RunOrigin, RunAnswer, RelayHandle, remap_body_finding}` and `ir::dynamic_sql::{LiteralPlace, LiteralPlaces}` (`push_literal`, `map_back`, `source_offset`, `literal`). `RunAt::origin` is `RunOrigin::Statement`, `SystemRoutine` or `BoundArgument`. `BodyNotRead` says why SQL text a statement runs was not read.
+- `script_routine_names`, `ScriptRoutineNames` and `calls_routine_defined_elsewhere`.
+- `DynamicBodies::spend_for` sets the routine whose text budget the next reads spend.
+- `ir::dynamic_sql::DynamicSqlSurfaceIr::OwnSessionArgument` and `facts::DynamicSqlSurface::OwnSessionArgument` (`own_session_argument`).
+- `rules::Glob` (`*` any run, `?` any one, `[ ]` refused with `GlobError`). `ParseError::BadGlob` refuses a `matches:` pattern it rejects.
+- `RuleMatch::policy_blocks` and `RuleMatch::place_count`.
+- `DependencyKind::NotNamed { function: NamingFunction }`: a `ref` or `source` whose name the run doesn't know.
+- `DiffEvent::AggregateAdded`, `AggregateFunctionChanged`, `AggregateDistinctChanged` and `AggregateArgumentChanged` carry `source_span`. `DiffEvent::head_place` prefers it.
+- `CoverageLedger::record_rendered_otherwise` and `rendered_otherwise_count`.
+- `StatementPairs::structural(base, head)` and `StatementPairs::or_structural`. `MessageTemplate::has_slots`.
+- `template::RunHooks` (`of`, `at`, `may_run_sql`), `template::profile::ProjectReading` and `analyzer::coverage::Unread::DialectNotKnown { adapter, read_as }`. `CoverageLedger::project_files`.
+
+### Changed
+
+- `AnalysisReport::leave_out_raised_by` compares a finding that flags no part of its statement, or the whole of it, by the paired base statement. It applies `UnreadExtent::RunOnly` only to findings with `FindingOrigin::Body`, giving `BaseNotCompared::RunNotRead`.
+- A routine's `SET search_path` clause gives back the caller's path after a call that runs no context, unless the body sets the path for the session itself.
+- The script's fold follows the script's paths (`driver::run`) in `ScriptState::read`. After two paths join, a value is known only where every path holds the same one.
+- A session variable's text is read where SQL text a statement runs holds it, in every dialect.
+- `build_script_context_fold` keeps a copy of the script, so `ScriptContextFold::starting_under` and `ScriptContextFold::binding` read the paths again from a new start. A fold taken from a `ScriptState` keeps none.
+- The text budget counts for each routine body and for the script's top-level statements apart.
+- Every provider analyses a string literal a statement runs where the statement runs it.
+- The script's fold reads each string literal a statement runs once, where a statement first runs it. Text a statement runs is parsed twice: once for the fold, once for its analysis.
+- A session variable a statement assigns keeps its value past calls that statement makes itself.
+- The query PL/pgSQL's `OPEN … FOR` runs is lowered in the cursor's plan (`DdlPlan::body`).
+- `CREATE CORTEX SEARCH SERVICE … AS <query>` lowers to its query.
+- A `DROP SYNONYM`'s object kind is `synonym`.
+- The function catalog lists the hash functions (`MD5`, `SHA1`, `SHA2`, `SHA256`, `HASHBYTES`, `HASH`, …) as deterministic. It keys built-in function names, and looks them up, in any case.
+- `ir::dynamic_sql::value_choices` follows each dialect's documentation for which arguments of a function may give its value: `IF(…)` chooses in BigQuery, Databricks and MySQL, and `IIF(…)` in SQL Server.
+- Under SQL Server, `FunctionCatalog::is_builtin` knows every function Microsoft's Transact-SQL function reference lists, such as `SERVERPROPERTY`, `HAS_PERMS_BY_NAME` and `CHECKSUM`. `script_context.routine_calls` no longer lists calls of them.
+- The crate no longer depends on `regex`.
+
+### Removed
+
+- `ScriptReading::new`. Build a `ScriptReading` with `ScriptWithFunctions::reading`, passing `session_sql: &[]` and `RunColumns::NotWritten` for what `new` did.
+- `EarlierRemovals::none`. `EarlierRemovals::default()` is the same empty value.
+- `AnalysisReport::deduplicate_by_topic`, `AnalysisFinding::topic_key` and `AnalysisFinding::contributors`. No finding had a topic.
+
 ## 3.2.0
 
 ### Changed

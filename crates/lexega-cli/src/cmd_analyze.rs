@@ -27,9 +27,9 @@ use super::artifacts::{DECISION_ARTIFACT_FORMATS, REPORT_ARTIFACT_FORMATS};
 use super::cmd_review::REVIEW_OPTIONS;
 use super::color::COLORS;
 use super::extension::{
-    governance_capabilities, BaseAnalysis, BaseVersion, BatchCase, BatchFile, BatchPlan, BlockedBy,
-    Capability, ChangeRange, Extension, FileFailure, OrderingHazard, PlannedAnalysis, PolicyGate,
-    PolicyOutcome, PolicySetup, PolicyVerdict, Session, SessionOptions, SourceCase,
+    governance_capabilities, BaseAnalysis, BasePairs, BaseVersion, BatchCase, BatchFile, BatchPlan,
+    BlockedBy, Capability, ChangeRange, Extension, FileFailure, OrderingHazard, PlannedAnalysis,
+    PolicyGate, PolicyOutcome, PolicySetup, PolicyVerdict, Session, SessionOptions, SourceCase,
 };
 use super::git::FileAtCommitError;
 use super::io::parse_custom_rules;
@@ -221,6 +221,18 @@ fn highest_risk(
 /// written, `render_failed` files that did not render and were not
 /// analyzed, and, for a `review`, a change `session` does not compare. Each
 /// says what the build adds where the session cannot do it.
+/// Record in `ledger` the gap of each dbt project `session` read in a
+/// dialect nothing named, by its project file as reports name it.
+fn record_project_readings(ledger: &mut CoverageLedger, session: &dyn Session) {
+    let names = super::io::ReportedPaths::new();
+    for (root, reading) in session.project_readings() {
+        let project_file = names.name(&root.join(lexega_core::template::PROJECT_FILE));
+        if let Some(gap) = super::io::project_reading_gap(project_file, &reading) {
+            ledger.record_project_file(gap);
+        }
+    }
+}
+
 pub fn run_notes(
     ext: &dyn Extension,
     session: &dyn Session,
@@ -228,7 +240,11 @@ pub fn run_notes(
     render_failed: usize,
     review: bool,
 ) -> Vec<String> {
-    let mut notes = session.dialect_notes();
+    let mut notes: Vec<String> = session
+        .project_readings()
+        .iter()
+        .filter_map(|(root, reading)| super::io::project_reading_run_note(root, reading))
+        .collect();
     if render_failed > 0 {
         notes.push(if render_failed == 1 {
             "1 template file did not render and was not analyzed: the skipped files say why."
@@ -373,7 +389,7 @@ fn not_read_meaning(kind: analyzer::NotReadKind) -> &'static str {
         K::TemplateBranch => "chosen by a value the run does not know; not checked",
         K::HookNotRead => "their SQL is not known; not checked",
         K::JinjaComment => "SQL a client that does not read Jinja runs; not checked",
-        K::ReadInPart => "rules checked only the part that was read",
+        K::ReadInPart => "rules checked the statement; part of it, or SQL it runs, was not read",
         K::NotAnalyzed => "parsed, but no rule checked it",
         K::SqlcmdNotRead => "sqlcmd commands that run SQL or commands the analysis did not read",
     }
@@ -1178,6 +1194,9 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
     if cross_script {
         needs.push(Capability::CrossScript);
     }
+    if impact {
+        needs.push(Capability::Impact);
+    }
     if runtime_mode {
         needs.push(Capability::RuntimeMode);
     }
@@ -1515,9 +1534,11 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
                     process::exit(1);
                 }
             }
-            // A file named outright is read as what its extension says.
+            // A file named outright is read as what its extension says: a
+            // Python or notebook file's SQL is extracted, with or without
+            // `--scan-embedded`, which reaches such files under a directory.
             let named_embedded = !scans(path) && super::io::has_embedded_extension(Path::new(path));
-            read.push((path, !(scan_embedded && named_embedded)));
+            read.push((path, !named_embedded));
         }
         // Every path is walked before a file of any is sorted as a macro.
         let sql_paths: Vec<&str> = read
@@ -1537,7 +1558,7 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
             } else {
                 FoundFiles::default()
             };
-            let more = if scan_embedded {
+            let more = if scan_embedded || !reads_sql {
                 collect_embedded_files(path, recursive)
             } else {
                 FoundFiles::default()
@@ -1602,20 +1623,29 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
     // a `.sql` notebook, for its magic cells beside its SQL, where they hold
     // any.
     let patterns = lexega_core::extract::SqlCallPattern::spark_defaults();
-    let embedded_input = input_file
-        .as_deref()
-        .zip(input_path.as_deref())
-        .filter(|_| scan_embedded)
-        .and_then(|(path, read_from)| {
-            if lexega_core::extract::extractor_for_file(read_from).is_some() {
-                return Some((path, read_from, None));
-            }
-            let source = super::io::read_sql_file(read_from).ok()?.text;
-            let found =
-                lexega_core::extract::extract_sql_from_file(Path::new(path), &source, &patterns)?
-                    .ok()?;
-            (!found.is_empty()).then_some((path, read_from, Some(found)))
-        });
+    let embedded_input =
+        input_file
+            .as_deref()
+            .zip(input_path.as_deref())
+            .and_then(|(path, read_from)| {
+                // A Python or notebook file named outright is read as what its
+                // extension says, with or without `--scan-embedded`; a `.sql`
+                // notebook's cells only with it.
+                if lexega_core::extract::extractor_for_file(read_from).is_some() {
+                    return Some((path, read_from, None));
+                }
+                if !scan_embedded {
+                    return None;
+                }
+                let source = super::io::read_sql_file(read_from).ok()?.text;
+                let found = lexega_core::extract::extract_sql_from_file(
+                    Path::new(path),
+                    &source,
+                    &patterns,
+                )?
+                .ok()?;
+                (!found.is_empty()).then_some((path, read_from, Some(found)))
+            });
     if let Some((path, file_path, sql_notebook)) = embedded_input {
         // Each fragment is decided apart, as a batch's files are.
         if runtime_mode {
@@ -1895,9 +1925,10 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
         None,
         None,
     ));
+    record_project_readings(&mut ledger, session.as_ref());
     let strict_refusals = ledger.strict_refusals(strict_mode);
     super::coverage::print_strict_refusals(&strict_refusals);
-    report.record_coverage(ledger.entries());
+    report.record_coverage(ledger.entries().iter().chain(ledger.project_files()));
     let mut strict_exit = if strict_refusals.is_empty() { 0 } else { 1 };
 
     // Set source file path for the report (use absolute path for easy navigation)
@@ -1908,12 +1939,9 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
             .or_else(|| Some(file_path.clone()));
     }
 
-    // The policy decides on every finding and context entry; --min-severity
-    // filters what the run shows and counts.
-    let evaluated = (policy_path.is_some() && min_severity.is_some()).then(|| report.clone());
-    if let Some(threshold) = min_severity {
-        report.retain_at_least(threshold);
-    }
+    // The policy decides on every finding and context entry, and what it
+    // did at each place is kept with the place; --min-severity then filters
+    // what the run shows and counts.
 
     // --report-out holds what the run shows, with a policy or without, and
     // this driver writes it; the gate writes the risk report a decision
@@ -1955,16 +1983,21 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
         };
         // A decision that refuses SQL it could not check is a failure to
         // analyze, not a policy block: the run exits 1.
-        let verdict = gate
-            .decide(&SourceCase {
-                sql: &render.sql,
-                report: evaluated.as_ref().unwrap_or(&report),
-                scope_path,
-                strict: strict_mode,
-                unrendered: render.render_error.as_deref(),
-                strict_refused: strict_refusals.len(),
-            })
-            .verdict;
+        let outcome = gate.decide(&SourceCase {
+            sql: &render.sql,
+            report: &report,
+            scope_path,
+            strict: strict_mode,
+            unrendered: render.render_error.as_deref(),
+            strict_refused: strict_refusals.len(),
+        });
+        report.set_place_actions(
+            outcome
+                .places
+                .iter()
+                .map(|(entry, at, action)| (*entry, *at, action)),
+        );
+        let verdict = outcome.verdict;
         policy_blocked = match verdict {
             PolicyVerdict::Blocked => true,
             PolicyVerdict::Unanalyzed => {
@@ -1973,6 +2006,10 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
             }
             PolicyVerdict::Allowed => false,
         };
+    }
+    // A finding the policy blocks is shown whatever its level.
+    if let Some(threshold) = min_severity {
+        report.retain(|finding| finding.risk_level() >= threshold || finding.policy_blocks());
     }
 
     // How this run's depth is reported, when it ran at reduced depth.
@@ -1996,6 +2033,7 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
     run_notes.extend(super::coverage::run_note(
         &ledger,
         super::coverage::RunPaths::Found,
+        ext,
     ));
 
     // A blocked run exits 2, a strict failure 1.
@@ -2221,7 +2259,14 @@ pub(crate) fn run(args: &[String], ext: &dyn Extension, scope: Scope) {
         println!("{}", palette.bold("Summary:"));
         println!(
             "  Total findings: {}",
-            report.summary.total_reported_findings
+            super::output::findings_and_places(
+                report.summary.total_reported_findings,
+                report
+                    .findings
+                    .iter()
+                    .map(analyzer::RuleMatch::place_count)
+                    .sum(),
+            )
         );
         println!(
             "{}",
@@ -2559,6 +2604,13 @@ fn less_complete(
 }
 
 /// List `label` as a file of the batch that was not analyzed, for `reason`.
+/// What a batch reads: a file, or a fragment of SQL a file embeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    File,
+    Fragment,
+}
+
 fn skip(skipped: &mut Vec<(String, String)>, label: String, reason: String, quiet: bool) {
     if !quiet {
         eprintln!("  ✗ {} - {}", label, reason);
@@ -2599,9 +2651,11 @@ fn fail_unanalyzed(
 /// The rows a batch lists among its skipped files for `entry`: a path none
 /// of whose SQL was read, and each place of an embedded file whose SQL was
 /// not read.
-fn skipped_rows(entry: &CoverageEntry) -> Vec<(String, String)> {
+fn skipped_rows(entry: &CoverageEntry) -> Vec<(String, String, Unit)> {
     match &entry.coverage {
-        Coverage::NotCovered { reason } => vec![(entry.path.clone(), reason.to_string())],
+        Coverage::NotCovered { reason } => {
+            vec![(entry.path.clone(), reason.to_string(), Unit::File)]
+        }
         Coverage::PartlyCovered { gaps } => gaps
             .iter()
             .filter_map(|gap| match gap {
@@ -2609,7 +2663,11 @@ fn skipped_rows(entry: &CoverageEntry) -> Vec<(String, String)> {
                     line,
                     column,
                     cause,
-                } => Some((format!("{}:{}:{}", entry.path, line, column), cause.clone())),
+                } => Some((
+                    format!("{}:{}:{}", entry.path, line, column),
+                    cause.clone(),
+                    Unit::Fragment,
+                )),
                 PartGap::Statement(_)
                 | PartGap::AnalyzedAsWritten { .. }
                 | PartGap::NotCompared { .. }
@@ -2625,9 +2683,9 @@ struct BlockedSource {
     /// The path the source is reported by.
     path: String,
     by: BlockedBy,
-    /// The message of the source's first finding or context entry of the
-    /// rule that blocked it.
-    message: Option<String>,
+    /// For each rule of `by`, in its order, the message of the source's
+    /// first finding or context entry the rule raised.
+    messages: Vec<Option<String>>,
 }
 
 impl BlockedSource {
@@ -2635,18 +2693,22 @@ impl BlockedSource {
     /// `None` where the gate says nothing blocked it.
     fn of(path: &str, outcome: &PolicyOutcome, report: &analyzer::AnalysisReport) -> Option<Self> {
         let by = outcome.blocked_by.clone()?;
-        let message = by.rule_id.as_deref().and_then(|rule| {
-            report
-                .findings
-                .iter()
-                .chain(&report.context)
-                .find(|entry| entry.rule_id() == Some(rule))
-                .map(|entry| entry.message().to_string())
-        });
+        let messages = by
+            .rules
+            .iter()
+            .map(|rule| {
+                report
+                    .findings
+                    .iter()
+                    .chain(&report.context)
+                    .find(|entry| entry.rule_id() == Some(rule.rule_id.as_str()))
+                    .map(|entry| entry.message().to_string())
+            })
+            .collect();
         Some(Self {
             path: path.to_string(),
             by,
-            message,
+            messages,
         })
     }
 }
@@ -2941,6 +3003,12 @@ fn leave_out_base(
     match session.analyze_base(file, base) {
         Ok(BaseAnalysis::Absent) => BaseCompared::Added,
         Ok(BaseAnalysis::Findings(base, pairs)) => {
+            let pairs = match pairs {
+                BasePairs::Compared(pairs) => pairs.or_structural(&base, report),
+                BasePairs::ByStructure => {
+                    lexega_core::analyzer::StatementPairs::structural(&base, report)
+                }
+            };
             match report.leave_out_raised_by(&base, &pairs) {
                 Ok(left_out) => BaseCompared::Compared(left_out),
                 Err(not_compared) => BaseCompared::Uncompared(not_compared.to_string()),
@@ -3094,7 +3162,7 @@ pub(crate) fn handle_risk_batch(
     }
     // The rows of the files and places of `scope` not read, as the batch
     // lists its skipped files.
-    let scope_rows: Vec<(String, String)> = scope.iter().flat_map(skipped_rows).collect();
+    let scope_rows: Vec<(String, String, Unit)> = scope.iter().flat_map(skipped_rows).collect();
     let scope_gaps = scope.iter().any(CoverageEntry::is_gap);
 
     // Open the session (same as single-file mode)
@@ -3191,6 +3259,21 @@ pub(crate) fn handle_risk_batch(
     if analyzed_files.iter().any(|kept| !*kept) {
         session.plan_analyzed(&analyzed_files);
     }
+    // A file of a change's batch the range does not change is one the
+    // change renders otherwise.
+    if change.is_some() {
+        for (file, _) in ordered_files
+            .iter()
+            .zip(&analyzed_files)
+            .filter(|(_, analyzed)| **analyzed)
+        {
+            let changed = files.iter().any(|given| given.name == file.name)
+                || scope.iter().any(|entry| entry.path == file.name);
+            if !changed {
+                ledger.record_rendered_otherwise(&file.name);
+            }
+        }
+    }
     let planned_count = analyzed_files.iter().filter(|kept| **kept).count();
 
     // Each file and fragment the batch analyzes writes its decision under a
@@ -3245,9 +3328,40 @@ pub(crate) fn handle_risk_batch(
     }
 
     let to_analyze = planned_count + embedded_fragments.len();
-    let total = to_analyze + found_unread.len() + scope_rows.len();
+    // Files and the fragments of SQL files embed are counted apart: a file
+    // a fragment is in, read or not, is one file.
+    let fragment_rows = scope_rows
+        .iter()
+        .filter(|(_, _, unit)| *unit == Unit::Fragment)
+        .count();
+    let embedded_hosts: std::collections::BTreeSet<String> = embedded_fragments
+        .iter()
+        .map(|fragment| fragment.origin_file.display().to_string())
+        .chain(
+            scope
+                .iter()
+                .filter(|entry| {
+                    skipped_rows(entry)
+                        .iter()
+                        .any(|(_, _, unit)| *unit == Unit::Fragment)
+                })
+                .map(|entry| entry.path.clone()),
+        )
+        .collect();
+    let total = planned_count
+        + found_unread.len()
+        + (scope_rows.len() - fragment_rows)
+        + embedded_hosts.len();
+    let fragments_total = embedded_fragments.len() + fragment_rows;
     if !config.quiet_mode && !nothing_changed {
-        eprintln!("Analyzing {} file(s)...", to_analyze);
+        match (planned_count, embedded_fragments.len()) {
+            (files, 0) => eprintln!("Analyzing {} file(s)...", files),
+            (0, fragments) => eprintln!("Analyzing {} SQL fragment(s)...", fragments),
+            (files, fragments) => eprintln!(
+                "Analyzing {} file(s) and {} SQL fragment(s)...",
+                files, fragments
+            ),
+        }
     }
 
     let policy_enabled = config.policy_enabled();
@@ -3284,9 +3398,18 @@ pub(crate) fn handle_risk_batch(
     }
 
     let mut total_findings = 0;
+    // The places those findings are listed at.
+    let mut total_places = 0;
     let mut max_level = lexega_core::analyzer::RiskLevel::Low;
     let mut files_with_findings = 0;
-    let mut files_blocked = 0;
+    // The files whose embedded fragments raised findings.
+    let mut hosts_with_findings: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    // The fragments of SQL not read, as `skipped_files` lists files.
+    let mut skipped_fragments: Vec<(String, String)> = Vec::new();
+    // The files a policy blocks: a Python or notebook file once, however
+    // many of its fragments it blocks.
+    let mut blocked_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     // What the --report-out artifact, if any, is written as: it drives both
     // what the batch retains per file and the artifact written at the end, so
     // retention can never disagree with the output.
@@ -3348,6 +3471,9 @@ pub(crate) fn handle_risk_batch(
         files.iter().map(|file| file.name.as_str()).collect();
     let mut files_analyzed: usize = 0;
     let mut added_analyzed: Vec<String> = Vec::new();
+    // The files of the macros each of those rendered through.
+    let mut added_macro_files: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
 
     // Aggregate data for summary
     let mut critical_count = 0;
@@ -3419,13 +3545,17 @@ pub(crate) fn handle_risk_batch(
         }
         ledger.record(entry);
     }
-    for (label, reason) in scope_rows {
+    for (label, reason, unit) in scope_rows {
         if is_named(config, &label) {
             report_named_unread(&label, &reason);
             named_files_unread = true;
         }
         not_analyzed_files.push((label.clone(), reason.clone()));
-        skip(&mut skipped_files, label, reason, config.quiet_mode);
+        let skipped = match unit {
+            Unit::File => &mut skipped_files,
+            Unit::Fragment => &mut skipped_fragments,
+        };
+        skip(skipped, label, reason, config.quiet_mode);
     }
     for entry in scope {
         ledger.record(entry);
@@ -3578,6 +3708,7 @@ pub(crate) fn handle_risk_batch(
         files_analyzed += 1;
         if !given.contains(file.name.as_str()) {
             added_analyzed.push(file.name.clone());
+            added_macro_files.insert(file.name.clone(), render.macro_files.clone());
         }
         if analysis_depth.is_none() {
             analysis_depth = report.summary.analysis_depth.clone();
@@ -3691,9 +3822,15 @@ pub(crate) fn handle_risk_batch(
             });
             paths_decided.insert(file.name.clone());
             if policy_blocks(&outcome) {
-                files_blocked += 1;
+                blocked_files.insert(file.name.clone());
                 blocked_sources.extend(BlockedSource::of(&file.name, &outcome, &report));
             }
+            report.set_place_actions(
+                outcome
+                    .places
+                    .iter()
+                    .map(|(entry, at, action)| (*entry, *at, action)),
+            );
             decision = outcome.record;
         }
         if let Some(thresholds) = config.thresholds() {
@@ -3703,6 +3840,11 @@ pub(crate) fn handle_risk_batch(
 
         let finding_count = report.findings.len();
         total_findings += finding_count;
+        total_places += report
+            .findings
+            .iter()
+            .map(analyzer::RuleMatch::place_count)
+            .sum::<usize>();
         info_count += report.context.len();
         if finding_count > 0 {
             files_with_findings += 1;
@@ -3846,13 +3988,19 @@ pub(crate) fn handle_risk_batch(
 
         // Analyze the extracted SQL fragment as-is: fragments are never
         // rendered, and must not inherit the previous file's render state.
-        let fragment_render = RenderArtifacts::raw(fragment.sql.clone());
+        // Each driver marker read as SQL, and each value the host fills, is
+        // quoted as the host wrote it; a value it fills is not known.
+        let fragment_render = RenderArtifacts {
+            stand_ins: fragment.stand_ins.clone(),
+            placeholder_spans: fragment.placeholders.clone(),
+            ..RenderArtifacts::raw(fragment.sql.clone())
+        };
         let origin = fragment.origin_file.display().to_string();
         let mut report = match session.analyze(&fragment_render, Some(&source_name)) {
             Ok(r) => r,
             Err(e) => {
                 fail_unanalyzed(
-                    &mut skipped_files,
+                    &mut skipped_fragments,
                     &mut not_analyzed_files,
                     display_name,
                     e.clone(),
@@ -3907,9 +4055,15 @@ pub(crate) fn handle_risk_batch(
             });
             paths_decided.insert(origin.clone());
             if policy_blocks(&outcome) {
-                files_blocked += 1;
+                blocked_files.insert(origin.clone());
                 blocked_sources.extend(BlockedSource::of(&display_name, &outcome, &report));
             }
+            report.set_place_actions(
+                outcome
+                    .places
+                    .iter()
+                    .map(|(entry, at, action)| (*entry, *at, action)),
+            );
             decision = outcome.record;
         }
         if let Some(thresholds) = config.thresholds() {
@@ -3919,6 +4073,11 @@ pub(crate) fn handle_risk_batch(
 
         let finding_count = report.findings.len();
         total_findings += finding_count;
+        total_places += report
+            .findings
+            .iter()
+            .map(analyzer::RuleMatch::place_count)
+            .sum::<usize>();
         info_count += report.context.len();
         total_statements_analyzed += report.summary.statements_analyzed;
         total_statements_skipped += report.summary.statements_skipped;
@@ -3927,7 +4086,7 @@ pub(crate) fn handle_risk_batch(
         total_jinja_blocks += report.summary.jinja_blocks;
 
         if finding_count > 0 {
-            files_with_findings += 1;
+            hosts_with_findings.insert(origin.clone());
         }
 
         let file_max = report.max_risk_level();
@@ -4022,10 +4181,11 @@ pub(crate) fn handle_risk_batch(
         run_notes.extend(range.sql_names.notes().iter().cloned());
     }
     // The project files outside the change that comparing it needed and
-    // could not read.
+    // could not read, and each dbt project read in a dialect nothing named.
     for entry in session.change_coverage() {
         ledger.record_project_file(entry);
     }
+    record_project_readings(&mut ledger, session.as_ref());
 
     // A run whose SQL files are all macro files analyzed nothing: no report
     // reads it at high confidence.
@@ -4046,12 +4206,23 @@ pub(crate) fn handle_risk_batch(
     }
     let reviewed_through: Vec<super::coverage::RenderedThrough> = match change {
         Some(_) => {
-            let macro_files = session.rerendered_macro_files();
+            // A file is reviewed through the macros its own render called
+            // and, a model the change renders differently, those that
+            // render it at either commit.
+            let rerendered = session.rerendered_macro_files();
             added_analyzed
                 .iter()
-                .map(|path| super::coverage::RenderedThrough {
-                    path: path.clone(),
-                    macro_files: macro_files.get(path).cloned().unwrap_or_default(),
+                .map(|path| {
+                    let mut macro_files = rerendered.get(path).cloned().unwrap_or_default();
+                    for file in added_macro_files.get(path).into_iter().flatten() {
+                        if !macro_files.contains(file) {
+                            macro_files.push(file.clone());
+                        }
+                    }
+                    super::coverage::RenderedThrough {
+                        path: path.clone(),
+                        macro_files,
+                    }
                 })
                 .collect()
         }
@@ -4097,7 +4268,7 @@ pub(crate) fn handle_risk_batch(
             });
             gaps_decided += 1;
             if policy_blocks(&outcome) {
-                files_blocked += 1;
+                blocked_files.insert(entry.path.clone());
                 blocked_sources.extend(BlockedSource::of(&entry.path, &outcome, &report));
             }
             if retain_files_json {
@@ -4153,6 +4324,7 @@ pub(crate) fn handle_risk_batch(
         .filter(|(path, _)| !super::coverage::models_calling(path, &reviewed_through).is_empty())
         .map(|(path, _)| path.as_str())
         .collect();
+    let files_with_findings = files_with_findings + hosts_with_findings.len();
     let not_analyzed_count = skipped_files
         .iter()
         .filter(|(path, _)| !reviewed_macros.contains(path.as_str()))
@@ -4166,7 +4338,7 @@ pub(crate) fn handle_risk_batch(
     // What SARIF and GitLab reports note of the run: its notes, then what
     // it did not fully check.
     let mut tool_notes = run_notes.clone();
-    tool_notes.extend(super::coverage::run_note(&ledger, run_paths));
+    tool_notes.extend(super::coverage::run_note(&ledger, run_paths, ext));
     tool_notes.extend(already_at_base_sentences(already_at_base));
 
     // Sort risky files by severity (descending), then by count (descending)
@@ -4233,6 +4405,28 @@ pub(crate) fn handle_risk_batch(
             total
         );
         outln!(text, "Files skipped: {}", skipped_files.len());
+        if fragments_total > 0 {
+            outln!(
+                text,
+                "SQL fragments read: {}/{}",
+                fragments_total - skipped_fragments.len(),
+                fragments_total
+            );
+        }
+        if !skipped_fragments.is_empty() {
+            outln!(text, "\nFragments not read:");
+            for (reason, places) in skips_by_reason(&skipped_fragments) {
+                match places.as_slice() {
+                    [place] => outln!(text, "  - {}: {}", place, reason),
+                    several if config.detail_mode => {
+                        for place in several {
+                            outln!(text, "  - {}: {}", place, reason);
+                        }
+                    }
+                    several => outln!(text, "  - {} fragments: {}", several.len(), reason),
+                }
+            }
+        }
         if !skipped_files.is_empty() {
             outln!(text, "\nSkipped files:");
             // A reason several files share is said once; --detail lists each.
@@ -4248,7 +4442,7 @@ pub(crate) fn handle_risk_batch(
                 }
             }
         }
-        text.push_str(&super::coverage::text(&ledger, run_paths));
+        text.push_str(&super::coverage::text(&ledger, run_paths, ext));
         outln!(text);
         if let Some(set) = connected {
             outln!(
@@ -4366,7 +4560,11 @@ pub(crate) fn handle_risk_batch(
             outln!(text, "Note: {}", note);
         }
         outln!(text, "Files with findings: {}", files_with_findings);
-        outln!(text, "Total findings: {}", total_findings);
+        outln!(
+            text,
+            "Total findings: {}",
+            super::output::findings_and_places(total_findings, total_places)
+        );
         for line in config
             .thresholds()
             .map(|thresholds| hidden.sentences(thresholds))
@@ -4403,7 +4601,7 @@ pub(crate) fn handle_risk_batch(
             highest_risk(total_findings, max_level, &run_notes)
         );
         if policy_enabled {
-            outln!(text, "Files blocked by policy: {}", files_blocked);
+            outln!(text, "Files blocked by policy: {}", blocked_files.len());
         }
 
         // Top 5 risky files (already sorted above)
@@ -4561,6 +4759,15 @@ pub(crate) fn handle_risk_batch(
         "files_processed": total - skipped_files.len(),
         "files_skipped": skipped_files.len(),
         "files_with_findings": files_with_findings,
+        // The fragments of SQL embedded files hold, counted apart.
+        "fragments": {
+            "total": fragments_total,
+            "read": fragments_total - skipped_fragments.len(),
+            "not_read": skipped_fragments
+                .iter()
+                .map(|(place, reason)| serde_json::json!({ "place": place, "reason": reason }))
+                .collect::<Vec<_>>(),
+        },
 
         // === STATEMENT LEDGER (accounting invariant: ledger = sql + jinja) ===
         "statements": {
@@ -4601,7 +4808,7 @@ pub(crate) fn handle_risk_batch(
 
         // === POLICY ===
         "policy_enabled": policy_enabled,
-        "files_blocked": files_blocked,
+        "files_blocked": blocked_files.len(),
 
         // === CROSS-SCRIPT (null unless a non-dbt directory was analyzed as a set) ===
         "cross_script": cross_script_json.clone(),
@@ -4771,7 +4978,7 @@ pub(crate) fn handle_risk_batch(
         let mut md = String::new();
         // Markdown batch summary for PR comments. A run the policy blocked is
         // headed as blocked, whatever the levels shown.
-        let policy_blocked = policy_enabled && (files_blocked > 0 || range_blocked);
+        let policy_blocked = policy_enabled && (!blocked_files.is_empty() || range_blocked);
         let risk_emoji = if policy_blocked {
             "⛔"
         } else if critical_count > 0 {
@@ -4825,32 +5032,45 @@ pub(crate) fn handle_risk_batch(
             outln!(md, "{}", line);
             outln!(md);
         }
-        md.push_str(&super::coverage::markdown(&ledger, run_paths));
+        md.push_str(&super::coverage::markdown(&ledger, run_paths, ext));
         if policy_enabled {
-            outln!(md, "**Files blocked by policy: {}**", files_blocked);
+            outln!(md, "**Files blocked by policy: {}**", blocked_files.len());
             outln!(md);
             if !blocked_sources.is_empty() {
                 outln!(md, "| Blocked file | Rule | Reason |");
                 outln!(md, "|------|------|--------|");
+                // A row per rule the file is blocked on; one with no rule
+                // where nothing a rule raised blocked it.
                 for blocked in &blocked_sources {
-                    let rule = blocked
-                        .by
-                        .rule_id
-                        .as_deref()
-                        .map_or_else(|| "—".to_string(), |rule| format!("`{}`", rule));
-                    let reason = blocked
-                        .by
-                        .description
-                        .as_deref()
-                        .or(blocked.message.as_deref())
-                        .unwrap_or(&blocked.by.reason);
-                    outln!(
-                        md,
-                        "| `{}` | {} | {} |",
-                        blocked.path,
-                        rule,
-                        markdown_cell(reason)
-                    );
+                    if blocked.by.rules.is_empty() {
+                        outln!(
+                            md,
+                            "| `{}` | — | {} |",
+                            blocked.path,
+                            markdown_cell(&blocked.by.reason)
+                        );
+                    }
+                    for (rule, message) in blocked.by.rules.iter().zip(&blocked.messages) {
+                        let reason = rule
+                            .description
+                            .as_deref()
+                            .or(message.as_deref())
+                            .unwrap_or(&blocked.by.reason);
+                        let reason = match rule.exceptions_missed.is_empty() {
+                            true => reason.to_string(),
+                            false => format!(
+                                "{reason} No exception applies: {}.",
+                                rule.exceptions_missed.join("; ")
+                            ),
+                        };
+                        outln!(
+                            md,
+                            "| `{}` | `{}` | {} |",
+                            blocked.path,
+                            rule.rule_id,
+                            markdown_cell(&reason)
+                        );
+                    }
                 }
                 outln!(md);
             }
@@ -4860,6 +5080,14 @@ pub(crate) fn handle_risk_batch(
                 md,
                 "**{} file(s) not analyzed** — listed under Analysis Transparency.",
                 not_analyzed_count
+            );
+            outln!(md);
+        }
+        if !skipped_fragments.is_empty() {
+            outln!(
+                md,
+                "**{} SQL fragment(s) not read** — listed under Analysis Transparency.",
+                skipped_fragments.len()
             );
             outln!(md);
         }
@@ -5074,7 +5302,7 @@ pub(crate) fn handle_risk_batch(
     // The strict mode decides on the ledger alone: every refusal is said,
     // and any fails the run.
     super::coverage::print_strict_refusals(&strict_refusals);
-    let exit_code = if policy_enabled && (files_blocked > 0 || range_blocked) {
+    let exit_code = if policy_enabled && (!blocked_files.is_empty() || range_blocked) {
         2
     } else if !strict_refusals.is_empty() || named_files_unread {
         // Strict mode is independent of policy: any file that violated

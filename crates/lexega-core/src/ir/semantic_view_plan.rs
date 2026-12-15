@@ -37,6 +37,8 @@ pub struct SemanticViewPlan {
     /// `ALTER SEMANTIC VIEW` action variants in source order. Empty on
     /// CREATE / DROP (ALTER carries exactly one).
     pub(crate) actions: Vec<SemanticViewAlterActionIr>,
+    /// The name `ALTER SEMANTIC VIEW … RENAME TO` gives the view.
+    pub renamed_to: Option<SemanticViewTarget>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -94,6 +96,7 @@ pub fn lower_create_semantic_view_to_semantic_view_plan(
         })
         .collect();
     SemanticViewPlan {
+        renamed_to: None,
         action: SemanticViewAction::Create,
         target: Some(target_from_span(source, s.name_span)),
         options: SemanticViewOptions {
@@ -117,6 +120,12 @@ pub fn lower_alter_semantic_view_to_semantic_view_plan(
     source: &str,
 ) -> SemanticViewPlan {
     SemanticViewPlan {
+        renamed_to: match s.action {
+            AstSemanticViewAction::Rename { new_name_span } => {
+                Some(target_from_span(source, new_name_span))
+            }
+            AstSemanticViewAction::Set | AstSemanticViewAction::Unset => None,
+        },
         action: SemanticViewAction::Alter,
         target: Some(target_from_span(source, s.name_span)),
         options: SemanticViewOptions {
@@ -141,6 +150,7 @@ pub fn lower_drop_semantic_view_to_semantic_view_plan(
     source: &str,
 ) -> SemanticViewPlan {
     SemanticViewPlan {
+        renamed_to: None,
         action: SemanticViewAction::Drop,
         target: s
             .target_name
@@ -165,7 +175,7 @@ fn classify_alter_action(action: AstSemanticViewAction) -> SemanticViewAlterActi
     match action {
         AstSemanticViewAction::Set => SemanticViewAlterActionIr::Set,
         AstSemanticViewAction::Unset => SemanticViewAlterActionIr::Unset,
-        AstSemanticViewAction::Rename => SemanticViewAlterActionIr::Rename,
+        AstSemanticViewAction::Rename { .. } => SemanticViewAlterActionIr::Rename,
     }
 }
 

@@ -101,7 +101,7 @@ mod tests {
     use super::*;
 
     fn named(name: &str) -> ColumnKey {
-        ColumnKey::Name(IdentKey::new(name))
+        ColumnKey::Name(IdentKey::new_as(name, crate::dialect::NameKind::Column))
     }
 
     #[test]
@@ -146,13 +146,22 @@ mod tests {
         assert_eq!(
             registry.named_columns_of(source).collect::<Vec<_>>(),
             vec![
-                (&IdentKey::new("zeta"), zeta),
-                (&IdentKey::new("alpha"), alpha)
+                (
+                    &IdentKey::new_as("zeta", crate::dialect::NameKind::Column),
+                    zeta
+                ),
+                (
+                    &IdentKey::new_as("alpha", crate::dialect::NameKind::Column),
+                    alpha
+                )
             ]
         );
         assert_eq!(
             registry.named_columns_of(other).collect::<Vec<_>>(),
-            vec![(&IdentKey::new("alpha"), on_other)]
+            vec![(
+                &IdentKey::new_as("alpha", crate::dialect::NameKind::Column),
+                on_other
+            )]
         );
         assert_eq!(registry.named_columns_of(NodeId::new(9)).count(), 0);
     }
@@ -176,12 +185,18 @@ mod tests {
             Some(by_position)
         );
         assert_eq!(
-            registry.get_named(source, &IdentKey::new("$1")),
+            registry.get_named(
+                source,
+                &IdentKey::new_as("$1", crate::dialect::NameKind::Column)
+            ),
             Some(by_name)
         );
         assert_eq!(
             registry.named_columns_of(source).collect::<Vec<_>>(),
-            vec![(&IdentKey::new("$1"), by_name)]
+            vec![(
+                &IdentKey::new_as("$1", crate::dialect::NameKind::Column),
+                by_name
+            )]
         );
     }
 }

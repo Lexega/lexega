@@ -80,7 +80,7 @@ pub fn walk_plan_predicates(plan: &RelPlan, visit: &mut dyn FnMut(&ScalarExpr)) 
         } => walk_plan_predicates(body, visit),
         RelPlan::Insert { source, .. } => match source {
             InsertSource::Values(p) | InsertSource::Query(p) => walk_plan_predicates(p, visit),
-            InsertSource::DefaultValues => {}
+            InsertSource::DefaultValues | InsertSource::FromClient => {}
         },
         RelPlan::Update {
             predicate, from, ..
@@ -181,6 +181,11 @@ fn walk_expr_for_gating(
     out: &mut Vec<IrTemporalGatingExpression>,
 ) {
     match expr {
+        ScalarExpr::Row { elements, .. } => {
+            for e in elements {
+                walk_expr_for_gating(e, func_catalog, is_temporal_column, out);
+            }
+        }
         ScalarExpr::FuncCall {
             func,
             args,

@@ -857,7 +857,10 @@ mod tests {
 
         assert!(ctx.resolve_table_columns(&tref("t")).is_none());
         assert!(ctx
-            .resolve_column_by_name(&tref("t"), &IdentKey::new("c"))
+            .resolve_column_by_name(
+                &tref("t"),
+                &IdentKey::new_as("c", crate::dialect::NameKind::Column)
+            )
             .is_none());
         assert!(ctx.column_metadata(id).is_none());
     }
@@ -866,8 +869,11 @@ mod tests {
     fn indexed_context_roundtrips_table_keys() {
         let _folding = crate::ir::normalize::default_folding();
         let keys = vec![
-            vec![IdentKey::new("order_id"), IdentKey::new("line_no")],
-            vec![IdentKey::new("sku")],
+            vec![
+                IdentKey::new_as("order_id", crate::dialect::NameKind::Column),
+                IdentKey::new_as("line_no", crate::dialect::NameKind::Column),
+            ],
+            vec![IdentKey::new_as("sku", crate::dialect::NameKind::Column)],
         ];
         let mut ctx = IndexedCatalogContext::new();
         ctx.insert_table_keys(tref("lines"), keys.clone());
@@ -887,8 +893,14 @@ mod tests {
         ctx.insert_table_columns(
             tref("orders"),
             TableColumns::from_pairs(vec![
-                (IdentKey::new("id"), c_id),
-                (IdentKey::new("amount"), d_id),
+                (
+                    IdentKey::new_as("id", crate::dialect::NameKind::Column),
+                    c_id,
+                ),
+                (
+                    IdentKey::new_as("amount", crate::dialect::NameKind::Column),
+                    d_id,
+                ),
             ]),
         );
 
@@ -897,15 +909,24 @@ mod tests {
             .expect("inserted table should resolve");
         assert_eq!(cols.by_position, vec![c_id, d_id]);
         assert_eq!(
-            ctx.resolve_column_by_name(&tref("orders"), &IdentKey::new("id")),
+            ctx.resolve_column_by_name(
+                &tref("orders"),
+                &IdentKey::new_as("id", crate::dialect::NameKind::Column)
+            ),
             Some(c_id)
         );
         assert_eq!(
-            ctx.resolve_column_by_name(&tref("orders"), &IdentKey::new("amount")),
+            ctx.resolve_column_by_name(
+                &tref("orders"),
+                &IdentKey::new_as("amount", crate::dialect::NameKind::Column)
+            ),
             Some(d_id)
         );
         assert_eq!(
-            ctx.resolve_column_by_name(&tref("orders"), &IdentKey::new("nope")),
+            ctx.resolve_column_by_name(
+                &tref("orders"),
+                &IdentKey::new_as("nope", crate::dialect::NameKind::Column)
+            ),
             None
         );
         assert!(ctx.resolve_table_columns(&tref("other")).is_none());
@@ -971,11 +992,17 @@ mod tests {
         let mut ctx = IndexedCatalogContext::new();
         ctx.insert_table_columns(
             tref("t"),
-            TableColumns::from_pairs(vec![(IdentKey::new("c"), id_v1)]),
+            TableColumns::from_pairs(vec![(
+                IdentKey::new_as("c", crate::dialect::NameKind::Column),
+                id_v1,
+            )]),
         );
         ctx.insert_table_columns(
             tref("t"),
-            TableColumns::from_pairs(vec![(IdentKey::new("c"), id_v2)]),
+            TableColumns::from_pairs(vec![(
+                IdentKey::new_as("c", crate::dialect::NameKind::Column),
+                id_v2,
+            )]),
         );
         let cols = ctx.resolve_table_columns(&tref("t")).unwrap();
         assert_eq!(cols.by_position, vec![id_v2]);

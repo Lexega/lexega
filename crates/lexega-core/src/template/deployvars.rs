@@ -384,9 +384,13 @@ fn emit_marker(
         kind: PlaceholderKind::EnvVar,
         origin: marker.name.to_string(),
         source_position: marker.start,
-        render_start: start,
-        render_end: out.len(),
-        placeholder_text: emitted,
+        emissions: vec![crate::lexer::token::Span {
+            start: start as u32,
+            end: out.len() as u32,
+        }],
+        stand_in: Some(emitted),
+        // The output holds the marker's own text
+        written: None,
     });
 }
 
@@ -434,7 +438,10 @@ mod tests {
         let r = &prep.placeholders[0];
         assert_eq!(r.kind, PlaceholderKind::EnvVar);
         assert_eq!(r.origin, "ELT_DB");
-        assert_eq!(&prep.sql[r.render_start..r.render_end], "ELT_DB");
+        assert_eq!(
+            &prep.sql[r.emissions[0].start as usize..r.emissions[0].end as usize],
+            "ELT_DB"
+        );
     }
 
     #[test]
@@ -467,7 +474,10 @@ mod tests {
         assert!(matches!(prep.sql, Cow::Borrowed(_)));
         assert_eq!(prep.placeholders.len(), 1);
         let r = &prep.placeholders[0];
-        assert_eq!(&prep.sql[r.render_start..r.render_end], "${awsKey}");
+        assert_eq!(
+            &prep.sql[r.emissions[0].start as usize..r.emissions[0].end as usize],
+            "${awsKey}"
+        );
     }
 
     #[test]

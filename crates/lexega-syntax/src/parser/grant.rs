@@ -208,8 +208,14 @@ fn try_parse_revoke_shape(p: &mut Parser<'_>) -> ParseResult<AstRevokeShape> {
 
 fn parse_privilege_grant_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeGrantBody> {
     let privileges = parse_privilege_list(p)?;
-    expect_keyword(p, Keyword::On, "ON")?;
-    let objects = parse_privilege_objects(p, &privileges)?;
+    // Redshift's system permissions, granted to a role with no `ON`: on
+    // the cluster.
+    let (objects, implied_securable) = if peek_two_lexemes_eq(p, "TO", "ROLE") {
+        (Vec::new(), Some(crate::ast::AstImpliedSecurable::Server))
+    } else {
+        expect_keyword(p, Keyword::On, "ON")?;
+        (parse_privilege_objects(p, &privileges)?, None)
+    };
     expect_keyword(p, Keyword::To, "TO")?;
     let grantees = parse_grantee_list(p)?;
     let for_operations = consume_for_operations(p);
@@ -218,7 +224,7 @@ fn parse_privilege_grant_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeGra
     Ok(AstPrivilegeGrantBody {
         privileges,
         objects,
-        implied_securable: None,
+        implied_securable,
         grantees,
         with_grant_option,
         grantor,
@@ -228,8 +234,13 @@ fn parse_privilege_grant_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeGra
 
 fn parse_privilege_revoke_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeRevokeBody> {
     let privileges = parse_privilege_list(p)?;
-    expect_keyword(p, Keyword::On, "ON")?;
-    let objects = parse_privilege_objects(p, &privileges)?;
+    // Redshift's system permissions, revoked from a role with no `ON`.
+    let (objects, implied_securable) = if peek_two_lexemes_eq(p, "FROM", "ROLE") {
+        (Vec::new(), Some(crate::ast::AstImpliedSecurable::Server))
+    } else {
+        expect_keyword(p, Keyword::On, "ON")?;
+        (parse_privilege_objects(p, &privileges)?, None)
+    };
     expect_keyword(p, Keyword::From, "FROM")?;
     let grantees = parse_grantee_list(p)?;
     let for_operations = consume_for_operations(p);
@@ -237,7 +248,7 @@ fn parse_privilege_revoke_body(p: &mut Parser<'_>) -> ParseResult<AstPrivilegeRe
     Ok(AstPrivilegeRevokeBody {
         privileges,
         objects,
-        implied_securable: None,
+        implied_securable,
         grantees,
         grantor,
         for_operations,
@@ -279,6 +290,7 @@ fn parse_privilege_objects(
             kind_span: None,
             name_span,
             function_signature: None,
+            class: None,
         });
         if !peek_token_kind(p, TokenKind::Punctuation(Punctuation::Comma)) {
             return Ok(objects);
@@ -881,6 +893,7 @@ fn parse_grant_object_list(p: &mut Parser<'_>) -> ParseResult<Vec<AstGrantObject
             kind_span: None,
             name_span,
             function_signature,
+            class: None,
         });
     }
     Ok(objects)
@@ -997,6 +1010,7 @@ fn parse_grant_object(p: &mut Parser<'_>) -> ParseResult<AstGrantObject> {
         kind_span,
         name_span,
         function_signature,
+        class: None,
     })
 }
 
@@ -1072,52 +1086,24 @@ fn take_kind(
 // ---------------------------------------------------------------------------
 
 fn parse_function_signature(p: &mut Parser<'_>) -> ParseResult<AstFunctionSignature> {
-    let lparen = consume_one(p)?;
-    let mut args: Vec<AstFunctionArgType> = Vec::new();
-    if !peek_token_kind(p, TokenKind::Punctuation(Punctuation::RParen)) {
-        loop {
-            let arg = parse_function_arg_type(p)?;
-            args.push(arg);
-            if peek_token_kind(p, TokenKind::Punctuation(Punctuation::Comma)) {
-                consume_one(p)?;
-                continue;
-            }
-            break;
-        }
-    }
-    let rparen = expect_punctuation(p, Punctuation::RParen, ")")?;
+    let signature = p.parse_routine_signature()?;
+    let params = signature.params.map_err(|text| {
+        ParseError::new(
+            text.span,
+            ParseErrorKind::InvalidStatement {
+                message: "Expected each argument as [mode] [name] type".to_string(),
+            },
+        )
+    })?;
     Ok(AstFunctionSignature {
-        lparen_span: lparen.span,
-        rparen_span: rparen.span,
-        args,
-    })
-}
-
-fn parse_function_arg_type(p: &mut Parser<'_>) -> ParseResult<AstFunctionArgType> {
-    // Argument type tokens are mostly Identifier (NUMBER, VARCHAR, STRING).
-    // We accept any sequence of identifier-like tokens and length specs
-    // until we hit `,` or `)`.
-    let first = p
-        .peek_non_trivia()
-        .ok_or_else(|| eof_err(p, "argument type"))?;
-    let start = first.span.start;
-    let mut end = first.span.end;
-
-    // Consume identifier-like tokens.
-    while let Some(tok) = p.peek_non_trivia() {
-        if matches!(
-            tok.kind,
-            TokenKind::Punctuation(Punctuation::Comma)
-                | TokenKind::Punctuation(Punctuation::RParen)
-        ) {
-            break;
-        }
-        let consumed = p.advance().expect_invariant("peek confirmed");
-        end = consumed.span.end;
-    }
-
-    Ok(AstFunctionArgType {
-        span: Span { start, end },
+        lparen_span: signature.lparen_span,
+        rparen_span: signature.rparen_span,
+        args: params
+            .iter()
+            .map(|param| AstFunctionArgType {
+                span: param.type_span.unwrap_or(param.span),
+            })
+            .collect(),
     })
 }
 
@@ -1301,19 +1287,6 @@ pub(crate) fn expect_keyword<'a>(
             label,
             tok.lexeme(p.source)
         );
-        return Err(invalid_stmt(tok.span, msg));
-    }
-    Ok(p.advance().expect_invariant("peek confirmed"))
-}
-
-fn expect_punctuation<'a>(
-    p: &mut Parser<'a>,
-    punc: Punctuation,
-    label: &str,
-) -> ParseResult<&'a Token> {
-    let tok = p.peek_non_trivia().ok_or_else(|| eof_err(p, label))?;
-    if !matches!(tok.kind, TokenKind::Punctuation(pk) if pk == punc) {
-        let msg = format!("Expected {}, found '{}'", label, tok.lexeme(p.source));
         return Err(invalid_stmt(tok.span, msg));
     }
     Ok(p.advance().expect_invariant("peek confirmed"))

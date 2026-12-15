@@ -145,6 +145,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::Delete
         | K::Merge
         | K::MultiInsert
+        | K::MssqlReceive
         | K::BqAssert
         | K::Assert => C::Query,
 
@@ -461,6 +462,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::Continue
         | K::Assign
         | K::Null
+        | K::Async
         | K::Await
         | K::Cancel
         | K::Goto
@@ -504,6 +506,9 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::CreateIndex
         | K::AlterIndex
         | K::PgDropIndex
+        | K::CreateStatistics
+        | K::AlterStatistics
+        | K::DropStatistics
         | K::CreateSynonym
         | K::CreateSequence
         | K::AlterSequence
@@ -538,6 +543,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::AlterFunction
         | K::AlterRoutine
         | K::DropFunction
+        | K::DropRoutine
         | K::CreateExternalFunction
         | K::CreateTrigger
         | K::AlterTrigger
@@ -545,6 +551,7 @@ pub fn category_of_kind(kind: StatementKind) -> RuleCategory {
         | K::PgCreateTrigger
         | K::PgAlterTrigger
         | K::PgDropTrigger
+        | K::PgCreateEventTrigger
         | K::PgAlterTableTriggerState
         | K::CreateMysqlTrigger
         | K::MssqlDropTrigger

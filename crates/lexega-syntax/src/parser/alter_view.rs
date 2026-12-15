@@ -127,7 +127,13 @@ fn materialized_action_of(action: AstAlterViewAction) -> AstAlterMaterializedVie
             options_span,
             options_list_span,
         },
-        V::RenameTo { action_span } => M::RenameTo { action_span },
+        V::RenameTo {
+            action_span,
+            new_name_span,
+        } => M::RenameTo {
+            action_span,
+            new_name_span,
+        },
         V::SetSecure { action_span } => M::SetSecure { action_span },
         V::UnsetSecure { action_span } => M::UnsetSecure { action_span },
         V::SetComment { action_span } => M::SetComment { action_span },
@@ -135,6 +141,30 @@ fn materialized_action_of(action: AstAlterViewAction) -> AstAlterMaterializedVie
         V::SetTag { action_span, tags } => M::SetTag { action_span, tags },
         V::UnsetTag { action_span, tags } => M::UnsetTag { action_span, tags },
         V::OwnerTo { principal } => M::OwnerTo { principal },
+        V::SetTblProperties {
+            set_span,
+            tblproperties_span,
+            properties_span,
+            properties,
+        } => M::SetTblProperties {
+            set_span,
+            tblproperties_span,
+            properties_span,
+            properties,
+        },
+        V::UnsetTblProperties {
+            unset_span,
+            tblproperties_span,
+            if_exists_span,
+            keys_span,
+            keys,
+        } => M::UnsetTblProperties {
+            unset_span,
+            tblproperties_span,
+            if_exists_span,
+            keys_span,
+            keys,
+        },
         V::AlterColumnSetOptions { .. }
         | V::SetChangeTracking { .. }
         | V::SetAggregationPolicy { .. }
@@ -236,14 +266,7 @@ impl<'a> Parser<'a> {
             self.recovery_errors.truncate(errors);
             self.idx = first;
         }
-        // Both are kept for the whole script, so they are found in all its
-        // tokens.
-        self.next_terminator(first);
-        self.end_written_after(first);
-        let all = self.tokens;
-        self.tokens = all.get(..end).unwrap_or(all);
-        let action = read(self);
-        self.tokens = all;
+        let action = self.with_hard_limit(end, |p| read(p));
         Ok((action?, None))
     }
 
@@ -344,7 +367,7 @@ impl<'a> Parser<'a> {
         if let Some((named @ (N::Distribution | N::RowLevelSecurity | N::RefreshSchedule), past)) =
             self.named_table_action_lead(i)
         {
-            return self.named_action_end(i, past, named);
+            return self.named_action_end(i, past, named).map(|(end, _)| end);
         }
         if let Some(k) = self.any_words_end(i, &[&["ALTER"], &["MODIFY"]]) {
             return self
@@ -825,7 +848,10 @@ impl<'a> Parser<'a> {
         };
         Ok(AstAlterViewAction {
             span: action_span,
-            kind: AstAlterViewActionKind::RenameTo { action_span },
+            kind: AstAlterViewActionKind::RenameTo {
+                action_span,
+                new_name_span: name_span,
+            },
         })
     }
 
@@ -1010,9 +1036,23 @@ impl<'a> Parser<'a> {
                 });
             }
 
-            // SET TBLPROPERTIES (…) — Databricks; kept as the remainder below.
+            // SET TBLPROPERTIES (…) — Databricks
             if lexeme.eq_ignore_ascii_case("TBLPROPERTIES") {
-                self.record_option_list_secrets(self.idx + 1);
+                let list = self.tblproperties_list(false);
+                let list_start = self.current_span().start;
+                let end = self.consume_alter_view_balanced()?;
+                return Ok(AstAlterViewAction {
+                    span: Span { start, end },
+                    kind: AstAlterViewActionKind::SetTblProperties {
+                        set_span,
+                        tblproperties_span: Some(list.keyword),
+                        properties_span: Span {
+                            start: list_start,
+                            end,
+                        },
+                        properties: list.entries,
+                    },
+                });
             }
 
             // SET ( option = value, ... ) — PostgreSQL
@@ -1093,9 +1133,34 @@ impl<'a> Parser<'a> {
     fn parse_alter_view_unset_action(&mut self) -> ParseResult<AstAlterViewAction> {
         let unset_tok = self.advance().expect_invariant("UNSET consumed after peek");
         let start = unset_tok.span.start;
+        let unset_span = Some(unset_tok.span);
 
         if let Some(tok) = self.peek_non_trivia() {
             let lexeme = tok.lexeme(self.source);
+
+            // UNSET TBLPROPERTIES [IF EXISTS] (…) — Databricks
+            if lexeme.eq_ignore_ascii_case("TBLPROPERTIES") {
+                let list = self.tblproperties_list(true);
+                let list_start = self.current_span().start;
+                let end = self.consume_alter_view_balanced()?;
+                return Ok(AstAlterViewAction {
+                    span: Span { start, end },
+                    kind: AstAlterViewActionKind::UnsetTblProperties {
+                        unset_span,
+                        tblproperties_span: Some(list.keyword),
+                        if_exists_span: list.if_exists,
+                        keys_span: Span {
+                            start: list_start,
+                            end,
+                        },
+                        keys: list
+                            .entries
+                            .into_iter()
+                            .map(|entry| entry.key_span)
+                            .collect(),
+                    },
+                });
+            }
 
             // UNSET SECURE — Snowflake
             if lexeme.eq_ignore_ascii_case("SECURE") {

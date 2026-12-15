@@ -919,7 +919,19 @@ rules:
                         exists: true
                     - value_literal:
                         not_in_list: [credential_dummies, credential_references]
-
+        # A Snowflake secret's value (`CREATE SECRET … PASSWORD = '…'`).
+        - all_of:
+            - kind:
+                in: [create_secret, alter_secret]
+            - ddl.secret.properties:
+                exists:
+                  all_of:
+                    - key.normalized:
+                        in: [PASSWORD]
+                    - value_literal:
+                        exists: true
+                    - value_literal:
+                        not_in_list: [credential_dummies, credential_references]
   - id: CRED-APIKEY-LEAK
     risk_level: critical
     message: "Hardcoded API key, token, or cloud secret detected (API key, access token, OAuth client secret, or cloud-storage secret key). Store secrets in a secrets manager or storage integration, not in SQL code."
@@ -987,7 +999,31 @@ rules:
                 exists: true
             - ddl.storage_credential.provider.variant.access_key_id:
                 not_in_list: [credential_dummies, credential_references]
-
+        # A Snowflake secret's value (`CREATE SECRET … PASSWORD = '…'`).
+        - all_of:
+            - kind:
+                in: [create_secret, alter_secret]
+            - ddl.secret.properties:
+                exists:
+                  all_of:
+                    - key.normalized:
+                        in: [SECRET_STRING, OAUTH_REFRESH_TOKEN]
+                    - value_literal:
+                        exists: true
+                    - value_literal:
+                        not_in_list: [credential_dummies, credential_references]
+        # A connection's `OPTIONS (… bearer_token '…')` or OAuth client
+        # secret (Databricks HTTP connections).
+        - all_of:
+            - kind: { in: [create_connection, alter_connection] }
+            - ddl.connection.options:
+                exists:
+                  all_of:
+                    - key: { in: [bearer_token, client_secret] }
+                    - value_literal:
+                        exists: true
+                    - value_literal:
+                        not_in_list: [credential_dummies, credential_references]
   - id: PG-LO-FILE-ACCESS
     risk_level: critical
     message: "PostgreSQL large-object file access: `lo_export` writes a large object to a file on the database server and `lo_import` reads a server file into one. With superuser (or pg_write_server_files / pg_read_server_files) this writes or reads any file the server process can — `~/.ssh/authorized_keys` is the classic persistent foothold. Move files through the client (psql `\\lo_export` / `\\lo_import`) instead."
@@ -1008,7 +1044,7 @@ rules:
 
   - id: MYSQL-UDF-SONAME
     risk_level: critical
-    message: "MySQL function loaded from a shared library (`CREATE FUNCTION … SONAME 'lib'`): the library's code runs inside the server process with its privileges. Libraries such as lib_mysqludf_sys expose shell execution to SQL. Remove the statement unless the library is a vetted, installed plugin."
+    message: "Function loaded from a shared library (MySQL `CREATE FUNCTION … SONAME 'lib'`, PostgreSQL `CREATE FUNCTION … LANGUAGE C AS 'lib'`): the library's code runs inside the server process with its privileges. Libraries such as lib_mysqludf_sys expose shell execution to SQL. Remove the statement unless the library is a vetted, installed plugin or extension."
     triggers:
       all_of:
         - kind: create_function
@@ -1296,6 +1332,17 @@ rules:
   # embedded-auth pattern even when the value is injected at deploy time.
   # ALTER STAGE is deliberately absent — SNW-STG-CRED-CHG (high) already
   # owns credential changes on an existing stage.
+        # A Snowflake secret's value (`CREATE SECRET … PASSWORD = '…'`).
+        - all_of:
+            - kind:
+                in: [create_secret, alter_secret]
+            - ddl.secret.properties:
+                exists:
+                  all_of:
+                    - key.normalized:
+                        in: [PASSWORD, SECRET_STRING, OAUTH_REFRESH_TOKEN]
+                    - value_literal:
+                        in_list: credential_dummies
   - id: CRED-INLINE-AUTH
     risk_level: low
     message: "Authentication is written inline in the statement (CREDENTIALS = (...), or Databricks' WITH (CREDENTIAL (...))). Even with injected values, inline auth bypasses the platform's managed mechanism — prefer a storage integration (Snowflake), an attached IAM role (Redshift) or a storage credential or external location (Databricks) so credentials never travel through SQL text."
@@ -2175,8 +2222,7 @@ rules:
     triggers:
       all_of:
         - kind: create_user
-        - ddl.principal.password_literal:
-            exists: true
+        - ddl.principal.password_set: true
         - ddl.principal.snowflake_user.must_change_password: false
 
   - id: SNW-AGGPOL-NEW
@@ -3715,30 +3761,14 @@ rules:
     message: "Cross join between {witness.left.name.raw} and {witness.right.name.raw} on a catalog-attested cartesian product of {witness.cartesian_estimate} rows. May cause performance issues on large tables. [Catalog-enhanced]"
     triggers:
       all_of:
-        - any_of:
-            - query.scopes:
+        - query.scopes:
+            each:
+              joins:
                 each:
-                  joins:
-                    each:
-                      all_of:
-                        - kind: cross
-                        - cartesian_estimate:
-                            gte: 10000000
-            - query.scopes:
-                each:
-                  where_predicates:
-                    each:
-                      all_of:
-                        - root.kind: subquery
-                        # The cross join is the witness, as in the first arm.
-                        - root.subquery.inner_facts.scopes:
-                            each:
-                              joins:
-                                each:
-                                  all_of:
-                                    - kind: cross
-                                    - cartesian_estimate:
-                                        gte: 10000000
+                  all_of:
+                    - kind: cross
+                    - cartesian_estimate:
+                        gte: 10000000
         - query.reads_table:
             none:
               table.name.normalized:
@@ -3874,18 +3904,43 @@ rules:
                 - site: merge_on
                 - name.normalized: { in: [rand, random, randn, uniform, uuid, uuid_string, random_uuid, gen_random_uuid, newid, newsequentialid] }
 
-  - id: DML-WRITE-LIMIT-UNORDERED
-    risk_level: low
-    message: "The query this statement writes from has LIMIT without ORDER BY. Which rows it keeps is not fixed, so each run can write different rows."
+  - id: DML-MERGE-WHEN-RANDOM
+    risk_level: medium
+    message: "A WHEN … AND condition of this MERGE calls a function that returns a new value each time it runs. Which rows the branch updates, deletes or inserts changes from one run to the next."
     triggers:
       all_of:
-        - kind: { in: [insert, create_table, merge] }
+        - kind: merge
+        - query.function_calls:
+            exists:
+              all_of:
+                - site: merge_when
+                - name.normalized: { in: [rand, random, randn, uniform, uuid, uuid_string, random_uuid, gen_random_uuid, newid, newsequentialid] }
+
+  - id: DML-WRITE-LIMIT-UNORDERED
+    risk_level: low
+    message: "The query this statement writes from has LIMIT without ORDER BY, or orders its rows by a random value such as rand(). Which rows it keeps is not fixed, so each run can write different rows."
+    triggers:
+      all_of:
+        - any_of:
+            - kind: { in: [insert, create_table, merge] }
+            # `SELECT … INTO` makes the table it fills.
+            - all_of:
+                - kind: select
+                - query.writes_table: { exists: { access_kind: created } }
         - query.scopes:
             exists:
               all_of:
                 - limit: { exists: true }
-                - order_by:
-                    count: { eq: 0 }
+                - any_of:
+                    - order_by:
+                        count: { eq: 0 }
+                    # Ordered by a value each run draws anew.
+                    - order_by:
+                        exists:
+                          expr.func_call.name.normalized: { in: [rand, random, randn, uniform, uuid, uuid_string, random_uuid, gen_random_uuid, newid, newsequentialid] }
+                # Which rows an EXISTS sees does not change whether any exist.
+                - not:
+                    kind: exists_subquery
 
   - id: Q-NULL-NOTIN
     risk_level: high
@@ -4491,6 +4546,24 @@ rules:
         - ddl.new_owner:
             exists: true
 
+  - id: DBX-RECIPIENT-OWNER-CHG
+    risk_level: medium
+    message: "OWNER TO makes {ddl.new_owner.name.raw} the owner of the Delta Sharing recipient. The new owner has full control of it. Verify that this is authorized."
+    triggers:
+      all_of:
+        - kind: dbx_alter_recipient
+        - ddl.new_owner:
+            exists: true
+
+  - id: DBX-PROVIDER-OWNER-CHG
+    risk_level: medium
+    message: "OWNER TO makes {ddl.new_owner.name.raw} the owner of the Delta Sharing provider. The new owner has full control of it. Verify that this is authorized."
+    triggers:
+      all_of:
+        - kind: dbx_alter_provider
+        - ddl.new_owner:
+            exists: true
+
   - id: DBX-SCHEMA-PREDOPT-CHG
     risk_level: info
     message: "Schema predictive optimization setting changed. This affects automatic optimization behavior for objects in the schema."
@@ -5004,6 +5077,7 @@ rules:
                   - call_proc_call
                   - routine_argument
                   - job_step
+                  - own_session_argument
         - dynamic_sql_calls:
             exists:
               all_of:
@@ -5053,7 +5127,7 @@ rules:
     risk_level: low
     message: "DROP FUNCTION detected. Function definition removed. Verify no dependencies."
     triggers:
-      kind: drop_function
+      kind: { in: [drop_function, drop_routine] }
 
 
   - id: PROC-NEW
@@ -5089,6 +5163,7 @@ rules:
                   - call_proc_call
                   - routine_argument
                   - job_step
+                  - own_session_argument
         - dynamic_sql_calls:
             exists:
               all_of:
@@ -5298,7 +5373,7 @@ rules:
     triggers:
       all_of:
         - kind:
-            in: [create_table, alter_table]
+            in: [create_table, clone_table, alter_table]
         - ddl.table.data_retention_days:
             eq: 0
         - not:
@@ -5557,7 +5632,7 @@ rules:
     message: "INSERT OVERWRITE, or a REPLACE WHERE whose condition holds for every row, replaces every row of {query.writes_table.0.table.canonical}: rows the inserted query does not return are deleted."
     triggers:
       all_of:
-        - kind: insert
+        - kind: { in: [insert, multi_insert] }
         - query.overwrite: table
 
   - id: DBX-LOAD-OVERWRITE
@@ -5589,7 +5664,7 @@ rules:
     message: "CREATE OR REPLACE TABLE replaces any table of that name: every row it holds is dropped."
     triggers:
       all_of:
-        - kind: create_table
+        - kind: { in: [create_table, clone_table] }
         - ddl.options.or_replace: true
         - not:
             ddl.options.temporary: true
@@ -5759,25 +5834,43 @@ rules:
     risk_level: high
     message: "Table property delta.deletedFileRetentionDuration is set below 7 days (168 hours). A VACUUM with no RETAIN clause takes its retention from this property, so it then deletes data files that time travel, RESTORE and running readers may still need."
     triggers:
-      all_of:
-        - kind: { in: [alter_table, create_table] }
-        - ddl.table.properties:
-            exists:
-              all_of:
-                - key: delta.deletedfileretentionduration
-                - value_hours: { lt: 168 }
+      any_of:
+        - all_of:
+            - kind: { in: [alter_table, create_table, clone_table] }
+            - ddl.table.properties:
+                exists:
+                  all_of:
+                    - key: delta.deletedfileretentionduration
+                    - value_hours: { lt: 168 }
+        # A materialized view's table, by its view's properties.
+        - all_of:
+            - kind: { in: [alter_materialized_view, create_materialized_view] }
+            - ddl.view.properties:
+                exists:
+                  all_of:
+                    - key: delta.deletedfileretentionduration
+                    - value_hours: { lt: 168 }
 
   - id: DBX-TBL-LOGRET-LOW
     risk_level: medium
     message: "Table property delta.logRetentionDuration is set below 30 days (720 hours), the default. The table keeps its history for less time, so time travel and RESTORE reach fewer versions."
     triggers:
-      all_of:
-        - kind: { in: [alter_table, create_table] }
-        - ddl.table.properties:
-            exists:
-              all_of:
-                - key: delta.logretentionduration
-                - value_hours: { lt: 720 }
+      any_of:
+        - all_of:
+            - kind: { in: [alter_table, create_table, clone_table] }
+            - ddl.table.properties:
+                exists:
+                  all_of:
+                    - key: delta.logretentionduration
+                    - value_hours: { lt: 720 }
+        # A materialized view's table, by its view's properties.
+        - all_of:
+            - kind: { in: [alter_materialized_view, create_materialized_view] }
+            - ddl.view.properties:
+                exists:
+                  all_of:
+                    - key: delta.logretentionduration
+                    - value_hours: { lt: 720 }
 
   - id: DBX-TBL-APPENDONLY-OFF
     risk_level: medium
@@ -5811,15 +5904,26 @@ rules:
     risk_level: medium
     message: "Table property pipelines.reset.allowed is set to true or removed. A full refresh of the pipeline can then clear the table and rebuild it from its sources."
     triggers:
-      all_of:
-        - kind: alter_table
-        - ddl.table.properties:
-            exists:
-              all_of:
-                - key: pipelines.reset.allowed
-                - any_of:
-                    - unset: true
-                    - value_normalized: "TRUE"
+      any_of:
+        - all_of:
+            - kind: alter_table
+            - ddl.table.properties:
+                exists:
+                  all_of:
+                    - key: pipelines.reset.allowed
+                    - any_of:
+                        - unset: true
+                        - value_normalized: "TRUE"
+        # A materialized view a pipeline refreshes, by its view's properties.
+        - all_of:
+            - kind: alter_materialized_view
+            - ddl.view.properties:
+                exists:
+                  all_of:
+                    - key: pipelines.reset.allowed
+                    - any_of:
+                        - unset: true
+                        - value_normalized: "TRUE"
 
   - id: DBX-EXPECT-DROP-ROW
     risk_level: low
@@ -5882,7 +5986,7 @@ rules:
     message: "SHALLOW CLONE created. Shallow clones share underlying data files with the source table — they do not duplicate data. If the source table is VACUUM'd or dropped, the clone may become unreadable. Prefer DEEP CLONE for durable, independent copies."
     triggers:
       all_of:
-        - kind: create_table
+        - kind: clone_table
         - ddl.table.clone.kind: shallow
 
   - id: INFO-TBL-CLONE
@@ -5890,7 +5994,7 @@ rules:
     message: "Table cloned. A Snowflake clone and a Databricks SHALLOW CLONE share the source's data files until one of them changes. A Databricks DEEP CLONE copies them."
     triggers:
       all_of:
-        - kind: create_table
+        - kind: clone_table
         - ddl.table.clone.kind:
             in: [shallow, deep, standard]
 
@@ -6041,6 +6145,14 @@ rules:
                 - value_normalized:
                     in: ["FALSE"]
 
+  - id: DBX-TBL-HISTORY-TRUNC
+    risk_level: high
+    message: "DROP FEATURE … TRUNCATE HISTORY removes the table's history older than 24 hours. After it, time travel and RESTORE can't reach earlier versions of the table."
+    triggers:
+      all_of:
+        - kind: alter_table
+        - ddl.table.history_truncated: true
+
   - id: DBX-VACUUM-LOWRET
     risk_level: high
     message: "VACUUM with retention period below 7 days (168 hours), from its RETAIN clause or, where it has none, from the table's delta.deletedFileRetentionDuration set earlier in the script. This may delete data files needed for time travel or concurrent operations, leading to data loss or query failures."
@@ -6068,6 +6180,21 @@ rules:
     triggers:
       all_of:
         - kind: dbx_describe_history
+
+  - id: DBX-REFRESH-FULL
+    risk_level: medium
+    message: "REFRESH ... FULL recomputes every row of the streaming table or materialized view from its source. A streaming table keeps rows its source has since dropped until then: a full refresh loses them. Verify the source still holds every row the table needs."
+    triggers:
+      all_of:
+        - kind: refresh
+        - ddl.options.full_refresh: true
+
+  - id: INFO-DBX-VOL-UNDROP
+    risk_level: info
+    message: "Volume recovered using UNDROP. A previously dropped volume and its files are restored, with the grants they had."
+    triggers:
+      all_of:
+        - kind: undrop_volume
 
   - id: INFO-DBX-TBL-REPAIR
     risk_level: info
@@ -6268,7 +6395,7 @@ rules:
                   all_of:
                     - correlated: true
                     - kind:
-                        in: [in_subquery, not_in_subquery]
+                        in: [in_subquery, not_in_subquery, any, all]
 
 
   - id: Q-AGG-NONDET
@@ -6292,45 +6419,6 @@ rules:
               window_functions:
                 each:
                   deterministic: false
-
-  - id: Q-NONDET
-    risk_level: medium
-    message: "Query contains non-deterministic elements. Results may vary between executions."
-    triggers:
-      all_of:
-        # Aggregates and window functions of a scope are Q-AGG-NONDET's and
-        # Q-WIN-NONDET's.
-        - any_of:
-            - query.scopes:
-                each:
-                  projections:
-                    each:
-                      all_of:
-                        - expr.kind: subquery
-                        - expr.subquery.inner_facts.scopes:
-                            each:
-                              any_of:
-                                - aggregates:
-                                    each:
-                                      deterministic: false
-                                - window_functions:
-                                    each:
-                                      deterministic: false
-            - query.scopes:
-                each:
-                  where_predicates:
-                    each:
-                      all_of:
-                        - root.kind: subquery
-                        - root.subquery.inner_facts.scopes:
-                            each:
-                              any_of:
-                                - aggregates:
-                                    each:
-                                      deterministic: false
-                                - window_functions:
-                                    each:
-                                      deterministic: false
 
   - id: Q-WIN-MULTIPART
     risk_level: low
@@ -6670,29 +6758,14 @@ rules:
         each:
           where_predicates:
             each:
-              any_of:
-                - null_effects:
-                    each:
-                      all_of:
-                        - inequality_compared: true
-                        - null_addressed: false
-                        - inner_join_key_protected: false
-                        - column.nullability.kind:
-                            in: [derived_nullable, unknown]
-                - all_of:
-                    - root.kind: subquery
-                    - root.subquery.inner_facts.scopes:
-                        exists:
-                          where_predicates:
-                            exists:
-                              null_effects:
-                                each:
-                                  all_of:
-                                    - inequality_compared: true
-                                    - null_addressed: false
-                                    - inner_join_key_protected: false
-                                    - column.nullability.kind:
-                                        in: [derived_nullable, unknown]
+              null_effects:
+                each:
+                  all_of:
+                    - inequality_compared: true
+                    - null_addressed: false
+                    - inner_join_key_protected: false
+                    - column.nullability.kind:
+                        in: [derived_nullable, unknown]
 
   - id: Q-NULL-EQ
     risk_level: high
@@ -6703,25 +6776,12 @@ rules:
         each:
           where_predicates:
             each:
-              any_of:
-                - null_effects:
-                    each:
-                      all_of:
-                        - null_literal_operators:
-                            contains_any: [eq, lt, lt_eq, gt, gt_eq]
-                        - null_addressed: false
-                - all_of:
-                    - root.kind: subquery
-                    - root.subquery.inner_facts.scopes:
-                        exists:
-                          where_predicates:
-                            exists:
-                              null_effects:
-                                each:
-                                  all_of:
-                                    - null_literal_operators:
-                                        contains_any: [eq, lt, lt_eq, gt, gt_eq]
-                                    - null_addressed: false
+              null_effects:
+                each:
+                  all_of:
+                    - null_literal_operators:
+                        contains_any: [eq, lt, lt_eq, gt, gt_eq]
+                    - null_addressed: false
 
   - id: Q-JOIN-FKVIOL-CENH
     risk_level: medium
@@ -6805,7 +6865,7 @@ rules:
     message: "Temporal predicate detected using CURRENT_DATE/CURRENT_TIMESTAMP. Results change daily, affecting cache hit rates."
     triggers:
       all_of:
-        - kind: { in: [select, set_select] }
+        - kind: { in: [select, set_select, declare_cursor] }
         - query.temporal_gating_expressions:
             each:
               kind: function_call
@@ -6832,7 +6892,7 @@ rules:
                 - any_of:
                     - joins:
                         exists:
-                          right_source: { neq: correlated_table_function }
+                          right_source: { not_in: [correlated_table_function, values] }
                     - all_of:
                         - joins:
                             exists:
@@ -7046,7 +7106,7 @@ rules:
     message: "Write statement touches more than one schema."
     triggers:
       all_of:
-        - kind: { in: [delete, update, insert, merge] }
+        - kind: { in: [delete, update, insert, merge, multi_insert] }
         - query.schemas_touched:
             count: { gt: 1 }
 
@@ -7055,14 +7115,14 @@ rules:
     message: "Write statement affects more than one table."
     triggers:
       all_of:
-        - kind: { in: [delete, update, insert, merge] }
+        - kind: { in: [delete, update, insert, merge, multi_insert] }
         - query.writes_table:
             count: { gte: 2 }
 
   # A table named by IDENTIFIER(:p) whose value the check is not given.
   - id: DML-WRITE-TARGET-UNKNOWN
     risk_level: high
-    message: "Lexega can't tell which table this statement writes, so no policy or exception scoped to tables applies to it. Write the table's full name, and send the value of any IDENTIFIER parameter with the statement."
+    message: "Lexega can't tell which catalog table this statement writes, so no policy or exception scoped to tables applies to it. The name is computed when the statement runs, leaves out a database or schema the session gives, or is a path to files written as a table. Write the table's full name, send the value of any IDENTIFIER parameter with the statement, or write to a catalog table instead of a path."
     triggers:
       query.writes_table:
         each:
@@ -7075,7 +7135,7 @@ rules:
     message: "Table hint NOLOCK or READUNCOMMITTED allows reading uncommitted data. Queries may return phantom rows, partially-written rows, or miss rows entirely. This is NOT a free performance optimization."
     triggers:
       all_of:
-        - kind: { in: [select, set_select, insert, update, delete, merge] }
+        - kind: { in: [select, set_select, declare_cursor, insert, update, delete, merge] }
         - query.table_hints:
             each:
               kind: { in: [nolock, read_uncommitted] }
@@ -7085,7 +7145,7 @@ rules:
     message: "Table hint TABLOCKX or XLOCK requests exclusive locks, blocking all concurrent readers and writers. This can cause severe contention and deadlocks in production workloads."
     triggers:
       all_of:
-        - kind: { in: [select, set_select, insert, update, delete, merge] }
+        - kind: { in: [select, set_select, declare_cursor, insert, update, delete, merge] }
         - query.table_hints:
             each:
               kind: { in: [tablockx, xlock] }
@@ -7095,7 +7155,7 @@ rules:
     message: "INDEX hint forces a specific index, overriding the query optimizer. The forced index may become stale as data distribution changes, or may be dropped/renamed, causing query failures."
     triggers:
       all_of:
-        - kind: { in: [select, set_select, insert, update, delete, merge] }
+        - kind: { in: [select, set_select, declare_cursor, insert, update, delete, merge] }
         - query.table_hints:
             each:
               kind: index
@@ -7105,7 +7165,7 @@ rules:
     message: "T-SQL table hint detected. Table hints override default locking and query plan behavior. Ensure hints are intentional and reviewed during code changes."
     triggers:
       all_of:
-        - kind: { in: [select, set_select, insert, update, delete, merge] }
+        - kind: { in: [select, set_select, declare_cursor, insert, update, delete, merge] }
         - query.table_hints:
             each: {}
 
@@ -7114,7 +7174,7 @@ rules:
     message: "FORCESCAN forces a full table or index scan, bypassing index seeks. Unless intentional for analytics workloads, this typically degrades performance on large tables."
     triggers:
       all_of:
-        - kind: { in: [select, set_select, insert, update, delete, merge] }
+        - kind: { in: [select, set_select, declare_cursor, insert, update, delete, merge] }
         - query.table_hints:
             each:
               kind: forcescan
@@ -7124,7 +7184,7 @@ rules:
     message: "FORCESEEK forces the optimizer to use an index seek. While generally safe, this overrides the optimizer's cost-based decision and may degrade performance when a scan would be more efficient."
     triggers:
       all_of:
-        - kind: { in: [select, set_select, insert, update, delete, merge] }
+        - kind: { in: [select, set_select, declare_cursor, insert, update, delete, merge] }
         - query.table_hints:
             each:
               kind: forceseek
@@ -8945,6 +9005,7 @@ rules:
                         - call_proc_call
                         - routine_argument
                         - job_step
+                        - own_session_argument
 
   - id: DYNSQL-CONCAT
     risk_level: critical
@@ -9001,6 +9062,7 @@ rules:
                         - call_proc_call
                         - routine_argument
                         - job_step
+                        - own_session_argument
 
   - id: DYNSQL-PARAM-CLEAN
     risk_level: info
@@ -9281,7 +9343,7 @@ rules:
 
   - id: MSSQL-AGENTJOB-CMDEXEC
     risk_level: critical
-    message: "SQL Agent job step created or changed with @subsystem = 'CmdExec'. A CmdExec step runs an arbitrary operating-system command under the SQL Server Agent service account (or a proxy), giving SQL-level access an OS-command channel that bypasses xp_cmdshell controls. It is a primary persistence and lateral-movement vector. Verify the command, the proxy account, and who can create or run the job."
+    message: "SQL Agent job step created or changed with @subsystem = 'CmdExec', 'PowerShell' or 'ActiveScripting'. Such a step runs an operating-system command or script under the SQL Server Agent service account (or a proxy), giving SQL-level access an OS-command channel that bypasses xp_cmdshell controls. It is a primary persistence and lateral-movement vector. Verify the command, the proxy account, and who can create or run the job."
     triggers:
       all_of:
         - kind: mssql_exec
@@ -9291,7 +9353,16 @@ rules:
             exists:
               all_of:
                 - parameter: subsystem
-                - value_literal: cmdexec
+                - value_literal: { in: [cmdexec, powershell, activescripting] }
+
+  - id: MSSQL-OLE-AUTOMATION
+    risk_level: critical
+    message: "OLE Automation procedure creates or drives a COM object (sp_OACreate, sp_OAMethod, sp_OAGetProperty, sp_OASetProperty). A COM object such as WScript.Shell or Scripting.FileSystemObject runs operating-system commands, reads and writes files, and calls the network as the SQL Server service account, an xp_cmdshell-equivalent channel. Verify the object, the methods called, and who can run the code."
+    triggers:
+      all_of:
+        - kind: mssql_exec
+        - mssql_exec.procedure_name:
+            in: [sp_oacreate, sp_oamethod, sp_oagetproperty, sp_oasetproperty]
 
   - id: MSSQL-XP-FILESYSTEM
     risk_level: high
@@ -9364,7 +9435,8 @@ rules:
       all_of:
         - kind: mssql_exec
         - mssql_exec.procedure_name: sp_send_dbmail
-        # Named, or far enough along a positional list to reach either.
+        # Named, or far enough along a positional list to reach either:
+        # @file_attachments is the tenth parameter, @query the eleventh.
         - mssql_exec.args:
             exists:
               any_of:
@@ -9374,7 +9446,7 @@ rules:
                     - name:
                         exists: false
                     - position:
-                        gte: 11
+                        gte: 9
 
   - id: MSSQL-SRVROLE-MEMBER-ADD
     risk_level: high
@@ -9482,8 +9554,7 @@ rules:
     triggers:
       all_of:
         - kind: mssql_alter_login
-        - ddl.principal.password_literal:
-            exists: true
+        - ddl.principal.password_set: true
 
   - id: MSSQL-LOGIN-CHG
     risk_level: low

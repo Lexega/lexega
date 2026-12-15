@@ -3380,8 +3380,10 @@ fn column_unknown_under(sql: &str, dialect_name: &str) -> bool {
 
 #[test]
 fn a_bare_word_is_a_column_of_the_catalog_unless_the_dialect_documents_it_as_a_function() {
-    let accounts = "analytics.public.accounts";
-    let stamped = "analytics.public.stamped";
+    // The catalog's tables as it declares them: MySQL and BigQuery compare
+    // a table's name as written, the other dialects fold either spelling.
+    let accounts = "ANALYTICS.PUBLIC.ACCOUNTS";
+    let stamped = "ANALYTICS.PUBLIC.STAMPED";
     let mut wrong = Vec::new();
     for (dialect, sql, raised) in [
         // The documented bare functions are not columns to look for.
@@ -3592,6 +3594,8 @@ fn a_read_before_the_create_or_after_the_drop_is_still_of_an_unknown_table() {
 
 #[test]
 fn the_columns_a_created_relation_declares_are_its_columns() {
+    // The catalog's tables as it declares them: MySQL and BigQuery compare
+    // a table's name as written, the other dialects fold either spelling.
     let snowflake = lexega_core::dialect::snowflake;
     for (dialect, sql, rules) in [
         (
@@ -3606,7 +3610,7 @@ fn the_columns_a_created_relation_declares_are_its_columns() {
         ),
         (
             snowflake(),
-            "CREATE VIEW s.zz_v (a, b) AS SELECT id, email FROM analytics.public.customers; \
+            "CREATE VIEW s.zz_v (a, b) AS SELECT id, email FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              SELECT a, nope FROM s.zz_v",
             &["CAT-COL-UNKNOWN"][..],
         ),
@@ -3620,72 +3624,72 @@ fn the_columns_a_created_relation_declares_are_its_columns() {
         // A `CREATE … AS SELECT` has the columns its select list names.
         (
             snowflake(),
-            "CREATE TABLE s.zz_ct AS SELECT id FROM analytics.public.customers; \
+            "CREATE TABLE s.zz_ct AS SELECT id FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              SELECT nope FROM s.zz_ct",
             &["CAT-COL-UNKNOWN"][..],
         ),
         (
             snowflake(),
-            "CREATE TABLE s.zz_ct AS SELECT id AS a, c.email FROM analytics.public.customers c; \
+            "CREATE TABLE s.zz_ct AS SELECT id AS a, c.email FROM ANALYTICS.PUBLIC.CUSTOMERS c; \
              SELECT a, email FROM s.zz_ct",
             &[][..],
         ),
         // A star gives the columns of the tables it reads, where they are known.
         (
             snowflake(),
-            "CREATE TABLE s.zz_ct AS SELECT * FROM analytics.public.customers; \
+            "CREATE TABLE s.zz_ct AS SELECT * FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              SELECT nope FROM s.zz_ct",
             &["CAT-COL-UNKNOWN"][..],
         ),
         (
             snowflake(),
-            "CREATE TABLE s.zz_ct AS SELECT c.* FROM analytics.public.customers c; \
+            "CREATE TABLE s.zz_ct AS SELECT c.* FROM ANALYTICS.PUBLIC.CUSTOMERS c; \
              SELECT email FROM s.zz_ct",
             &[][..],
         ),
         // In each dialect, as it writes names.
         (
             lexega_core::dialect::mysql(),
-            "CREATE TABLE s.zz_ct SELECT id, `Email` AS e2 FROM analytics.public.customers; \
+            "CREATE TABLE s.zz_ct SELECT id, `Email` AS e2 FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              SELECT id, E2 FROM s.zz_ct",
             &[][..],
         ),
         (
             lexega_core::dialect::databricks(),
-            "CREATE OR REPLACE TABLE s.zz_ct AS SELECT id, email FROM analytics.public.customers; \
+            "CREATE OR REPLACE TABLE s.zz_ct AS SELECT id, email FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              SELECT ID, email FROM s.zz_ct",
             &[][..],
         ),
         (
             lexega_core::dialect::postgres(),
-            "CREATE TABLE s.zz_ct AS SELECT id AS \"Mixed\" FROM analytics.public.customers; \
+            "CREATE TABLE s.zz_ct AS SELECT id AS \"Mixed\" FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              SELECT \"Mixed\" FROM s.zz_ct",
             &[][..],
         ),
         // An alias written as a string names no column as written.
         (
             snowflake(),
-            "CREATE TABLE s.zz_ct AS SELECT id AS 'a b' FROM analytics.public.customers; \
+            "CREATE TABLE s.zz_ct AS SELECT id AS 'a b' FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              SELECT nope FROM s.zz_ct",
             &[][..],
         ),
         // An item with no name written is a column no other name matches.
         (
             snowflake(),
-            "CREATE TABLE s.zz_src AS SELECT id + 1 FROM analytics.public.customers; \
+            "CREATE TABLE s.zz_src AS SELECT id + 1 FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              CREATE TABLE s.zz_ct AS SELECT * FROM s.zz_src; SELECT nope FROM s.zz_ct",
             &["CAT-COL-UNKNOWN"][..],
         ),
         (
             snowflake(),
-            "CREATE TABLE s.zz_ct AS SELECT id + 1 FROM analytics.public.customers; \
+            "CREATE TABLE s.zz_ct AS SELECT id + 1 FROM ANALYTICS.PUBLIC.CUSTOMERS; \
              SELECT nope FROM s.zz_ct",
             &["CAT-COL-UNKNOWN"][..],
         ),
         // A table made like another has its columns.
         (
             snowflake(),
-            "CREATE TABLE s.zz_src LIKE analytics.public.customers; \
+            "CREATE TABLE s.zz_src LIKE ANALYTICS.PUBLIC.CUSTOMERS; \
              CREATE TABLE s.zz_ct AS SELECT * FROM s.zz_src; SELECT nope FROM s.zz_ct",
             &["CAT-COL-UNKNOWN"][..],
         ),

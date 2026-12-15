@@ -59,6 +59,9 @@ pub struct EventPlan {
     pub enable_state: Option<EventEnableState>,
     /// A `RENAME TO` clause is present (ALTER only).
     pub rename_present: bool,
+    /// The name a `RENAME TO` clause gives the event, with where it is
+    /// written.
+    pub renamed_to: Option<(String, Span)>,
     /// A `DO <stmt>` body is present (rebinds the scheduled SQL on ALTER).
     pub body_present: bool,
     pub node_id: NodeId,
@@ -101,6 +104,7 @@ pub fn lower_create_event_to_plan(s: &AstCreateEvent, source: &str) -> EventPlan
         on_completion_preserve: s.on_completion_preserve,
         enable_state: Some(s.enable_state),
         rename_present: false,
+        renamed_to: None,
         body_present: s.body_stmt.is_some(),
         node_id: s.node_id,
         span: s.span,
@@ -120,6 +124,9 @@ pub fn lower_alter_event_to_plan(s: &AstAlterEvent, source: &str) -> EventPlan {
         on_completion_preserve: false,
         enable_state: s.enable_state,
         rename_present: s.rename_present,
+        renamed_to: s
+            .rename_to
+            .and_then(|span| span_text(source, span).map(|name| (name, span))),
         body_present: s.body_stmt.is_some(),
         node_id: s.node_id,
         span: s.span,

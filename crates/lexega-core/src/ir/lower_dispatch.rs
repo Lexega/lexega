@@ -11,7 +11,7 @@
 //! [`super::lower_ddl::lower_ddl_stmt`] (non-query DDL arms) behind a
 //! single facade. The match enumerates every `AstStmt` variant
 //! explicitly — adding a new statement type forces a deliberate
-//! routing decision (Rel / Opaque / Ddl); there is no `_ =>` arm.
+//! routing decision (Rel / Opaque / Session / Ddl); there is no `_ =>` arm.
 //!
 //! # Routing
 //!
@@ -34,6 +34,10 @@
 //!   **Separator** (`GoBatchSeparator`). Each returns
 //!   [`LowerError::opaque`] with [`OpaqueReason::NonSelectTopLevel`];
 //!   callers under permissive strict-mode treat this as "no plan".
+//!
+//! - **Session** — a statement that sets the session (`ALTER SESSION`,
+//!   PostgreSQL's and MySQL's `SET`), which its session plan reads. It
+//!   returns the same error, and changes no relation.
 //!
 //! - **Ddl** — every other `AstStmt` variant. Routed
 //!   through [`lower_ddl_stmt`]; the resulting
@@ -63,17 +67,17 @@ use super::types::SessionContext;
 /// Under [`super::strict::StrictMode::Permissive`] the function returns
 /// `Err` only for the six opaque and separator arms (`OpaqueContent` /
 /// `ClauseFragment` / `JinjaPlaceholder` / `JinjaConditionalStmt` /
-/// `Error` / `GoBatchSeparator`); query-bearing and DDL arms always
+/// `Error` / `GoBatchSeparator`) and the session arms (`ALTER SESSION`,
+/// PostgreSQL's and MySQL's `SET`); query-bearing and DDL arms always
 /// succeed (opaque sub-trees become [`super::plan::RelPlan::Opaque`]
 /// terminals inside the lowered tree).
 pub fn lower_stmt(stmt: &AstStmt, inputs: &IrLowerInputs) -> Result<LoweredStatement, LowerError> {
     match route(stmt) {
         StatementRoute::Relational => lower_via_rel(stmt, inputs),
         StatementRoute::Ddl => lower_via_ddl(stmt, inputs),
-        StatementRoute::Opaque | StatementRoute::Separator => Err(LowerError::opaque(
-            stmt.span(),
-            OpaqueReason::NonSelectTopLevel,
-        )),
+        StatementRoute::Opaque | StatementRoute::Separator | StatementRoute::Session => Err(
+            LowerError::opaque(stmt.span(), OpaqueReason::NonSelectTopLevel),
+        ),
     }
 }
 
@@ -89,6 +93,9 @@ pub(crate) enum StatementRoute {
     Opaque,
     /// No lowering: a batch separator, which runs nothing.
     Separator,
+    /// No lowering here: a statement that sets the session, which its
+    /// session plan reads. It changes no relation.
+    Session,
 }
 
 /// The lowering [`lower_stmt`] gives `stmt`: every `AstStmt` variant is
@@ -98,6 +105,7 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
     match stmt {
         AstStmt::Select(_)
         | AstStmt::Perform(_)
+        | AstStmt::MssqlReceive(_)
         | AstStmt::SetSelect(_)
         | AstStmt::ValuesQuery(_)
         | AstStmt::PipeQuery(_)
@@ -125,6 +133,61 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
             crate::ast::PgCopySubject::Query(..) => StatementRoute::Relational,
             crate::ast::PgCopySubject::Table(_) => StatementRoute::Ddl,
         },
+
+        // An unload, an export, a cache or a directory write reads its own
+        // query (a table's is `SELECT * FROM` it): its tables are read
+        // through the query as a SELECT's are.
+        AstStmt::CopyIntoLocation { source, .. } => match source {
+            Ok(_) => StatementRoute::Relational,
+            Err(_) => StatementRoute::Ddl,
+        },
+        AstStmt::Unload { source, .. } => match source {
+            Ok(_) => StatementRoute::Relational,
+            Err(_) => StatementRoute::Ddl,
+        },
+        AstStmt::BqExportData(_) => StatementRoute::Relational,
+        // A Cortex search service reads the query it indexes.
+        AstStmt::CreateCortexSearchService(service) => match service.query {
+            Some(Ok(_)) => StatementRoute::Relational,
+            Some(Err(_)) | None => StatementRoute::Ddl,
+        },
+        // A load inserts the rows its source reads into its target.
+        AstStmt::CopyIntoTable { .. } => StatementRoute::Relational,
+        AstStmt::CacheTable(cache) => match cache.query {
+            Some(_) => StatementRoute::Relational,
+            None => StatementRoute::Ddl,
+        },
+        AstStmt::DbxCommand(command) => {
+            use crate::ast::AstDbxCommandKind as K;
+            match &command.kind {
+                K::CacheSelect { .. }
+                | K::InsertDirectory {
+                    source: Some(_), ..
+                } => StatementRoute::Relational,
+                K::InsertDirectory { source: None, .. }
+                | K::Tag { .. }
+                | K::CreateWidget { .. }
+                | K::RemoveWidget { .. }
+                | K::ClearCache
+                | K::ConvertToDelta { .. }
+                | K::Reorg { .. }
+                | K::Sync { .. }
+                | K::Generate { .. }
+                | K::CreateBloomFilterIndex { .. }
+                | K::DropBloomFilterIndex { .. }
+                | K::CreateRecipient { .. }
+                | K::AlterRecipient { .. }
+                | K::AlterProvider { .. }
+                | K::Analyze { .. }
+                | K::FsckRepair { .. }
+                | K::RepairPrivileges { .. }
+                | K::LoadData { .. }
+                | K::CreatePolicy { .. }
+                | K::DropPolicy { .. }
+                | K::ListResources { .. }
+                | K::AddResource { .. } => StatementRoute::Ddl,
+            }
+        }
 
         // `DECLARE c CURSOR FOR <query>` — always wraps a parsed
         // inner query; routes Rel via `LowerCtx::lower_stmt`'s
@@ -179,13 +242,10 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::Error { .. } => StatementRoute::Opaque,
         // A client's command line: `:r` runs a file not read here.
         AstStmt::SqlcmdCommand { .. } => StatementRoute::Opaque,
-        // A body's statement no statement parser read, kept as written as
-        // an assignment that has no assignment operator.
-        AstStmt::Assign {
-            assign_op_span: None,
-            ..
-        } => StatementRoute::Opaque,
         AstStmt::GoBatchSeparator { .. } => StatementRoute::Separator,
+        AstStmt::AlterSession(_) | AstStmt::MysqlSet(_) | AstStmt::PgSet(_) => {
+            StatementRoute::Session
+        }
 
         // ---- DDL arms ----
         // Every non-Rel non-Opaque `AstStmt` variant. Closed-enum
@@ -228,7 +288,6 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::AlterSchema(_)
         | AstStmt::AlterSequence(_)
         | AstStmt::AlterSessionPolicy(_)
-        | AstStmt::AlterSession(_)
         | AstStmt::AlterStage(_)
         | AstStmt::AlterStorageCredential(_)
         | AstStmt::AlterStorageIntegration(_)
@@ -240,7 +299,12 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::AlterVolume(_)
         | AstStmt::AlterWarehouse(_)
         | AstStmt::AnalyzeStmt(_)
+        | AstStmt::UpdateStatistics(_)
+        | AstStmt::CreateStatistics(_)
+        | AstStmt::DropStatistics(_)
+        | AstStmt::AlterStatistics(_)
         | AstStmt::Assign { .. }
+        | AstStmt::Async { .. }
         | AstStmt::Await { .. }
         | AstStmt::BeginTransaction { .. }
         | AstStmt::Block(_)
@@ -255,8 +319,6 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::BqDropSearchIndex(_)
         | AstStmt::BqDropSnapshotTable(_)
         | AstStmt::BqDropVectorIndex(_)
-        | AstStmt::DbxCommand(_)
-        | AstStmt::BqExportData(_)
         | AstStmt::BqExportModel(_)
         | AstStmt::BqLoadData(_)
         | AstStmt::MysqlLoadData(_)
@@ -265,7 +327,6 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::AlterEvent(_)
         | AstStmt::CreateMysqlTrigger(_)
         | AstStmt::Break { .. }
-        | AstStmt::CacheTable(_)
         | AstStmt::Call { .. }
         | AstStmt::Cancel { .. }
         | AstStmt::CaseStmt(_)
@@ -273,10 +334,7 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::CommentOn(_)
         | AstStmt::Commit { .. }
         | AstStmt::Continue { .. }
-        | AstStmt::CopyIntoLocation { .. }
-        | AstStmt::Unload { .. }
         | AstStmt::RedshiftCopy { .. }
-        | AstStmt::CopyIntoTable { .. }
         | AstStmt::CreateAggregationPolicy(_)
         | AstStmt::CreateApiIntegration(_)
         | AstStmt::CreateNotificationIntegration(_)
@@ -308,6 +366,7 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::CreateNetworkPolicy(_)
         | AstStmt::CreatePasswordPolicy(_)
         | AstStmt::CreatePgTrigger(_)
+        | AstStmt::PgCreateEventTrigger(_)
         | AstStmt::CreatePipe(_)
         | AstStmt::CreateProcedure(_)
         | AstStmt::CreateProjectionPolicy(_)
@@ -402,7 +461,6 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::MssqlPrint(_)
         | AstStmt::MssqlRaiserror(_)
         | AstStmt::MssqlSetOption(_)
-        | AstStmt::MysqlSet(_)
         | AstStmt::MysqlUnlockTables(_)
         | AstStmt::MssqlThrow(_)
         | AstStmt::MssqlTryCatch(_)
@@ -430,6 +488,7 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::PgDeallocate(_)
         | AstStmt::PgDiscard(_)
         | AstStmt::PgDropExtension(_)
+        | AstStmt::PgAlterExtension(_)
         | AstStmt::PgDropIndex(_)
         | AstStmt::PgDropOwned(_)
         | AstStmt::DropPrincipal(_)
@@ -445,7 +504,6 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::PgPublication(_)
         | AstStmt::PgReassignOwned(_)
         | AstStmt::Refresh(_)
-        | AstStmt::PgSet(_)
         | AstStmt::PgSubscription(_)
         | AstStmt::PgUnlisten(_)
         | AstStmt::PipeChain { .. }
@@ -498,7 +556,6 @@ pub(crate) fn route(stmt: &AstStmt) -> StatementRoute {
         | AstStmt::AlterNotebook(_)
         | AstStmt::CreateSemanticView(_)
         | AstStmt::AlterSemanticView(_)
-        | AstStmt::CreateCortexSearchService(_)
         | AstStmt::AlterCortexSearchService(_)
         | AstStmt::CreateApplication(_)
         | AstStmt::AlterApplication(_)
@@ -562,7 +619,12 @@ fn place_relation_target(
     if let Some(target) = plan.target.as_mut() {
         let at_run_time = crate::ir::utils::slice_span(source, target.span)
             .is_some_and(crate::ir::utils::written_at_run_time);
-        if !at_run_time {
+        // A table the session holds takes no part from it.
+        let held = match target.scope {
+            crate::ir::ddl_plan::NameScope::Session => true,
+            crate::ir::ddl_plan::NameScope::Catalog => false,
+        };
+        if !at_run_time && !held {
             session.place(&mut target.db, &mut target.schema);
         }
     }
@@ -598,6 +660,7 @@ pub(crate) fn names_a_relation(kind: crate::facts::identity::ObjectKind) -> bool
         | ObjectKind::Routine
         | ObjectKind::Trigger
         | ObjectKind::Stage
+        | ObjectKind::StoragePath
         | ObjectKind::FileFormat
         | ObjectKind::Pipe
         | ObjectKind::Flow
@@ -651,6 +714,7 @@ pub(crate) fn names_a_relation(kind: crate::facts::identity::ObjectKind) -> bool
         | ObjectKind::AnonymousFunction
         | ObjectKind::Datashare
         | ObjectKind::Index
+        | ObjectKind::Statistics
         | ObjectKind::Group
         | ObjectKind::ExternalSchema
         | ObjectKind::FailoverGroup

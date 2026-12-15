@@ -548,6 +548,13 @@ impl<'a> Printer<'a> {
         self.syntax_arena.map(|arena| arena.get_array_subscript(id))
     }
 
+    pub fn get_array_slice(
+        &self,
+        id: crate::syntax::SyntaxArraySliceId,
+    ) -> Option<&'a crate::syntax::SyntaxArraySlice> {
+        self.syntax_arena.map(|arena| arena.get_array_slice(id))
+    }
+
     pub fn get_at_time_zone(
         &self,
         id: crate::syntax::SyntaxAtTimeZoneId,
@@ -1601,6 +1608,17 @@ impl<'a> Printer<'a> {
                 break;
             }
 
+            // A word written apart from the word before it stays apart: a
+            // gap token is not glued into the text before it
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            let joins = self.output.chars().next_back().is_some_and(word)
+                && self.source[token.span.start as usize..]
+                    .chars()
+                    .next()
+                    .is_some_and(word);
+            if joins {
+                self.space();
+            }
             // Emit this token with appropriate casing based on token type
             // Keywords get keyword casing, identifiers get identifier casing
             if matches!(token.kind, crate::lexer::TokenKind::Keyword(_)) {
@@ -1666,9 +1684,22 @@ impl<'a> Printer<'a> {
                 } else if !self.output.ends_with(' ') && !self.output.ends_with('\n') {
                     self.output.push(' ');
                 }
-                self.output.push_str(line_comment_text(text));
+                let printed = line_comment_text(text);
+                self.output.push_str(printed);
                 self.at_line_start = false;
-                self.end_line_as_required(); // MANDATORY - line comment extends to EOL
+                // A `--` comment ending in a backslash, in a dialect that runs
+                // one on past a backslash and a line feed, ended at a CR LF:
+                // that break stays, as a bare line feed would run it on.
+                if self.dialect().dash_comment_continues_after_backslash()
+                    && printed.ends_with('\\')
+                    && self.line_break == LineBreak::Lf
+                {
+                    self.output.push_str(LineBreak::Crlf.as_str());
+                    self.line_position = 0;
+                    self.at_line_start = true;
+                } else {
+                    self.end_line_as_required(); // MANDATORY - line comment extends to EOL
+                }
             }
             TriviaKind::BlockComment => {
                 // Block comments: space before (if not at line start), text, trailing space/newline
@@ -1715,6 +1746,27 @@ impl<'a> Printer<'a> {
                 self.output.push_str(text.trim());
                 self.output.push(' '); // Always add trailing space for consistency
                 self.at_line_start = false;
+            }
+            TriviaKind::JinjaRawTag => {
+                // As written, set apart only where the source sets it apart:
+                // inside a SQL string, the text beside it is the string's.
+                let bytes = self.source.as_bytes();
+                let spaced = |b: Option<&u8>| b.is_some_and(u8::is_ascii_whitespace);
+                if self.at_line_start {
+                    self.write_indent();
+                } else if spaced(start.checked_sub(1).and_then(|at| bytes.get(at)))
+                    && !self.output.ends_with(' ')
+                    && !self.output.ends_with('\n')
+                {
+                    self.output.push(' ');
+                }
+                self.output.push_str(text);
+                self.at_line_start = false;
+                match bytes.get(end) {
+                    Some(b'\n' | b'\r') => self.newline(),
+                    next if spaced(next) => self.output.push(' '),
+                    Some(_) | None => {}
+                }
             }
             TriviaKind::MysqlVersionComment => {
                 // MySQL version comments /*!50100 ... */: preserve like block comments.
@@ -2700,6 +2752,7 @@ impl<'a> Printer<'a> {
                 TriviaKind::LineComment
                 | TriviaKind::BlockComment
                 | TriviaKind::JinjaComment
+                | TriviaKind::JinjaRawTag
                 | TriviaKind::MysqlVersionComment
                 | TriviaKind::PsqlMetaCommand(_)
                 | TriviaKind::ClientDelimiter

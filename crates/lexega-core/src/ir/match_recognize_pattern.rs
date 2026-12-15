@@ -415,7 +415,7 @@ impl<'a> Parser<'a> {
             }
             // Not followed by `(` — treat `PERMUTE` as a regular symbol.
         }
-        let key = IdentKey::new(raw);
+        let key = IdentKey::new_as(raw, crate::dialect::NameKind::TableAlias);
         // Span of the symbol within the pattern source.
         let symbol_span = Span {
             start: self.pattern_span.start.saturating_add(start as u32),

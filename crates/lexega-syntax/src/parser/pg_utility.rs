@@ -20,18 +20,23 @@
 //! keyword casing and spacing.
 
 use crate::ast::types::{
-    AstAlterPgTrigger, AstAlterSequence, AstAlterType, AstAnalyzeStmt, AstColumnRef, AstCommentOn,
-    AstCreateExtension, AstCreateIndex, AstCreatePgTrigger, AstCreateSequence, AstCreateType,
-    AstDoBlock, AstDropPgTrigger, AstExpr, AstIdentifier, AstObjectRef, AstStmt, AstVacuum,
-    PgAlterTriggerAction, PgCascadeRestrict, PgDeferrableMode, PgForEachMode, PgReferencingEntry,
-    PgTriggerEvent, PgTriggerEventKind, PgTriggerTiming,
+    AstAlterExtensionAction, AstAlterPgTrigger, AstAlterSequence, AstAlterType, AstAnalyzeStmt,
+    AstColumnRef, AstCommentOn, AstCreateExtension, AstCreateIndex, AstCreatePgTrigger,
+    AstCreateSequence, AstCreateType, AstDoBlock, AstDropPgTrigger, AstExpr, AstExtensionMember,
+    AstIdentifier, AstObjectRef, AstPgAlterExtension, AstStmt, AstVacuum, PgAlterTriggerAction,
+    PgCascadeRestrict, PgDeferrableMode, PgForEachMode, PgReferencingEntry, PgTriggerEvent,
+    PgTriggerEventKind, PgTriggerTiming,
 };
 use crate::ast::AstOrWord;
 use crate::cst::TokenId;
-use crate::error::{ParseError, ParseErrorKind, ParseResult, ParseResultExt};
+use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResult, ParseResultExt};
 use crate::lexer::{Keyword, LiteralKind, Operator, Punctuation, Span, TokenKind};
-use crate::parser::core::{split_last_part, NamePosition, Parser, StatementContext};
-use crate::parser::principal::{is_bind_reference, is_placeholder_token, LiteralSpelling};
+use crate::parser::core::{
+    ends_statement, split_last_part, NamePosition, Parser, StatementContext,
+};
+use crate::parser::principal::{
+    is_bind_reference, is_placeholder_token, next_non_trivia_idx, LiteralSpelling,
+};
 
 /// How `COMMENT ON` writes an object after its kind.
 #[derive(Debug, Clone, Copy)]
@@ -114,6 +119,29 @@ const WHOLE_COMMENT_KINDS: &[&str] = &[
     "WAREHOUSE",
 ];
 
+/// What follows the object a statement names by its kind
+/// ([`Parser::comment_object_at`]).
+#[derive(Debug, Clone, Copy)]
+enum ObjectEnd {
+    /// `IS`, before a comment (`COMMENT ON`).
+    Is,
+    /// The statement's end (`ALTER EXTENSION … ADD | DROP`): its `;`, the
+    /// input's end, or the next statement's first word where the `;` is
+    /// left out.
+    Statement,
+}
+
+impl ObjectEnd {
+    /// Whether this end is written at token `i`.
+    fn at(self, p: &Parser<'_>, i: usize) -> bool {
+        match self {
+            ObjectEnd::Is => p.word_at(i, "IS"),
+            ObjectEnd::Statement => next_non_trivia_idx(p.tokens, i)
+                .is_none_or(|end| ends_statement(&p.tokens[end]) || p.leads_statement(end)),
+        }
+    }
+}
+
 /// The object of a `COMMENT ON`, as token indexes.
 struct CommentObject {
     /// Its first token.
@@ -126,6 +154,14 @@ struct CommentObject {
     signature_end: Option<usize>,
     /// Past all of it: its `IS`.
     past: usize,
+}
+
+/// A `DO` block's `LANGUAGE` clause ([`Parser::take_do_language`]).
+struct DoLanguage {
+    keyword: crate::cst::TokenId,
+    /// The name as written and the language it names.
+    name: Option<(Span, crate::ast::AstRoutineLanguage)>,
+    end: u32,
 }
 
 impl<'a> Parser<'a> {
@@ -702,6 +738,7 @@ impl<'a> Parser<'a> {
                         kind: crate::ast::AstIdentifierKind::Name,
                         templated: None,
                     },
+                    outer_join_marker: None,
                 },
             })
         })
@@ -735,6 +772,107 @@ impl<'a> Parser<'a> {
     }
 
     // -----------------------------------------------------------------------
+    // ALTER EXTENSION name { UPDATE [TO v] | SET SCHEMA s | ADD obj | DROP obj }
+    // -----------------------------------------------------------------------
+
+    /// PostgreSQL `ALTER EXTENSION name { UPDATE [ TO new_version ] | SET
+    /// SCHEMA new_schema | ADD member_object | DROP member_object }`, its
+    /// `ALTER` the current token. The member is written as `COMMENT ON`
+    /// writes its object ([`Self::comment_object_at`]), the statement's end
+    /// after it.
+    pub(crate) fn try_parse_alter_extension(&mut self) -> ParseResult<AstStmt> {
+        let _depth = self.track_depth("alter_extension")?;
+        self.skip_trivia();
+        let alter = self.expect_keyword(Keyword::Alter)?;
+        self.skip_trivia();
+        if !self.word_at(self.idx, "EXTENSION") {
+            return Err(Self::alter_extension_unread(self.current_span()));
+        }
+        self.advance().expect_invariant("EXTENSION checked above");
+        let name = self.parse_object_name_span()?;
+        self.skip_trivia();
+        let action = if self.word_at(self.idx, "UPDATE") {
+            self.advance().expect_invariant("UPDATE checked above");
+            self.skip_trivia();
+            let to = if self.word_at(self.idx, "TO") {
+                self.advance().expect_invariant("TO checked above");
+                Some(self.take_extension_version()?)
+            } else {
+                None
+            };
+            AstAlterExtensionAction::Update { to }
+        } else if let Some(past) = self.words_end(self.idx, &["SET", "SCHEMA"]) {
+            self.idx = past;
+            AstAlterExtensionAction::SetSchema {
+                schema: self.parse_object_name_span()?,
+            }
+        } else if self.word_at(self.idx, "ADD") || self.word_at(self.idx, "DROP") {
+            let adds = self.word_at(self.idx, "ADD");
+            self.advance().expect_invariant("ADD or DROP checked above");
+            self.skip_trivia();
+            let kind_at = self.idx;
+            let object = self
+                .comment_object_at(kind_at, ObjectEnd::Statement)
+                .ok_or_else(|| Self::alter_extension_unread(self.current_span()))?;
+            let (Some(kind), Some(written), Some(name_span)) = (
+                self.tokens_span(kind_at, object.at),
+                self.tokens_span(object.at, object.past),
+                self.tokens_span(object.at, object.name_end),
+            ) else {
+                return Err(Self::alter_extension_unread(self.current_span()));
+            };
+            self.idx = object.past;
+            let member = AstExtensionMember {
+                kind,
+                object: written,
+                name: object.named.then_some(name_span),
+            };
+            match adds {
+                true => AstAlterExtensionAction::Add(member),
+                false => AstAlterExtensionAction::Drop(member),
+            }
+        } else {
+            return Err(Self::alter_extension_unread(self.current_span()));
+        };
+        let end = self
+            .last_consumed_span()
+            .expect_invariant("the action consumed above")
+            .end;
+        Ok(AstStmt::PgAlterExtension(Box::new(AstPgAlterExtension {
+            node_id: self.id_gen.next(),
+            span: Span {
+                start: alter.start,
+                end,
+            },
+            name,
+            action,
+        })))
+    }
+
+    /// The error for an `ALTER EXTENSION` not written as its grammar gives.
+    fn alter_extension_unread(span: Span) -> ParseError {
+        ParseError::new(
+            span,
+            ParseErrorKind::InvalidStatement {
+                message: "Expected ALTER EXTENSION name { UPDATE [ TO version ] | SET SCHEMA schema | ADD object | DROP object }".to_string(),
+            },
+        )
+    }
+
+    /// The version `ALTER EXTENSION … UPDATE TO` names, an identifier or a
+    /// string, consumed; its span.
+    fn take_extension_version(&mut self) -> ParseResult<Span> {
+        let version = self.peek_non_trivia().filter(|t| {
+            self.can_be_identifier_token(t)
+                || matches!(t.kind, TokenKind::Literal(LiteralKind::String))
+        });
+        match version {
+            Some(_) => Ok(self.advance().expect_invariant("version peeked above").span),
+            None => Err(Self::alter_extension_unread(self.current_span())),
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // COMMENT [IF EXISTS] ON {TABLE|COLUMN|INDEX|...} name IS 'text'
     // -----------------------------------------------------------------------
 
@@ -758,7 +896,7 @@ impl<'a> Parser<'a> {
         let Some(kind_at) = self.comment_on_end(first) else {
             return Err(unread);
         };
-        let Some(object) = self.comment_object_at(kind_at) else {
+        let Some(object) = self.comment_object_at(kind_at, ObjectEnd::Is) else {
             return Err(unread);
         };
         let value_at = object.past + 1;
@@ -799,6 +937,11 @@ impl<'a> Parser<'a> {
                     comment_value_span: comment_value,
                     span,
                 });
+        // The kind its words name, where they are one phrase whole.
+        let kind = self
+            .object_kind_at(kind_at)
+            .filter(|(_, end)| *end == object.at)
+            .map(|(kind, _)| kind);
         self.idx = past;
         Ok(AstStmt::CommentOn(Box::new(AstCommentOn {
             node_id: self.id_gen.next(),
@@ -806,6 +949,7 @@ impl<'a> Parser<'a> {
             syntax_id: Some(syntax_id),
             if_exists: kind_at - first > 2,
             object_kind,
+            kind,
             object: written,
             object_name: object.named.then_some(object_name_span),
             comment_value,
@@ -813,16 +957,17 @@ impl<'a> Parser<'a> {
     }
 
     /// The object of a `COMMENT ON` whose kind starts at `kind_at`, where
-    /// `IS` follows it; nothing is consumed. A kind [`COMMENT_KINDS`] lists
-    /// is written as it says. Any other is one to three words, none of them
+    /// `end` follows it (`IS`; the statement's end for `ALTER EXTENSION …
+    /// ADD | DROP`); nothing is consumed. A kind [`COMMENT_KINDS`] lists is
+    /// written as it says. Any other is one to three words, none of them
     /// starting a statement, or a Snowflake class's dotted name; the kinds
     /// [`WHOLE_COMMENT_KINDS`] lists end it.
-    fn comment_object_at(&mut self, kind_at: usize) -> Option<CommentObject> {
+    fn comment_object_at(&mut self, kind_at: usize, end: ObjectEnd) -> Option<CommentObject> {
         let listed = COMMENT_KINDS
             .iter()
             .find_map(|(words, form)| Some((self.words_end(kind_at, words)?, *form)));
         if let Some((at, form)) = listed {
-            return self.comment_object_after(at, form);
+            return self.comment_object_after(at, form, end);
         }
         if self.starts_statement(kind_at, StatementContext::Recovery) {
             return None;
@@ -832,7 +977,7 @@ impl<'a> Parser<'a> {
             .object_name_end(kind_at)
             .or_else(|| self.is_word_at(kind_at).then_some(kind_at + 1))?;
         for _ in 0..2 {
-            let object = self.comment_object_after(at, CommentForm::Name);
+            let object = self.comment_object_after(at, CommentForm::Name, end);
             let whole = WHOLE_COMMENT_KINDS
                 .iter()
                 .any(|word| self.word_at(at - 1, word));
@@ -844,12 +989,17 @@ impl<'a> Parser<'a> {
             }
             at += 1;
         }
-        self.comment_object_after(at, CommentForm::Name)
+        self.comment_object_after(at, CommentForm::Name, end)
     }
 
-    /// The object written at `at` in `form`, where `IS` follows it; nothing
-    /// is consumed.
-    fn comment_object_after(&mut self, at: usize, form: CommentForm) -> Option<CommentObject> {
+    /// The object written at `at` in `form`, where `end` follows it;
+    /// nothing is consumed.
+    fn comment_object_after(
+        &mut self,
+        at: usize,
+        form: CommentForm,
+        end: ObjectEnd,
+    ) -> Option<CommentObject> {
         let name_end = match form {
             CommentForm::Name
             | CommentForm::Routine
@@ -872,7 +1022,12 @@ impl<'a> Parser<'a> {
             | CommentForm::Number => false,
         };
         let signature_end = match form {
-            CommentForm::Routine => self.parens_end(name_end),
+            // A signature whose arguments do not read leaves the comment
+            // unread.
+            CommentForm::Routine => self
+                .routine_signature_at(name_end)
+                .filter(|signature| signature.params.is_ok())
+                .map(|signature| signature.past),
             CommentForm::Operator => Some(self.parens_end(name_end)?),
             CommentForm::Name
             | CommentForm::OnObject
@@ -885,10 +1040,7 @@ impl<'a> Parser<'a> {
         let past = match form {
             CommentForm::OnObject => {
                 let on = self.words_end(name_end, &["ON"])?;
-                let named = |i: usize| {
-                    self.object_name_end(i)
-                        .filter(|&end| self.word_at(end, "IS"))
-                };
+                let named = |i: usize| self.object_name_end(i).filter(|&past| end.at(self, past));
                 named(on).or_else(|| named(self.words_end(on, &["DOMAIN"])?))?
             }
             CommentForm::UsingMethod => {
@@ -904,7 +1056,7 @@ impl<'a> Parser<'a> {
             | CommentForm::Cast
             | CommentForm::Number => signature_end.unwrap_or(name_end),
         };
-        self.word_at(past, "IS").then_some(CommentObject {
+        end.at(self, past).then_some(CommentObject {
             at,
             name_end,
             named,
@@ -995,6 +1147,38 @@ impl<'a> Parser<'a> {
         })))
     }
 
+    /// A `DO` block's `LANGUAGE` clause at the cursor: its keyword, and its
+    /// name, a word or a string (`LANGUAGE 'plpgsql'`), with the language it
+    /// names. `None`, the cursor unmoved, where no `LANGUAGE` follows.
+    fn take_do_language(&mut self) -> Option<DoLanguage> {
+        self.peek_non_trivia()
+            .filter(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::Language)))?;
+        let keyword_tok = self.advance().expect_invariant("LANGUAGE peeked above");
+        let keyword = self.last_token_id();
+        let mut end = keyword_tok.span.end;
+        let name = self
+            .peek_non_trivia()
+            .filter(|tok| {
+                matches!(
+                    tok.kind,
+                    TokenKind::Identifier { .. } | TokenKind::Keyword(_)
+                ) || tok.kind.is_string_literal()
+            })
+            .map(|tok| {
+                (
+                    tok.span,
+                    crate::parser::scripting::language_named(self, tok),
+                )
+            });
+        if name.is_some() {
+            let name_tok = self
+                .advance()
+                .expect_invariant("language name peeked above");
+            end = name_tok.span.end;
+        }
+        Some(DoLanguage { keyword, name, end })
+    }
+
     pub(crate) fn try_parse_do_block_stmt(&mut self) -> ParseResult<AstStmt> {
         let _depth = self.track_depth("do_block")?;
         let start_span = self.current_span();
@@ -1007,33 +1191,18 @@ impl<'a> Parser<'a> {
         let start = do_tok.span.start;
         let mut end = do_tok.span.end;
 
-        // Optional: LANGUAGE lang (can appear before or after the body in PG,
-        // but before is more common)
+        // Optional: LANGUAGE lang, before the body or after it.
         let mut language_keyword = None;
         let mut language_name_span = None;
         let mut language = None;
-        if let Some(tok) = self.peek_non_trivia() {
-            if matches!(tok.kind, TokenKind::Keyword(Keyword::Language)) {
-                let t = self
-                    .advance()
-                    .ok_or_eof(self.current_span(), vec!["LANGUAGE".to_string()])?;
-                language_keyword = Some(self.last_token_id());
-                end = t.span.end;
-                // Language name
-                if let Some(name_tok) = self.peek_non_trivia() {
-                    if matches!(
-                        name_tok.kind,
-                        TokenKind::Identifier { .. } | TokenKind::Keyword(_)
-                    ) {
-                        let n = self
-                            .advance()
-                            .ok_or_eof(self.current_span(), vec!["language name".to_string()])?;
-                        let lang_span = n.span;
-                        language_name_span = Some(lang_span);
-                        language = Some(lang_span);
-                        end = n.span.end;
-                    }
-                }
+        let mut named_language = None;
+        if let Some(clause) = self.take_do_language() {
+            language_keyword = Some(clause.keyword);
+            end = clause.end;
+            if let Some((name, named)) = clause.name {
+                language_name_span = Some(name);
+                language = Some(name);
+                named_language = Some(named);
             }
         }
 
@@ -1093,50 +1262,21 @@ impl<'a> Parser<'a> {
             }
         }
 
-        // Optional: LANGUAGE lang (can also appear after the body)
         if language_keyword.is_none() {
-            if let Some(tok) = self.peek_non_trivia() {
-                if matches!(tok.kind, TokenKind::Keyword(Keyword::Language)) {
-                    let t = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["LANGUAGE".to_string()])?;
-                    language_keyword = Some(self.last_token_id());
-                    end = t.span.end;
-                    if let Some(name_tok) = self.peek_non_trivia() {
-                        if matches!(
-                            name_tok.kind,
-                            TokenKind::Identifier { .. } | TokenKind::Keyword(_)
-                        ) {
-                            let n = self.advance().ok_or_eof(
-                                self.current_span(),
-                                vec!["language name".to_string()],
-                            )?;
-                            let lang_span = n.span;
-                            language_name_span = Some(lang_span);
-                            language = Some(lang_span);
-                            end = n.span.end;
-                        }
-                    }
+            if let Some(clause) = self.take_do_language() {
+                language_keyword = Some(clause.keyword);
+                end = clause.end;
+                if let Some((name, named)) = clause.name {
+                    language_name_span = Some(name);
+                    language = Some(name);
+                    named_language = Some(named);
                 }
             }
         }
 
         if dollar_body || quoted_at.is_some() {
             // The block's language: PL/pgSQL where none is written.
-            let language = match language {
-                Some(name) => {
-                    let written = self
-                        .source
-                        .get(name.start as usize..name.end as usize)
-                        .unwrap_or("");
-                    crate::ast::AstRoutineLanguage::from_name(
-                        &crate::dialect::normalize_identifier_in(self.dialect, written),
-                        written,
-                        self.dialect,
-                    )
-                }
-                None => crate::ast::AstRoutineLanguage::Sql,
-            };
+            let language = named_language.unwrap_or(crate::ast::AstRoutineLanguage::Sql);
             // A body with no block runs no statement: it is not parsed.
             if let Some((first, closer)) =
                 statements_at.filter(|_| language == crate::ast::AstRoutineLanguage::Sql)
@@ -1990,13 +2130,32 @@ impl<'a> Parser<'a> {
         }
         let alias = alias.map(|(_, alias)| alias);
 
+        // PostgreSQL base type: `(INPUT = f, OUTPUT = g, …)` after the name.
+        let mut properties = Vec::new();
+        if as_keyword.is_none() && alias.is_none() {
+            if let Some(tok) = self.peek_non_trivia() {
+                if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
+                    self.skip_trivia();
+                    let open = self.idx;
+                    let close = self.closing_paren_or_err(open)?;
+                    properties = self.property_list_entries(open);
+                    end = self.tokens[close].span.end;
+                    trailing_span = Some(Span {
+                        start: self.tokens[open].span.start,
+                        end,
+                    });
+                    self.idx = close + 1;
+                }
+            }
+        }
+
         // Optional trailing clause: COMMENT = '...' (Snowflake)
         if let Some(tok) = self.peek_non_trivia() {
             if alias.is_none() && matches!(tok.kind, TokenKind::Keyword(Keyword::Comment)) {
                 let trailing_start = tok.span.start;
                 end = self.consume_to_statement_end(end).end;
                 trailing_span = Some(Span {
-                    start: trailing_start,
+                    start: trailing_span.map_or(trailing_start, |written| written.start),
                     end,
                 });
             }
@@ -2025,6 +2184,7 @@ impl<'a> Parser<'a> {
             type_name,
             body_inner_span,
             alias,
+            properties,
         })))
     }
 
@@ -3209,6 +3369,112 @@ impl<'a> Parser<'a> {
             function_call_parens,
         };
         Ok(AstStmt::CreatePgTrigger(Box::new(ast)))
+    }
+
+    // -----------------------------------------------------------------------
+    // CREATE EVENT TRIGGER name
+    //   ON event
+    //   [WHEN filter_variable IN (filter_value [, ...]) [AND ...]]
+    //   EXECUTE {FUNCTION | PROCEDURE} function_name()
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn try_parse_create_pg_event_trigger_stmt(&mut self) -> ParseResult<AstStmt> {
+        use crate::error::ExpectInvariant;
+        let _depth = self.track_depth("create_pg_event_trigger")?;
+        let start = self.expect_keyword(Keyword::Create)?.start;
+        let event_word = self
+            .peek_non_trivia()
+            .ok_or_eof(self.current_span(), vec!["EVENT".to_string()])?;
+        if !event_word.lexeme(self.source).eq_ignore_ascii_case("EVENT") {
+            return Err(ParseError::new(
+                event_word.span,
+                ParseErrorKind::InvalidStatement {
+                    message: "Expected EVENT TRIGGER after CREATE".to_string(),
+                },
+            ));
+        }
+        self.advance().expect_invariant("EVENT peeked above");
+        self.expect_keyword(Keyword::Trigger)?;
+        let name = self.parse_qualified_name_span()?;
+        self.expect_keyword(Keyword::On)?;
+        let event = self.parse_qualified_name_span()?;
+        let mut filters = Vec::new();
+        let when = self
+            .peek_non_trivia()
+            .is_some_and(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::When)));
+        if when {
+            self.advance().expect_invariant("WHEN peeked above");
+            loop {
+                filters.push(self.pg_event_trigger_filter()?);
+                let and = self
+                    .peek_non_trivia()
+                    .is_some_and(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::And)));
+                if !and {
+                    break;
+                }
+                self.advance().expect_invariant("AND peeked above");
+            }
+        }
+        let (execute_span, function_name, function_args_span, function_call_parens) =
+            self.parse_trigger_execute()?;
+        Ok(AstStmt::PgCreateEventTrigger(Box::new(
+            crate::ast::types::AstPgCreateEventTrigger {
+                node_id: self.id_gen.next(),
+                span: Span {
+                    start,
+                    end: function_call_parens.end,
+                },
+                name,
+                event,
+                filters,
+                execute_span,
+                function_name,
+                function_args_span,
+                function_call_parens,
+            },
+        )))
+    }
+
+    /// One `filter_variable IN (filter_value [, ...])` of an event trigger's
+    /// `WHEN`, each value a string literal.
+    fn pg_event_trigger_filter(
+        &mut self,
+    ) -> ParseResult<crate::ast::types::AstPgEventTriggerFilter> {
+        use crate::error::ExpectInvariant;
+        let variable = self.parse_qualified_name_span()?;
+        self.expect_keyword(Keyword::In)?;
+        self.expect_punct(Punctuation::LParen, "(")?;
+        let mut values = Vec::new();
+        loop {
+            let value = self
+                .peek_non_trivia()
+                .ok_or_eof(self.current_span(), vec!["string literal".to_string()])?;
+            if !matches!(&value.kind, TokenKind::Literal(kind) if kind.is_string()) {
+                return Err(ParseError::new(
+                    value.span,
+                    ParseErrorKind::InvalidStatement {
+                        message: "Expected a string literal in an event trigger's WHEN".to_string(),
+                    },
+                ));
+            }
+            values.push(self.advance().expect_invariant("string peeked above").span);
+            let comma = self
+                .peek_non_trivia()
+                .is_some_and(|tok| matches!(tok.kind, TokenKind::Punctuation(Punctuation::Comma)));
+            if !comma {
+                break;
+            }
+            self.advance().expect_invariant("comma peeked above");
+        }
+        let close = self.expect_punct(Punctuation::RParen, ")")?;
+        Ok(crate::ast::types::AstPgEventTriggerFilter {
+            span: Span {
+                start: variable.start,
+                end: close.end,
+            },
+            variable,
+            values,
+        })
     }
 
     /// Parse BEFORE | AFTER | INSTEAD OF

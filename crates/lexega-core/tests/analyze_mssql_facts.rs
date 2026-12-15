@@ -401,6 +401,8 @@ fn a_databricks_stream_or_table_argument_is_a_read_of_its_table() {
 // one.
 #[test]
 fn a_conversion_type_argument_reads_no_column() {
+    // The catalog's tables as it declares them: MySQL and BigQuery compare
+    // a table's name as written, the other dialects fold either spelling.
     use lexega_core::api::analyze_risk_with_policy_config_and_catalog_index;
     use lexega_core::catalog::{CatalogIndex, CatalogSnapshot};
     let snapshot: CatalogSnapshot = serde_json::from_str(
@@ -435,12 +437,12 @@ fn a_conversion_type_argument_reads_no_column() {
         columns
     };
     let places = [
-        "SELECT {c} AS n FROM zz.dbo.u",
-        "SELECT id FROM zz.dbo.u WHERE {c} = 1",
-        "SELECT id FROM zz.dbo.o WHERE user_id NOT IN (SELECT {c} FROM zz.dbo.u)",
-        "SELECT id FROM zz.dbo.o o WHERE EXISTS (SELECT 1 FROM zz.dbo.u WHERE {c} = o.user_id)",
-        "WITH c AS (SELECT {c} AS n FROM zz.dbo.u) SELECT n FROM c",
-        "SELECT n FROM (SELECT {c} AS n FROM zz.dbo.u) d",
+        "SELECT {c} AS n FROM ZZ.DBO.U",
+        "SELECT id FROM ZZ.DBO.U WHERE {c} = 1",
+        "SELECT id FROM ZZ.DBO.O WHERE user_id NOT IN (SELECT {c} FROM ZZ.DBO.U)",
+        "SELECT id FROM ZZ.DBO.O o WHERE EXISTS (SELECT 1 FROM ZZ.DBO.U WHERE {c} = o.user_id)",
+        "WITH c AS (SELECT {c} AS n FROM ZZ.DBO.U) SELECT n FROM c",
+        "SELECT n FROM (SELECT {c} AS n FROM ZZ.DBO.U) d",
     ];
     let calls = [
         (lexega_core::dialect::mssql(), "CONVERT(INT, {v})"),
@@ -484,6 +486,8 @@ fn a_conversion_type_argument_reads_no_column() {
 // column in a value argument is still one.
 #[test]
 fn a_date_part_or_keyword_argument_reads_no_column() {
+    // The catalog's tables as it declares them: MySQL and BigQuery compare
+    // a table's name as written, the other dialects fold either spelling.
     use lexega_core::api::analyze_risk_with_policy_config_and_catalog_index;
     use lexega_core::catalog::{CatalogIndex, CatalogSnapshot};
     use lexega_core::dialect::{bigquery, databricks, mssql, mysql, postgres, redshift, snowflake};
@@ -523,11 +527,11 @@ fn a_date_part_or_keyword_argument_reads_no_column() {
         (rules, unknown)
     };
     let places = [
-        "SELECT {c} AS n FROM zz.dbo.u",
-        "SELECT id FROM zz.dbo.u WHERE {c} = 1",
-        "SELECT id FROM zz.dbo.o WHERE user_id NOT IN (SELECT {c} FROM zz.dbo.u)",
-        "WITH c AS (SELECT {c} AS n FROM zz.dbo.u) SELECT n FROM c",
-        "SELECT {c} AS k, COUNT(*) AS n FROM zz.dbo.u GROUP BY {c}",
+        "SELECT {c} AS n FROM ZZ.DBO.U",
+        "SELECT id FROM ZZ.DBO.U WHERE {c} = 1",
+        "SELECT id FROM ZZ.DBO.O WHERE user_id NOT IN (SELECT {c} FROM ZZ.DBO.U)",
+        "WITH c AS (SELECT {c} AS n FROM ZZ.DBO.U) SELECT n FROM c",
+        "SELECT {c} AS k, COUNT(*) AS n FROM ZZ.DBO.U GROUP BY {c}",
     ];
     let calls = [
         (snowflake(), "DATEADD(week, 1, {v})"),
@@ -591,11 +595,11 @@ fn a_date_part_or_keyword_argument_reads_no_column() {
     // A row is the dialect's: a word where its dialect has no row is a
     // column.
     let (_, unknown) = analysed(
-        "SELECT GET_FORMAT(DATE, 'USA') AS f, IDENTITY(INT, 1, 1) AS i FROM zz.dbo.u",
+        "SELECT GET_FORMAT(DATE, 'USA') AS f, IDENTITY(INT, 1, 1) AS i FROM ZZ.DBO.U",
         mssql(),
     );
     assert_eq!(unknown, ["DATE"]);
-    let (_, unknown) = analysed("SELECT GET_FORMAT(DATE, 'USA') AS f FROM zz.dbo.u", mysql());
+    let (_, unknown) = analysed("SELECT GET_FORMAT(DATE, 'USA') AS f FROM ZZ.DBO.U", mysql());
     assert_eq!(unknown, Vec::<String>::new());
 }
 

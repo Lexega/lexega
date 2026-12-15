@@ -13,9 +13,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::context::node_metadata::{IdentKey, TableRef};
+use crate::context_fold::RoutinePlace;
 use crate::ir::ddl_plan::{ColumnPlacement, DdlSchemaMutation};
 use crate::ir::normalize::{keys_read_alike, scoped_folding, NameKind, QuotedHandling};
-use crate::ir::normalize_identifier;
+use crate::ir::normalize_identifier_as;
 pub use provider::{
     builtin_provider_names, default_provider, provider_by_name, CatalogProvider, UnquotedIdentCase,
 };
@@ -155,7 +156,7 @@ impl CatalogIdent {
     ///
     /// For provider-aware normalization, use [`key_for`](Self::key_for) instead.
     pub fn key(&self) -> String {
-        normalize_identifier(&self.name)
+        normalize_identifier_as(&self.name, crate::dialect::NameKind::Relation)
     }
 
     /// Get the normalized key using a specific provider's identifier rules.
@@ -163,6 +164,12 @@ impl CatalogIdent {
     /// This is the preferred method when a `CatalogProvider` is available.
     pub fn key_for(&self, provider: &dyn CatalogProvider) -> String {
         provider.normalize_identifier(&self.name)
+    }
+
+    /// The normalized key of a column's name under `provider`'s rules for
+    /// columns.
+    pub fn column_key_for(&self, provider: &dyn CatalogProvider) -> String {
+        provider.normalize_column(&self.name)
     }
 
     /// Get the display name (quotes stripped, original case preserved for quoted identifiers).
@@ -403,7 +410,7 @@ impl CatalogSnapshot {
             } else {
                 continue;
             };
-            let want_col = key(&entry.column);
+            let want_col = provider.normalize_column(&entry.column);
 
             for db in &mut self.databases {
                 if let Some(ref wdb) = want_db {
@@ -420,7 +427,7 @@ impl CatalogSnapshot {
                             continue;
                         }
                         for column in &mut table.columns {
-                            if column.name.key_for(provider) != want_col {
+                            if column.name.column_key_for(provider) != want_col {
                                 continue;
                             }
                             for tag_name in &entry.tag_names {
@@ -534,11 +541,11 @@ impl CatalogSnapshot {
             };
 
             let table = &mut databases[db_idx].schemas[schema_idx].tables[table_idx];
-            let col_key = key(&entry.column);
+            let col_key = provider.normalize_column(&entry.column);
             let col_idx = match table
                 .columns
                 .iter()
-                .position(|c| c.name.key_for(provider) == col_key)
+                .position(|c| c.name.column_key_for(provider) == col_key)
             {
                 Some(i) => i,
                 None => {
@@ -1040,13 +1047,15 @@ impl CatalogIndex {
         // Whether a key was made from a quoted name, the one kind of key the
         // thread's folding decides.
         let mut any_quoted = false;
-        let mut key_of = |ident: &CatalogIdent| {
-            any_quoted |= provider::strip_quoting(ident.name.trim()).1;
-            ident.key_for(&*provider)
-        };
+        // Each name keyed by `key`: a relation's part, or a column's.
+        let mut key_of =
+            |ident: &CatalogIdent, key: fn(&CatalogIdent, &dyn CatalogProvider) -> String| {
+                any_quoted |= provider::strip_quoting(ident.name.trim()).1;
+                key(ident, &*provider)
+            };
 
         for (db_idx, db) in snapshot.databases.iter().enumerate() {
-            let db_key = key_of(&db.name);
+            let db_key = key_of(&db.name, CatalogIdent::key_for);
             if databases_by_key.insert(db_key.clone(), db_idx).is_some() {
                 return Err(CatalogError::DuplicateEntry {
                     kind: "database",
@@ -1055,7 +1064,7 @@ impl CatalogIndex {
             }
 
             for (schema_idx, schema) in db.schemas.iter().enumerate() {
-                let schema_key = key_of(&schema.name);
+                let schema_key = key_of(&schema.name, CatalogIdent::key_for);
                 let schema_map_key = (db_idx, schema_key.clone());
                 if schemas_by_key
                     .insert(schema_map_key.clone(), schema_idx)
@@ -1068,7 +1077,7 @@ impl CatalogIndex {
                 }
 
                 for (table_idx, table) in schema.tables.iter().enumerate() {
-                    let table_key = key_of(&table.name);
+                    let table_key = key_of(&table.name, CatalogIdent::key_for);
                     let table_map_key = (db_idx, schema_idx, table_key.clone());
                     if tables_by_key
                         .insert(table_map_key.clone(), table_idx)
@@ -1089,7 +1098,7 @@ impl CatalogIndex {
                         .push((db_idx, schema_idx, table_idx));
 
                     for (col_idx, col) in table.columns.iter().enumerate() {
-                        let col_key = key_of(&col.name);
+                        let col_key = key_of(&col.name, CatalogIdent::column_key_for);
                         let col_map_key = (db_idx, schema_idx, table_idx, col_key.clone());
                         if columns_by_key.insert(col_map_key, col_idx).is_some() {
                             return Err(CatalogError::DuplicateEntry {
@@ -1180,7 +1189,7 @@ impl CatalogIndex {
             db_idx,
             schema_idx,
             table_idx,
-            column.key_for(&*self.provider),
+            column.column_key_for(&*self.provider),
         ))?;
 
         self.snapshot
@@ -1299,17 +1308,27 @@ impl CatalogIndex {
         table_ref: &TableRef,
         session: &crate::ir::SessionContext,
     ) -> Option<(RelationPlace, &CatalogTable)> {
-        let (db, schema) = crate::ir::span_extract::session_default_parts(table_ref, session);
-        let db = db.map(catalog_spelling);
-        let schema = schema.map(catalog_spelling);
+        let (written_db, written_schema) =
+            crate::ir::span_extract::session_default_parts(table_ref, session);
+        let db = written_db.map(catalog_spelling);
+        let schema = written_schema.map(catalog_spelling);
         let ((db, schema), table) = self.get_table_located(
             db.as_deref(),
             schema.as_deref(),
             &catalog_spelling(&table_ref.name),
         )?;
+        // Where the table is, as the run reads the name: the part as written
+        // or given by the session, the catalog's own where it inferred one
+        // (never the spelling the catalog was asked with).
+        let key = |written: Option<&str>, found: &CatalogIdent| {
+            IdentKey::new_as(
+                written.unwrap_or(&found.name),
+                crate::dialect::NameKind::Relation,
+            )
+        };
         let place = RelationPlace {
-            database: Some(IdentKey::new(&db.name)),
-            schema: Some(IdentKey::new(&schema.name)),
+            database: Some(key(written_db, &db)),
+            schema: Some(key(written_schema, &schema)),
             session_temporary: false,
         };
         Some((place, table))
@@ -1368,20 +1387,25 @@ impl CatalogIndex {
 }
 
 /// `part`, a part of a name as a statement writes it, as the catalog is
-/// asked for it: unquoted where the script's dialect reads the quoted
-/// name as the same name as the unquoted one (PostgreSQL's `"orders"` and
-/// `orders`), as written otherwise.
+/// asked for it: bare where the script's dialect folds the name written
+/// bare and reads the quoted name as that one (PostgreSQL's `"orders"` and
+/// `orders`), so the catalog folds it as its own names; quoted where the
+/// dialect compares it as written (a quoted name that keeps its case, a
+/// MySQL table's name written bare), so the catalog takes it as written.
 fn catalog_spelling(part: &str) -> std::borrow::Cow<'_, str> {
     let trimmed = part.trim();
+    let key = |name: &str| IdentKey::new_as(name, NameKind::Relation);
+    // The dialect folds a bare name: its key is the same in any case.
+    let folds = |name: &str| {
+        key(name) == key(&name.to_ascii_uppercase()) && key(name) == key(&name.to_ascii_lowercase())
+    };
     match crate::dialect::identifier_quoted_inner(trimmed) {
-        Some(inner)
-            if !inner.is_empty()
-                && IdentKey::new_as(trimmed, NameKind::Relation)
-                    == IdentKey::new_as(inner, NameKind::Relation) =>
-        {
+        Some(inner) if !inner.is_empty() && key(trimmed) == key(inner) && folds(inner) => {
             std::borrow::Cow::Owned(inner.to_string())
         }
-        Some(_) | None => std::borrow::Cow::Borrowed(part),
+        Some(_) => std::borrow::Cow::Borrowed(part),
+        None if folds(trimmed) => std::borrow::Cow::Borrowed(part),
+        None => std::borrow::Cow::Owned(format!("\"{trimmed}\"")),
     }
 }
 
@@ -1427,54 +1451,38 @@ pub(crate) struct ScriptRelations {
     /// The routines this script and the scripts run before define, each
     /// with the relations its body changes.
     routines: Vec<RoutineChanges>,
-    /// The triggers this script and the scripts run before define.
-    triggers: ScriptTriggers,
     /// The names this script's statements, wherever they stand in it, and
     /// those of the scripts run before give a column beyond its own.
     names: crate::facts::secrets::ColumnNames,
 }
 
 /// A routine a script defines, and the relations its body changes, which
-/// a call of it changes.
+/// a call of it changes; the script's paths say which a call runs.
 #[derive(Debug, Clone)]
 struct RoutineChanges {
-    name: crate::facts::reasoning::TableIdentity,
-    /// The types of the parameters that tell it from another routine of its
-    /// name, each as written, folded; `None` where they are not read.
-    signature: Option<Vec<String>>,
+    /// Where the script's paths hold it.
+    place: RoutinePlace,
     /// Its parameters in order; `None` where they are not read.
     params: Option<Vec<RoutineParam>>,
-    /// Where it holds from: the end of the statement defining it.
-    from: u32,
-    /// Where it holds to, as [`RelationChange::until`].
-    until: u32,
-    /// Where a statement replacing it starts; `u32::MAX` for none.
-    ends: u32,
     /// The end of the statement defining it, which its body's statements
-    /// hold to ([`RelationSite::until`]); `u32::MAX` for one a script run
+    /// hold to ([`RelationSite::until`]); `None` for one a script run
     /// before defines.
-    end: u32,
-    /// Every statement of its body is read, and none runs a routine or
-    /// SQL text the run does not read.
+    end: Option<u32>,
+    /// Its body is read: one in a language Lexega does not read changes
+    /// nothing the run reads.
     read: bool,
     /// Each relation its body changes, named as written, under the
     /// namespace in force there.
     changes: Vec<RoutineChange>,
     /// The columns of the row a trigger is given its body assigns.
     row: RowAssigned,
-    /// Each change of a trigger its body makes, in order.
-    triggers: Vec<TriggerChange>,
+    /// Its body runs SQL text whose read statements change a relation,
+    /// which the relations do not follow ([`BodyChanges::not_followed`]).
+    not_followed: bool,
     /// What is found, by position, of each column of the rows its body's
     /// queries return to the caller: of the rows of every such query, only
     /// the tags any carries. `None` where no query returns rows.
     results: Option<Vec<MadeValue>>,
-}
-
-impl RoutineChanges {
-    /// Whether a call at `at` runs it: defined before, not yet replaced.
-    fn in_force_at(&self, at: u32) -> bool {
-        (self.from..self.until.min(self.ends)).contains(&at)
-    }
 }
 
 /// A parameter of a routine, as a call passes it an argument.
@@ -1514,7 +1522,7 @@ pub(crate) enum RoutineChangeKind {
 
 /// The kinds of write a statement makes into a table, or a trigger runs
 /// at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct WriteEvents {
     pub(crate) insert: bool,
     pub(crate) update: bool,
@@ -1562,7 +1570,7 @@ impl WriteEvents {
     }
 
     /// Whether a write of `self` runs a trigger at `at`.
-    fn meets(self, at: Self) -> bool {
+    pub(crate) fn meets(self, at: Self) -> bool {
         (self.insert && at.insert)
             || (self.update && at.update)
             || (self.delete && at.delete)
@@ -1570,7 +1578,7 @@ impl WriteEvents {
     }
 
     /// The events both raise.
-    fn intersection(self, other: Self) -> Self {
+    pub(crate) fn intersection(self, other: Self) -> Self {
         Self {
             insert: self.insert && other.insert,
             update: self.update && other.update,
@@ -1582,7 +1590,7 @@ impl WriteEvents {
 
 /// The columns an update a write makes assigns: a trigger run only at an
 /// update of some columns runs where one of them is assigned.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum UpdatedColumns {
     /// These columns, by normalized name; none where the write updates
     /// no row.
@@ -1678,434 +1686,25 @@ impl RowAssigned {
     }
 }
 
-/// What the bodies of routines change: each relation, the columns of the
-/// row a trigger running one is given that they assign, and each trigger
-/// they change.
+/// What the bodies of routines change: each relation, and the columns of
+/// the row a trigger running one is given that they assign. What they do to
+/// the triggers in force is the script's paths' ([`HookView`]).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BodyChanges {
     pub(crate) changes: Vec<RoutineChange>,
     /// Columns of the row a trigger is given: a write that runs the
     /// trigger writes them into the trigger's table.
     pub(crate) row: RowAssigned,
-    /// Each change of a trigger, in order.
-    pub(crate) triggers: Vec<TriggerChange>,
+    /// A body runs SQL text whose read statements change a relation: what
+    /// it does to relations is not followed, and a run of it is disclosed.
+    pub(crate) not_followed: bool,
 }
 
 impl BodyChanges {
-    /// `changes`, assigning no column of a given row and changing no
-    /// trigger.
-    pub(crate) fn of(changes: Vec<RoutineChange>) -> Self {
-        Self {
-            changes,
-            row: RowAssigned::default(),
-            triggers: Vec::new(),
-        }
-    }
-
     fn extend(&mut self, routine: &RoutineChanges) {
         self.changes.extend(routine.changes.iter().cloned());
         self.row.join(&routine.row);
-        self.triggers.extend(routine.triggers.iter().cloned());
-    }
-
-    /// These changes as a write of `events` raises them: each write of
-    /// rows, or removal, at those of its events the write raises, none at
-    /// none of them.
-    pub(crate) fn raised_by(self, events: WriteEvents) -> Self {
-        let changes = self
-            .changes
-            .into_iter()
-            .filter_map(|change| {
-                let kind = match change.change {
-                    RoutineChangeKind::Rows(at) => RoutineChangeKind::Rows(at.intersection(events)),
-                    RoutineChangeKind::Removes(at) => {
-                        RoutineChangeKind::Removes(at.intersection(events))
-                    }
-                    RoutineChangeKind::Relation => RoutineChangeKind::Relation,
-                };
-                match kind {
-                    RoutineChangeKind::Rows(at) | RoutineChangeKind::Removes(at)
-                        if at == WriteEvents::NONE =>
-                    {
-                        None
-                    }
-                    RoutineChangeKind::Rows(_)
-                    | RoutineChangeKind::Removes(_)
-                    | RoutineChangeKind::Relation => Some(RoutineChange {
-                        change: kind,
-                        ..change
-                    }),
-                }
-            })
-            .collect();
-        Self { changes, ..self }
-    }
-}
-
-/// A change of a trigger a statement makes, with the namespace in force
-/// there ([`ScriptRelations::change_trigger`]).
-#[derive(Debug, Clone)]
-pub(crate) struct TriggerChange {
-    pub(crate) op: TriggerOp,
-    pub(crate) session: crate::ir::SessionContext,
-}
-
-/// What a statement does to the triggers and rules in force, each table
-/// named as written (any table where `None`).
-#[derive(Debug, Clone)]
-pub(crate) enum TriggerOp {
-    /// Ends each trigger or rule named `name` on `table`.
-    Drop {
-        name: IdentKey,
-        table: Option<TableRef>,
-    },
-    /// Names `to` each trigger named `name` on `table`.
-    Rename {
-        name: IdentKey,
-        table: Option<TableRef>,
-        to: IdentKey,
-    },
-    /// Enables, or disables, each trigger named `name` (every one where
-    /// `None`) on `table`.
-    State {
-        name: Option<IdentKey>,
-        table: Option<TableRef>,
-        enabled: bool,
-    },
-    /// Makes the rows of `child` no longer rows of `parent`.
-    Uninherit { child: TableRef, parent: TableRef },
-    /// Ends each trigger or rule named `name` on `table` in force where
-    /// the statement starts: the one it defines replaces it.
-    Replace {
-        name: IdentKey,
-        table: Option<TableRef>,
-    },
-    /// Makes the trigger, rule or child hook a statement in a routine's
-    /// body defines, ending the one of its identity in force
-    /// ([`ScriptTrigger::is`]) and, where it `replaces`, each other of its
-    /// name.
-    Create {
-        name: Option<IdentKey>,
-        table: Option<TableRef>,
-        definition: TriggerDefinition,
-        replaces: bool,
-    },
-}
-
-/// What a call of a routine changes, as the routines the scripts define
-/// say ([`ScriptRelations::called`]).
-#[derive(Debug)]
-pub(crate) enum Called {
-    /// No routine of the name is defined where it is called.
-    NotDefined,
-    /// One is, whose body is not read, or runs a routine or SQL text the
-    /// run does not read.
-    Unread,
-    /// What the bodies of the routines of the name change.
-    Changes(BodyChanges),
-}
-
-/// What a script sets to run at each write into a table: a trigger, a
-/// rule, or the parent a child table's rows are rows of
-/// ([`ScriptRelations::triggers_on`]).
-#[derive(Debug, Clone)]
-struct ScriptTrigger {
-    /// Its name, normalized, where it has one.
-    name: Option<IdentKey>,
-    /// The table it is on, its parts as the namespace in force at its
-    /// statement fills them, each normalized; `None` where the table is
-    /// not read, so a write into any table runs it.
-    table: Option<crate::facts::reasoning::TableIdentity>,
-    /// Where it holds from: the end of the statement defining it, or the
-    /// start of the call of the routine whose body holds that statement.
-    from: u32,
-    /// Where it holds to, as [`RelationChange::until`].
-    until: u32,
-    /// Where a statement dropping or replacing it starts; `u32::MAX` for
-    /// none.
-    ends: u32,
-    runs: TriggerRuns,
-    hook: Hook,
-    /// The writes it runs at.
-    events: WriteEvents,
-    /// The columns an update runs it at one of; any update where none.
-    update_of: Vec<IdentKey>,
-    /// It runs on each row before the row is written: an assignment to the
-    /// row it is given writes the row.
-    sets_row: bool,
-    /// Where a statement enables or disables it, in order: whether it is
-    /// enabled from there. It is enabled where none is before.
-    states: Vec<(u32, bool)>,
-}
-
-impl ScriptTrigger {
-    /// The trigger `definition` says, named `name` on `table`, in force
-    /// over `holds`.
-    fn created(
-        name: &Option<IdentKey>,
-        table: Option<crate::facts::reasoning::TableIdentity>,
-        definition: &TriggerDefinition,
-        holds: std::ops::Range<u32>,
-    ) -> Self {
-        ScriptTrigger {
-            name: name.clone(),
-            table,
-            from: holds.start,
-            until: holds.end,
-            ends: u32::MAX,
-            runs: definition.runs.clone(),
-            hook: definition.hook,
-            events: definition.events,
-            update_of: definition.update_of.clone(),
-            sets_row: definition.sets_row,
-            states: Vec::new(),
-        }
-    }
-
-    /// Whether it is in force at `at`.
-    fn in_force_at(&self, at: u32) -> bool {
-        (self.from..self.until.min(self.ends)).contains(&at)
-    }
-
-    /// Whether it is what `definition`, named `name` on `table`, makes: a
-    /// trigger or a rule of its kind by its table and name; a child's or a
-    /// parent's hook by its table and the tables it writes.
-    fn is(
-        &self,
-        name: &Option<IdentKey>,
-        table: Option<&crate::facts::reasoning::TableIdentity>,
-        definition: &TriggerDefinition,
-    ) -> bool {
-        if self.hook != definition.hook || self.table.as_ref() != table {
-            return false;
-        }
-        match definition.hook {
-            Hook::Trigger | Hook::Rule => name.is_some() && self.name == *name,
-            Hook::Child | Hook::Partition | Hook::Parent => {
-                match (written_tables(&self.runs), written_tables(&definition.runs)) {
-                    (Some(held), Some(made)) => {
-                        held.iter().all(|table| made.contains(table))
-                            && made.iter().all(|table| held.contains(table))
-                    }
-                    (None, None) => true,
-                    (Some(_), None) | (None, Some(_)) => false,
-                }
-            }
-        }
-    }
-
-    /// Whether a write of `events`, its update assigning `updated`, runs
-    /// it: at one of its events, an update only where it assigns one of
-    /// the columns it is restricted to.
-    fn runs_at(&self, events: WriteEvents, updated: &UpdatedColumns) -> bool {
-        let others = WriteEvents {
-            update: false,
-            ..self.events
-        };
-        others.meets(events)
-            || (self.events.update
-                && events.update
-                && (self.update_of.is_empty() || updated.assigns_one_of(&self.update_of)))
-    }
-
-    fn enabled_at(&self, at: u32) -> bool {
-        self.states
-            .iter()
-            .rev()
-            .find(|(from, _)| *from <= at)
-            .is_none_or(|(_, enabled)| *enabled)
-    }
-
-    /// Whether it is in force at `at`, named `name`, on `table` where
-    /// given.
-    fn named_at(
-        &self,
-        name: &IdentKey,
-        table: Option<&crate::facts::reasoning::TableIdentity>,
-        at: u32,
-    ) -> bool {
-        let on = match (table, &self.table) {
-            (Some(table), Some(held)) => held.partial_match(table),
-            (None, _) | (_, None) => true,
-        };
-        self.name.as_ref() == Some(name) && on && (self.from..self.ends).contains(&at)
-    }
-}
-
-/// The triggers the scripts define, in the order defined, each found by
-/// the name of the table it is on and its hook. A trigger's table and hook
-/// do not change once it is kept.
-#[derive(Debug, Clone, Default)]
-struct ScriptTriggers {
-    held: Vec<ScriptTrigger>,
-    /// By the normalized name of the table each is on, where each is kept.
-    on: std::collections::BTreeMap<IdentKey, TableHooks>,
-    /// Where each on no table read is kept, by its hook.
-    anywhere: TableHooks,
-}
-
-/// Where each trigger on tables of one name is kept, by its hook, each in
-/// order.
-#[derive(Debug, Clone, Default)]
-struct TableHooks {
-    triggers: Vec<usize>,
-    rules: Vec<usize>,
-    children: Vec<usize>,
-    partitions: Vec<usize>,
-    parents: Vec<usize>,
-}
-
-impl TableHooks {
-    const NONE: TableHooks = TableHooks {
-        triggers: Vec::new(),
-        rules: Vec::new(),
-        children: Vec::new(),
-        partitions: Vec::new(),
-        parents: Vec::new(),
-    };
-
-    fn of(&self, hook: Hook) -> &[usize] {
-        match hook {
-            Hook::Trigger => &self.triggers,
-            Hook::Rule => &self.rules,
-            Hook::Child => &self.children,
-            Hook::Partition => &self.partitions,
-            Hook::Parent => &self.parents,
-        }
-    }
-
-    fn of_mut(&mut self, hook: Hook) -> &mut Vec<usize> {
-        match hook {
-            Hook::Trigger => &mut self.triggers,
-            Hook::Rule => &mut self.rules,
-            Hook::Child => &mut self.children,
-            Hook::Partition => &mut self.partitions,
-            Hook::Parent => &mut self.parents,
-        }
-    }
-
-    /// Every place it holds, of every hook.
-    fn all(&self) -> impl Iterator<Item = usize> + '_ {
-        let TableHooks {
-            triggers,
-            rules,
-            children,
-            partitions,
-            parents,
-        } = self;
-        [triggers, rules, children, partitions, parents]
-            .into_iter()
-            .flatten()
-            .copied()
-    }
-}
-
-impl ScriptTriggers {
-    const NONE: ScriptTriggers = ScriptTriggers {
-        held: Vec::new(),
-        on: std::collections::BTreeMap::new(),
-        anywhere: TableHooks::NONE,
-    };
-
-    fn is_empty(&self) -> bool {
-        self.held.is_empty()
-    }
-
-    fn iter(&self) -> std::slice::Iter<'_, ScriptTrigger> {
-        self.held.iter()
-    }
-
-    fn get(&self, index: usize) -> Option<&ScriptTrigger> {
-        self.held.get(index)
-    }
-
-    fn get_mut(&mut self, index: usize) -> Option<&mut ScriptTrigger> {
-        self.held.get_mut(index)
-    }
-
-    fn push(&mut self, trigger: ScriptTrigger) {
-        let index = self.held.len();
-        match &trigger.table {
-            Some(table) => self
-                .on
-                .entry(table.name.clone())
-                .or_default()
-                .of_mut(trigger.hook)
-                .push(index),
-            None => self.anywhere.of_mut(trigger.hook).push(index),
-        }
-        self.held.push(trigger);
-    }
-
-    /// Keep only the triggers `keep` keeps, each found again where it now
-    /// is.
-    fn retain(&mut self, keep: impl FnMut(&ScriptTrigger) -> bool) {
-        let before = self.held.len();
-        self.held.retain(keep);
-        if self.held.len() != before {
-            let held = std::mem::take(&mut self.held);
-            *self = held.into_iter().collect();
-        }
-    }
-
-    /// Where each trigger that may be on a table of the normalized name
-    /// `name` is kept, in order: each on a table of the name and each on no
-    /// table read; every one where `name` is `None`.
-    fn may_be_on(&self, name: Option<&IdentKey>) -> Vec<usize> {
-        let Some(name) = name else {
-            return (0..self.held.len()).collect();
-        };
-        let mut found: Vec<usize> = self
-            .on
-            .get(name)
-            .into_iter()
-            .flat_map(TableHooks::all)
-            .chain(self.anywhere.all())
-            .collect();
-        found.sort_unstable();
-        found
-    }
-
-    /// Where each trigger of one of `hooks` that may be on a table of the
-    /// normalized name `name` is kept, in order: each on a table of the
-    /// name and each on no table read.
-    fn hooked_on(&self, name: &IdentKey, hooks: &[Hook]) -> Vec<usize> {
-        let on = self.on.get(name);
-        let mut found: Vec<usize> = hooks
-            .iter()
-            .flat_map(|hook| {
-                on.map_or(&[][..], |on| on.of(*hook))
-                    .iter()
-                    .chain(self.anywhere.of(*hook))
-                    .copied()
-            })
-            .collect();
-        found.sort_unstable();
-        found
-    }
-
-    /// Where each trigger of `hook` on a table of the normalized name
-    /// `name` is kept, in order.
-    fn kept_on(&self, name: &IdentKey, hook: Hook) -> &[usize] {
-        self.on.get(name).map_or(&[], |hooks| hooks.of(hook))
-    }
-}
-
-impl FromIterator<ScriptTrigger> for ScriptTriggers {
-    fn from_iter<I: IntoIterator<Item = ScriptTrigger>>(triggers: I) -> Self {
-        let mut kept = ScriptTriggers::default();
-        for trigger in triggers {
-            kept.push(trigger);
-        }
-        kept
-    }
-}
-
-impl Extend<ScriptTrigger> for ScriptTriggers {
-    fn extend<I: IntoIterator<Item = ScriptTrigger>>(&mut self, triggers: I) {
-        for trigger in triggers {
-            self.push(trigger);
-        }
+        self.not_followed |= routine.not_followed;
     }
 }
 
@@ -2133,26 +1732,57 @@ fn in_force_of(
         .collect()
 }
 
-/// The tables a hook's run writes, each as its statement names it; `None`
-/// where what it runs is not read, or is a routine.
-fn written_tables(runs: &TriggerRuns) -> Option<Vec<crate::facts::reasoning::TableIdentity>> {
-    match runs {
-        TriggerRuns::Changes(Some(changes)) => {
-            let mut tables = Vec::new();
-            for change in &changes.changes {
-                let table = trigger_table(&change.target, &change.session);
-                if !tables.contains(&table) {
-                    tables.push(table);
-                }
-            }
-            Some(tables)
-        }
-        TriggerRuns::Changes(None) | TriggerRuns::Body { .. } | TriggerRuns::Calls(_) => None,
-    }
+/// A write into a table, as a trigger on the table sees it ([`fires`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WriteSeen<'w> {
+    /// The table written, each part the statement leaves out as its
+    /// session fills it where the session's value is known.
+    pub(crate) table: &'w crate::facts::reasoning::TableIdentity,
+    pub(crate) events: WriteEvents,
+    /// The columns its update assigns.
+    pub(crate) updated: &'w UpdatedColumns,
+    /// It writes the table alone, none of its children (`ONLY`).
+    pub(crate) only: bool,
+}
+
+/// A trigger, a rule or a table's hook, as a write sees it ([`fires`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HookSeen<'h> {
+    /// The table it is on, each part as the session filled it where it was
+    /// put in force.
+    pub(crate) table: &'h crate::facts::reasoning::TableIdentity,
+    pub(crate) hook: Hook,
+    /// The writes it runs at.
+    pub(crate) events: WriteEvents,
+    /// The columns an update runs it at one of; any update where none.
+    pub(crate) update_of: &'h [IdentKey],
+}
+
+/// Whether the write `write` runs `hook`: the table it is on may be the
+/// one written (each part both give agrees), the write raises one of its
+/// events (an update only where it assigns one of the columns it is
+/// restricted to), and a parent's hook, which writes the rows into its
+/// children, is not run by a write into the table alone (`ONLY`). The one
+/// test of a trigger's firing, for the relations and the script's context
+/// alike.
+pub(crate) fn fires(write: WriteSeen<'_>, hook: HookSeen<'_>) -> bool {
+    let others = WriteEvents {
+        update: false,
+        ..hook.events
+    };
+    let at = others.meets(write.events)
+        || (hook.events.update
+            && write.events.update
+            && (hook.update_of.is_empty() || write.updated.assigns_one_of(hook.update_of)));
+    let reaches = match hook.hook {
+        Hook::Parent => !write.only,
+        Hook::Trigger | Hook::Rule | Hook::Child | Hook::Partition => true,
+    };
+    at && reaches && hook.table.partial_match(write.table)
 }
 
 /// What sets a write into a table running something.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Hook {
     Trigger,
     /// A PostgreSQL rule.
@@ -2160,20 +1790,31 @@ pub(crate) enum Hook {
     /// The table inherits from others: its rows are theirs.
     Child,
     /// The table is a partition of others: its rows are theirs, and their
-    /// row triggers that run before each row run on its rows.
+    /// row triggers run on its rows.
     Partition,
     /// The table is a parent of others, or partitioned: a write of its
     /// rows writes theirs, at the events the hook runs at.
     Parent,
 }
 
-/// A write a trigger lookup matches: where it runs, the events it raises,
-/// the columns its update assigns, and the hooks it may run.
+/// When a trigger runs against the statement that writes its table: before
+/// it, in its place (`INSTEAD OF`), or after it. A rule rewrites the
+/// statement before it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum HookTiming {
+    Before,
+    InsteadOf,
+    After,
+}
+
+/// A write a trigger lookup matches: the events it raises, the columns its
+/// update assigns, and the hooks it may run.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HookedWrite<'w> {
-    pub(crate) at: u32,
     pub(crate) events: WriteEvents,
     pub(crate) updated: &'w UpdatedColumns,
+    /// It writes the table alone, none of its children (`ONLY`).
+    pub(crate) only: bool,
     pub(crate) hooks: &'w [Hook],
 }
 
@@ -2188,63 +1829,263 @@ impl Hook {
     ];
 }
 
-/// What a trigger, a rule or a child table runs, at which writes, and
-/// whether before each row.
-#[derive(Debug, Clone)]
-pub(crate) struct TriggerDefinition {
+/// A trigger, a rule or a table's hook in force at a statement, on one
+/// table, as the script's paths hold it there: the one store of what runs
+/// at a write, which the relations and the script's context both read
+/// ([`triggers_at`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HookView {
     pub(crate) hook: Hook,
-    pub(crate) runs: TriggerRuns,
+    /// The table it is on, each part as the session filled it where it was
+    /// put in force.
+    pub(crate) table: crate::facts::reasoning::TableIdentity,
+    /// The writes it runs at.
     pub(crate) events: WriteEvents,
     /// The columns an update runs it at one of; any update where none.
     pub(crate) update_of: Vec<IdentKey>,
+    /// It runs for each row a write writes (`FOR EACH ROW`).
+    pub(crate) per_row: bool,
+    /// It runs before each row: an assignment to the row it is given writes
+    /// the row.
     pub(crate) sets_row: bool,
+    pub(crate) timing: HookTiming,
+    pub(crate) runs: HookRuns,
 }
 
-/// A trigger a write runs ([`ScriptRelations::triggers_on`]).
-#[derive(Debug, Clone)]
-pub(crate) struct Fired {
-    /// Where it is kept.
-    pub(crate) index: usize,
-    pub(crate) hook: Hook,
-    pub(crate) runs: TriggerRuns,
-    /// An assignment to the row it is given writes the row.
-    pub(crate) sets_row: bool,
+/// What a hook in force runs ([`HookView`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum HookRuns {
+    /// A trigger's or a rule's: the routines its body runs, by their places;
+    /// `apart` where it runs in a session of its own, `by_text` where SQL
+    /// text put it in force; `surely` where every path to the write holds it
+    /// in force, else a write runs it on some paths alone.
+    Body {
+        routines: Vec<RoutinePlace>,
+        apart: bool,
+        by_text: bool,
+        surely: bool,
+    },
+    /// A table's hook: rows written into the table it links its own to (a
+    /// child's parent, a parent's child), as the session filled it where
+    /// the link was made.
+    Rows(crate::facts::reasoning::TableIdentity),
 }
 
-/// Whether `hook` is a trigger: one a statement enables, disables or
-/// renames.
-fn is_trigger(hook: Hook) -> bool {
-    match hook {
-        Hook::Trigger => true,
-        Hook::Rule | Hook::Child | Hook::Partition | Hook::Parent => false,
+impl HookView {
+    /// Where among the triggers a statement runs it runs: a rule's rewrite
+    /// first, then those before the statement, before each row, in its
+    /// place, after each row, after the statement.
+    pub(crate) fn phase(&self) -> u8 {
+        hook_phase(self.hook, self.timing, self.per_row)
+    }
+
+    /// It, as a write sees it ([`fires`]).
+    fn seen(&self) -> HookSeen<'_> {
+        HookSeen {
+            table: &self.table,
+            hook: self.hook,
+            events: self.events,
+            update_of: &self.update_of,
+        }
     }
 }
 
-/// The table `table` names under `session`, as a trigger is kept on it.
-fn trigger_table(
-    table: &TableRef,
-    session: &crate::ir::SessionContext,
-) -> crate::facts::reasoning::TableIdentity {
-    let place = RelationPlace::of(table, session);
-    crate::facts::reasoning::TableIdentity {
-        database: place.database,
-        schema: place.schema,
-        name: IdentKey::new(&table.name),
+/// [`HookView::phase`] of a hook of `hook`, run at `timing`, for each row
+/// where `per_row`.
+pub(crate) fn hook_phase(hook: Hook, timing: HookTiming, per_row: bool) -> u8 {
+    match (hook, timing, per_row) {
+        (Hook::Rule, _, _) => 0,
+        (
+            Hook::Trigger | Hook::Child | Hook::Partition | Hook::Parent,
+            HookTiming::Before,
+            false,
+        ) => 1,
+        (
+            Hook::Trigger | Hook::Child | Hook::Partition | Hook::Parent,
+            HookTiming::Before,
+            true,
+        ) => 2,
+        (
+            Hook::Trigger | Hook::Child | Hook::Partition | Hook::Parent,
+            HookTiming::InsteadOf,
+            _,
+        ) => 3,
+        (Hook::Trigger | Hook::Child | Hook::Partition | Hook::Parent, HookTiming::After, true) => {
+            4
+        }
+        (
+            Hook::Trigger | Hook::Child | Hook::Partition | Hook::Parent,
+            HookTiming::After,
+            false,
+        ) => 5,
     }
 }
 
-/// What a trigger runs.
-#[derive(Debug, Clone)]
-pub(crate) enum TriggerRuns {
-    /// Its own body: the routine the statement ending there defines
-    /// ([`ScriptRelations::define_routine`]).
-    Body { end: u32 },
-    /// The routine of the name.
-    Calls(crate::facts::reasoning::TableIdentity),
-    /// These changes: what a body of its own, in a script run before,
-    /// changes, or rows written into a parent or a child table; `None`
-    /// where what it runs is not read.
-    Changes(Option<BodyChanges>),
+/// Where each hook of `views` a write of `write` into `written` runs is
+/// among them, in order: each of one of `write.hooks` on `written` that the
+/// write runs ([`fires`]); and, where those hooks hold triggers, each row
+/// trigger of each table `written` is a partition of, at any depth, which
+/// runs on the partition's rows (a partitioned table's row triggers are
+/// cloned onto each of its partitions). The one answer to which hooks a
+/// write runs, for the relations and the script's context alike.
+pub(crate) fn triggers_at(
+    views: &HookViews,
+    written: &crate::facts::reasoning::TableIdentity,
+    write: HookedWrite<'_>,
+) -> Vec<usize> {
+    let HookedWrite {
+        events,
+        updated,
+        only,
+        hooks,
+    } = write;
+    let runs = |table: &crate::facts::reasoning::TableIdentity, view: &HookView| {
+        let write = WriteSeen {
+            table,
+            events,
+            updated,
+            only,
+        };
+        fires(write, view.seen())
+    };
+    let mut found: Vec<usize> = views
+        .on(written)
+        .filter(|(_, view)| hooks.contains(&view.hook) && runs(written, view))
+        .map(|(at, _)| at)
+        .collect();
+    if !hooks.contains(&Hook::Trigger) {
+        return found;
+    }
+    for parent in partitioned_by(views, written) {
+        for (at, view) in views.triggers_on(&parent) {
+            if view.per_row && runs(&parent, view) {
+                found.push(at);
+            }
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The hooks in force at a statement ([`HookView`]), each also found by the
+/// name of the table it is on: a write meets only those on a table of its
+/// name ([`crate::facts::reasoning::TableIdentity::partial_match`] holds
+/// only between equal names).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HookViews {
+    views: Vec<HookView>,
+    by_name: std::collections::HashMap<IdentKey, Vec<usize>>,
+    /// The triggers among them alone, and the partition links alone, by the
+    /// same name: a partitioned table holds a view of each of its
+    /// partitions besides.
+    triggers_by_name: std::collections::HashMap<IdentKey, Vec<usize>>,
+    partitions_by_name: std::collections::HashMap<IdentKey, Vec<usize>>,
+}
+
+impl HookViews {
+    pub(crate) fn new(views: Vec<HookView>) -> Self {
+        let mut by_name: std::collections::HashMap<IdentKey, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut triggers_by_name: std::collections::HashMap<IdentKey, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut partitions_by_name: std::collections::HashMap<IdentKey, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (at, view) in views.iter().enumerate() {
+            by_name.entry(view.table.name.clone()).or_default().push(at);
+            let kind = match view.hook {
+                Hook::Trigger => Some(&mut triggers_by_name),
+                Hook::Partition => Some(&mut partitions_by_name),
+                Hook::Rule | Hook::Child | Hook::Parent => None,
+            };
+            if let Some(kind) = kind {
+                kind.entry(view.table.name.clone()).or_default().push(at);
+            }
+        }
+        HookViews {
+            views,
+            by_name,
+            triggers_by_name,
+            partitions_by_name,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.views.is_empty()
+    }
+
+    /// The view at `at`, by its place among them.
+    pub(crate) fn get(&self, at: usize) -> Option<&HookView> {
+        self.views.get(at)
+    }
+
+    /// The triggers on a table named as `table` is, each by its place.
+    fn triggers_on<'v>(
+        &'v self,
+        table: &crate::facts::reasoning::TableIdentity,
+    ) -> impl Iterator<Item = (usize, &'v HookView)> + 'v {
+        self.indexed(&self.triggers_by_name, table)
+    }
+
+    /// The partition links of a table named as `table` is, each by its
+    /// place.
+    fn partitions_on<'v>(
+        &'v self,
+        table: &crate::facts::reasoning::TableIdentity,
+    ) -> impl Iterator<Item = (usize, &'v HookView)> + 'v {
+        self.indexed(&self.partitions_by_name, table)
+    }
+
+    /// The views `index` holds of a table named as `table` is.
+    fn indexed<'v>(
+        &'v self,
+        index: &'v std::collections::HashMap<IdentKey, Vec<usize>>,
+        table: &crate::facts::reasoning::TableIdentity,
+    ) -> impl Iterator<Item = (usize, &'v HookView)> + 'v {
+        index
+            .get(&table.name)
+            .into_iter()
+            .flatten()
+            .filter_map(|&at| Some((at, self.views.get(at)?)))
+    }
+
+    /// The views on a table named as `table` is, each by its place.
+    fn on<'v>(
+        &'v self,
+        table: &crate::facts::reasoning::TableIdentity,
+    ) -> impl Iterator<Item = (usize, &'v HookView)> + 'v {
+        self.by_name
+            .get(&table.name)
+            .into_iter()
+            .flatten()
+            .filter_map(|&at| Some((at, self.views.get(at)?)))
+    }
+}
+
+/// Each table `partition` is a partition of, at any depth, as the partition
+/// hooks of `views` link them.
+fn partitioned_by(
+    views: &HookViews,
+    partition: &crate::facts::reasoning::TableIdentity,
+) -> Vec<crate::facts::reasoning::TableIdentity> {
+    let mut parents: Vec<crate::facts::reasoning::TableIdentity> = Vec::new();
+    let mut pending = vec![partition.clone()];
+    while let Some(table) = pending.pop() {
+        for (_, view) in views
+            .partitions_on(&table)
+            .filter(|(_, view)| view.table.partial_match(&table))
+        {
+            let parent = match &view.runs {
+                HookRuns::Rows(parent) => parent,
+                HookRuns::Body { .. } => continue,
+            };
+            if parent != partition && !parents.contains(parent) {
+                parents.push(parent.clone());
+                pending.push(parent.clone());
+            }
+        }
+    }
+    parents
 }
 
 /// The query a relation runs on each read (a view), as its statement
@@ -2263,6 +2104,50 @@ pub(crate) struct RelationQuery {
 pub(crate) struct RelationKey {
     name: IdentKey,
     place: RelationPlace,
+}
+
+impl RelationKey {
+    /// The relation `table` names, each part as filled where it was named.
+    pub(crate) fn of_identity(table: &crate::facts::reasoning::TableIdentity) -> Self {
+        Self {
+            name: table.name.clone(),
+            place: RelationPlace {
+                database: table.database.clone(),
+                schema: table.schema.clone(),
+                session_temporary: false,
+            },
+        }
+    }
+
+    /// Its name and place, as a hook on it is matched ([`fires`]).
+    pub(crate) fn identity(&self) -> crate::facts::reasoning::TableIdentity {
+        crate::facts::reasoning::TableIdentity {
+            database: self.place.database.clone(),
+            schema: self.place.schema.clone(),
+            name: self.name.clone(),
+        }
+    }
+}
+
+impl ScriptRelations {
+    /// The table `target` names under `session` at `at`, as a hook on it is
+    /// matched ([`fires`]): through the search path to the relation found
+    /// there, each part the name omits as the session fills it.
+    pub(crate) fn written_identity(
+        &self,
+        target: &TableRef,
+        session: &crate::ir::SessionContext,
+        catalog: Option<&CatalogIndex>,
+        at: u32,
+    ) -> crate::facts::reasoning::TableIdentity {
+        let target = self.at(at).resolved(catalog, target, session);
+        let place = RelationPlace::of(&target, session);
+        crate::facts::reasoning::TableIdentity {
+            database: place.database,
+            schema: place.schema,
+            name: IdentKey::new_as(&target.name, crate::dialect::NameKind::Relation),
+        }
+    }
 }
 
 /// One statement's change that decides what a script run after finds
@@ -2322,7 +2207,6 @@ static NO_RELATIONS: ScriptRelations = ScriptRelations {
     session_schema: None,
     temporary_drops: Vec::new(),
     routines: Vec::new(),
-    triggers: ScriptTriggers::NONE,
     names: crate::facts::secrets::ColumnNames::NONE,
 };
 
@@ -2354,6 +2238,9 @@ struct ScriptTable {
     /// what its input held. Every column's reading carries it; `values`
     /// keep the claims that query made.
     holds_no_row: bool,
+    /// The path its files are at, where a statement made it over one
+    /// (`LOCATION '…'`) or moved it there.
+    location: Option<TableLocation>,
 }
 
 impl ScriptTable {
@@ -2370,6 +2257,7 @@ impl ScriptTable {
             reruns: Vec::new(),
             query: None,
             holds_no_row: false,
+            location: None,
         }
     }
 
@@ -2453,6 +2341,7 @@ impl ScriptTable {
             reruns: Vec::new(),
             query: None,
             holds_no_row: false,
+            location: None,
         };
         made.holds_no_row = made.settle_no_row();
         made
@@ -2545,38 +2434,23 @@ impl ScriptTable {
         written
     }
 
-    /// This relation after a statement not read, which may have written
-    /// any rows into it or, where `reach` says, changed what it declares:
-    /// rows not known are written, and of a relation the script made whose
-    /// declarations it may change, no key or `NOT NULL` is known; what the
-    /// catalog records of its table stands.
-    fn after_unread(
-        &self,
-        reasoning: &dyn crate::facts::reasoning::Reasoning,
-        reach: UnreadReach,
-    ) -> Self {
+    /// This relation after a statement that changed it in a way not read:
+    /// rows not known are written, and of a relation the script made, no
+    /// key or `NOT NULL` is known; what the catalog records of its table
+    /// stands.
+    fn after_unread(&self, reasoning: &dyn crate::facts::reasoning::Reasoning) -> Self {
         let mut unread = self.after_write(&WrittenRows::Unknown, reasoning);
-        match (unread.origin, reach) {
-            (RelationOrigin::Made, UnreadReach::Anything) => {
+        match unread.origin {
+            RelationOrigin::Made => {
                 unread.table.constraints.clear();
                 for column in &mut unread.table.columns {
                     column.nullable = None;
                 }
             }
-            (RelationOrigin::Made, UnreadReach::Rows) | (RelationOrigin::Catalogued, _) => {}
+            RelationOrigin::Catalogued => {}
         }
         unread
     }
-}
-
-/// What a statement not read may change ([`ScriptRelations::unread`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UnreadReach {
-    /// Rows, and what a relation declares.
-    Anything,
-    /// Rows alone: what runs cannot change a declaration (a routine the
-    /// dialect lets run no DDL).
-    Rows,
 }
 
 /// The rows a statement writes into a relation ([`RelationEdit::Write`]).
@@ -2744,7 +2618,7 @@ struct RelationChange {
     /// written ([`RelationSite::unsettled`]), outermost first: the change
     /// holds on every path into a point only where each of them holds that
     /// point too, or a body beside it on every other path changes it too.
-    unsettled: Vec<crate::UnsettledRange>,
+    unsettled: Vec<crate::statement_runs::UnsettledRange>,
     /// Of the change a write makes, the relation the write read: the one
     /// there at the statement's start, by its index in
     /// [`ScriptRelations::tables`].
@@ -2754,13 +2628,86 @@ struct RelationChange {
 impl RelationChange {
     /// The bodies holding it that do not hold the point `at` after it,
     /// outermost first: those that may not run on a path into `at`.
-    fn unsettled_before(&self, at: u32) -> &[crate::UnsettledRange] {
+    fn unsettled_before(&self, at: u32) -> &[crate::statement_runs::UnsettledRange] {
         let held = self
             .unsettled
             .iter()
             .take_while(|body| body.range.contains(&at))
             .count();
         &self.unsettled[held..]
+    }
+}
+
+/// What a statement does to the relations a schema or database holds
+/// ([`ScriptRelations::namespace_changed`]).
+#[derive(Debug, Clone)]
+pub(crate) enum NamespaceChange {
+    /// They go: a drop that takes what it holds, a replacement.
+    Dropped(NamespaceName),
+    /// They move with it to its new name.
+    Moved {
+        from: NamespaceName,
+        to: NamespaceName,
+    },
+    /// Each side's move to the other's name.
+    Swapped(NamespaceName, NamespaceName),
+}
+
+/// A schema, or a whole database where `schema` is `None`, its parts as
+/// the session fills them, normalized.
+#[derive(Debug, Clone)]
+pub(crate) struct NamespaceName {
+    pub(crate) database: Option<IdentKey>,
+    pub(crate) schema: Option<IdentKey>,
+}
+
+impl NamespaceName {
+    /// Whether a relation at `place` is surely in it: each part it names
+    /// is the place's, and a database it names is one the place does not
+    /// leave unfilled where the place's schema is named.
+    fn holds(&self, place: &RelationPlace) -> bool {
+        if place.session_temporary {
+            return false;
+        }
+        let database = match (&self.database, &place.database) {
+            (Some(named), Some(held)) => named == held,
+            (Some(_), None) => self.schema.is_some(),
+            (None, Some(_) | None) => true,
+        };
+        let schema = match &self.schema {
+            Some(named) => place.schema.as_ref() == Some(named),
+            None => self.database.is_some(),
+        };
+        database && schema
+    }
+
+    /// Whether the table `table` names, each part as filled, is surely in
+    /// it ([`Self::holds`]).
+    pub(crate) fn holds_table(&self, table: &crate::facts::reasoning::TableIdentity) -> bool {
+        self.holds(&RelationKey::of_identity(table).place)
+    }
+
+    /// The table `table` names, held in another namespace, once moved to
+    /// this name ([`Self::place_of`]).
+    pub(crate) fn moved_table(
+        &self,
+        table: &crate::facts::reasoning::TableIdentity,
+    ) -> crate::facts::reasoning::TableIdentity {
+        let place = self.place_of(&RelationKey::of_identity(table).place);
+        crate::facts::reasoning::TableIdentity {
+            database: place.database,
+            schema: place.schema,
+            name: table.name.clone(),
+        }
+    }
+
+    /// Where a relation at `place` it holds is once moved to this name.
+    fn place_of(&self, place: &RelationPlace) -> RelationPlace {
+        RelationPlace {
+            database: self.database.clone().or_else(|| place.database.clone()),
+            schema: self.schema.clone().or_else(|| place.schema.clone()),
+            session_temporary: false,
+        }
     }
 }
 
@@ -2784,8 +2731,24 @@ impl RelationPlace {
         let (database, schema) = crate::ir::span_extract::session_default_parts(table, session);
         let first = searched(table, session).and_then(<[String]>::first);
         Self {
-            database: database.map(IdentKey::new),
-            schema: schema.or(first.map(String::as_str)).map(IdentKey::new),
+            database: database.map(|s| IdentKey::new_as(s, crate::dialect::NameKind::Relation)),
+            schema: schema
+                .or(first.map(String::as_str))
+                .map(|s| IdentKey::new_as(s, crate::dialect::NameKind::Relation)),
+            session_temporary: false,
+        }
+    }
+
+    /// Where `table`, a foreign key's referenced table placed by
+    /// [`placed_references`], stands.
+    fn referenced(table: &CatalogObjectName) -> Self {
+        let part = |ident: &CatalogIdent| {
+            (!ident.name.is_empty())
+                .then(|| IdentKey::new_as(&ident.name, crate::dialect::NameKind::Relation))
+        };
+        Self {
+            database: part(&table.database),
+            schema: part(&table.schema),
             session_temporary: false,
         }
     }
@@ -2798,6 +2761,31 @@ impl RelationPlace {
             session_temporary: true,
         }
     }
+}
+
+/// `keys`, with each part of the table a foreign key references that its
+/// name leaves out filled as `session` fills it ([`RelationPlace::of`]).
+fn placed_references(
+    mut keys: Vec<CatalogConstraint>,
+    session: &crate::ir::SessionContext,
+) -> Vec<CatalogConstraint> {
+    for referenced in keys.iter_mut().filter_map(|key| key.ref_table.as_mut()) {
+        let written = |ident: &CatalogIdent| (!ident.name.is_empty()).then(|| ident.name.clone());
+        let table = TableRef {
+            server: None,
+            db: written(&referenced.database),
+            schema: written(&referenced.schema),
+            name: referenced.name.name.clone(),
+            span: None,
+            unknown: None,
+        };
+        let (database, schema) = crate::ir::span_extract::session_default_parts(&table, session);
+        let first = searched(&table, session).and_then(<[String]>::first);
+        let filled = |part: Option<&str>| CatalogIdent::from_name(part.unwrap_or_default());
+        referenced.database = filled(database);
+        referenced.schema = filled(schema.or(first.map(String::as_str)));
+    }
+    keys
 }
 
 /// The schemas `table` is looked for in under `session`, in order: the
@@ -2871,6 +2859,9 @@ pub(crate) enum RelationEdit<'a> {
         session_temporary: bool,
         if_not_exists: bool,
         clone_of: Option<&'a TableRef>,
+        /// The path its files are at, where the statement writes one
+        /// (`LOCATION '…'`).
+        location: Option<TableLocation>,
         /// A table its statement names the columns of, with neither a
         /// query nor `OR REPLACE`. Where the catalog has a table at the
         /// place of its name that no statement before changed, the
@@ -2907,11 +2898,42 @@ pub(crate) enum RelationEdit<'a> {
         dropped: &'a [DroppedDeclaration],
         added: &'a [CatalogConstraint],
         column_names: bool,
+        /// The path its files move to (`SET LOCATION '…'`).
+        location: Option<TableLocation>,
     },
     /// Exchanges it with the table `other` names: each name holds what the
     /// other held, a table not known by either name holding columns not
     /// known.
     SwapWith { other: &'a TableRef },
+}
+
+/// The path a table's files are at ([`RelationEdit::Create`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TableLocation {
+    /// The path, its string's value.
+    pub(crate) text: String,
+    /// Where the text being read writes it, its string's quotes included;
+    /// `None` for one a text run before left.
+    pub(crate) at: Option<crate::lexer::Span>,
+}
+
+impl TableLocation {
+    /// The location as a text run after this one finds it: written in no
+    /// span of that text, each secret its own text writes masked.
+    fn left(self) -> Self {
+        let mut text = String::with_capacity(self.text.len());
+        let mut from = 0;
+        for secret in lexega_syntax::secrets::written_secret_ranges(&self.text) {
+            if secret.start < from {
+                continue;
+            }
+            text.push_str(self.text.get(from..secret.start).unwrap_or_default());
+            text.push_str(crate::facts::MASKED_VALUE);
+            from = secret.end;
+        }
+        text.push_str(self.text.get(from..).unwrap_or_default());
+        Self { text, at: None }
+    }
 }
 
 /// A declaration an `ALTER` drops from a table ([`RelationEdit::Alter`]).
@@ -3045,8 +3067,8 @@ pub(crate) struct RelationSite<'a> {
     /// for any other.
     pub(crate) until: u32,
     /// The bodies holding the statement that may not run, or may run
-    /// again, where they are written ([`crate::StatementRun::unsettled`]).
-    pub(crate) unsettled: &'a [crate::UnsettledRange],
+    /// again, where they are written ([`crate::statement_runs::StatementRun::unsettled`]).
+    pub(crate) unsettled: &'a [crate::statement_runs::UnsettledRange],
     /// The namespace in force at the statement.
     pub(crate) session: &'a crate::ir::SessionContext,
 }
@@ -3060,13 +3082,22 @@ impl ScriptRelations {
         }
     }
 
+    /// Whether a statement of this text changed a relation: a change that
+    /// holds from its own end, not from the text's start as one an earlier
+    /// text left does.
+    pub(crate) fn changed_here(&self) -> bool {
+        self.changes
+            .values()
+            .flatten()
+            .any(|change| change.from > 0)
+    }
+
     /// Whether no statement changed a relation, none removed a table or a
     /// column, and none defined a routine.
     pub(crate) fn is_empty(&self) -> bool {
         self.changes.is_empty()
             && self.earlier == crate::facts::reasoning::EarlierRemovals::default()
             && self.routines.is_empty()
-            && self.triggers.is_empty()
     }
 
     /// The tables and columns the scripts run before left removed.
@@ -3163,7 +3194,7 @@ impl ScriptRelations {
         let made = crate::facts::reasoning::TableIdentity {
             database: place.database.clone(),
             schema: place.schema.clone(),
-            name: IdentKey::new(name),
+            name: IdentKey::new_as(name, crate::dialect::NameKind::Relation),
         };
         let settled = match what {
             Removing::Made => site.unsettled.iter().all(|body| {
@@ -3177,7 +3208,7 @@ impl ScriptRelations {
             | Removing::ColumnAdded(_) => site.unsettled.is_empty(),
         };
         self.removals
-            .entry(IdentKey::new(name))
+            .entry(IdentKey::new_as(name, crate::dialect::NameKind::Relation))
             .or_default()
             .push(RemovalEvent {
                 place: place.clone(),
@@ -3243,7 +3274,10 @@ impl ScriptRelations {
     /// tables by the name a statement may write for it.
     fn in_session_schema(&self, table: &TableRef) -> bool {
         match (self.session_schema, &table.db, &table.schema) {
-            (Some(session), None, Some(schema)) => IdentKey::new(schema) == IdentKey::new(session),
+            (Some(session), None, Some(schema)) => {
+                IdentKey::new_as(schema, crate::dialect::NameKind::Relation)
+                    == IdentKey::new_as(session, crate::dialect::NameKind::Relation)
+            }
             (Some(_), Some(_), _) | (Some(_), None, None) | (None, _, _) => false,
         }
     }
@@ -3267,39 +3301,23 @@ impl ScriptRelations {
     /// The names the scripts so far changed outside a routine's body are
     /// the run's to say ([`RelationsAt::names`]), these relations holding
     /// what is known of them. The tables and columns removed are those
-    /// [`Self::removals_left`] gives, the script being the file `file`.
-    pub(crate) fn left(&self, file: Option<&str>) -> ScriptRelations {
+    /// [`Self::removals_left`] gives, the script being the file `file`. The
+    /// routines left are those at `carried`, the places the script's paths
+    /// hold in force where it ends, each carried at its index there.
+    pub(crate) fn left(&self, file: Option<&str>, carried: &[RoutinePlace]) -> ScriptRelations {
         let mut left = ScriptRelations {
             session_schema: self.session_schema,
             earlier: self.removals_left(file),
-            routines: self
-                .routines
+            routines: carried
                 .iter()
-                .filter(|routine| routine.until == u32::MAX && routine.ends == u32::MAX)
-                .map(|routine| RoutineChanges {
-                    from: 0,
-                    end: u32::MAX,
-                    ..routine.clone()
-                })
-                .collect(),
-            triggers: self
-                .triggers
-                .iter()
-                .filter(|trigger| trigger.until == u32::MAX && trigger.ends == u32::MAX)
-                .map(|trigger| ScriptTrigger {
-                    from: 0,
-                    states: if trigger.enabled_at(u32::MAX) {
-                        Vec::new()
-                    } else {
-                        vec![(0, false)]
-                    },
-                    runs: match &trigger.runs {
-                        TriggerRuns::Body { end } => {
-                            TriggerRuns::Changes(self.changes_of_body(*end))
-                        }
-                        TriggerRuns::Calls(_) | TriggerRuns::Changes(_) => trigger.runs.clone(),
-                    },
-                    ..trigger.clone()
+                .enumerate()
+                .filter_map(|(at, place)| {
+                    let routine = self.routine_at(*place)?;
+                    Some(RoutineChanges {
+                        place: RoutinePlace::Carried(at),
+                        end: None,
+                        ..routine.clone()
+                    })
                 })
                 .collect(),
             names: self.names.clone(),
@@ -3343,7 +3361,9 @@ impl ScriptRelations {
                         if !table.reruns.is_empty() {
                             left.rerunning.insert(name.clone());
                         }
-                        left.tables.push(table.clone());
+                        let mut table = table.clone();
+                        table.location = table.location.map(TableLocation::left);
+                        left.tables.push(table);
                         left.tables.len() - 1
                     });
                 left.changes
@@ -3430,6 +3450,7 @@ impl ScriptRelations {
                 session_temporary,
                 if_not_exists,
                 clone_of,
+                location,
                 fails_where_it_exists,
                 reruns,
                 query,
@@ -3448,7 +3469,10 @@ impl ScriptRelations {
                             .map(|(place, _)| place.clone())
                             .or_else(|| catalogued_place(&read).map(|(place, _)| place))
                             .unwrap_or_else(|| RelationPlace::of(&read, site.session));
-                        (IdentKey::new(&read.name), place)
+                        (
+                            IdentKey::new_as(&read.name, crate::dialect::NameKind::Relation),
+                            place,
+                        )
                     })
                     .collect();
                 let session_temporary = session_temporary || self.in_session_schema(target);
@@ -3469,7 +3493,7 @@ impl ScriptRelations {
                 let made = crate::facts::reasoning::TableIdentity {
                     database: place.database.clone(),
                     schema: place.schema.clone(),
-                    name: IdentKey::new(&target.name),
+                    name: IdentKey::new_as(&target.name, crate::dialect::NameKind::Relation),
                 };
                 let guarded = site.unsettled.iter().any(|body| {
                     body.absent
@@ -3528,6 +3552,7 @@ impl ScriptRelations {
                         reruns: Vec::new(),
                         query: None,
                         holds_no_row: at.holds_no_row(source),
+                        location: location.clone(),
                     })
                 });
                 let table = cloned.unwrap_or_else(|| {
@@ -3536,13 +3561,14 @@ impl ScriptRelations {
                         temporary,
                         reruns,
                         query,
+                        location,
                         ..ScriptTable::made(
                             &target.name,
                             columns,
                             every_column,
                             in_order,
                             standing,
-                            keys,
+                            placed_references(keys, site.session),
                         )
                     }
                 });
@@ -3708,8 +3734,12 @@ impl ScriptRelations {
                 dropped,
                 added,
                 column_names,
+                location,
             } => {
-                if !mutations.iter().any(changes_columns) && dropped.is_empty() && added.is_empty()
+                if !mutations.iter().any(changes_columns)
+                    && dropped.is_empty()
+                    && added.is_empty()
+                    && location.is_none()
                 {
                     return changed;
                 }
@@ -3735,9 +3765,12 @@ impl ScriptRelations {
                     }),
                 };
                 if let Some((place, mut altered)) = altered {
+                    if location.is_some() {
+                        altered.location = location;
+                    }
                     edit_columns(&mut altered, mutations, site.session);
                     drop_declarations(&mut altered.table, dropped);
-                    let mut added = added.to_vec();
+                    let mut added = placed_references(added.to_vec(), site.session);
                     if column_names {
                         name_unnamed_keys(&mut added, &altered.table.constraints);
                     }
@@ -3773,7 +3806,7 @@ impl ScriptRelations {
         let mut written = Vec::new();
         self.write_keyed(
             RelationKey {
-                name: IdentKey::new(&target.name),
+                name: IdentKey::new_as(&target.name, crate::dialect::NameKind::Relation),
                 place,
             },
             rows,
@@ -3783,6 +3816,39 @@ impl ScriptRelations {
             &mut written,
         );
         written
+    }
+
+    /// The relation `table` names at `site`, a table a hook links as the
+    /// script's context names it: found as a write's target is
+    /// ([`Self::write`]), each part its name leaves out filled by the
+    /// session's path; else as named.
+    pub(crate) fn key_named(
+        &self,
+        table: &crate::facts::reasoning::TableIdentity,
+        site: RelationSite<'_>,
+        catalog: Option<&CatalogIndex>,
+    ) -> RelationKey {
+        let named = TableRef {
+            server: None,
+            db: table
+                .database
+                .as_ref()
+                .map(|part| part.as_str().to_string()),
+            schema: table.schema.as_ref().map(|part| part.as_str().to_string()),
+            name: table.name.as_str().to_string(),
+            span: None,
+            unknown: None,
+        };
+        let resolved = self
+            .at(site.statement.start)
+            .resolved(catalog, &named, site.session);
+        match self.find(&resolved, site.session, site.statement.start) {
+            Some((place, _)) => RelationKey {
+                name: table.name.clone(),
+                place: place.clone(),
+            },
+            None => RelationKey::of_identity(table),
+        }
     }
 
     /// [`Self::write`] into the relation `key` names.
@@ -3890,31 +3956,6 @@ impl ScriptRelations {
             .and_then(|index| self.tables.get(index))
     }
 
-    /// Record that the statement at `site`, which is not read, may change
-    /// every relation the script holds there as `reach` says
-    /// ([`ScriptTable::after_unread`]), but those that run their query on
-    /// each read; the relations changed.
-    pub(crate) fn unread(
-        &mut self,
-        reasoning: &dyn crate::facts::reasoning::Reasoning,
-        site: RelationSite<'_>,
-        reach: UnreadReach,
-    ) -> Vec<RelationKey> {
-        let mut changed = Vec::new();
-        for (name, place, index) in self.in_force(site.statement.start) {
-            let Some(table) = self.tables.get(index) else {
-                continue;
-            };
-            if table.query.is_some() {
-                continue;
-            }
-            let after = table.after_unread(reasoning, reach);
-            self.change_keyed(name.clone(), place.clone(), site, Some(after));
-            changed.push(RelationKey { name, place });
-        }
-        changed
-    }
-
     /// Record that the statement at `site` changes `target`, the relation
     /// it names, in a way not read ([`ScriptTable::after_unread`]); the
     /// relation changed, where the script holds one of the name.
@@ -3931,11 +3972,8 @@ impl ScriptRelations {
         let (place, index) = self
             .find(&target, site.session, site.statement.start)
             .map(|(place, index)| (place.clone(), index))?;
-        let after = self
-            .tables
-            .get(index)?
-            .after_unread(reasoning, UnreadReach::Anything);
-        let name = IdentKey::new(&target.name);
+        let after = self.tables.get(index)?.after_unread(reasoning);
+        let name = IdentKey::new_as(&target.name, crate::dialect::NameKind::Relation);
         self.change_keyed(name.clone(), place.clone(), site, Some(after));
         Some(RelationKey { name, place })
     }
@@ -3956,6 +3994,68 @@ impl ScriptRelations {
         if let Some(after) = after {
             self.change_keyed(key.name.clone(), key.place.clone(), site, Some(after));
         }
+    }
+
+    /// Record what the statement at `site` does to the relations in force
+    /// there that a schema or database holds ([`NamespaceChange`]); the
+    /// relations changed. A relation of a part the session did not fill is
+    /// none the change surely names, and stays.
+    pub(crate) fn namespace_changed(
+        &mut self,
+        site: RelationSite<'_>,
+        change: &NamespaceChange,
+    ) -> Vec<RelationKey> {
+        let in_force: Vec<(IdentKey, RelationPlace, usize)> = self
+            .changes
+            .iter()
+            .flat_map(|(name, changes)| in_force_of(name, changes, site.statement.start))
+            .collect();
+        // Each relation it holds leaves its place; one it moves, after
+        // every one has left, is at its new place.
+        let mut changed = Vec::new();
+        let mut arrived = Vec::new();
+        for (name, place, index) in in_force {
+            let moved_to = match change {
+                NamespaceChange::Dropped(namespace) => match namespace.holds(&place) {
+                    true => None,
+                    false => continue,
+                },
+                NamespaceChange::Moved { from, to } => match from.holds(&place) {
+                    true => Some(to.place_of(&place)),
+                    false => continue,
+                },
+                NamespaceChange::Swapped(a, b) => match (a.holds(&place), b.holds(&place)) {
+                    (true, false | true) => Some(b.place_of(&place)),
+                    (false, true) => Some(a.place_of(&place)),
+                    (false, false) => continue,
+                },
+            };
+            if let Some(table) = moved_to
+                .as_ref()
+                .and_then(|_| self.tables.get(index).cloned())
+            {
+                arrived.extend(moved_to.map(|to| (name.clone(), to, table)));
+            }
+            self.change_keyed(name.clone(), place.clone(), site, None);
+            changed.push(RelationKey { name, place });
+        }
+        for (name, place, table) in arrived {
+            self.change_keyed(name.clone(), place.clone(), site, Some(table));
+            changed.push(RelationKey { name, place });
+        }
+        changed
+    }
+
+    /// Whether a foreign key of a relation in force at `at` references a
+    /// table `namespace` holds.
+    pub(crate) fn referenced_in(&self, namespace: &NamespaceName, at: u32) -> bool {
+        self.changes
+            .iter()
+            .flat_map(|(name, changes)| in_force_of(name, changes, at))
+            .filter_map(|(_, _, index)| self.tables.get(index))
+            .flat_map(|table| &table.table.constraints)
+            .filter_map(|key| key.ref_table.as_ref())
+            .any(|referenced| namespace.holds(&RelationPlace::referenced(referenced)))
     }
 
     /// The relations in force at `at` that run their query over one of
@@ -4061,77 +4161,45 @@ impl ScriptRelations {
         self.change_keyed(key.name.clone(), key.place.clone(), site, Some(requeried));
     }
 
-    /// Record that the statement `statement`, `until` as
-    /// [`RelationSite::until`], defines the routine `name`, told from
-    /// others of its name by `signature`, its body read where `read`. Where
-    /// it `replaces`, it ends each routine of its name and signature in
-    /// force there; where a signature is not read, both stand.
+    /// Record that the statement ending at `end` defines the routine the
+    /// script's paths hold at `place`, its parameters `params` where read,
+    /// its body read where `read`.
     pub(crate) fn define_routine(
         &mut self,
-        name: crate::facts::reasoning::TableIdentity,
-        signature: Option<Vec<String>>,
+        place: RoutinePlace,
         params: Option<Vec<RoutineParam>>,
-        replaces: bool,
-        statement: crate::lexer::Span,
-        until: u32,
+        end: u32,
         read: bool,
     ) {
-        if replaces {
-            for held in &mut self.routines {
-                let same = match (&held.signature, &signature) {
-                    (Some(held), Some(signature)) => held == signature,
-                    (None, _) | (_, None) => false,
-                };
-                if same
-                    && held.name.partial_match(&name)
-                    && (held.from..held.until.min(held.ends)).contains(&statement.start)
-                {
-                    held.ends = statement.start;
-                }
-            }
-        }
         self.routines.push(RoutineChanges {
-            name,
-            signature,
+            place,
             params,
-            from: statement.end,
-            until,
-            ends: u32::MAX,
-            end: statement.end,
+            end: Some(end),
             read,
             changes: Vec::new(),
             row: RowAssigned::default(),
-            triggers: Vec::new(),
+            not_followed: false,
             results: None,
         });
     }
 
-    /// Record that the statement starting at `at` drops each routine named
-    /// `name` in force there whose parameters' types are those `signature`
-    /// lists, folded as [`RoutineChanges::signature`]; every one of the name
-    /// where `None`, or where a routine's types are not read.
-    pub(crate) fn drop_routine(
-        &mut self,
-        name: &crate::facts::reasoning::TableIdentity,
-        signature: Option<&[String]>,
-        at: u32,
-    ) {
-        for held in &mut self.routines {
-            let typed = match (&held.signature, signature) {
-                (Some(types), Some(dropped)) => types.as_slice() == dropped,
-                (None, _) | (_, None) => true,
-            };
-            if typed && held.in_force_at(at) && held.name.partial_match(name) {
-                held.ends = held.ends.min(at);
-            }
-        }
+    /// The routine the script's paths hold at `place`.
+    fn routine_at(&self, place: RoutinePlace) -> Option<&RoutineChanges> {
+        self.routines.iter().find(|routine| routine.place == place)
+    }
+
+    /// The routines whose defining statement ends at `end`.
+    fn defined_at(&mut self, end: u32) -> impl Iterator<Item = &mut RoutineChanges> {
+        self.routines
+            .iter_mut()
+            .filter(move |routine| routine.end == Some(end))
     }
 
     /// Record that a query of the body of the routine whose statement ends
     /// at `routine` returns rows to its caller, each column holding
     /// `values` by position.
     pub(crate) fn routine_result(&mut self, routine: u32, values: Vec<MadeValue>) {
-        for defined in self.routines.iter_mut().filter(|r| r.end == routine) {
+        for defined in self.defined_at(routine) {
             let joined = match defined.results.take() {
                 None => values.iter().map(MadeValue::tags_only).collect(),
                 Some(held) => {
@@ -4154,20 +4222,20 @@ impl ScriptRelations {
         }
     }
 
-    /// What a call at `at` of the routine `name` returns ([`RoutineChanges::results`]):
-    /// `None` where none of the name is defined there, or one is not read,
-    /// or returns no rows.
+    /// What a call that runs the routines at `places` returns
+    /// ([`RoutineChanges::results`]): `None` unless, of those whose bodies
+    /// are read, it runs one, which returns rows. A body not read runs
+    /// nothing the run reads.
     pub(crate) fn results_of_called(
         &self,
-        name: &crate::facts::reasoning::TableIdentity,
-        at: u32,
+        places: &std::collections::BTreeSet<RoutinePlace>,
     ) -> Option<Vec<MadeValue>> {
-        let mut called = self
-            .routines
+        let mut called = places
             .iter()
-            .filter(|r| r.in_force_at(at) && r.name.partial_match(name));
+            .filter_map(|place| self.routine_at(*place))
+            .filter(|routine| routine.read);
         let routine = called.next()?;
-        if called.next().is_some() || !routine.read {
+        if called.next().is_some() {
             return None;
         }
         routine.results.clone()
@@ -4184,7 +4252,7 @@ impl ScriptRelations {
         change: RoutineChangeKind,
         updated: &UpdatedColumns,
     ) {
-        for defined in self.routines.iter_mut().filter(|r| r.end == routine) {
+        for defined in self.defined_at(routine) {
             defined.changes.push(RoutineChange {
                 target: target.clone(),
                 session: session.clone(),
@@ -4198,70 +4266,51 @@ impl ScriptRelations {
     /// ends at `routine` assigns what `row` says of the row a trigger is
     /// given.
     pub(crate) fn routine_assigns_row(&mut self, routine: u32, row: &RowAssigned) {
-        for defined in self.routines.iter_mut().filter(|r| r.end == routine) {
+        for defined in self.defined_at(routine) {
             defined.row.join(row);
         }
     }
 
     /// Record that a statement of the body of the routine whose statement
-    /// ends at `routine` changes a trigger as `change` says.
-    pub(crate) fn routine_changes_trigger(&mut self, routine: u32, change: &TriggerChange) {
-        for defined in self.routines.iter_mut().filter(|r| r.end == routine) {
-            defined.triggers.push(change.clone());
+    /// ends at `routine` runs SQL text, or calls a routine, whose read
+    /// statements change a relation in a way the relations do not follow.
+    pub(crate) fn routine_not_followed(&mut self, routine: u32) {
+        for defined in self.defined_at(routine) {
+            defined.not_followed = true;
         }
     }
 
-    /// Record that a statement of the body of the routine whose statement
-    /// ends at `routine` runs a routine or SQL text the run does not read.
-    pub(crate) fn routine_runs_unread(&mut self, routine: u32) {
-        for defined in self.routines.iter_mut().filter(|r| r.end == routine) {
-            defined.read = false;
-        }
-    }
-
-    /// What a call at `at` of the routine `name` changes: the relations
-    /// the body of each routine of the name defined before it changes,
-    /// each named as written under the namespace in force there.
-    pub(crate) fn called(&self, name: &crate::facts::reasoning::TableIdentity, at: u32) -> Called {
-        let called: Vec<&RoutineChanges> = self
-            .routines
-            .iter()
-            .filter(|r| r.in_force_at(at) && r.name.partial_match(name))
-            .collect();
-        if called.is_empty() {
-            return Called::NotDefined;
-        }
-        if called.iter().any(|r| !r.read) {
-            return Called::Unread;
-        }
+    /// What a call that runs the routines at `places` changes: the
+    /// relations the body of each changes, each named as written under the
+    /// namespace in force there, joined. One whose body is not read, or one
+    /// the relations do not hold, changes nothing the run reads.
+    pub(crate) fn called(&self, places: &std::collections::BTreeSet<RoutinePlace>) -> BodyChanges {
         let mut changes = BodyChanges::default();
-        for routine in called {
+        for routine in places
+            .iter()
+            .filter_map(|place| self.routine_at(*place))
+            .filter(|routine| routine.read)
+        {
             changes.extend(routine);
         }
-        Called::Changes(changes)
+        changes
     }
 
-    /// Whether a call at `at` of the routine `name` may assign the argument
-    /// it passes at `position`, or to the parameter `named`: one of the
-    /// routines of the name in force there takes it as `OUT` or `INOUT`,
-    /// or its parameters are not read, or none is defined.
+    /// Whether a call that runs the routines at `places` may assign the
+    /// argument it passes at `position`, or to the parameter `named`: one
+    /// of them takes it as `OUT` or `INOUT`, or its parameters are not
+    /// read or not held. A call that runs none assigns nothing.
     pub(crate) fn call_assigns(
         &self,
-        name: &crate::facts::reasoning::TableIdentity,
-        at: u32,
+        places: &std::collections::BTreeSet<RoutinePlace>,
         position: usize,
         named: Option<&IdentKey>,
     ) -> bool {
-        let mut called = self
-            .routines
-            .iter()
-            .filter(|r| r.in_force_at(at) && r.name.partial_match(name))
-            .peekable();
-        if called.peek().is_none() {
-            return true;
-        }
-        called.any(|routine| {
-            let Some(params) = &routine.params else {
+        places.iter().any(|place| {
+            let Some(params) = self
+                .routine_at(*place)
+                .and_then(|routine| routine.params.as_ref())
+            else {
                 return true;
             };
             let param = match named {
@@ -4272,384 +4321,11 @@ impl ScriptRelations {
         })
     }
 
-    /// What the routine whose statement ends at `end` changes; `None` where
-    /// none is recorded there, or its body is not read, or runs what the
-    /// run does not read.
-    pub(crate) fn changes_of_body(&self, end: u32) -> Option<BodyChanges> {
-        let mut defined = self.routines.iter().filter(|r| r.end == end).peekable();
-        defined.peek()?;
-        let mut changes = BodyChanges::default();
-        for routine in defined {
-            if !routine.read {
-                return None;
-            }
-            changes.extend(routine);
-        }
-        Some(changes)
-    }
-
-    /// Record that the statement `statement`, `until` as
-    /// [`RelationSite::until`], defines a trigger `name` on `table` (any
-    /// table where `None`), named as written under `session`, as
-    /// `definition` says. One of its name it replaces ends where the
-    /// statement is read ([`TriggerOp::Replace`]).
-    pub(crate) fn define_trigger(
-        &mut self,
-        name: Option<IdentKey>,
-        table: Option<&TableRef>,
-        session: &crate::ir::SessionContext,
-        statement: crate::lexer::Span,
-        until: u32,
-        definition: TriggerDefinition,
-    ) {
-        let table = table.map(|table| trigger_table(table, session));
-        self.triggers.push(ScriptTrigger::created(
-            &name,
-            table,
-            &definition,
-            statement.end..until,
-        ));
-    }
-
-    /// Record that the call `call` of a routine makes, while it runs, the
-    /// trigger `change` makes ([`TriggerOp::Create`]): it runs at the
-    /// routine's own writes, wherever its body makes it.
-    pub(crate) fn create_for_call(&mut self, change: &TriggerChange, call: crate::lexer::Span) {
-        match &change.op {
-            TriggerOp::Create {
-                name,
-                table,
-                definition,
-                replaces: _,
-            } => {
-                let table = table
-                    .as_ref()
-                    .map(|table| trigger_table(table, &change.session));
-                self.triggers.push(ScriptTrigger::created(
-                    name,
-                    table,
-                    definition,
-                    call.start..call.end,
-                ));
-            }
-            TriggerOp::Drop { .. }
-            | TriggerOp::Rename { .. }
-            | TriggerOp::State { .. }
-            | TriggerOp::Uninherit { .. }
-            | TriggerOp::Replace { .. } => {}
-        }
-    }
-
-    /// Record that a statement at `at` changes the triggers in force there
-    /// as `change` says.
-    pub(crate) fn change_trigger(&mut self, change: &TriggerChange, at: u32) {
-        let session = &change.session;
-        let on =
-            |table: &Option<TableRef>| table.as_ref().map(|table| trigger_table(table, session));
-        match &change.op {
-            TriggerOp::Drop { name, table } => {
-                let table = on(table);
-                self.end_named(name, table.as_ref(), at);
-            }
-            // The trigger the statement defines holds from its end.
-            TriggerOp::Replace { name, table } => {
-                let table = on(table);
-                self.end_named(name, table.as_ref(), at);
-            }
-            TriggerOp::Create {
-                name,
-                table,
-                definition,
-                replaces,
-            } => {
-                let table = on(table);
-                for index in self.triggers.may_be_on(table.as_ref().map(|t| &t.name)) {
-                    let Some(trigger) = self.triggers.get_mut(index) else {
-                        continue;
-                    };
-                    // The one of its identity, made again, and, where it
-                    // replaces, each other of its name.
-                    let again =
-                        trigger.in_force_at(at) && trigger.is(name, table.as_ref(), definition);
-                    let replaced = *replaces
-                        && name
-                            .as_ref()
-                            .is_some_and(|name| trigger.named_at(name, table.as_ref(), at));
-                    if again || replaced {
-                        trigger.ends = at;
-                    }
-                }
-                self.triggers.push(ScriptTrigger::created(
-                    name,
-                    table,
-                    definition,
-                    at..u32::MAX,
-                ));
-            }
-            TriggerOp::Rename { name, table, to } => {
-                let table = on(table);
-                let mut renamed = Vec::new();
-                for index in self.triggers.may_be_on(table.as_ref().map(|t| &t.name)) {
-                    let Some(trigger) = self.triggers.get_mut(index) else {
-                        continue;
-                    };
-                    if is_trigger(trigger.hook) && trigger.named_at(name, table.as_ref(), at) {
-                        trigger.ends = at;
-                        renamed.push(ScriptTrigger {
-                            name: Some(to.clone()),
-                            from: at,
-                            ends: u32::MAX,
-                            ..trigger.clone()
-                        });
-                    }
-                }
-                self.triggers.extend(renamed);
-            }
-            TriggerOp::State {
-                name,
-                table,
-                enabled,
-            } => {
-                let table = on(table);
-                for index in self.triggers.may_be_on(table.as_ref().map(|t| &t.name)) {
-                    let Some(trigger) = self.triggers.get_mut(index) else {
-                        continue;
-                    };
-                    let on = match (&table, &trigger.table) {
-                        (Some(table), Some(held)) => held.partial_match(table),
-                        (None, _) | (_, None) => true,
-                    };
-                    let named = name
-                        .as_ref()
-                        .is_none_or(|name| trigger.name.as_ref() == Some(name));
-                    if is_trigger(trigger.hook)
-                        && named
-                        && on
-                        && (trigger.from..trigger.ends).contains(&at)
-                    {
-                        let place = trigger.states.partition_point(|(from, _)| *from <= at);
-                        trigger.states.insert(place, (at, *enabled));
-                    }
-                }
-            }
-            TriggerOp::Uninherit { child, parent } => {
-                let child = trigger_table(child, session);
-                let parent = trigger_table(parent, session);
-                self.uninherit(&child, &parent, at);
-            }
-        }
-    }
-
-    /// End at `at` each trigger in force there named `name`, on `table`
-    /// where given ([`ScriptTrigger::named_at`]).
-    fn end_named(
-        &mut self,
-        name: &IdentKey,
-        table: Option<&crate::facts::reasoning::TableIdentity>,
-        at: u32,
-    ) {
-        for index in self.triggers.may_be_on(table.map(|t| &t.name)) {
-            if let Some(trigger) = self.triggers.get_mut(index) {
-                if trigger.named_at(name, table, at) {
-                    trigger.ends = at;
-                }
-            }
-        }
-    }
-
-    /// Record that the statement starting at `at` makes the rows of the
-    /// table `child` no longer rows of `parent`: each hook of either that
-    /// writes the other ends there.
-    fn uninherit(
-        &mut self,
-        child: &crate::facts::reasoning::TableIdentity,
-        parent: &crate::facts::reasoning::TableIdentity,
-        at: u32,
-    ) {
-        let mut kept = Vec::new();
-        let mut held = self.triggers.may_be_on(Some(&child.name));
-        if parent.name != child.name {
-            held.extend(self.triggers.may_be_on(Some(&parent.name)));
-            held.sort_unstable();
-        }
-        for index in held {
-            let Some(trigger) = self.triggers.get_mut(index) else {
-                continue;
-            };
-            let writes = match (&trigger.runs, trigger.hook) {
-                (
-                    TriggerRuns::Changes(Some(writes)),
-                    Hook::Child | Hook::Partition | Hook::Parent,
-                ) => writes,
-                (
-                    TriggerRuns::Changes(None) | TriggerRuns::Body { .. } | TriggerRuns::Calls(_),
-                    Hook::Trigger | Hook::Rule | Hook::Child | Hook::Partition | Hook::Parent,
-                )
-                | (TriggerRuns::Changes(Some(_)), Hook::Trigger | Hook::Rule) => continue,
-            };
-            // The child's hook writing the parent, or the parent's writing
-            // the child.
-            let Some(on) = trigger.table.as_ref() else {
-                continue;
-            };
-            let other = if on.partial_match(child) {
-                parent
-            } else if on.partial_match(parent) {
-                child
-            } else {
-                continue;
-            };
-            if !(trigger.from..trigger.ends).contains(&at) {
-                continue;
-            }
-            let (gone, left): (Vec<RoutineChange>, Vec<RoutineChange>) =
-                writes.changes.iter().cloned().partition(|change| {
-                    trigger_table(&change.target, &change.session).partial_match(other)
-                });
-            if gone.is_empty() {
-                continue;
-            }
-            trigger.ends = at;
-            if !left.is_empty() {
-                kept.push(ScriptTrigger {
-                    from: at,
-                    ends: u32::MAX,
-                    runs: TriggerRuns::Changes(Some(BodyChanges::of(left))),
-                    ..trigger.clone()
-                });
-            }
-        }
-        self.triggers.extend(kept);
-    }
-
-    /// Each trigger the scripts define on the table `target` names under
-    /// `session` that `write` runs ([`Self::triggers_at`]).
-    pub(crate) fn triggers_on(
-        &self,
-        target: &TableRef,
-        session: &crate::ir::SessionContext,
-        catalog: Option<&CatalogIndex>,
-        write: HookedWrite<'_>,
-    ) -> Vec<Fired> {
-        if self.triggers.is_empty() || write.hooks.is_empty() {
-            return Vec::new();
-        }
-        let target = self.at(write.at).resolved(catalog, target, session);
-        self.triggers_at(&trigger_table(&target, session), write)
-    }
-
-    /// [`Self::triggers_on`] the relation `key` names.
-    pub(crate) fn triggers_on_key(&self, key: &RelationKey, write: HookedWrite<'_>) -> Vec<Fired> {
-        if self.triggers.is_empty() || write.hooks.is_empty() {
-            return Vec::new();
-        }
-        let written = crate::facts::reasoning::TableIdentity {
-            database: key.place.database.clone(),
-            schema: key.place.schema.clone(),
-            name: key.name.clone(),
-        };
-        self.triggers_at(&written, write)
-    }
-
-    /// Each trigger of one of `write`'s hooks in force and enabled where it
-    /// runs on the table `written` that it runs ([`ScriptTrigger::runs_at`]);
-    /// and, where its hooks hold triggers, of each table `written` is a
-    /// partition of at any depth, each such trigger run before each row,
-    /// which runs on the partition's rows.
-    fn triggers_at(
-        &self,
-        written: &crate::facts::reasoning::TableIdentity,
-        write: HookedWrite<'_>,
-    ) -> Vec<Fired> {
-        let HookedWrite {
-            at,
-            events,
-            updated,
-            hooks,
-        } = write;
-        let runs =
-            |t: &ScriptTrigger| t.in_force_at(at) && t.runs_at(events, updated) && t.enabled_at(at);
-        let fired = |(index, t): (usize, &ScriptTrigger)| Fired {
-            index,
-            hook: t.hook,
-            runs: t.runs.clone(),
-            sets_row: t.sets_row,
-        };
-        let mut found: Vec<Fired> = self
-            .triggers
-            .hooked_on(&written.name, hooks)
-            .into_iter()
-            .filter_map(|index| Some((index, self.triggers.get(index)?)))
-            .filter(|(_, t)| runs(t) && t.table.as_ref().is_none_or(|on| on.partial_match(written)))
-            .map(fired)
-            .collect();
-        if !hooks.contains(&Hook::Trigger) {
-            return found;
-        }
-        for parent in self.partitioned_by(written, at) {
-            found.extend(
-                self.triggers
-                    .kept_on(&parent.name, Hook::Trigger)
-                    .iter()
-                    .filter_map(|index| Some((*index, self.triggers.get(*index)?)))
-                    .filter(|(_, t)| {
-                        t.sets_row
-                            && runs(t)
-                            && t.table.as_ref().is_some_and(|on| on.partial_match(&parent))
-                    })
-                    .map(fired),
-            );
-        }
-        found
-    }
-
-    /// Each table `partition` is a partition of at `at`, at any depth.
-    fn partitioned_by(
-        &self,
-        partition: &crate::facts::reasoning::TableIdentity,
-        at: u32,
-    ) -> Vec<crate::facts::reasoning::TableIdentity> {
-        let mut parents: Vec<crate::facts::reasoning::TableIdentity> = Vec::new();
-        let mut pending = vec![partition.clone()];
-        while let Some(table) = pending.pop() {
-            for trigger in self
-                .triggers
-                .kept_on(&table.name, Hook::Partition)
-                .iter()
-                .filter_map(|index| self.triggers.get(*index))
-            {
-                if !trigger.in_force_at(at)
-                    || !trigger
-                        .table
-                        .as_ref()
-                        .is_some_and(|on| on.partial_match(&table))
-                {
-                    continue;
-                }
-                for parent in written_tables(&trigger.runs).into_iter().flatten() {
-                    if parent != *partition && !parents.contains(&parent) {
-                        parents.push(parent.clone());
-                        pending.push(parent);
-                    }
-                }
-            }
-        }
-        parents
-    }
-
-    /// Forget each trigger that ends before `at`: no write at or after it
-    /// runs one, and no change there reaches one. A statement starting at
-    /// `at`, with no trigger running, reads none in force before it.
-    pub(crate) fn forget_ended_triggers(&mut self, at: u32) {
-        self.triggers
-            .retain(|trigger| trigger.until.min(trigger.ends) > at);
-    }
-
     /// The statement at `site`, one of this script's own, changes the
     /// relation `name` names at `place`.
     fn name(&mut self, name: &str, place: RelationPlace, site: RelationSite<'_>) {
         self.named
-            .entry(IdentKey::new(name))
+            .entry(IdentKey::new_as(name, crate::dialect::NameKind::Relation))
             .or_default()
             .push(RelationNaming {
                 from: site.statement.end,
@@ -4667,7 +4343,7 @@ impl ScriptRelations {
         site: RelationSite<'_>,
         table: Option<ScriptTable>,
     ) -> RelationKey {
-        let name = IdentKey::new(name);
+        let name = IdentKey::new_as(name, crate::dialect::NameKind::Relation);
         self.change_keyed(name.clone(), place.clone(), site, table);
         RelationKey { name, place }
     }
@@ -4716,7 +4392,10 @@ impl ScriptRelations {
     /// no temporary table.
     fn end_temporary(&mut self, name: &str, place: &RelationPlace, statement: crate::lexer::Span) {
         let tables = &self.tables;
-        let Some(changes) = self.changes.get_mut(&IdentKey::new(name)) else {
+        let Some(changes) = self
+            .changes
+            .get_mut(&IdentKey::new_as(name, crate::dialect::NameKind::Relation))
+        else {
             return;
         };
         for change in changes.iter_mut().rev().filter(|change| {
@@ -4737,7 +4416,11 @@ impl ScriptRelations {
     /// `place` left there: `Some(None)` where it dropped it or renamed it
     /// away, `None` where no statement changed one there.
     fn latest_at(&self, name: &str, place: &RelationPlace, at: u32) -> Option<Option<usize>> {
-        self.latest_keyed(&IdentKey::new(name), place, at)
+        self.latest_keyed(
+            &IdentKey::new_as(name, crate::dialect::NameKind::Relation),
+            place,
+            at,
+        )
     }
 
     /// [`Self::latest_at`] of the relation of the normalized name `name`.
@@ -4755,15 +4438,6 @@ impl ScriptRelations {
             .map(|change| change.table)
     }
 
-    /// Each relation in force at `at`: by normalized name and place, the
-    /// one the last change there in force at `at` left.
-    fn in_force(&self, at: u32) -> Vec<(IdentKey, RelationPlace, usize)> {
-        self.changes
-            .iter()
-            .flat_map(|(name, changes)| in_force_of(name, changes, at))
-            .collect()
-    }
-
     /// The relation `table` names under `session` at `at`, where an
     /// earlier statement made one, and where it is: of the relations of
     /// the name at that point, the one every part the name writes agrees
@@ -4779,7 +4453,10 @@ impl ScriptRelations {
         if table.server.is_some() {
             return None;
         }
-        let changes = self.changes.get(&IdentKey::new(&table.name))?;
+        let changes = self.changes.get(&IdentKey::new_as(
+            &table.name,
+            crate::dialect::NameKind::Relation,
+        ))?;
         // The last change at each place, of those in force at `at`.
         let mut latest: Vec<(&RelationPlace, Option<usize>)> = Vec::new();
         for change in changes
@@ -4909,12 +4586,12 @@ fn renamed_place(
         database: to
             .db
             .as_deref()
-            .map(IdentKey::new)
+            .map(|s| IdentKey::new_as(s, crate::dialect::NameKind::Relation))
             .or_else(|| from.database.clone()),
         schema: to
             .schema
             .as_deref()
-            .map(IdentKey::new)
+            .map(|s| IdentKey::new_as(s, crate::dialect::NameKind::Relation))
             .or_else(|| from.schema.clone()),
         session_temporary: false,
     }
@@ -4952,9 +4629,11 @@ pub(crate) fn tag_in_session(tag: &CatalogTag, session: &crate::ir::SessionConte
     // A part the name writes is folded already; one the session gives is
     // folded here.
     let placed = |written: &Option<String>, given: Option<&str>| {
-        written
-            .clone()
-            .or_else(|| given.map(crate::ir::normalize::normalize_identifier))
+        written.clone().or_else(|| {
+            given.map(|s| {
+                crate::ir::normalize::normalize_identifier_as(s, crate::dialect::NameKind::Relation)
+            })
+        })
     };
     CatalogTag {
         tag_database: placed(&tag.tag_database, database),
@@ -4980,7 +4659,9 @@ fn same_tag(a: &CatalogTag, b: &CatalogTag) -> bool {
 /// are; where the catalog recorded it, folded once.
 fn tag_named(held: &CatalogTag, named: &CatalogTag, written: bool) -> bool {
     let part = |held: &str, named: &str| {
-        held == named || (!written && IdentKey::new(held).as_str() == named)
+        held == named
+            || (!written
+                && IdentKey::new_as(held, crate::dialect::NameKind::Relation).as_str() == named)
     };
     let same = |held: Option<&str>, named: Option<&str>| match (held, named) {
         (Some(held), Some(named)) => part(held, named),
@@ -5252,6 +4933,20 @@ impl RelationsAt<'static> {
 }
 
 impl<'a> RelationsAt<'a> {
+    /// The path the files of the table
+    /// `table_ref` names under `session` are at, where an earlier statement
+    /// made it over one or moved it there and none dropped it since.
+    pub(crate) fn location(
+        self,
+        table_ref: &TableRef,
+        session: &crate::ir::SessionContext,
+    ) -> Option<&'a TableLocation> {
+        let table_ref = &self.resolved(None, table_ref, session);
+        self.relations
+            .find(table_ref, session, self.at)
+            .and_then(|(_, index)| self.relations.tables.get(index)?.location.as_ref())
+    }
+
     /// The table `table_ref` names under `session`: one an earlier
     /// statement made at the catalog's place of the name, or in the
     /// session's own schema of temporary tables, from that statement on;
@@ -5319,7 +5014,10 @@ impl<'a> RelationsAt<'a> {
             return false;
         }
         let table_ref = &self.resolved(catalog, table_ref, session);
-        let Some(named) = self.relations.named.get(&IdentKey::new(&table_ref.name)) else {
+        let Some(named) = self.relations.named.get(&IdentKey::new_as(
+            &table_ref.name,
+            crate::dialect::NameKind::Relation,
+        )) else {
             return false;
         };
         let bare = table_ref.db.is_none() && table_ref.schema.is_none();
@@ -5366,7 +5064,10 @@ impl<'a> RelationsAt<'a> {
         let Some((place, _)) = relations.find(table_ref, session, at) else {
             return false;
         };
-        let Some(changes) = relations.changes.get(&IdentKey::new(&table_ref.name)) else {
+        let Some(changes) = relations.changes.get(&IdentKey::new_as(
+            &table_ref.name,
+            crate::dialect::NameKind::Relation,
+        )) else {
             return false;
         };
         let in_force: Vec<&RelationChange> = changes
@@ -5723,6 +5424,9 @@ fn extract_tables_from_table_ref(
         crate::ast::AstTableSource::Stage(stage) => {
             tables.push(object_ref_to_catalog_name(&stage.name, source));
         }
+        crate::ast::AstTableSource::SemanticView(semantic) => {
+            tables.push(object_ref_to_catalog_name(&semantic.view, source));
+        }
         crate::ast::AstTableSource::RowsFrom(rows_from) => {
             for function in &rows_from.rows_from.functions {
                 extract_tables_from_expr(&function.call, source, tables);
@@ -5899,6 +5603,7 @@ fn extract_tables_from_expr(
         | AstExpr::Extract { .. }
         | AstExpr::Position { .. }
         | AstExpr::MatchAgainst { .. }
+        | AstExpr::FullTextPredicate { .. }
         | AstExpr::Trim { .. }
         | AstExpr::Substring { .. }
         | AstExpr::Collate { .. }
@@ -5906,10 +5611,13 @@ fn extract_tables_from_expr(
         | AstExpr::Parenthesized { .. }
         | AstExpr::RowConstructor { .. }
         | AstExpr::ArraySubscript { .. }
+        | AstExpr::ArraySlice { .. }
         | AstExpr::ObjectFieldColon { .. }
         | AstExpr::ObjectFieldBracket { .. }
         | AstExpr::ObjectFieldDot { .. }
         | AstExpr::MethodCall { .. }
+        | AstExpr::StaticMethodCall { .. }
+        | AstExpr::NextValueFor { .. }
         | AstExpr::QualifiedStarFromExpr { .. }
         | AstExpr::JinjaConditional { .. }
         | AstExpr::AtTimeZone { .. }
@@ -6243,20 +5951,27 @@ mod folding_tests {
             column: column.to_string(),
             tag_names: vec![tag.to_string()],
         };
-        // A case-sensitive catalog column beside an unquoted one, and two
-        // unquoted columns that differ only in case.
-        for (provider, columns, overlay, expected) in [
+        // A case-sensitive catalog column beside an unquoted one; and a
+        // BigQuery column, whose name is compared in any case (BigQuery
+        // refuses two columns that differ only in case): a tag on either
+        // spelling lands on it.
+        for (provider, columns, overlay, expected, declared_columns) in [
             (
                 "postgresql",
                 r#"[{"name": "EMAIL"}, {"name": {"name": "Email", "case_sensitive": true}}]"#,
                 vec![tag("email", "folded"), tag("\"Email\"", "kept")],
                 [("email", vec!["folded"]), ("\"Email\"", vec!["kept"])],
+                2,
             ),
             (
                 "bigquery",
-                r#"[{"name": "email"}, {"name": "EMAIL"}]"#,
+                r#"[{"name": "email"}]"#,
                 vec![tag("email", "lower"), tag("EMAIL", "upper")],
-                [("email", vec!["lower"]), ("EMAIL", vec!["upper"])],
+                [
+                    ("email", vec!["lower", "upper"]),
+                    ("EMAIL", vec!["lower", "upper"]),
+                ],
+                1,
             ),
         ] {
             let provider = provider_by_name(provider).expect("provider");
@@ -6277,7 +5992,7 @@ mod folding_tests {
             // The same declarations with no warehouse catalog.
             let synthesized = CatalogSnapshot::from_source_column_tags(&overlay, None, &*provider);
             let declared = &synthesized.databases[0].schemas[0].tables[0].columns;
-            assert_eq!(declared.len(), 2);
+            assert_eq!(declared.len(), declared_columns);
             let index =
                 CatalogIndex::from_snapshot_with_provider(synthesized, provider).expect("index");
             for (column, tags) in &expected {

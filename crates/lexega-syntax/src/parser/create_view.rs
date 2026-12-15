@@ -55,6 +55,58 @@ struct CreateViewOptions {
     /// PostgreSQL `WITH ( option [= value], ... )` clause.
     with_options_span: Option<Span>,
     with_options: Vec<AstObjectProperty>,
+    /// The options written `KEY = value`, and the entries of `OPTIONS (…)`
+    /// and of Redshift's `TABLE PROPERTIES (…)`.
+    properties: Vec<crate::ast::AstTableProperty>,
+    /// Redshift's `USING <format>`: the format the view's rows are stored in.
+    storage_format: Option<Span>,
+    /// Databricks' `WITH METRICS`: a metric view, whose body is a document.
+    metrics: Option<Span>,
+    /// The name of its `LANGUAGE <name>`.
+    metrics_language: Option<Span>,
+    /// The string of Redshift's `LOCATION '…'`.
+    location: Option<Span>,
+}
+
+impl CreateViewOptions {
+    /// `self`, each clause it does not hold taken from `other`; the
+    /// properties of both, in order.
+    fn or(self, other: Self) -> Self {
+        fn first_listed<T>(held: Vec<T>, other: Vec<T>) -> Vec<T> {
+            if held.is_empty() {
+                other
+            } else {
+                held
+            }
+        }
+        Self {
+            row_access_policy_span: self.row_access_policy_span.or(other.row_access_policy_span),
+            row_access_policy: self.row_access_policy.or(other.row_access_policy),
+            aggregation_policy_span: self
+                .aggregation_policy_span
+                .or(other.aggregation_policy_span),
+            aggregation_policy: self.aggregation_policy.or(other.aggregation_policy),
+            join_policy_span: self.join_policy_span.or(other.join_policy_span),
+            join_policy: self.join_policy.or(other.join_policy),
+            tag_span: self.tag_span.or(other.tag_span),
+            tags: first_listed(self.tags, other.tags),
+            with_contact_span: self.with_contact_span.or(other.with_contact_span),
+            change_tracking_span: self.change_tracking_span.or(other.change_tracking_span),
+            copy_grants_span: self.copy_grants_span.or(other.copy_grants_span),
+            comment_span: self.comment_span.or(other.comment_span),
+            with_options_span: self.with_options_span.or(other.with_options_span),
+            with_options: first_listed(self.with_options, other.with_options),
+            properties: self
+                .properties
+                .into_iter()
+                .chain(other.properties)
+                .collect(),
+            storage_format: self.storage_format.or(other.storage_format),
+            metrics: self.metrics.or(other.metrics),
+            metrics_language: self.metrics_language.or(other.metrics_language),
+            location: self.location.or(other.location),
+        }
+    }
 }
 
 /// The entries of a view's option list, `option [= value], …`, whose tokens
@@ -319,6 +371,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
     let mut span = keyword_span;
     let mut secure_span: Option<Span> = None;
     let mut temp_kind_span: Option<Span> = None;
+    let mut volatile_span: Option<Span> = None;
     let mut recursive_span: Option<Span> = None;
     let mut materialized_span: Option<Span> = None;
     let mut if_not_exists_span: Option<Span> = None;
@@ -399,6 +452,9 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
                     let t2 = parser.advance().expect_invariant(
                         "TEMP/TEMPORARY/VOLATILE keyword should be available after peek",
                     );
+                    if t2.lexeme(parser.source).eq_ignore_ascii_case("VOLATILE") {
+                        volatile_span = Some(t2.span);
+                    }
                     end_span = Some(t2.span);
                 }
             }
@@ -410,6 +466,9 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
             let t = parser.advance().expect_invariant(
                 "View type keyword (TEMP/TEMPORARY/VOLATILE) should be available after peek",
             );
+            if t.lexeme(parser.source).eq_ignore_ascii_case("VOLATILE") {
+                volatile_span = Some(t.span);
+            }
             start_span = Some(t.span);
             end_span = Some(t.span);
         }
@@ -597,6 +656,9 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
     // Parse view-level options (policies, tags, etc.)
     // For materialized views, also stop at PARTITION BY, CLUSTER BY, and OPTIONS
     let options_start_idx = parser.idx;
+    // The entries of `TBLPROPERTIES (…)`, before or after the clauses of a
+    // materialized view.
+    let mut tblproperties = Vec::new();
     while let Some(tok) = parser.peek() {
         // T-SQL's `WITH {ENCRYPTION | SCHEMABINDING | VIEW_METADATA} [, …]`.
         let attributes = parser.words_end(parser.idx, &["WITH"]).and_then(|k| {
@@ -635,6 +697,12 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
                 {
                     parser.record_option_list_secrets(parser.idx + 1);
                 }
+                if tok
+                    .lexeme(parser.source)
+                    .eq_ignore_ascii_case("TBLPROPERTIES")
+                {
+                    tblproperties.extend(parser.property_list_entries(parser.idx + 1));
+                }
                 let _ = parser.advance();
             }
         }
@@ -642,7 +710,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
     let options_end_idx = parser.idx;
 
     // Capture full options span to prevent data loss
-    let options_span = if options_end_idx > options_start_idx {
+    let mut options_span = if options_end_idx > options_start_idx {
         let first = &parser.tokens[options_start_idx];
         let last = &parser.tokens[options_end_idx - 1];
         Some(Span {
@@ -654,23 +722,8 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
     };
 
     // Parse the view options
-    let options = parse_create_view_options(parser, options_start_idx, options_end_idx);
+    let mut options = parse_create_view_options(parser, options_start_idx, options_end_idx);
     parser.record_tag_list_secrets(&options.tags);
-    let row_access_policy_span = options.row_access_policy_span;
-    let aggregation_policy_span = options.aggregation_policy_span;
-    let join_policy_span = options.join_policy_span;
-    let (row_access_policy, row_access_policy_columns) =
-        PolicyClause::parts(options.row_access_policy);
-    let (aggregation_policy, _) = PolicyClause::parts(options.aggregation_policy);
-    let (join_policy, _) = PolicyClause::parts(options.join_policy);
-    let tag_span = options.tag_span;
-    let tags = options.tags;
-    let with_contact_span = options.with_contact_span;
-    let change_tracking_span = options.change_tracking_span;
-    let copy_grants_span = options.copy_grants_span;
-    let mut comment_span = options.comment_span;
-    let with_options_span = options.with_options_span;
-    let with_options = options.with_options;
 
     // Update span to include options
     if options_end_idx > options_start_idx {
@@ -779,6 +832,8 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
                 let options_tok = parser.advance().expect_invariant("OPTIONS after peek");
                 let options_start = options_tok.span.start;
                 parser.record_option_list_secrets(parser.idx);
+                let entries = parser.property_list_entries(parser.idx);
+                options.properties.extend(entries);
                 // Consume parenthesized options list
                 let mut paren_depth: u32 = 0;
                 while let Some(t) = parser.peek() {
@@ -825,20 +880,51 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
                 | TokenKind::Eof
                 | TokenKind::Punctuation(crate::lexer::Punctuation::Semi) => break,
                 _ => {
+                    if tok
+                        .lexeme(parser.source)
+                        .eq_ignore_ascii_case("TBLPROPERTIES")
+                    {
+                        tblproperties.extend(parser.property_list_entries(parser.idx + 1));
+                    }
                     parser.advance();
                 }
             }
         }
         let trailing_end = parser.idx;
         if trailing_end > trailing_start {
+            // The options span covers these options too.
+            options_span = Some(Span {
+                start: options_span.map_or(parser.tokens[trailing_start].span.start, |options| {
+                    options.start
+                }),
+                end: parser.tokens[trailing_end - 1].span.end,
+            });
             let trailing = parse_create_view_options(parser, trailing_start, trailing_end);
             parser.record_tag_list_secrets(&trailing.tags);
-            if comment_span.is_none() {
-                comment_span = trailing.comment_span;
-            }
+            options = options.or(trailing);
             span.end = parser.tokens[trailing_end - 1].span.end;
         }
     }
+    let row_access_policy_span = options.row_access_policy_span;
+    let aggregation_policy_span = options.aggregation_policy_span;
+    let join_policy_span = options.join_policy_span;
+    let (row_access_policy, row_access_policy_columns) =
+        PolicyClause::parts(options.row_access_policy);
+    let (aggregation_policy, _) = PolicyClause::parts(options.aggregation_policy);
+    let (join_policy, _) = PolicyClause::parts(options.join_policy);
+    let tag_span = options.tag_span;
+    let tags = options.tags;
+    let with_contact_span = options.with_contact_span;
+    let change_tracking_span = options.change_tracking_span;
+    let copy_grants_span = options.copy_grants_span;
+    let comment_span = options.comment_span;
+    let with_options_span = options.with_options_span;
+    let with_options = options.with_options;
+    let properties = options.properties;
+    let storage_format = options.storage_format;
+    let location = options.location;
+    let metrics = options.metrics;
+    let metrics_language = options.metrics_language;
 
     // A temporary view backed by a data source, with no query.
     let source = take_view_data_source(parser);
@@ -868,9 +954,21 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
         parser.advance(); // consume AS
     }
 
+    // A metric view's body: the document one literal holds (`'…'`,
+    // `$$…$$`), no query.
+    let metrics_body = metrics
+        .and_then(|_| parser.one_literal_at(parser.idx))
+        .and_then(|read| Some((parser.tokens_span(read.first, read.past)?, read.past)));
+    let metrics_body = metrics_body.map(|(body, past)| {
+        parser.idx = past;
+        span.end = body.end;
+        body
+    });
+
     // Check for BigQuery AS REPLICA OF source_view variant
     // REPLICA tokenizes as Identifier — match via lexeme
     let mut replica_of_span: Option<Span> = None;
+    let mut replica_of: Option<Box<crate::ast::AstTableRef>> = None;
     if materialized_span.is_some() {
         if let Some(tok) = parser.peek() {
             if tok.lexeme(parser.source).eq_ignore_ascii_case("REPLICA") {
@@ -882,8 +980,28 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
                         parser.advance(); // consume OF
                     }
                 }
-                // The source view's name (project.dataset.view)
-                parser.take_name_span(crate::parser::core::NamePosition::Object);
+                // The source view's name (project.dataset.view): the table
+                // whose rows the replica's are.
+                if let Ok(name) = parser.parse_object_ref() {
+                    replica_of = Some(Box::new(crate::parser::sql_stmt::build_table_ref(
+                        parser.id_gen.next(),
+                        name.span,
+                        crate::ast::AstTableSource::Named(Box::new(name)),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )));
+                }
                 let replica_end = parser.tokens[parser.idx.saturating_sub(1)].span.end;
                 replica_of_span = Some(Span {
                     start: replica_start,
@@ -896,7 +1014,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
 
     // Parse query or skip if REPLICA OF was found
     let query_result: Option<Result<Box<AstStmt>, crate::ast::UnreadText>> =
-        if replica_of_span.is_some() || source.is_some() {
+        if replica_of_span.is_some() || source.is_some() || metrics_body.is_some() {
             // No query for REPLICA OF or a data source.
             None
         } else {
@@ -1000,7 +1118,9 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
     }
 
     // PostgreSQL materialized view: trailing `WITH [NO] DATA` after the query.
-    let with_data_clause_span = parser.take_with_data();
+    let with_data = parser.take_with_data();
+    let with_data_clause_span = with_data.map(|(clause, _)| clause);
+    let with_no_data = with_data.is_some_and(|(_, no_data)| no_data);
     if let Some(clause) = with_data_clause_span {
         span.end = clause.end;
     }
@@ -1089,6 +1209,7 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
         definer,
         sql_security,
         temp_kind_span,
+        volatile_span,
         recursive_span,
         view_keyword_span,
         if_not_exists_span,
@@ -1115,16 +1236,27 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
         options_span,
         query: query_result,
         semicolon_token: None,
+        tblproperties,
         // Materialized view extensions
         private_span,
         materialized_span,
         partition_by_span,
         cluster_by_span,
         bq_options_span,
+        properties,
+        metrics: metrics.map(|with_metrics| crate::ast::AstViewMetrics {
+            with_metrics,
+            language: metrics_language,
+            body: metrics_body,
+        }),
+        storage_format,
+        location,
         replica_of_span,
+        replica_of,
         source: source.map(Box::new),
         with_no_schema_binding_span,
         with_data_clause_span,
+        with_no_data,
         with_check_option_span,
         with_check_option_mode,
     };
@@ -1197,11 +1329,13 @@ pub(crate) fn try_parse_view_column_list(
             let details = parser.parse_constraint_details(item, end);
             let expressions = parser.constraint_expressions(item, end);
             let read = parser.table_item_end(item, end);
+            let key_options = parser.table_key_options(item);
             constraints.push(crate::ast::AstCreateTableConstraint {
                 node_id: parser.id_gen.next(),
                 full_span,
                 details,
                 expressions,
+                key_options,
                 unread: parser.unread_item_rest(item, read, end),
             });
             parser.idx = end;
@@ -1339,6 +1473,9 @@ fn try_parse_single_view_column(
     let mut tag_span: Option<Span> = None;
     let mut tags: Vec<AstTagRef> = Vec::new();
     let mut tag_id: Option<crate::syntax::SyntaxViewColumnTagId> = None;
+    let mut mask: Option<Span> = None;
+    let mut options_span: Option<Span> = None;
+    let mut options: Vec<crate::ast::AstTableProperty> = Vec::new();
 
     while let Some(tok) = parser.peek() {
         // Stop at comma or closing paren
@@ -1867,6 +2004,36 @@ fn try_parse_single_view_column(
             continue;
         }
 
+        // BigQuery's `OPTIONS (…)`.
+        if options_span.is_none() && tok.lexeme(parser.source).eq_ignore_ascii_case("OPTIONS") {
+            let start = tok.span.start;
+            if let Some(past) = parser.parens_end(parser.idx + 1) {
+                parser.record_option_list_secrets(parser.idx + 1);
+                options = parser.property_list_entries(parser.idx + 1);
+                let end = parser.tokens[past - 1].span.end;
+                options_span = Some(Span { start, end });
+                column_end = end;
+                parser.idx = past;
+                continue;
+            }
+        }
+
+        // Databricks' `MASK function [USING COLUMNS (…)]`.
+        if masking_policy.is_none() {
+            let start = tok.span.start;
+            if let Some(clause) = parser.mask_function_at(parser.idx) {
+                let end = parser.tokens[clause.next - 1].span.end;
+                let span = Span { start, end };
+                masking_policy = Some(clause.policy);
+                masking_policy_using = clause.columns;
+                masking_policy_span = Some(span);
+                mask = Some(span);
+                column_end = end;
+                parser.idx = clause.next;
+                continue;
+            }
+        }
+
         // Text the column's syntax does not write: the rest of the item,
         // kept as unread.
         let end = view_item_end(parser, parser.idx);
@@ -1894,6 +2061,8 @@ fn try_parse_single_view_column(
         masking_policy_id,
         projection_policy_id,
         tag_id,
+        mask,
+        options: options_span,
         span: column_span,
     };
 
@@ -1913,6 +2082,7 @@ fn try_parse_single_view_column(
         projection_policy,
         tag_span,
         tags,
+        options,
         full_span: column_span,
         unread,
     };
@@ -1943,9 +2113,39 @@ fn view_item_end(parser: &Parser, from: usize) -> usize {
     at
 }
 
+/// The index past the value of the view option written `KEY = value`
+/// whose value starts at `from`: the next option's key, outside
+/// parentheses, ends it.
+fn view_option_value_end(parser: &Parser, from: usize, end_idx: usize) -> usize {
+    use crate::lexer::Punctuation;
+    let mut depth = 0usize;
+    let mut at = from;
+    while at < end_idx {
+        let tok = &parser.tokens[at];
+        if depth == 0 && at > from {
+            let lexeme = tok.lexeme(parser.source);
+            if parser.assigned_option_at(at)
+                || is_view_options_boundary(lexeme)
+                || ["ROW", "WITH", "OPTIONS"]
+                    .iter()
+                    .any(|word| lexeme.eq_ignore_ascii_case(word))
+            {
+                return at;
+            }
+        }
+        if tok.kind == TokenKind::Punctuation(Punctuation::LParen) {
+            depth += 1;
+        } else if tok.kind == TokenKind::Punctuation(Punctuation::RParen) {
+            depth = depth.saturating_sub(1);
+        }
+        at += 1;
+    }
+    end_idx
+}
+
 /// Parse view-level options (policies, tags, change tracking, etc.)
 fn parse_create_view_options(
-    parser: &Parser,
+    parser: &mut Parser,
     start_idx: usize,
     end_idx: usize,
 ) -> CreateViewOptions {
@@ -1963,10 +2163,84 @@ fn parse_create_view_options(
     let mut comment_span = None;
     let mut with_options_span = None;
     let mut with_options: Vec<AstObjectProperty> = Vec::new();
+    let mut properties: Vec<crate::ast::AstTableProperty> = Vec::new();
+    let mut storage_format = None;
+    let mut location = None;
+    let mut metrics = None;
+    let mut metrics_language = None;
 
     let mut idx = start_idx;
     while idx < end_idx {
         let tok = &parser.tokens[idx];
+        // Databricks' metric view: `WITH METRICS LANGUAGE <name>`.
+        if let Some(past) = parser
+            .words_end(idx, &["WITH", "METRICS"])
+            .filter(|&past| past <= end_idx)
+        {
+            metrics = parser.tokens_span(idx, past);
+            idx = past;
+            continue;
+        }
+        if parser.word_at(idx, "LANGUAGE") && idx + 1 < end_idx && parser.is_word_at(idx + 1) {
+            metrics_language = Some(parser.tokens[idx + 1].span);
+            idx += 2;
+            continue;
+        }
+        // Redshift's `USING <format>`, `LOCATION '…'` and `TABLE PROPERTIES
+        // (…)` of a materialized view.
+        if parser.word_at(idx, "USING") {
+            if let Some((past, format)) = parser
+                .name_span_at(idx + 1, crate::parser::core::NamePosition::Object)
+                .filter(|(past, _)| *past <= end_idx)
+            {
+                storage_format = Some(format);
+                idx = past;
+                continue;
+            }
+        }
+        if parser.word_at(idx, "LOCATION") && idx + 1 < end_idx {
+            if let Some(path) = parser.string_literal_at(idx + 1) {
+                location = Some(path);
+                idx += 2;
+                continue;
+            }
+        }
+        if let Some(open) = parser
+            .words_end(idx, &["TABLE", "PROPERTIES"])
+            .filter(|&open| open < end_idx)
+        {
+            if let Some(past) = parser.parens_end(open).filter(|&past| past <= end_idx) {
+                parser.record_property_list_secrets(open);
+                properties.extend(parser.property_list_entries(open));
+                idx = past;
+                continue;
+            }
+        }
+        // BigQuery's `OPTIONS (…)`: the view's properties.
+        if tok.lexeme(parser.source).eq_ignore_ascii_case("OPTIONS")
+            && parser.tokens.get(idx + 1).is_some_and(|next| {
+                next.kind == TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+            })
+        {
+            properties.extend(parser.property_list_entries(idx + 1));
+            idx = parser.parens_end(idx + 1).unwrap_or(end_idx).min(end_idx);
+            continue;
+        }
+        // An option written `KEY = value` is a property, whatever clause
+        // below also reads it.
+        if parser.assigned_option_at(idx) {
+            let past = view_option_value_end(parser, idx + 2, end_idx);
+            if let Some(span) = parser.tokens_span(idx, past) {
+                properties.push(crate::ast::AstTableProperty {
+                    span,
+                    key_span: tok.span,
+                    value: parser.expr_of_tokens(idx + 2, past),
+                    value_span: parser.tokens_span(idx + 2, past),
+                    options: parser.switched_options(idx + 2, past),
+                    switch: parser.option_switch(idx + 2, past),
+                });
+            }
+        }
 
         if tok.lexeme(parser.source).eq_ignore_ascii_case("ROW")
             || tok.lexeme(parser.source).eq_ignore_ascii_case("WITH")
@@ -1989,7 +2263,10 @@ fn parse_create_view_options(
             }
 
             if is_row_access {
-                row_access_policy = parser.row_access_policy_at(idx);
+                // A row filter is the row access policy of Databricks.
+                row_access_policy = parser
+                    .row_access_policy_at(idx)
+                    .or_else(|| parser.row_filter_at(idx));
                 // Scan to end of policy clause (before next keyword)
                 while idx < end_idx {
                     let t = &parser.tokens[idx];
@@ -2013,6 +2290,7 @@ fn parse_create_view_options(
             {
                 let close_idx = find_matching_paren(parser.tokens, idx + 2, end_idx);
                 with_options.extend(view_option_entries(parser, idx + 2, close_idx));
+                properties.extend(parser.property_list_entries(idx + 1));
                 let end_tok_idx = close_idx.min(end_idx.saturating_sub(1));
                 with_options_span = Some(Span {
                     start,
@@ -2149,6 +2427,18 @@ fn parse_create_view_options(
                     copy_grants_span = Some(Span { start, end });
                     continue;
                 }
+                // `COPY = (GRANTS, TAGS)`: what the replaced view's copy
+                // keeps, `GRANTS` among them.
+                if next.kind == TokenKind::Operator(crate::lexer::Operator::Eq) {
+                    let open = idx + 1;
+                    if let Some(past) = parser.parens_end(open).filter(|&past| past <= end_idx) {
+                        if (open + 1..past).any(|at| parser.word_at(at, "GRANTS")) {
+                            copy_grants_span = parser.tokens_span(idx - 1, past);
+                        }
+                        idx = past;
+                        continue;
+                    }
+                }
             }
         }
 
@@ -2187,6 +2477,11 @@ fn parse_create_view_options(
         comment_span,
         with_options_span,
         with_options,
+        properties,
+        storage_format,
+        location,
+        metrics,
+        metrics_language,
     }
 }
 

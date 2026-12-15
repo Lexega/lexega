@@ -15,6 +15,7 @@ use lexega_core::analyzer::coverage::{CoverageEntry, PartGap, StatementGap};
 use lexega_core::analyzer::{AnalysisDepth, AnalysisReport};
 use lexega_core::dialect::DialectRef;
 use lexega_core::rules::Rule;
+use lexega_core::template::profile::ProjectReading;
 use lexega_core::template::{ProjectsOnDisk, RenderArtifacts, SubstitutionConfig};
 
 use crate::artifacts::DecisionArtifactFormat;
@@ -31,6 +32,9 @@ pub enum Capability {
     RuntimeMode,
     /// Rendering Jinja / dbt templates before analysis or formatting.
     TemplateRendering,
+    /// The columns downstream of each column a change removes
+    /// (`--impact`).
+    Impact,
 }
 
 impl Capability {
@@ -41,6 +45,7 @@ impl Capability {
             Capability::CrossScript => "cross-script analysis",
             Capability::RuntimeMode => "runtime policy gate for agent-generated SQL",
             Capability::TemplateRendering => "Jinja / dbt template rendering",
+            Capability::Impact => "the columns downstream of a removed column (--impact)",
         }
     }
 }
@@ -173,6 +178,17 @@ pub enum BaseVersion<'a> {
     Held { commit: &'a str, path: &'a str },
 }
 
+/// How the statements of a base a session read are paired with the head's.
+pub enum BasePairs {
+    /// The session compared the two and paired each statement it found
+    /// edited; the driver pairs the statements it left unpaired by their
+    /// structure.
+    Compared(lexega_core::analyzer::StatementPairs),
+    /// The session did not compare them: the driver pairs them by their
+    /// structure ([`lexega_core::analyzer::StatementPairs::structural`]).
+    ByStructure,
+}
+
 /// What a session read of a file of a change at the range's base.
 pub enum BaseAnalysis {
     /// Nothing: the session reports no removal.
@@ -184,11 +200,10 @@ pub enum BaseAnalysis {
     Absent,
     /// The base of a file the head holds, read in the base's environment as
     /// the file was read in the head's: every finding and context entry,
-    /// whatever `--min-severity` shows, and each head statement paired with
-    /// the base statement it is an edit of, where the session compared the
-    /// two (none where it did not). The head's findings it raises too are
-    /// not the change's.
-    Findings(AnalysisReport, lexega_core::analyzer::StatementPairs),
+    /// whatever `--min-severity` shows, and how each head statement is
+    /// paired with the base statement it is an edit of. The head's findings
+    /// it raises too are not the change's.
+    Findings(AnalysisReport, BasePairs),
     /// The base of a file the head holds, which could not be read, rendered
     /// or analyzed, as the reason says: the head's findings are all shown.
     Unread(String),
@@ -343,7 +358,7 @@ pub trait Session {
             .render_file(Some(Path::new(path)), crate::io::strip_bom(&text))
             .and_then(|render| self.analyze(&render, Some(&file.name)));
         Ok(match analyzed {
-            Ok(report) => BaseAnalysis::Findings(report, Default::default()),
+            Ok(report) => BaseAnalysis::Findings(report, BasePairs::ByStructure),
             Err(reason) => BaseAnalysis::Unread(reason),
         })
     }
@@ -362,10 +377,9 @@ pub trait Session {
         Vec::new()
     }
 
-    /// What the run read a file in that it was not told to, a sentence each:
-    /// each dbt project whose profile's adapter no dialect reads, its files
-    /// read in the run's dialect. Empty where `--dialect` was given.
-    fn dialect_notes(&self) -> Vec<String> {
+    /// Each dbt project the run read, by its root, with the dialect it read
+    /// it in, in root order.
+    fn project_readings(&self) -> Vec<(PathBuf, ProjectReading)> {
         Vec::new()
     }
 
@@ -487,6 +501,10 @@ impl PolicyVerdict {
 /// What a policy decided about one analyzed source.
 pub struct PolicyOutcome {
     pub verdict: PolicyVerdict,
+    /// What the policy did at each place of the report's entries it
+    /// decided: an entry by its index among the findings, then the context
+    /// entries; the place by its index among the entry's evidence.
+    pub places: Vec<(usize, usize, lexega_core::analyzer::PlaceAction)>,
     /// The decision record as written to its artifact: from
     /// [`PolicyGate::decide`], and from [`PolicyGate::decide_in_batch`]
     /// when the case asks for it.
@@ -498,12 +516,23 @@ pub struct PolicyOutcome {
 /// What blocked a source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockedBy {
-    /// The rule of the policy entry that blocked it, where one did.
-    pub rule_id: Option<String>,
-    /// The policy entry's description, where it gives one.
-    pub description: Option<String>,
+    /// Each rule that raised a finding the decision blocks at, once, in the
+    /// decision's order; none where no finding blocked it (a default
+    /// action, SQL not read).
+    pub rules: Vec<BlockingRule>,
     /// The decision's sentence on what blocked it.
     pub reason: String,
+}
+
+/// A rule a decision blocks on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockingRule {
+    pub rule_id: String,
+    /// The blocking policy entry's description, where it gives one.
+    pub description: Option<String>,
+    /// Each exception for the rule that lifted none of its findings, as a
+    /// sentence saying why.
+    pub exceptions_missed: Vec<String>,
 }
 
 /// Evaluates a loaded policy against analysis reports, writes the decision
@@ -630,6 +659,14 @@ pub trait Extension {
     /// The sentence shown with a report that ran at reduced depth.
     fn depth_note(&self, depth: &AnalysisDepth) -> String {
         depth.to_string()
+    }
+
+    /// What reads SQL text a statement runs that this analysis did not
+    /// follow (`cause`), said on the line of each path listed with it;
+    /// `None` where this build names nothing.
+    fn held_text_note(&self, cause: lexega_core::analyzer::RunUnread) -> Option<String> {
+        let _ = cause;
+        None
     }
 
     /// What renders templates, said where a session that renders none

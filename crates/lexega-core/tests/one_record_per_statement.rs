@@ -834,7 +834,8 @@ rules:
             bigquery(),
             "CREATE TABLE d.t (ts TIMESTAMP, a STRING) PARTITION BY DATE(ts) CLUSTER BY a OPTIONS (description = 'x');"
         ),
-        ["CUSTOM-CLUSTERED", "CUSTOM-NO-COMMENT"]
+        // A BigQuery table's description is its comment.
+        ["CUSTOM-CLUSTERED"]
     );
 }
 
@@ -2312,7 +2313,7 @@ fn a_clone_names_its_source_and_point_in_time() {
     // Each record's source and point in time.
     type Seen = (
         Option<(ObjectKind, String)>,
-        Option<(TimeTravelPosition, TimeTravelPoint)>,
+        Option<(Option<TimeTravelPosition>, Option<TimeTravelPoint>)>,
     );
     let seen: Vec<Seen> = records
         .iter()
@@ -2335,16 +2336,22 @@ fn a_clone_names_its_source_and_point_in_time() {
         [
             (
                 Some((ObjectKind::DynamicTable, "d1".to_string())),
-                Some((TimeTravelPosition::Before, TimeTravelPoint::Statement))
+                Some((
+                    Some(TimeTravelPosition::Before),
+                    Some(TimeTravelPoint::Statement)
+                ))
             ),
             (
                 Some((ObjectKind::Table, "t1".to_string())),
-                Some((TimeTravelPosition::At, TimeTravelPoint::Offset))
+                Some((Some(TimeTravelPosition::At), Some(TimeTravelPoint::Offset)))
             ),
             (Some((ObjectKind::Database, "db1".to_string())), None),
             (
                 Some((ObjectKind::Schema, "s1".to_string())),
-                Some((TimeTravelPosition::At, TimeTravelPoint::Timestamp))
+                Some((
+                    Some(TimeTravelPosition::At),
+                    Some(TimeTravelPoint::Timestamp)
+                ))
             ),
             (Some((ObjectKind::Task, "k1".to_string())), None),
             (Some((ObjectKind::Stage, "st1".to_string())), None),

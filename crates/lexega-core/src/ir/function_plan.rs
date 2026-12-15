@@ -49,9 +49,14 @@ pub struct FunctionPlan {
     /// defines it or an `ALTER` that sets them writes them; `None` where it
     /// writes none.
     pub runs_as: Option<crate::ast::ExecuteAsMode>,
-    /// MySQL `SONAME 'lib'`: the shared library a loadable function is
-    /// read from, the string's value.
+    /// The shared library a function's native code is read from, the
+    /// string's value: MySQL `SONAME 'lib'`, or the object file a
+    /// PostgreSQL `LANGUAGE C` function names (`AS 'obj_file'`).
     pub loadable_library: Option<(String, Span)>,
+    /// The symbol a `LANGUAGE C` function runs in `loadable_library`, the
+    /// string's value (`AS 'obj_file', 'link_symbol'`); `None` where none is
+    /// written.
+    pub link_symbol: Option<(String, Span)>,
     /// The language a `CREATE FUNCTION` names, in lower case (`python`,
     /// `javascript`), or `sql` where it names none; `None` for ALTER, DROP
     /// and a loadable function.
@@ -64,6 +69,8 @@ pub struct FunctionPlan {
     /// The principal `ALTER FUNCTION … [SET] OWNER TO <principal>` makes the
     /// function's owner; `None` for any other statement.
     pub(crate) new_owner: Option<super::privilege_plan::PrivilegeGrantee>,
+    /// The name `ALTER FUNCTION … RENAME TO` gives the function.
+    pub renamed_to: Option<FunctionTarget>,
     pub node_id: NodeId,
     pub span: Span,
 }
@@ -112,6 +119,9 @@ pub enum FunctionAction {
     /// aggregate.
     AlterRoutine,
     Drop,
+    /// PostgreSQL's `DROP ROUTINE`: of a function, a procedure or an
+    /// aggregate.
+    DropRoutine,
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +141,10 @@ pub struct FunctionOptions {
     pub temporary: bool,
     /// Snowflake `SECURE`.
     pub secure: bool,
+    /// A drop's `CASCADE`.
+    pub cascade: bool,
+    /// A drop's `RESTRICT`.
+    pub restrict: bool,
 }
 
 /// Structural projection of a CREATE FUNCTION body.
@@ -209,6 +223,7 @@ pub enum FunctionPropertyKeyIr {
 pub fn lower_create_function_to_function_plan(
     s: &AstCreateFunctionStmt,
     source: &str,
+    synonyms: &crate::ir::dynamic_sql::ScriptSynonyms,
     reasoning: &dyn crate::facts::reasoning::ScriptReasoning,
 ) -> FunctionPlan {
     let parameters = parameter_keys(s.params().iter().map(|p| p.name_span), source);
@@ -227,7 +242,15 @@ pub fn lower_create_function_to_function_plan(
         };
     let create_body = body
         .map(|(seed, stmts)| {
-            project_create_body(seed, stmts, source, reasoning, &parameters, s.params())
+            project_create_body(
+                seed,
+                stmts,
+                source,
+                synonyms,
+                reasoning,
+                &parameters,
+                s.params(),
+            )
         })
         .map(|mut body| {
             // A body in another language returns no SQL expression.
@@ -238,6 +261,7 @@ pub fn lower_create_function_to_function_plan(
         });
 
     FunctionPlan {
+        renamed_to: None,
         action: match s.verb {
             AstDefinitionVerb::Create | AstDefinitionVerb::CreateOrAlter => FunctionAction::Create,
             AstDefinitionVerb::Alter => FunctionAction::Alter,
@@ -248,6 +272,8 @@ pub fn lower_create_function_to_function_plan(
             if_exists: false,
             temporary: s.temp_keyword_span.is_some(),
             secure: s.secure_keyword_span.is_some(),
+            cascade: false,
+            restrict: false,
         },
         create_body,
         alter_actions: Vec::new(),
@@ -256,7 +282,8 @@ pub fn lower_create_function_to_function_plan(
             .as_ref()
             .map(|d| crate::ir::lower_definer(d, source)),
         runs_as: routine.and_then(|r| r.execute_as_mode),
-        loadable_library: None,
+        loadable_library: routine.and_then(|r| c_object_file(r, source)),
+        link_symbol: routine.and_then(|r| c_link_symbol(r, source)),
         language: Some(match &s.definition {
             AstFunctionDefinition::Routine(routine) => match &routine.language {
                 crate::ast::AstRoutineLanguage::Sql => "sql".to_string(),
@@ -280,6 +307,48 @@ pub fn lower_create_function_to_function_plan(
     }
 }
 
+/// Whether `routine` is written `LANGUAGE C`: its string body names the
+/// object file its code is loaded from.
+fn is_c_routine(routine: &crate::ast::AstFunctionRoutine) -> bool {
+    match &routine.language {
+        crate::ast::AstRoutineLanguage::Other(name) => name.eq_ignore_ascii_case("c"),
+        crate::ast::AstRoutineLanguage::Sql => false,
+    }
+}
+
+/// The object file a `LANGUAGE C` function's body names (`AS 'obj_file'`,
+/// or `AS $$obj_file$$`), the string's value and where it is written.
+fn c_object_file(routine: &crate::ast::AstFunctionRoutine, source: &str) -> Option<(String, Span)> {
+    if !is_c_routine(routine) {
+        return None;
+    }
+    let body = routine.code.body()?;
+    match body.literal {
+        Some(literal) => crate::ir::span_extract::extract_string_literal_value(literal, source)
+            .map(|file| (file, literal)),
+        None => body.span.and_then(|text| {
+            Some((
+                source
+                    .get(text.start as usize..text.end as usize)?
+                    .to_string(),
+                text,
+            ))
+        }),
+    }
+}
+
+/// The link symbol a `LANGUAGE C` function names after its object file
+/// (`AS 'obj_file', 'link_symbol'`), the string's value and where it is
+/// written.
+fn c_link_symbol(routine: &crate::ast::AstFunctionRoutine, source: &str) -> Option<(String, Span)> {
+    if !is_c_routine(routine) {
+        return None;
+    }
+    let symbol = routine.code.body()?.link_symbol?;
+    crate::ir::span_extract::extract_string_literal_value(symbol, source)
+        .map(|value| (value, symbol))
+}
+
 /// Lower a typed [`AstCreateTableFunctionStmt`] (BigQuery TVF) into a
 /// [`FunctionPlan`]. Table functions are projected onto the same
 /// substrate as scalar UDFs: governance semantics (creation event,
@@ -294,6 +363,7 @@ pub(crate) fn lower_loadable_function_to_function_plan(
     source: &str,
 ) -> FunctionPlan {
     FunctionPlan {
+        renamed_to: None,
         action: FunctionAction::Create,
         target: Some(target_from_span(source, s.name)),
         options: FunctionOptions {
@@ -301,6 +371,8 @@ pub(crate) fn lower_loadable_function_to_function_plan(
             if_exists: false,
             temporary: false,
             secure: false,
+            cascade: false,
+            restrict: false,
         },
         create_body: None,
         alter_actions: Vec::new(),
@@ -308,6 +380,7 @@ pub(crate) fn lower_loadable_function_to_function_plan(
         runs_as: None,
         loadable_library: crate::ir::span_extract::extract_string_literal_value(s.library, source)
             .map(|library| (library, s.library)),
+        link_symbol: None,
         language: None,
         resources: Vec::new(),
         staged: StagedCode::default(),
@@ -320,6 +393,7 @@ pub(crate) fn lower_loadable_function_to_function_plan(
 pub fn lower_create_table_function_to_function_plan(
     s: &AstCreateTableFunctionStmt,
     _source: &str,
+    synonyms: &crate::ir::dynamic_sql::ScriptSynonyms,
     reasoning: &dyn crate::facts::reasoning::ScriptReasoning,
 ) -> FunctionPlan {
     let parameters = parameter_keys(s.params.iter().map(|p| p.name_span), _source);
@@ -328,6 +402,7 @@ pub fn lower_create_table_function_to_function_plan(
             b,
             std::slice::from_ref(b),
             _source,
+            synonyms,
             reasoning,
             &parameters,
             &s.params,
@@ -335,6 +410,7 @@ pub fn lower_create_table_function_to_function_plan(
     });
 
     FunctionPlan {
+        renamed_to: None,
         action: FunctionAction::Create,
         target: Some(target_from_span(_source, s.name_span)),
         options: FunctionOptions {
@@ -342,12 +418,15 @@ pub fn lower_create_table_function_to_function_plan(
             if_exists: false,
             temporary: s.temp_keyword_span.is_some(),
             secure: false,
+            cascade: false,
+            restrict: false,
         },
         create_body,
         alter_actions: Vec::new(),
         definer: None,
         runs_as: None,
         loadable_library: None,
+        link_symbol: None,
         language: None,
         resources: Vec::new(),
         staged: StagedCode::default(),
@@ -365,6 +444,29 @@ pub fn lower_create_table_function_to_function_plan(
 /// projection decision.
 pub fn lower_alter_function_to_function_plan(s: &AstAlterFunction, source: &str) -> FunctionPlan {
     let action_shape = project_alter_action(&s.action.kind, source);
+    let renamed_to = match &s.action.kind {
+        AstAlterFunctionActionKind::RenameTo { new_name_span, .. } => {
+            Some(target_from_span(source, *new_name_span))
+        }
+        AstAlterFunctionActionKind::SetSecure { .. }
+        | AstAlterFunctionActionKind::UnsetSecure { .. }
+        | AstAlterFunctionActionKind::SetProperties { .. }
+        | AstAlterFunctionActionKind::UnsetProperties { .. }
+        | AstAlterFunctionActionKind::SetTag { .. }
+        | AstAlterFunctionActionKind::UnsetTag { .. }
+        | AstAlterFunctionActionKind::SetApiIntegration { .. }
+        | AstAlterFunctionActionKind::SetHeaders { .. }
+        | AstAlterFunctionActionKind::SetContextHeaders { .. }
+        | AstAlterFunctionActionKind::SetMaxBatchRows { .. }
+        | AstAlterFunctionActionKind::SetCompression { .. }
+        | AstAlterFunctionActionKind::SetRequestTranslator { .. }
+        | AstAlterFunctionActionKind::SetResponseTranslator { .. }
+        | AstAlterFunctionActionKind::OwnerTo { .. }
+        | AstAlterFunctionActionKind::Characteristics(_)
+        | AstAlterFunctionActionKind::SetSchema { .. }
+        | AstAlterFunctionActionKind::DependsOnExtension { .. }
+        | AstAlterFunctionActionKind::Unknown { .. } => None,
+    };
     let runs_as = match &s.action.kind {
         AstAlterFunctionActionKind::Characteristics(alteration) => alteration.security(),
         AstAlterFunctionActionKind::RenameTo { .. }
@@ -388,6 +490,7 @@ pub fn lower_alter_function_to_function_plan(s: &AstAlterFunction, source: &str)
     };
 
     FunctionPlan {
+        renamed_to,
         action: match s.object {
             AstAlteredRoutine::Function => FunctionAction::Alter,
             AstAlteredRoutine::Routine => FunctionAction::AlterRoutine,
@@ -398,12 +501,15 @@ pub fn lower_alter_function_to_function_plan(s: &AstAlterFunction, source: &str)
             if_exists: s.if_exists_span.is_some(),
             temporary: false,
             secure: false,
+            cascade: false,
+            restrict: false,
         },
         create_body: None,
         alter_actions: vec![action_shape],
         definer: None,
         runs_as,
         loadable_library: None,
+        link_symbol: None,
         language: None,
         resources: Vec::new(),
         staged: StagedCode::default(),
@@ -435,9 +541,14 @@ pub fn lower_alter_function_to_function_plan(s: &AstAlterFunction, source: &str)
     }
 }
 
-/// Lower a generic [`AstDrop`] of a `FUNCTION`, or BigQuery's `TABLE
-/// FUNCTION`, into a [`FunctionPlan`] with `action = Drop`.
-pub fn lower_drop_function_to_function_plan(s: &AstDrop, source: &str) -> FunctionPlan {
+/// Lower a generic [`AstDrop`] of a `FUNCTION`, BigQuery's `TABLE
+/// FUNCTION` (`action` [`FunctionAction::Drop`]) or PostgreSQL's `ROUTINE`
+/// ([`FunctionAction::DropRoutine`]) into a [`FunctionPlan`].
+pub fn lower_drop_function_to_function_plan(
+    s: &AstDrop,
+    action: FunctionAction,
+    source: &str,
+) -> FunctionPlan {
     let target = s
         .targets
         .first()
@@ -445,19 +556,25 @@ pub fn lower_drop_function_to_function_plan(s: &AstDrop, source: &str) -> Functi
         .or(s.target_name.as_ref())
         .map(|name| target_from_name(source, name));
     FunctionPlan {
-        action: FunctionAction::Drop,
+        renamed_to: None,
+        action,
         target,
         options: FunctionOptions {
             disposition: CreateDisposition::Create,
             if_exists: s.if_exists_span.is_some(),
             temporary: false,
             secure: false,
+            cascade: matches!(s.cascade_restrict_span, Some(span)
+                if super::table_plan::matches_keyword(source, span, "CASCADE")),
+            restrict: matches!(s.cascade_restrict_span, Some(span)
+                if super::table_plan::matches_keyword(source, span, "RESTRICT")),
         },
         create_body: None,
         alter_actions: Vec::new(),
         definer: None,
         runs_as: None,
         loadable_library: None,
+        link_symbol: None,
         language: None,
         resources: Vec::new(),
         staged: StagedCode::default(),
@@ -596,6 +713,7 @@ fn project_create_body(
     seed: &AstStmt,
     stmts: &[AstStmt],
     source: &str,
+    synonyms: &crate::ir::dynamic_sql::ScriptSynonyms,
     reasoning: &dyn crate::facts::reasoning::ScriptReasoning,
     parameters: &[IdentKey],
     params: &[crate::ast::AstProcedureParam],
@@ -612,6 +730,7 @@ fn project_create_body(
             &mut calls,
             classifier.as_ref(),
             source,
+            synonyms,
             parameters,
         );
     }
@@ -663,6 +782,7 @@ fn collect_body_statement_kinds(
     dynamic_sql_calls: &mut Vec<DynamicSqlCallIr>,
     taint: &dyn crate::facts::reasoning::DynamicSqlClassifier,
     source: &str,
+    synonyms: &crate::ir::dynamic_sql::ScriptSynonyms,
     parameters: &[IdentKey],
 ) {
     // A body nested deeper than the stack lets the analyzer walk is not read.
@@ -674,14 +794,14 @@ fn collect_body_statement_kinds(
         AstStmt::ExecuteImmediate { .. } => {
             push_kind(kinds, FunctionBodyStatementKindIr::ExecuteImmediate);
             *count += 1;
-            push_sql_run(stmt, dynamic_sql_calls, taint, source, parameters);
+            push_sql_run(stmt, dynamic_sql_calls, taint, source, synonyms, parameters);
         }
         // MySQL's `PREPARE … FROM <expr>`, T-SQL's `EXEC (…)` and `EXEC
         // sp_executesql …` run SQL text; PostgreSQL's `PREPARE … AS` and an
         // `EXEC` of another procedure do not.
         AstStmt::PgPrepare(_) | AstStmt::MssqlExec(_) => {
             *count += 1;
-            push_sql_run(stmt, dynamic_sql_calls, taint, source, parameters);
+            push_sql_run(stmt, dynamic_sql_calls, taint, source, synonyms, parameters);
         }
         // ───────── Body-bearing scripting variants ─────────
         // Their bodies are read below; the statement itself does not count.
@@ -703,7 +823,9 @@ fn collect_body_statement_kinds(
         // `rs := (EXECUTE IMMEDIATE :stmt USING (a, b));`). Use the
         // shared expression descent in `dynamic_sql.rs` to collect any
         // inner statements, then recurse on each.
-        AstStmt::Assign { expr, .. } | AstStmt::Let { expr, .. } => {
+        AstStmt::Assign { expr, .. }
+        | AstStmt::Let { expr, .. }
+        | AstStmt::Async { job: expr, .. } => {
             for inner in collect_inner_stmts_from_expr(expr) {
                 collect_body_statement_kinds(
                     inner,
@@ -712,6 +834,7 @@ fn collect_body_statement_kinds(
                     dynamic_sql_calls,
                     taint,
                     source,
+                    synonyms,
                     parameters,
                 );
             }
@@ -732,6 +855,7 @@ fn collect_body_statement_kinds(
                         dynamic_sql_calls,
                         taint,
                         source,
+                        synonyms,
                         parameters,
                     );
                 }
@@ -747,7 +871,14 @@ fn collect_body_statement_kinds(
         // `DECLARE res RESULTSET DEFAULT (EXECUTE IMMEDIATE :q)`).
         AstStmt::Declare { .. } | AstStmt::SetVariable { .. } | AstStmt::MysqlSet(_) => {
             *count += 1;
-            push_sql_runs_held_in_values(stmt, dynamic_sql_calls, taint, source, parameters);
+            push_sql_runs_held_in_values(
+                stmt,
+                dynamic_sql_calls,
+                taint,
+                source,
+                synonyms,
+                parameters,
+            );
         }
 
         // ───────── Non-body-bearing leaves ─────────
@@ -831,6 +962,10 @@ fn collect_body_statement_kinds(
         | AstStmt::AlterVolume(_)
         | AstStmt::AlterWarehouse(_)
         | AstStmt::AnalyzeStmt(_)
+        | AstStmt::UpdateStatistics(_)
+        | AstStmt::CreateStatistics(_)
+        | AstStmt::DropStatistics(_)
+        | AstStmt::AlterStatistics(_)
         | AstStmt::Await { .. }
         | AstStmt::BeginTransaction { .. }
         | AstStmt::BqAlterModel(_)
@@ -899,6 +1034,7 @@ fn collect_body_statement_kinds(
         | AstStmt::CreatePasswordPolicy(_)
         | AstStmt::CreatePgPolicy(_)
         | AstStmt::CreatePgTrigger(_)
+        | AstStmt::PgCreateEventTrigger(_)
         | AstStmt::CreatePipe(_)
         | AstStmt::CreateProcedure(_)
         | AstStmt::CreateProjectionPolicy(_)
@@ -979,6 +1115,7 @@ fn collect_body_statement_kinds(
         | AstStmt::MysqlUnlockTables(_)
         | AstStmt::MssqlThrow(_)
         | AstStmt::MssqlWaitfor(_)
+        | AstStmt::MssqlReceive(_)
         | AstStmt::Null { .. }
         | AstStmt::OpenCursor { .. }
         | AstStmt::Optimize(_)
@@ -1002,6 +1139,7 @@ fn collect_body_statement_kinds(
         | AstStmt::PgDeallocate(_)
         | AstStmt::PgDiscard(_)
         | AstStmt::PgDropExtension(_)
+        | AstStmt::PgAlterExtension(_)
         | AstStmt::PgDropIndex(_)
         | AstStmt::PgDropOwned(_)
         | AstStmt::DropPrincipal(_)
@@ -1128,6 +1266,7 @@ fn collect_body_statement_kinds(
                 dynamic_sql_calls,
                 taint,
                 source,
+                synonyms,
                 parameters,
             );
         }

@@ -15,7 +15,7 @@ use crate::lexer::token::Span;
 
 use super::compile::{CompiledPredicate, EvalResult, WitnessCandidate};
 use super::finding::{
-    EmissionMode, FactWitness, Finding, FindingEvidence, FoldedMessage, RuleExplanation,
+    EmissionMode, FactWitness, Finding, FindingEvidence, FoldedMessage, RuleExplanation, RuleOrigin,
 };
 use super::lists::ValueLists;
 
@@ -24,6 +24,8 @@ use super::lists::ValueLists;
 #[derive(Debug, Clone)]
 pub struct Rule {
     pub id: String,
+    /// Where the rule was defined.
+    pub origin: RuleOrigin,
     /// Deprecated identifiers this rule was previously published under.
     /// Output (reports, SARIF, decision artifacts) always uses the
     /// current `id`; policies and exceptions that still reference a
@@ -99,6 +101,23 @@ pub struct MessageTemplate {
 impl MessageTemplate {
     pub fn new(raw: impl Into<String>) -> Self {
         Self { raw: raw.into() }
+    }
+
+    /// Whether the template writes a slot the engine fills from the facts
+    /// (`is_slot_path`): its message then names what the statement holds.
+    pub fn has_slots(&self) -> bool {
+        let mut rest = self.raw.as_str();
+        while let Some(open) = rest.find('{') {
+            let after = &rest[open + 1..];
+            if after
+                .find('}')
+                .is_some_and(|close| slot_of(&after[..close]).is_some())
+            {
+                return true;
+            }
+            rest = after;
+        }
+        false
     }
 
     /// Render the template against `StatementFacts` + an optional
@@ -315,6 +334,7 @@ fn emit_for_match(
             let (message, folded_message) = render_message(rule, facts_value, first_value, quoted);
             out.push(Finding {
                 rule_id: rule.id.clone(),
+                rule_origin: rule.origin,
                 evidence: FindingEvidence {
                     witnesses: candidates.iter().map(project_witness).collect(),
                 },
@@ -363,6 +383,7 @@ fn emit_for_match(
                     render_message(rule, facts_value, anchor.map(|c| c.value), quoted);
                 out.push(Finding {
                     rule_id: rule.id.clone(),
+                    rule_origin: rule.origin,
                     evidence: FindingEvidence {
                         witnesses: candidates.iter().map(project_witness).collect(),
                     },
@@ -379,6 +400,7 @@ fn emit_for_match(
                     render_message(rule, facts_value, Some(candidate.value), quoted);
                 out.push(Finding {
                     rule_id: rule.id.clone(),
+                    rule_origin: rule.origin,
                     evidence: FindingEvidence {
                         witnesses: vec![project_witness(candidate)],
                     },
@@ -746,6 +768,7 @@ mod tests {
             algebra: AlgebraFacts::default(),
             script_context: ScriptContext::default(),
             diff: None,
+            locations: Vec::new(),
         }
     }
 
@@ -755,6 +778,7 @@ mod tests {
         let compiled = compile(&parsed).expect("predicate compiles");
         Rule {
             id: id.to_string(),
+            origin: RuleOrigin::Custom,
             former_ids: Vec::new(),
             description: format!("test rule {}", id),
             risk_level: RiskLevel::High,
@@ -1102,48 +1126,46 @@ mod tests {
             let Ok(script) = script else { continue };
             // Run every family with a retaining fact sink: one record per
             // statement any family reads.
-            let fold = crate::build_script_context_fold(&script, sql);
             let reasoning = crate::facts::reasoning::RecognitionOnly;
             let read_dialect = dialect.unwrap_or_else(crate::dialect::snowflake);
-            let bodies = crate::DynamicBodies::read(
+            let state = crate::script_state::ScriptState::read(
+                &script,
                 sql,
-                &fold,
-                &read_dialect,
-                &crate::template::WithheldTexts::default(),
-                false,
-                None,
-            );
-            let functions = crate::ir::ScriptFunctions::new(
+                crate::script_state::RunsReading::Here {
+                    elsewhere: &reasoning,
+                    reading: crate::dynamic_bodies::DynamicBodies::reading(
+                        &read_dialect,
+                        &crate::template::WithheldTexts::default(),
+                        crate::dynamic_bodies::Keep {
+                            masking: true,
+                            ..crate::dynamic_bodies::Keep::default()
+                        },
+                    ),
+                },
+                crate::script_state::FoldStart::AsWritten,
+            )
+            .with_functions(crate::script_state::FunctionCatalogs::Built(
                 crate::ir::CatalogDialect::from_dialect_name(dname),
-                &fold,
-            );
+            ))
+            .without_relations(&reasoning);
             let render = crate::template::RenderArtifacts::raw(sql.to_string());
-            let relations = crate::ReadRelations::default();
             let mut metrics = crate::analyzer::MetricsCollector::new();
-            let mut sink = crate::StatementFactsSink::new(&mut metrics, &[], &[], true);
-            let mut script_reasoning = crate::facts::reasoning::Reasoning::for_script(
-                &reasoning,
-                crate::facts::reasoning::ScriptInputs {
-                    script: &script,
-                    source: sql,
+            let mut sink =
+                crate::families::evaluate::StatementFactsSink::new(&mut metrics, &[], &[], true);
+            let mut script_reasoning =
+                state.reasoning(crate::script_state::ScriptReasoningInputs {
                     dialect_name: read_dialect.name(),
-                    fold: &fold,
                     catalog: None,
                     model_catalog: None,
-                    bodies: &bodies,
-                    functions: &functions,
-                    earlier: crate::facts::reasoning::EarlierRemovals::none(),
-                    temporary_drops: relations.relations.temporary_drops(),
-                },
-            );
-            let _ = crate::evaluate_script_families(
-                crate::ScriptRead {
+                });
+            let _ = crate::families::evaluate_script_families(
+                crate::families::ScriptRead {
                     script: &script,
                     render: &render,
-                    fold: &fold,
+                    fold: state.fold(),
                     dialect: read_dialect.as_ref(),
-                    functions: &functions,
-                    relations: &relations,
+                    functions: state.functions(),
+                    relations: state.relations(),
                     catalog: None,
                     model_catalog: None,
                     last: None,
@@ -1153,7 +1175,7 @@ mod tests {
                 script_reasoning.as_mut(),
                 &mut sink,
                 None,
-                &crate::parsed_secrets(&script, sql, Some(read_dialect.as_ref())),
+                &crate::secrets::parsed_secrets(&script, sql, Some(read_dialect.as_ref())),
                 &mut Vec::new(),
             );
             all_facts.extend(sink.finish().retained.unwrap_or_default());

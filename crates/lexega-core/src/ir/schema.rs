@@ -721,7 +721,7 @@ impl RelPlan {
                         Some(Unplaced::Listed(_)) => branches[0].known.len(),
                         Some(Unplaced::Nothing | Unplaced::Open) | None => outputs.len(),
                     },
-                    SetPairingKind::Name => {
+                    SetPairingKind::Name { .. } => {
                         let unplaced = branches
                             .iter()
                             .any(|branch| matches!(branch.rest, Unplaced::Listed(_)));
@@ -765,12 +765,22 @@ impl RelPlan {
                 }
             }
 
-            RelPlan::Insert { returning, .. }
-            | RelPlan::Update { returning, .. }
-            | RelPlan::Delete { returning, .. }
-            | RelPlan::Merge { returning, .. } => match returning {
-                Some(returning) => returning.positional_columns(),
-                None => ColumnPositions::default(),
+            // The rows a `RETURNING` list, or an `OUTPUT` to the caller, gives.
+            RelPlan::Insert {
+                returning, output, ..
+            }
+            | RelPlan::Update {
+                returning, output, ..
+            }
+            | RelPlan::Delete {
+                returning, output, ..
+            }
+            | RelPlan::Merge {
+                returning, output, ..
+            } => match (returning, output.as_ref().filter(|output| output.to_caller)) {
+                (Some(returning), _) => returning.positional_columns(),
+                (None, Some(output)) => returned_positions(&output.items),
+                (None, None) => ColumnPositions::default(),
             },
 
             // The block's columns, as the block places them.
@@ -928,8 +938,16 @@ impl super::plan::Returning {
     /// items: a complete star's columns are the items before it, and the
     /// first star that is not complete ends the count.
     fn positional_columns(&self) -> ColumnPositions {
+        returned_positions(&self.items)
+    }
+}
+
+/// [`super::plan::Returning::positional_columns`] of the items `items`: a
+/// `RETURNING` list's, or the list of a T-SQL `OUTPUT` that returns its rows.
+fn returned_positions(items: &[super::plan::ReturningItem]) -> ColumnPositions {
+    {
         use super::plan::ReturningItem;
-        let (placed, rest) = positioned(self.items.iter().map(|item| match item {
+        let (placed, rest) = positioned(items.iter().map(|item| match item {
             ReturningItem::Expr { .. } => Listed::Item,
             ReturningItem::Star(star) => Listed::Star {
                 complete: star.complete,
@@ -937,7 +955,7 @@ impl super::plan::Returning {
                 unplaced: star.unplaced,
             },
         }));
-        let output = |index: usize| match &self.items[index] {
+        let output = |index: usize| match &items[index] {
             ReturningItem::Expr { output, .. } => *output,
             ReturningItem::Star(_) => None,
         };
@@ -1008,6 +1026,11 @@ fn collect_columns_from_scalar(expr: &ScalarExpr, out: &mut std::collections::Ha
             }
         }
         ScalarExpr::UnaryOp { arg, .. } => collect_columns_from_scalar(arg, out),
+        ScalarExpr::Row { elements, .. } => {
+            for e in elements {
+                collect_columns_from_scalar(e, out);
+            }
+        }
         ScalarExpr::FuncCall {
             args, named_args, ..
         } => {
@@ -1084,8 +1107,14 @@ fn collect_columns_from_scalar(expr: &ScalarExpr, out: &mut std::collections::Ha
         ScalarExpr::FieldAccess { base, path, .. } => {
             collect_columns_from_scalar(base, out);
             for step in path {
-                if let FieldStep::IndexExpr(e) = step {
-                    collect_columns_from_scalar(e, out);
+                match step {
+                    FieldStep::IndexExpr(e) => collect_columns_from_scalar(e, out),
+                    FieldStep::Slice { lower, upper } => {
+                        for bound in lower.iter().chain(upper) {
+                            collect_columns_from_scalar(bound, out);
+                        }
+                    }
+                    FieldStep::Field(_) | FieldStep::Index(_) => {}
                 }
             }
         }
@@ -1154,7 +1183,7 @@ mod tests {
     }
 
     fn ident(s: &str) -> IdentKey {
-        IdentKey::new(s)
+        IdentKey::new_as(s, crate::dialect::NameKind::Column)
     }
 
     fn tref(name: &str) -> TableRef {
@@ -1279,6 +1308,8 @@ mod tests {
             select_span: sp(),
             span: sp(),
             hints: Vec::new(),
+            select_as: None,
+            tail: None,
         };
         assert_eq!(plan.output_schema(), vec![p1, p2]);
     }
@@ -1307,6 +1338,7 @@ mod tests {
                 ascending: true,
                 nulls_first: None,
                 span: sp(),
+                collation: None,
             }],
             node_id: nid(),
             span: sp(),
@@ -1364,6 +1396,8 @@ mod tests {
                 null_treatment: NullTreatment::Default,
                 output: agg_out,
                 span: sp(),
+                limit: None,
+                having: None,
             }],
             having: None,
             output_columns: vec![key_out, agg_out],
@@ -1371,6 +1405,7 @@ mod tests {
             node_id: nid(),
             span: sp(),
             hints: Vec::new(),
+            written_grouping: None,
         };
         assert_eq!(agg.output_schema(), vec![key_out, agg_out]);
 
@@ -1437,6 +1472,8 @@ mod tests {
                 null_treatment: NullTreatment::Default,
                 output: alloc.fresh_test(),
                 span: sp(),
+                limit: None,
+                having: None,
             }],
             pivot_column: alloc.fresh_test(),
             pivot_values: PivotValues::ValueList(vec![lit_int(1), lit_int(2)]),
@@ -1516,6 +1553,7 @@ mod tests {
             span: sp(),
             clause_span: sp(),
             hints: Vec::new(),
+            written: None,
         };
         assert_eq!(j.output_schema(), expected);
     }
@@ -1620,12 +1658,14 @@ mod tests {
                 output_columns: cte_cols,
                 node_id: nid(),
                 span: sp(),
+                options: None,
             }],
             body: Box::new(body_scan),
             recursive: false,
             node_id: nid(),
             span: sp(),
             hints: Vec::new(),
+            xml_namespaces: Vec::new(),
         };
         assert_eq!(ws.output_schema(), expected);
     }
@@ -1658,6 +1698,8 @@ mod tests {
                 null_treatment: NullTreatment::Default,
                 output: alloc.fresh_test(),
                 span: sp(),
+                limit: None,
+                having: None,
             }],
             pivot_column: col_bucket,
             pivot_values: PivotValues::ValueList(vec![lit_int(1), lit_int(2)]),
@@ -1682,6 +1724,7 @@ mod tests {
                 complete: false,
                 unordered: 0,
                 unplaced: 0,
+                produced: 0,
                 span: sp(),
             })],
             distinct: false,
@@ -1690,6 +1733,8 @@ mod tests {
             select_span: sp(),
             span: sp(),
             hints: Vec::new(),
+            select_as: None,
+            tail: None,
         };
 
         assert_eq!(
@@ -1716,6 +1761,7 @@ mod tests {
                 complete: false,
                 unordered: 0,
                 unplaced: 0,
+                produced: 0,
                 span: sp(),
             })],
             distinct: false,
@@ -1724,6 +1770,8 @@ mod tests {
             select_span: sp(),
             span: sp(),
             hints: Vec::new(),
+            select_as: None,
+            tail: None,
         };
 
         // Star over a bare Scan is unresolved pre-catalog; do not expose
@@ -1750,6 +1798,8 @@ mod tests {
             replace_into: false,
             by_name: false,
             overriding: None,
+            with_schema_evolution: false,
+            top: None,
             returning: None,
             returned_merges: Vec::new(),
             output: None,
@@ -1779,6 +1829,7 @@ mod tests {
             node_id: nid(),
             span: sp(),
             hints: Vec::new(),
+            target_hints: Vec::new(),
         };
         assert!(upd.output_schema().is_empty());
 
@@ -1796,6 +1847,7 @@ mod tests {
             node_id: nid(),
             span: sp(),
             hints: Vec::new(),
+            target_hints: Vec::new(),
         };
         assert!(del.output_schema().is_empty());
 
@@ -1813,12 +1865,14 @@ mod tests {
                 span: sp(),
             }],
             with_schema_evolution: false,
+            remove_duplicates: false,
             output: None,
             returning: None,
             returned_merges: Vec::new(),
             node_id: nid(),
             span: sp(),
             hints: Vec::new(),
+            target_hints: Vec::new(),
         };
         assert!(mg.output_schema().is_empty());
         // A statement that returns no rows has no column at any position.
@@ -1891,6 +1945,7 @@ mod tests {
             span: sp(),
             clause_span: sp(),
             hints: Vec::new(),
+            written: None,
         }
     }
 
@@ -1907,6 +1962,8 @@ mod tests {
             null_treatment: NullTreatment::Default,
             output,
             span: sp(),
+            limit: None,
+            having: None,
         }
     }
 
@@ -2194,6 +2251,7 @@ mod tests {
                 node_id: nid(),
                 span: sp(),
                 hints: Vec::new(),
+                written_grouping: None,
             };
             assert_eq!(aggregate.positional_columns(), known(&[key, counted]));
         }

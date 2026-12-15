@@ -91,6 +91,7 @@ impl<'a> Parser<'a> {
         // Parse optional clauses
         let mut comment_span = None;
         let mut managed_location_span = None;
+        let mut managed_location_string = None;
         let mut using_share_span = None;
         let mut using_connection_span = None;
         let mut default_collation_span = None;
@@ -149,6 +150,8 @@ impl<'a> Parser<'a> {
                         start: clause_start,
                         end,
                     });
+                    managed_location_string =
+                        path_tok.kind.is_string_literal().then_some(path_tok.span);
                 }
                 // USING SHARE provider.share (a catalog shared with this
                 // one; never a FOREIGN catalog)  OR  USING CONNECTION name
@@ -254,6 +257,7 @@ impl<'a> Parser<'a> {
             catalog_name_span,
             comment_span,
             managed_location_span,
+            managed_location_string,
             using_share_span,
             using_connection_span,
             default_collation_span,

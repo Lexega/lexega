@@ -198,6 +198,9 @@ pub struct StatementGap {
     /// Its line (1-indexed; 0 where unknown).
     pub line: usize,
     pub read: StatementRead,
+    /// Why it was not read whole, where the analysis says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causes: Vec<super::IncompleteCause>,
     /// What a strict mode quotes after the line, as the report has it.
     #[serde(skip)]
     pub detail: String,
@@ -290,6 +293,15 @@ pub enum Unread {
         at: Option<At>,
         detail: String,
     },
+    /// The project file of a dbt project whose SQL the run read in its
+    /// default dialect, `read_as`: the run gave no dialect and none is known
+    /// for the project's profile's adapter, `adapter` (`None`: no profile
+    /// gives one).
+    DialectNotKnown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adapter: Option<String>,
+        read_as: String,
+    },
 }
 
 impl Unread {
@@ -306,7 +318,8 @@ impl Unread {
             | Unread::UnreadableDirectory
             | Unread::NotFound
             | Unread::DbtConfig { .. }
-            | Unread::MacrosNotFollowed { .. } => None,
+            | Unread::MacrosNotFollowed { .. }
+            | Unread::DialectNotKnown { .. } => None,
         }
     }
 }
@@ -333,6 +346,20 @@ impl std::fmt::Display for Unread {
                 write!(f, "{owner}; no model the run analyzed calls it")
             }
             Unread::ProjectFileUnread { detail, .. } => f.write_str(detail),
+            Unread::DialectNotKnown {
+                adapter: Some(adapter),
+                read_as,
+            } => write!(
+                f,
+                "this dbt project's adapter `{adapter}` matches no dialect, so its SQL was read as {read_as}; --dialect names its dialect"
+            ),
+            Unread::DialectNotKnown {
+                adapter: None,
+                read_as,
+            } => write!(
+                f,
+                "no profile names this dbt project's adapter, so its SQL was read as {read_as}; --dialect names its dialect"
+            ),
         }
     }
 }
@@ -384,9 +411,17 @@ impl StatementGap {
             }
             StatementRead::Skipped => format!("skipped statement at line {line} ({detail})"),
             StatementRead::SqlcmdNotRead => format!("sqlcmd command at line {line} {detail}"),
-            StatementRead::ReadInPart => {
-                format!("statement read in part at line {line}: {detail}")
-            }
+            StatementRead::ReadInPart => match self.causes.is_empty() {
+                true => format!("statement read in part at line {line}: {detail}"),
+                false => format!(
+                    "statement read in part at line {line}: {detail} ({})",
+                    self.causes
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            },
             StatementRead::NotAnalyzed => {
                 format!("statement parsed but not analyzed at line {line}: {detail}")
             }
@@ -433,6 +468,7 @@ pub fn statement_gaps(report: &AnalysisReport, at: Option<&At>) -> StatementGaps
         at: at.cloned(),
         line,
         read,
+        causes: Vec::new(),
         detail,
     };
     let mut gaps: Vec<StatementGap> = report
@@ -481,11 +517,14 @@ pub fn statement_gaps(report: &AnalysisReport, at: Option<&At>) -> StatementGaps
             IncompleteExtent::ReadInPart => StatementRead::ReadInPart,
             IncompleteExtent::NotAnalyzed => StatementRead::NotAnalyzed,
         };
-        gap(
-            incomplete.line_number,
-            read,
-            incomplete.statement_prefix.clone(),
-        )
+        StatementGap {
+            causes: incomplete.causes.clone(),
+            ..gap(
+                incomplete.line_number,
+                read,
+                incomplete.statement_prefix.clone(),
+            )
+        }
     }));
     let limited = report
         .analysis_limitations
@@ -726,11 +765,15 @@ impl std::fmt::Display for StrictRefusal {
 
 /// Every path of a run's scope, each with how much of it the run checked,
 /// in path order, each path once; and apart from them the project files
-/// outside its paths that the run needed and could not read.
+/// whose gaps are the run's: one it needed and could not read, or a dbt
+/// project's, read in a dialect nothing named.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoverageLedger {
     entries: Vec<CoverageEntry>,
     project_files: Vec<CoverageEntry>,
+    /// The paths a change does not change that the run read because the
+    /// change renders them otherwise (a model calling a macro it edits).
+    rendered_otherwise: std::collections::BTreeSet<String>,
 }
 
 /// Record `entry` among `entries`, kept in path order. A path recorded
@@ -763,10 +806,26 @@ impl CoverageLedger {
         record_in(&mut self.entries, entry);
     }
 
-    /// Record `entry`, a project file outside the run's paths that the run
-    /// needed and could not read.
+    /// Record `entry`, a project file whose gap is the run's: one the run
+    /// needed and could not read, or a dbt project's, read in a dialect
+    /// nothing named.
     pub fn record_project_file(&mut self, entry: CoverageEntry) {
         record_in(&mut self.project_files, entry);
+    }
+
+    /// Record that the run read `path`, which the change does not change,
+    /// because the change renders it otherwise.
+    pub fn record_rendered_otherwise(&mut self, path: impl Into<String>) {
+        self.rendered_otherwise.insert(path.into());
+    }
+
+    /// How many of the run's entries are paths the change renders
+    /// otherwise ([`Self::record_rendered_otherwise`]).
+    pub fn rendered_otherwise_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| self.rendered_otherwise.contains(&entry.path))
+            .count()
     }
 
     /// Record `entry` in place of the one of its path.
@@ -795,8 +854,7 @@ impl CoverageLedger {
         &self.entries
     }
 
-    /// The project files outside the run's paths that it needed and could
-    /// not read, in path order.
+    /// The project files whose gaps are the run's, in path order.
     pub fn project_files(&self) -> &[CoverageEntry] {
         &self.project_files
     }
@@ -918,6 +976,7 @@ mod tests {
             at: None,
             line,
             read,
+            causes: Vec::new(),
             detail: "DELETE FROM t".to_string(),
         })
     }
@@ -972,6 +1031,7 @@ mod tests {
                 at: None,
                 line: 3,
                 read: StatementRead::AnalysisLimited,
+                causes: Vec::new(),
                 detail: "opaque".to_string(),
             }],
         ));
@@ -1003,6 +1063,7 @@ mod tests {
                 at: Some(At::base("main")),
                 line: 4,
                 read,
+                causes: Vec::new(),
                 detail: "SELECT".to_string(),
             })
         };

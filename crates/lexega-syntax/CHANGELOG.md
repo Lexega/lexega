@@ -4,6 +4,154 @@
 describe behaviour visible to users of the crate: what parses, what the AST
 carries, and how formatting changes.
 
+## 3.3.0
+
+### Breaking
+
+Code that builds one of these structs as a literal sets its new fields. Code that matches one of these enums exhaustively lists its new variants.
+
+**Queries**
+- `AstSelect`, `AstSetSelect`, `AstValuesQuery` and `AstQueryTail` have `limit_all_span`, the `ALL` of `LIMIT ALL`. Their `limit` is then `None`.
+- `AstSelect.pre_limit_extension_clauses` is a `Vec<AstPartitionClause>` (`AstPartitionKind::Distribute`, `Sort`, `Cluster`), Databricks' `DISTRIBUTE BY`, `SORT BY` and `CLUSTER BY` with their keys. It was a list of spans.
+- `AstSelect.for_json_xml` is an `AstResultFormat` (`AstResultFormatKind::Json`, `Xml`, `Browse`, with an `AstResultMode`). It was a span. `FOR BROWSE` now parses.
+- `AstSelect.optimizer_hints` holds the hints of a `/*+ … */` comment right after `SELECT` (`AstOptimizerHint`), where `Dialect::reads_optimizer_hints` holds (MySQL, Databricks).
+- `AstSelect.privacy` (`AstSelectPrivacy`, `AstSelectPrivacyKind`, `AstPrivacyOption`): BigQuery's `SELECT WITH DIFFERENTIAL_PRIVACY OPTIONS (…)` and `WITH AGGREGATION_THRESHOLD OPTIONS (…)`.
+- `AstCte` has `materialized`, `search` (`AstCteSearch`), `cycle` (`AstCteCycle`) and `recursion_limit` (`AstCteRecursionLimit`, Databricks' `MAX RECURSION LEVEL n`).
+- `AstGroupBy.quantifier` (`AstGroupByQuantifier`, `AstGroupByQuantifierKind::All` or `Distinct`): PostgreSQL's `GROUP BY ALL | DISTINCT …` and SQL Server's `GROUP BY ALL col`.
+- `AstOrderItem.using`: PostgreSQL's `ORDER BY expr USING op`.
+- `AstWindowFrame.exclusion` (`AstFrameExclusion`, `AstFrameExclusionKind`) and `AstWindowFrameKind::Groups`: frames in `GROUPS` units and their `EXCLUDE` clause.
+- `AstJoinUsing.alias` (`AstJoinUsingAlias`): PostgreSQL's `JOIN … USING (…) AS j`. `AstJoin` has `nearest` (`AstJoinNearest`, Databricks' `{ APPROX | EXACT } NEAREST … BY …`) and `read_order` (`AstJoinReadOrder`, the `FIRST` / `LAST` of Snowflake's `DIRECTED` join).
+- `AstTableRef` has `descendants_span` (PostgreSQL's `t *`) and `resample` (`AstResample`, Snowflake's `RESAMPLE`). `AstTableSource::SemanticView` (`AstSemanticViewSource`, `AstSemanticItem`, `AstSemanticVariable`) where `Dialect::supports_semantic_view` holds. `AstTableNameKind::StatementResult` is a Snowflake flow's `FROM $1`.
+- `AstTimeTravelKind` has `Version`, `VersionTag` and `VersionRef` (Snowflake's `AT (VERSION => …)`). `AstForSystemTime.range` (`AstSystemTimeRange`: `AsOf`, `FromTo`, `Between`, `ContainedIn`, `All`) replaces its one expression. `AstTimeTravelClause::AsOfTimestamp` (`AstAsOfTimestamp`) is Redshift's `AS OF TIMESTAMP …`. `AstStageOptions.entries` holds a stage read's options as `AstStageOption`s.
+- `AstColumnRef.outer_join_marker`: the `(+)` after a column where `Dialect::supports_outer_join_marker` holds (Snowflake, Redshift).
+- Expressions: `AstExpr::FullTextPredicate` (`AstFullTextKind::Contains` or `Freetext`, `AstFullTextColumns`) where `Dialect::supports_full_text_predicates` holds (SQL Server). `AstLiteral::Interval` is a typed `INTERVAL value [unit [TO unit]]` with its `value`, `leading` and `trailing` spans, where it was an `AstLiteral::String`. `AstExpr::FunctionCall` has `having_extreme` (`AstHavingExtreme`, BigQuery's `HAVING MAX | MIN expr` in an aggregate) and `limit` (`AstCallLimit`, an aggregate's own `LIMIT`). `LIKE ANY | SOME | ALL (…)` parses as a quantified comparison, where it was a call of a function named `ANY`.
+- `AstDataType::Parameterized` holds `params: AstTypeParams`: `Element`, `KeyValue` or `Fields` (`AstTypeField`) for `ARRAY<T>`, `MAP<K, V>` and `STRUCT<…>`, or `Written` for parameters kept as their text.
+- `ArgumentUse::Server`: the argument that names the remote server of `OPENQUERY` or `EXEC … AT`.
+
+**Statements 3.2 did not read**
+- `AstExpr::ArraySlice` (`SyntaxArraySlice`): a PostgreSQL array slice, `a[lower:upper]`, either bound optional, where `Dialect::subscripts_take_slices` holds. There a `:` after an operand is never a field lookup.
+- `AstExpr::StaticMethodCall`: T-SQL's `type::Method(args)` (`geography::Point(…)`), where `Dialect::static_method_calls` holds. `AstTableFunctionForm::DoubleColon` is the older `FROM ::fn_name(…)`.
+- `AstExpr::NextValueFor`: `NEXT VALUE FOR sequence`. An `OVER (ORDER BY …)` after it makes it a window expression's base.
+- `AstForStmt.more_targets`: PL/pgSQL's `FOR a, b IN query`. `AstRoutineBody.link_symbol`: the symbol a C function names after its object file. `AstCreateType.properties`: a PostgreSQL base type's settings. `AstTableFunctionTail.definitions_as_span`: the `AS` of a column-definition list written after no alias (`f(…) AS (a int)`).
+- `NumberLiteralGrammar.empty_hexadecimal`: `0x` alone is a value (T-SQL). Where `$<digits>` is money, a money constant may start with any T-SQL currency symbol, and a sign or a `.` may follow it (`$-23`, `$.99`, `€5`).
+- `Dialect::spaced_comparison_operators`: a two-character comparison written with whitespace or comments between its characters is one operator (T-SQL `> =`, `! <`).
+- `DropTableDependents::RestrictedUnlessCascade` (PostgreSQL, Redshift): with neither `CASCADE` nor `RESTRICT` written, a `DROP TABLE` restricts. `AsWritten` now means the keyword written decides alone (SQL Server, BigQuery).
+- Redshift's reserved words are `KeywordClass::ReservedLabelAfterAs`: one labels a select item after `AS` (`SELECT x AS table`). `[]` after a type is an array type in every dialect.
+
+**Writes**
+- `AstUpdate.current_of` and `AstDelete.current_of` (`AstCurrentOf`): `WHERE CURRENT OF [GLOBAL] cursor` (PostgreSQL, T-SQL).
+- `AstInsert.bulk` (`AstInsertBulk`) and `AstInsertSourceKind::Bulk`: T-SQL's `INSERT BULK name (column definitions)` where `Dialect::insert_takes_bulk` holds.
+- `AstInsertReplace::Deleting` and `AstInsertUsingQuery`: Snowflake's `INSERT OVERWRITE INTO t … DELETING WHERE (…)` and its `USING (…) AS d` form.
+- `AstSetAssignment.equals_span` is optional, and `variable` (`AstSetVariable`) holds T-SQL's `SET @v = col = expr`.
+- `AstMergeActionKind::InsertDefaultValues`: `WHEN NOT MATCHED THEN INSERT DEFAULT VALUES`. `AstMerge` has `target_hints`, `descendants_span` and `remove_duplicates_span` (Redshift's `REMOVE DUPLICATES`).
+- `AstOutputClause` has `into` (`AstOutputInto`, the table and columns of `OUTPUT … INTO`), `to_caller` and `items`.
+- `AstCreateTable.duplicates` (`AstDuplicateRows`: `Ignore`, `Replace`): MySQL's `CREATE TABLE … { IGNORE | REPLACE } AS SELECT`.
+
+**Tables and views**
+- `AstCreateTable` has `unread`, `of_type` (`CREATE TABLE … OF type`), `periods` (`AstTablePeriod`), `read_only_span`, `from_archive` (`AstArchiveSource`, Snowflake's `FROM ARCHIVE OF … WHERE`), `with_no_data`, `on_commit` (`AstOnCommit`), `properties`, `storage_lifecycle_policy` and `storage_lifecycle_columns`. Its persistence has `Volatile` and `Unlogged`, and a sort key may be `Auto`.
+- `AstCreateTableColumn` has `data_type: Option<AstDataType>`, the column's type parsed by the type grammar every statement shares, beside `data_type_span`. It also has `dist_key_span`, `sort_key_span`, `options` and `key_options`. Redshift's column `DISTKEY`, `SORTKEY` and `ENCODE`, and BigQuery's column `OPTIONS (…)`, no longer end up inside the type's text.
+- `AstCreateTableConstraint.key_options`: T-SQL's key options.
+- `AstTableProperty` has `value_span` and `switch`.
+- `AstCreateView` has `volatile_span` (apart from `TEMP`), `properties`, `storage_format`, `metrics` (`AstViewMetrics`, Databricks' `WITH METRICS LANGUAGE YAML AS $$…$$`), `location`, `replica_of` (BigQuery's `AS REPLICA OF`) and `with_no_data`. `AstCreateViewColumn.options` holds BigQuery's column `OPTIONS (…)`. `SyntaxViewColumn` has `mask` and `options` spans.
+- Under `Dialect::external_table_is_create_table` (Databricks), `CREATE EXTERNAL TABLE` is an `AstCreateTable` in every form, Hive format included.
+
+**Names and dialects**
+- `NameKind::TableAlias` (a name a query gives a relation: a table alias, a CTE's name, a derived table's alias) and `NameKind::Object` (an index, an event, a stage, a warehouse, a policy, an integration). `NormalizationConfig` has `quoted_aliases`, `relation_names_keep_case` and `table_aliases_keep_case`. MySQL and BigQuery set `relation_names_keep_case`: an unquoted table, view or database name compares as written. MySQL sets `table_aliases_keep_case`. `normalize_qualified_name(written, own)` folds each part of a qualified name by its kind.
+- `SyntaxMeaning` has `drop_table_dependents` (`DropTableDependents`: what a `DROP TABLE` does to the objects that depend on the table, by the keyword written), `implied_not_null` (`ImpliedNotNull`: which columns hold no NULL without `NOT NULL` written) and `bare_clone` (`BareClone`: what a `CLONE` with neither `SHALLOW` nor `DEEP` copies, `Deep` for Databricks).
+- `Token` has `TildeTilde`, `TildeTildeStar`, `BangTildeTilde` and `BangTildeTildeStar`: `~~`, `~~*`, `!~~` and `!~~*`, which are LIKE, ILIKE, NOT LIKE and NOT ILIKE where `Dialect::supports_tilde_like_operators` holds (PostgreSQL, Redshift).
+
+**Scripts, routines and sessions**
+- `MssqlTriggerEvent::Named` carries the span of the event's name.
+- `AstDropSchema` and `AstDropDatabase` have `cascade` (`Option<AstCascadeMode>`).
+- `AstCreateMysqlTrigger.order` (`AstTriggerOrder`, `AstTriggerOrderKind::Follows` or `Precedes`): MySQL's `{ FOLLOWS | PRECEDES } other_trigger`, which was skipped.
+- `AstGrantObject::Single.class` (`AstSecurableClass`): a T-SQL securable class written before `::` that no `AstObjectKind` types, such as `LOGIN` or `ENDPOINT`. A class written in more than one word, such as `SERVER ROLE::r`, is read whole.
+- `AstCommentOn.kind`: the kind a `COMMENT ON` names, where its words are one of the parser's object kinds.
+- `AstStmt::Call` has `procedure_name` (the name's parts where one is `IDENTIFIER(…)`) and `into` (`AstCallInto`, Snowflake's `CALL p(…) INTO :v`).
+- `Dialect::user_functions_run_ddl` is removed. An implementation of `Dialect` that overrides it drops the method.
+- `Dialect::routine_signature` (`RoutineSignature`: `InputTypes`, `EveryType`, `NameOnly`) has no default: a new dialect states which parameters tell a routine from another of its name.
+- `RoutineBodyNamespace::RoutineDatabaseOnly` is SQL Server's: a routine's body resolves a name without a database in the routine's database, and a name without a schema in the session's schema.
+- `AstProcedureParam.mode_span`: where the parameter's mode is written. PostgreSQL's `IN OUT`, and Databricks' and BigQuery's modes before the name, are read as modes. Databricks' parameter grammar is `LeadingModeRequiredName`.
+- `async_span` on `AstStmt::Assign`, `AstStmt::Let` and `AstDeclaredVariable`: Snowflake's `ASYNC` before a `RESULTSET`'s statement, where the new `Dialect::async_child_jobs` holds. `AstStmt::Async` is `ASYNC (<statement>)` written as a statement.
+- `AstAlterProcedure.params` and `AstAlterFunction.params`: the arguments the signature lists.
+- `AstStmt::Await.target` (`AstAwaitTarget`: `All`, `Job(name)` or `Unread`).
+- `Dialect::executed_namespace_change_lasts` is removed: `ScriptFlow::run_session` replaces it.
+- `DefinedRoutineKind::Event`: a MySQL `CREATE EVENT` or `ALTER EVENT … DO` body.
+- `AstStmt::MssqlReceive` (`AstMssqlReceive`): T-SQL `RECEIVE`, alone or in `WAITFOR ( … )`. Its column specifiers are a select list, so `@v = expression` assigns the variable (`AstSelectItem::assign_target`). `queue_written` is where the queue's name is written.
+- `BinaryOperator::Positive`: a prefix `+` before an operand that is not a number, a parameter or a position.
+- `AstObjectKind::Routine`: PostgreSQL's `DROP ROUTINE` and `GRANT | REVOKE … ON ROUTINE`.
+- `AstSelectItemAssignTarget.compound_value`: T-SQL's `SELECT @v += e`.
+- `AstWithClause.xml_namespaces` (`AstXmlNamespaces`, `AstXmlNamespace`): T-SQL's `WITH XMLNAMESPACES ( … )`.
+- `AstStmt::PgAlterExtension` (`AstPgAlterExtension`, `AstAlterExtensionAction`, `AstExtensionMember`). `ALTER EXTENSION e DROP TABLE t` no longer reads as a drop of `t`.
+- `AstStmt::UpdateStatistics` (`AstUpdateStatistics`), `CreateStatistics` (`AstCreateStatistics`), `AlterStatistics` (`AstAlterStatistics`, `AstAlterStatisticsAction`) and `DropStatistics` (`AstDropStatistics`, `AstDroppedStatistics`), with `AstObjectKind::Statistics` and the option types `AstStatisticsOption`, `AstStatisticsOptionKind`, `AstSampleUnit`, `AstUpdatedStatistics`, `AstStatisticsSetting` and `AstPartitionRange`. `Dialect::statistics_named_by_table` picks SQL Server's forms. `UPDATE STATISTICS` is that statement only where the dialect reserves `STATISTICS`.
+- `AstStmt::OpenCursor` has `args_span`, `args`, `scroll_span`, `for_span` and `query`: a bound cursor's arguments and the query of `OPEN c FOR …`, given by `AstStmt::bodies` as a `BodyRole::Query` body.
+- `AstNamedTableAction` has `DropSystemVersioning` and `DropPrivacyPolicy`, and `DropFeature` has `truncates_history`. `Dialect::table_drop_name` (`TableDropName`) says what a word after `ALTER TABLE … DROP` names: in PostgreSQL, MySQL, Redshift, Snowflake and Databricks, `ALTER TABLE t DROP c` is an `AstAlterTableActionKind::DropColumn` whose `column_span` is `None`. Snowflake's `DROP STORAGE LIFECYCLE POLICY` is an `AstAlterTableActionKind::DropStorageLifecyclePolicy`.
+- `AstPgSet.scope` (`PgSetScope`), and `AstCreateMssqlTrigger.ddl_scope` and `AstDropMssqlTrigger.ddl_scope` (`MssqlDdlTriggerScope`).
+- `AstStmt::Commit.chain` and `AstStmt::Rollback.chain` (`AstChain`: `Chain`, `NoChain`, `Unstated`). Under the new `Dialect::abort_rolls_back` (PostgreSQL, Redshift), `ABORT` is an `AstStmt::Rollback`.
+- `AstStmt::PgCreateEventTrigger` (`AstPgCreateEventTrigger`, `AstPgEventTriggerFilter`): PostgreSQL `CREATE EVENT TRIGGER`. It used to be read as a MySQL `CREATE EVENT`.
+- `AstStmt::PgDiscard` holds an `AstPgDiscard` with its `target` (`AstDiscardTarget`). A `DISCARD` of any other word no longer parses.
+- `AstSessionSetParam.parameter` and `AstSessionUnsetParam.parameter` (`AstSessionParameter`) name Snowflake's `TRANSACTION_ABORT_ON_ERROR`. `AstSettingValueKind::Boolean` carries its value.
+- `AstMssqlSetOption.further_kinds`: the options a T-SQL `SET` list names after the first.
+- `AstStmt::Return.kind` (`AstReturnKind`): PL/pgSQL's `RETURN NEXT` and `RETURN QUERY`, under the new `Dialect::return_adds_rows`.
+- `AstStmt::Raise.level` (`AstRaiseLevel`), `AstMssqlRaiserror.severity`, `AstStmt::Signal.condition_class` (`AstConditionClass`) and `AstStmt::Rollback.to` (`AstRollbackTarget`). Loops, blocks, `BREAK` / `LEAVE` and `CONTINUE` / `ITERATE` carry `label: Option<AstLabel>`, the label's bare name.
+- `AstInsert.top`: T-SQL's `INSERT TOP (n) [PERCENT]`, under `Dialect::insert_takes_top`.
+- `StatementBody.holder` and `AstStmt::body_holder` (`BodyHolder`): the statement a body belongs to.
+- `AstDrop.unread` and `AstTruncate.unread`: text after the names that no reader read, listed by `HoldsUnread`.
+- `AstCreateCortexSearchService.query` holds the query the service indexes, in place of `source_query_span`. `Parser::table_query` is `pub(crate)`.
+- `AstStmt::CopyIntoLocation.source` is a `Result<AstUnloadSource, UnreadText>`. `AstStmt::CopyIntoTable` holds `load: Box<AstLoad>`: `columns` and `columns_span`, `column_match` (`AstLoadColumnMatch`), `source` (`AstLoadSource`), `validate_span`, `schema_evolution_span`, and `location_url` and `location_url_span`, which replace the statement's `from_location_url` and `from_location_url_span`.
+- `AstTableNameKind` has `Location`, `TableStage` (`@%t`) and `UserStage` (`@~`).
+- `AstStmt::PgPublication` and `PgSubscription` hold an `AstPgReplicationStmt` (`AstReplicationVerb`).
+- `AstCreateView.tblproperties` holds a view's `TBLPROPERTIES (…)`, and `options_span` covers the options after `PARTITIONED BY` or `CLUSTER BY` too. `AstAlterViewActionKind` and `AstAlterMaterializedViewActionKind` have `SetTblProperties` and `UnsetTblProperties`, where `SET` / `UNSET TBLPROPERTIES` was an `OpaqueRemainder`.
+- `SyntaxMeaning.renamed_object_schema` (`RenamedObjectSchema`): the schema of the object a `RENAME TO` names without a schema.
+- `AstStageFileCommand` reads `PUT`, `GET`, `REMOVE` and `LIST` whole: `files` (`AstStageFiles`), `local_path`, `options`, `overwrite_span`, `credential`, `limit_span` and `unread`. `stage_ref_span` and `stage` are gone.
+- The rename actions of `ALTER VIEW`, `ALTER MATERIALIZED VIEW` and semantic views carry `new_name_span`. `AlterVolumeActionKind::RenameTo` is `{ new_name_span }`, and `AstAlterEvent.rename_to` is the new name.
+- `AstCreateSchema.location_strings`, `AstCreateCatalog.managed_location_string` and `AstCreateVolume.location_string` hold the path string of each `LOCATION`. `AstAlterTableActionKind::NamedAction` carries `location_spans`.
+- `AstMssqlExec.target` (`AstExecTarget`: `Text`, `Procedure { name_span, base_name_span }` or `Variable { span }`) replaces `procedure_name_span` and `procedure_base_name_span`. `called_name_span()` and `called_base_name_span()` give the name a call is read by.
+- `AstStmt::Assign.assign_op_span` is a `Span`, not an `Option<Span>`. Outside T-SQL, a block's statement that no parser reads, led by a word the lexer reads as a name, is an `AstStmt::OpaqueContent` through its `;`. It was an `Assign` with no operator.
+- `ArgumentUse::RunsSqlInOwnSession`: SQL text a routine runs at once in a session of its own. T-SQL lists `sp_send_dbmail`'s `@query` with it.
+- `TriviaKind::JinjaRawTag`: a `{% raw %}` or `{% endraw %}` tag. The lexer reads the text between them as SQL, and a string that crosses a tag goes on after it as `StringFragment`s. `jinja_syntax` reports an unclosed raw block as `NotJinja::UnclosedBlock` and a stray `{% endraw %}` as `NotJinja::StrayTag`.
+- `AstObjectKind::Synonym`: `DROP SYNONYM`'s kind, where it was `Other { lexemes: ["SYNONYM"] }`.
+- `AstStmt::DeclareCursor` has `binding` (`AstCursorBinding`: `Declared`, or `Assigned` for T-SQL's `SET @c = CURSOR … FOR query`, which now parses as a cursor declaration), `options` (`AstCursorOption`, `AstCursorOptionKind`: each option written before or after `CURSOR`, which were skipped) and `updatability` (`AstCursorUpdatability`: `ReadOnly`, or `Update` with the columns of `FOR UPDATE OF`). `binding` replaces `declare_span` and `declare_token`, and `updatability` replaces `cursor_sensitivity_span`.
+- `FormatterConfig.jinja` (`lexer::JinjaDelimiters`: `Blocks`, the default, or `Text`) says whether the source's `{{`, `{%` and `{#` are Jinja or text. `format_sql_with_config` and `Formatter::format_script` lex with it. The new `parse_sql_with_jinja` and `verify_formatting_safe_reading` take the same choice as an argument.
+
+### Added
+
+- `Dialect` methods with defaults: `names_read_relation` (Snowflake's `ERROR_TABLE(t)`, `DIRECTORY(@stage)`), `reads_optimizer_hints`, `supports_tilde_like_operators`, `supports_outer_join_marker`, `supports_semantic_view`, `group_by_all_keeps_every_group` (SQL Server), `supports_full_text_predicates`, `samples_by_system_by_default`, `cte_recursion_needs_keyword` (false for Snowflake and SQL Server, where a `UNION` CTE may read itself), `insert_takes_bulk` and `external_table_is_create_table`.
+- `Dialect` methods for routines and scripts: `drop_database_drops_contents`, `trigger_order` (`TriggerOrder`: `Name` for PostgreSQL, `Created` for MySQL), `drop_restricts` (`DropRestricts`: `NonEmpty`, `Referenced`), `operand_evaluation` (`OperandEvaluation`: `AnyMaySkip` for PostgreSQL and BigQuery), `parameter_binding` (`ParameterBinding`, `ArgumentPlace`, `EntryValue`, `ParameterBinding::NOT_STATED`), `unmarked_procedure_drop` (`UnmarkedProcedureDrop`: `SignatureOrEveryType` for PostgreSQL and Redshift), `signature_type_modifiers` (`SignatureTypeModifiers`: `Discarded` for PostgreSQL), `expressions_run_as_queries`, `user_functions_run_statements`, `table_procedures` (`TableProcedures`), `session_database` (`SessionDatabase`), `task_resuming_routines`, `script_flow` (`ScriptFlow`), `keyword_labels`, `end_commits_transaction` and `load_matches_columns_by_name`. Each states what the vendor documents, or what a run on the database showed.
+- `ScriptFlow` says how a dialect's scripts run. Its fields include `ExceptionBlockChanges`, `LoopQueryRuns`, `InTransaction`, `RoutineTransactions`, `RaisedEnd`, `NestedBegin`, `RaisedWarning`, `ScriptReturn`, `DynamicSqlVariables`, `ErrorInTransaction`, `EndBelowCall`, `AtomicRoutines` and `TriggerTransaction`, and `owners_rights_session` (`OwnersRightsSession`), `text_use` (`TextUse`), `scheduled_bodies` (`ScheduledBodies`, `ScheduledSession`), `run_session` (`RunSession`, `SessionChangesKept`: `Apart`, `End`, `ContextLasts`, `Last`, read by `keeps_namespace`, `keeps_context` and `keeps_session_user`), `chain_outside` (`ChainOutside`), `missing_savepoint` (`MissingSavepoint`: `Raises`, `Rejected`), `session_rollback` (`SessionRollback`) and `trigger_names` (`TriggerNames`). Each states what a dialect's documentation or a run on the database shows, and defaults to `NotStated`.
+- `Dialect` methods for types: `angle_bracket_types`, `angle_bracket_constructors`, `structured_types`, `type_modifiers_take_names`, `schema_collection_types` and `collated_types`. A `<` after any other type, or after any other word in an expression, is a comparison: `a::int < 5` parses in PostgreSQL.
+- `Dialect::supports_triple_quoted_strings`, true for BigQuery: `'''…'''` and `"""…"""` lex as one string. `lexer::decode_string_literal` decodes them.
+- `AstObjectKind::is_routine`: whether the kind names a routine a call runs.
+- `PostgresDialect::builtin_routines` lists pg_cron's `cron.schedule`, `cron.schedule_in_database` and `cron.alter_job`, whose `command` is `ArgumentUse::RunsSqlInJob`.
+- `secrets::written_secret_ranges`: the secrets a literal writes, such as a URL's password and a connection string's secret values.
+- `parser::jinja_expr::writes_jinja(source, dialect)`: whether a text holds a Jinja delimiter outside the SQL comments the dialect's lexer reads in it. A `{{` in a comment is comment text. A `{{` in a string, a quoted name or a body is Jinja.
+
+### Changed
+
+- These forms now parse where they failed or were read in part. Snowflake: `CREATE TEMPORARY READ ONLY TABLE … CLONE`, `DEFINE TABLE`, and a sample after a late alias (`AT (…) AS o SAMPLE (10)`). BigQuery: `DISTINCT AS STRUCT`, `MATCH_RECOGNIZE` `OPTIONS (…)` and `|> CALL fn(TABLE input)`. PostgreSQL: a `MERGE` insert with `OVERRIDING SYSTEM VALUE`, and `SEARCH` and `CYCLE` on a recursive CTE. MySQL: `PARTITION (…)` after an alias, `INTO` before or after the locking clause, and `CREATE TABLE … START TRANSACTION AS`. Databricks: `DROP TABLE … FORCE`, `FOR SYSTEM_TIMESTAMP AS OF` and a materialized view column's `MASK`. Redshift: `TOP n DISTINCT` and `MERGE … REMOVE DUPLICATES`. T-SQL: `SET col .WRITE (…)`, `INSERT … SELECT … FROM (DELETE … OUTPUT …) AS d`, `FOR BROWSE`, and table and key options. A `CREATE TABLE` column list closes at the statement's end.
+- Snowflake Scripting's `LET r RESULTSET := (CALL p(…))`, `r RESULTSET DEFAULT (CALL p(…))` and `r := (CALL p(…))` parse: the value is an `AstExpr::ScalarSubquery` holding the `AstStmt::Call`.
+- An assignment in a body whose value doesn't parse whole is an `AstStmt::OpaqueContent`. It was an `AstStmt::Assign` of `NULL`.
+- A routine's `SET <setting> FROM CURRENT` parses as `AstRoutineSettingValue::FromCurrent`.
+- Under `Dialect::expressions_run_as_queries` (PostgreSQL), a PL/pgSQL expression written with query clauses, as in `x := count(*) FROM t WHERE …` or `IF count(*) > 0 FROM t THEN`, parses as an `AstExpr::SubqueryArg` holding that `SELECT`.
+- A `WHILE` condition's parentheses are the statement's own only where `DO` or `LOOP` follows their `)`.
+- T-SQL `SET @x.method(…)` parses as an `AstStmt::SetVariable` of `@x` whose value is the call. T-SQL procedure parameters written `@name AS type` without parentheses are read, with the `WITH` options after them.
+- A variable of a body may be named by any word the dialect doesn't reserve, such as PL/pgSQL's `sql := '…'`.
+- PL/pgSQL's `INSERT`, `UPDATE`, `DELETE` and `MERGE … RETURNING … INTO [STRICT] v` parse into `AstReturning.into` (`AstReturningInto`: `into_span`, `strict_span`, `targets`). `SELECT … INTO #t` marks the new table's name with its kind (`AstObjectRef::name_kind`).
+- `ALTER FUNCTION`, `ALTER PROCEDURE`, `ALTER ROUTINE`, `GRANT`, `REVOKE … ON FUNCTION` and `COMMENT ON FUNCTION` read a signature's arguments as `DROP` does. `AstFunctionArgType.span` is the argument's type.
+- A statement `SET` leads reads the same inside a routine's or block's body as at the top level.
+- PostgreSQL's `SET SCHEMA 'value'` parses as `PgSetKind::SetSearchPath`, the string in `AstPgSet::search_path`. It was `PgSetKind::SetParameter`.
+- PL/pgSQL `EXIT outer;` and `CONTINUE outer;` name the label `outer` under the new `Dialect::keyword_labels`, and `<<name>> FOREACH …` parses with `AstForEachStmt.label_span`.
+- A table hint `INDEX = name` is an `AstTableHintKind::Index`. A `ROWS` frame offset may be any expression, and its end bound may be `n PRECEDING`. Under Redshift's `hash_is_identifier_prefix`, a `#` before no name is an operator. `SELECT … INTO [TEMP | UNLOGGED] TABLE t` keeps `TABLE` in `temp_keyword_span`. An identifier may start with a non-ASCII letter. `TOP` opens a TOP clause only where a count follows.
+- An `ALTER TABLE` action, a column it adds and the column's type end at their last token, where they ended at the next token's start, or at their own start when nothing followed: `ALTER TABLE t ADD c INT` last in a batch or a file kept neither `ADD c INT` in the action's span nor `INT` in the column's.
+- In T-SQL no statement reads past a `GO`: a procedure body that no `END` closes ends at its batch, and the statements after the `GO` parse. Text a body statement does not parse is one `AstStmt::OpaqueContent` that covers every token the failed read passed. Where the failed read reached the end of the input, it was empty.
+- Where `Dialect::supports_for_update` does not hold (SQL Server, BigQuery, Databricks, Redshift), a `SELECT` takes no `FOR UPDATE` or `FOR SHARE` locking clause. After a cursor's query, `FOR UPDATE [OF …]` is the cursor's `updatability`.
+- `PRIOR` parses as `AstExpr::Prior` only in a `CONNECT BY` condition, and never before a `.`. Anywhere else it is a word: a name where the dialect lets it be one, as T-SQL's `OUTER APPLY (…) AS prior`.
+- `END [WORK | TRANSACTION]` is an `AstStmt::Commit` where `Dialect::end_commits_transaction` holds (PostgreSQL, Redshift). A grant or revoke with no `ON` before `TO ROLE` / `FROM ROLE` (Redshift system permissions) has no objects and `implied_securable: Server`.
+- A function body written as one expression, such as BigQuery's `AS (x + 1)` or Snowflake's `AS 'x + 1'`, is read as `SELECT <expr>`. A SQL body that is neither a statement nor an expression is its `unread` text, in `AstRoutineBody.stmt`.
+- `AstCreateTable.tblproperties` holds a `TBLPROPERTIES (…)` written after `LIKE <table>` or after a clone's source. A clone's `LOCATION '…'` fills `AstCreateTable.location`.
+- `AstPipeQuery` has `paren_syntax_id` and `paren_span` for a pipe query written in parentheses as a set operand. A `VALUES` table's span ends with its alias's column list.
+- A MySQL procedure's header text that is no clause is in `header_unread`, and the characteristics after it are read into `characteristics`. `SQL SECURITY` and `LANGUAGE` after it were already read into `execute_as_mode` and `language`.
+- A function argument written `name := value` parses as `AstFunctionArg::Named`, with `arrow_span` the `:=`.
+
 ## 3.2.0
 
 ### Removed

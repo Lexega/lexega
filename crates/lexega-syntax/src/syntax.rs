@@ -88,6 +88,10 @@ pub struct SyntaxCompoundIntervalId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SyntaxArraySubscriptId(pub u32);
 
+/// ID for an array slice syntax node
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SyntaxArraySliceId(pub u32);
+
 /// ID for an IN list predicate syntax node
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SyntaxInListId(pub u32);
@@ -777,7 +781,7 @@ pub struct SyntaxSafeCast {
 /// Used for BigQuery-style generic type parameters with angle brackets.
 #[derive(Debug, Clone)]
 pub struct SyntaxParameterizedType {
-    /// Span covering the entire type (from name through closing >)
+    /// Span covering the entire type (from name through closing `>` or `)`)
     pub span: Span,
 }
 
@@ -800,6 +804,18 @@ pub struct SyntaxArraySubscript {
     /// Closing bracket token
     pub r_bracket: TokenId,
     /// Span covering the entire subscript expression
+    pub span: Span,
+}
+
+/// Array slice: `expr[lower:upper]`
+///
+/// Explicitly owns bracket and colon tokens.
+#[derive(Debug, Clone, Copy)]
+pub struct SyntaxArraySlice {
+    pub l_bracket: TokenId,
+    /// The `:` between the bounds
+    pub colon: TokenId,
+    pub r_bracket: TokenId,
     pub span: Span,
 }
 
@@ -1577,6 +1593,10 @@ pub struct SyntaxViewColumn {
     pub projection_policy_id: Option<SyntaxViewColumnProjectionPolicyId>,
     /// Optional TAG attribute
     pub tag_id: Option<SyntaxViewColumnTagId>,
+    /// Databricks' `MASK function [USING COLUMNS (…)]`, as written.
+    pub mask: Option<Span>,
+    /// BigQuery's `OPTIONS (…)`, as written.
+    pub options: Option<Span>,
     /// Span covering the entire column definition (name + all attributes)
     pub span: Span,
 }
@@ -3064,6 +3084,7 @@ pub struct SyntaxArena {
     pub array_literals: Vec<SyntaxArrayLiteral>,
     pub object_literals: Vec<SyntaxObjectLiteral>,
     pub array_subscripts: Vec<SyntaxArraySubscript>,
+    pub array_slices: Vec<SyntaxArraySlice>,
     pub between_exprs: Vec<SyntaxBetweenExpr>,
     pub case_exprs: Vec<SyntaxCaseExpr>,
     pub try_casts: Vec<SyntaxTryCast>,
@@ -3312,6 +3333,12 @@ impl SyntaxArena {
     pub fn alloc_array_subscript(&mut self, node: SyntaxArraySubscript) -> SyntaxArraySubscriptId {
         let id = SyntaxArraySubscriptId(self.array_subscripts.len() as u32);
         self.array_subscripts.push(node);
+        id
+    }
+
+    pub fn alloc_array_slice(&mut self, node: SyntaxArraySlice) -> SyntaxArraySliceId {
+        let id = SyntaxArraySliceId(self.array_slices.len() as u32);
+        self.array_slices.push(node);
         id
     }
 
@@ -3694,6 +3721,10 @@ impl SyntaxArena {
 
     pub fn get_array_subscript(&self, id: SyntaxArraySubscriptId) -> &SyntaxArraySubscript {
         &self.array_subscripts[id.0 as usize]
+    }
+
+    pub fn get_array_slice(&self, id: SyntaxArraySliceId) -> &SyntaxArraySlice {
+        &self.array_slices[id.0 as usize]
     }
 
     pub fn get_colon_field(&self, id: SyntaxColonFieldId) -> &SyntaxColonField {

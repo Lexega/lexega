@@ -129,14 +129,26 @@ fn parse_copy_into_table(
     };
     p.idx = table_end_idx;
 
+    // `name [(column, …) | BY POSITION]`: the name, then what follows it.
+    let mut columns = Vec::new();
+    let mut columns_span = None;
+    let mut column_match = crate::ast::AstLoadColumnMatch::Unstated;
     let table_name = if table_end_idx > table_start_idx {
         let node_id = p.id_gen.next();
-        // `name [(column, …)]`: the name, then the column list after it.
-        let name_end = p
-            .object_name_end(table_start_idx)
-            .filter(|&end| end == table_end_idx || p.parens_end(end) == Some(table_end_idx))
-            .unwrap_or(table_end_idx);
-        p.object_ref_of_range(table_start_idx, name_end, node_id)
+        let name_end = p.object_name_end(table_start_idx).filter(|&end| {
+            end == table_end_idx
+                || p.parens_end(end) == Some(table_end_idx)
+                || p.words_end(end, &["BY", "POSITION"]) == Some(table_end_idx)
+        });
+        if let Some(end) = name_end.filter(|&end| end < table_end_idx) {
+            if p.parens_end(end) == Some(table_end_idx) {
+                columns = p.insert_column_entries(end, table_end_idx - 1);
+                columns_span = p.tokens_span(end, table_end_idx);
+            } else if let Some(clause) = p.tokens_span(end, table_end_idx) {
+                column_match = crate::ast::AstLoadColumnMatch::Position(clause);
+            }
+        }
+        p.object_ref_of_range(table_start_idx, name_end.unwrap_or(table_end_idx), node_id)
     } else {
         return Err(ParseError::new(
             p.current_span(),
@@ -152,19 +164,51 @@ fn parse_copy_into_table(
             .span
     });
 
-    // Capture the load source URL if the first non-trivia token after FROM
-    // is a string literal (COPY INTO t FROM 's3://…' — external location).
-    let (from_location_url, from_location_url_span) = match p.peek_non_trivia() {
-        Some(tok) if from_keyword.is_some() && tok.kind.is_string_literal() => (
-            decode_string_literal(tok.lexeme(p.source), p.dialect).map(|d| d.value),
-            Some(tok.span),
-        ),
-        Some(_) | None => (None, None),
-    };
-
     // Parse FROM clause (stage/location and all options)
     // This includes: stage/location, FILES, PATTERN, FILE_FORMAT, copy options, VALIDATION_MODE
     let from_start_idx = p.idx;
+    let source = match from_keyword {
+        Some(_) => load_source(p, from_start_idx),
+        None => {
+            // The target's own stage: its parts are the target's.
+            let stage = crate::ast::AstObjectRef {
+                name_kind: crate::ast::AstTableNameKind::TableStage,
+                node_id: p.id_gen.next(),
+                ..table_name.clone()
+            };
+            let span = stage.span;
+            let query =
+                select_star_from(p, span, crate::ast::AstTableSource::Named(Box::new(stage)));
+            Ok(crate::ast::AstLoadSource::TableStage(Box::new(query)))
+        }
+    };
+    let mut validate_span = None;
+    let mut schema_evolution_span = None;
+
+    // The external location the load reads, written as a string after
+    // `FROM` (`COPY INTO t FROM 's3://…'`) or as its query's one source
+    // (`FROM (SELECT … FROM 's3://…')`).
+    let location_span = match &source {
+        Ok(crate::ast::AstLoadSource::Query(query)) => location_read_by(query),
+        Ok(crate::ast::AstLoadSource::Files(_) | crate::ast::AstLoadSource::TableStage(_))
+        | Err(_) => None,
+    }
+    .or_else(|| {
+        p.tokens
+            .get(from_start_idx)
+            .filter(|tok| from_keyword.is_some() && tok.kind.is_string_literal())
+            .map(|tok| tok.span)
+    });
+    let (from_location_url, from_location_url_span) = match location_span {
+        Some(span) => (
+            p.source
+                .get(span.start as usize..span.end as usize)
+                .and_then(|text| decode_string_literal(text, p.dialect))
+                .map(|d| d.value),
+            Some(span),
+        ),
+        None => (None, None),
+    };
     let from_stage = from_keyword.and_then(|_| p.stage_ref_at(from_start_idx));
     let mut file_format_name = None;
     let mut credentials: Vec<AstStageCredentialOption> = Vec::new();
@@ -192,13 +236,28 @@ fn parse_copy_into_table(
         // Databricks `COPY_OPTIONS ('force' = 'true', …)`: each entry is a
         // copy option.
         if depth == 0 && tok.lexeme(p.source).eq_ignore_ascii_case("COPY_OPTIONS") {
-            if let Some(entries) = databricks_copy_options(p) {
+            if let Some((entries, merges_schema)) = databricks_copy_options(p) {
                 copy_options.extend(entries);
+                schema_evolution_span = schema_evolution_span.or(merges_schema);
                 continue;
             }
         }
         if tok.lexeme(p.source).eq_ignore_ascii_case("ENCRYPTION") {
             credentials.extend(encryption_credentials(p));
+        }
+        // Databricks `VALIDATE [ALL | <n> ROWS]`.
+        if depth == 0 && tok.lexeme(p.source).eq_ignore_ascii_case("VALIDATE") {
+            let past = p
+                .words_end(p.idx + 1, &["ALL"])
+                .or_else(|| {
+                    p.tokens
+                        .get(p.idx + 1)
+                        .is_some_and(|t| t.kind.literal_kind().is_some())
+                        .then(|| p.words_end(p.idx + 2, &["ROWS"]))
+                        .flatten()
+                })
+                .unwrap_or(p.idx + 1);
+            validate_span = p.tokens_span(p.idx, past);
         }
         match tok.kind {
             TokenKind::Eof
@@ -220,12 +279,27 @@ fn parse_copy_into_table(
                 depth = depth.saturating_sub(1);
                 let _ = p.advance();
             }
-            _ if depth == 0 => match try_parse_copy_option(p) {
-                Some(opt) => copy_options.push(opt),
-                None => {
-                    let _ = p.advance();
+            _ if depth == 0 => {
+                let option_at = p.idx;
+                match try_parse_copy_option(p) {
+                    Some(opt) => {
+                        // `NAME = VALUE`: the value's first token is two past the name.
+                        if p.word_at(option_at, "VALIDATION_MODE") {
+                            validate_span = Some(opt.span);
+                        } else if p.word_at(option_at, "MATCH_BY_COLUMN_NAME") {
+                            column_match = if p.word_at(option_at + 2, "NONE") {
+                                crate::ast::AstLoadColumnMatch::Position(opt.span)
+                            } else {
+                                crate::ast::AstLoadColumnMatch::Name(opt.span)
+                            };
+                        }
+                        copy_options.push(opt);
+                    }
+                    None => {
+                        let _ = p.advance();
+                    }
                 }
-            },
+            }
             _ => {
                 let _ = p.advance();
             }
@@ -258,16 +332,203 @@ fn parse_copy_into_table(
         node_id: p.id_gen.next(),
         span,
         table_name,
+        load: Box::new(crate::ast::AstLoad {
+            columns,
+            columns_span,
+            column_match,
+            source,
+            validate_span,
+            schema_evolution_span,
+            location_url: from_location_url,
+            location_url_span: from_location_url_span,
+        }),
         from_keyword,
         from_span,
         options_span,
         copy_options,
-        from_location_url,
-        from_location_url_span,
         from_stage: from_stage.map(Box::new),
         file_format_name: file_format_name.map(Box::new),
         credentials,
     })
+}
+
+/// What the load whose source starts at token `at`, just past `FROM`,
+/// reads, parsed in place: the parser's position is left at `at`, so the
+/// option walk that follows still reads every token. A query that does not
+/// parse, and a source that is no stage, location or query, is its text.
+fn load_source(
+    p: &mut Parser<'_>,
+    at: usize,
+) -> Result<crate::ast::AstLoadSource, crate::ast::UnreadText> {
+    let source = load_source_in_place(p, at);
+    p.idx = at;
+    source
+}
+
+fn load_source_in_place(
+    p: &mut Parser<'_>,
+    at: usize,
+) -> Result<crate::ast::AstLoadSource, crate::ast::UnreadText> {
+    let Some(tok) = p.tokens.get(at).cloned() else {
+        return Err(crate::ast::UnreadText {
+            span: p.current_span(),
+        });
+    };
+    let unread = |span: Option<crate::lexer::Span>| crate::ast::UnreadText {
+        span: span.unwrap_or(tok.span),
+    };
+    // `( <query> )`.
+    if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
+        let close = p.parens_end(at);
+        let parens = close.and_then(|past| p.tokens_span(at, past));
+        p.idx = at + 1;
+        let query = p.parse_statement();
+        let closed = close.is_some_and(|past| p.idx + 1 == past);
+        return match query {
+            Ok(query) if closed => Ok(crate::ast::AstLoadSource::Query(Box::new(query))),
+            Ok(_) | Err(_) => Err(unread(parens)),
+        };
+    }
+    // `@stage[/path]`, `@~`, `@%t`, or a quoted location.
+    let (span, source) = if tok.kind.is_string_literal() {
+        let name = crate::ast::AstObjectRef {
+            name_kind: crate::ast::AstTableNameKind::Location,
+            node_id: p.id_gen.next(),
+            span: tok.span,
+            // A location, not a dotted name: no parts.
+            parts: None,
+            identifier: None,
+        };
+        (tok.span, crate::ast::AstTableSource::Named(Box::new(name)))
+    } else if let Some((next, mut name)) = p
+        .tokens
+        .get(at + 1)
+        .filter(|t| t.kind == TokenKind::Operator(Operator::Percent))
+        .and_then(|_| p.object_ref_at(at + 2, p.id_gen.next()))
+    {
+        // A table's own stage, `@%t[/path]`.
+        name.name_kind = crate::ast::AstTableNameKind::TableStage;
+        let past = p.gapless_run_end(next, name.span.end);
+        let span = p.tokens_span(at, past).unwrap_or(name.span);
+        (span, crate::ast::AstTableSource::Named(Box::new(name)))
+    } else if let Some(stage) = p.stage_ref_at(at) {
+        let span = crate::lexer::Span {
+            start: tok.span.start,
+            end: stage.path.map_or(stage.name.span.end, |path| path.end),
+        };
+        let name = crate::ast::AstObjectRef {
+            name_kind: crate::ast::AstTableNameKind::Stage,
+            node_id: p.id_gen.next(),
+            span,
+            // A stage path: no parts; the stage's name is `stage.name`.
+            parts: None,
+            identifier: None,
+        };
+        let source = crate::ast::AstTableSource::Stage(Box::new(crate::ast::AstStageSource {
+            name,
+            stage,
+            options: None,
+        }));
+        (span, source)
+    } else if tok.kind == TokenKind::Unknown && tok.lexeme(p.source) == "@" {
+        // The user's own stage, `@~[/path]`.
+        let past = p.gapless_run_end(at + 1, tok.span.end);
+        let span = p.tokens_span(at, past).unwrap_or(tok.span);
+        let name = crate::ast::AstObjectRef {
+            name_kind: crate::ast::AstTableNameKind::UserStage,
+            node_id: p.id_gen.next(),
+            span,
+            // The user's stage: no name of its own.
+            parts: None,
+            identifier: None,
+        };
+        (span, crate::ast::AstTableSource::Named(Box::new(name)))
+    } else {
+        let past = p.object_name_end(at).unwrap_or(at + 1);
+        return Err(unread(p.tokens_span(at, past)));
+    };
+    Ok(crate::ast::AstLoadSource::Files(Box::new(
+        select_star_from(p, span, source),
+    )))
+}
+
+/// The span of the storage location a load's query reads where that query
+/// is a `SELECT` whose one source is a location written as a string.
+fn location_read_by(query: &crate::ast::AstStmt) -> Option<crate::lexer::Span> {
+    let crate::ast::AstStmt::Select(select) = query else {
+        return None;
+    };
+    let [item] = select.from.as_slice() else {
+        return None;
+    };
+    match &item.as_table_ref()?.source {
+        crate::ast::AstTableSource::Named(name) => {
+            (name.name_kind == crate::ast::AstTableNameKind::Location).then_some(name.span)
+        }
+        crate::ast::AstTableSource::Subquery(_)
+        | crate::ast::AstTableSource::Values(_)
+        | crate::ast::AstTableSource::Stage(_)
+        | crate::ast::AstTableSource::TableFunction(_)
+        | crate::ast::AstTableSource::RowsFrom(_)
+        | crate::ast::AstTableSource::Joined(_)
+        | crate::ast::AstTableSource::SemanticView(_) => None,
+    }
+}
+
+/// `SELECT * FROM <source>`, its spans `span`: the rows a load reads from
+/// files.
+fn select_star_from(
+    p: &mut Parser<'_>,
+    span: crate::lexer::Span,
+    source: crate::ast::AstTableSource,
+) -> crate::ast::AstStmt {
+    let table = Box::new(build_table_ref(
+        p.id_gen.next(),
+        span,
+        source,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ));
+    let (star, from) = star_over_table(p, table);
+    let query = build_select(
+        p.id_gen.next(),
+        span,
+        span,
+        None,
+        None,
+        None,
+        None,
+        star,
+        from,
+        Vec::new(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    crate::ast::AstStmt::Select(Box::new(query))
 }
 
 /// The file format named by `FILE_FORMAT = (FORMAT_NAME = name)` written at
@@ -465,15 +726,29 @@ fn parse_copy_into_location(
 }
 
 /// Capture the unload source of `COPY INTO <location> FROM <source>`: a
-/// parenthesized subquery `(<query>)` or a (qualified) table name. Returns
-/// `None` for any shape we don't capture — the FROM bytes still flow into
-/// `from_span`, so behavior is unchanged. The consumed tokens are part of
-/// the FROM clause the caller's option walk continues over.
-fn parse_unload_source(p: &mut Parser<'_>) -> Option<crate::ast::AstUnloadSource> {
-    let tok = p.peek_non_trivia()?;
+/// parenthesized subquery `(<query>)` or a (qualified) table name. The
+/// consumed tokens are part of the FROM clause the caller's option walk
+/// continues over. A source that does not parse is its text, and the
+/// parser's position is left where it was, so the walk reads every token.
+fn parse_unload_source(
+    p: &mut Parser<'_>,
+) -> Result<crate::ast::AstUnloadSource, crate::ast::UnreadText> {
+    let start = p.idx;
+    let Some(tok) = p.tokens.get(start).cloned() else {
+        return Err(crate::ast::UnreadText {
+            span: p.current_span(),
+        });
+    };
     if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) {
-        let _ = p.advance(); // consume (
-        let stmt = p.parse_statement().ok()?;
+        let parens = p
+            .parens_end(start)
+            .and_then(|past| p.tokens_span(start, past))
+            .unwrap_or(tok.span);
+        p.idx = start + 1;
+        let Ok(stmt) = p.parse_statement() else {
+            p.idx = start;
+            return Err(crate::ast::UnreadText { span: parens });
+        };
         // Consume the matching ) when present; tolerate absence (the option
         // walk resumes either way).
         if let Some(t) = p.peek_non_trivia() {
@@ -481,9 +756,12 @@ fn parse_unload_source(p: &mut Parser<'_>) -> Option<crate::ast::AstUnloadSource
                 let _ = p.advance();
             }
         }
-        Some(crate::ast::AstUnloadSource::Subquery(Box::new(stmt)))
+        Ok(crate::ast::AstUnloadSource::Subquery(Box::new(stmt)))
     } else {
-        let name = p.parse_object_ref_with_argument(NamePosition::Object)?;
+        let Some(name) = p.parse_object_ref_with_argument(NamePosition::Object) else {
+            p.idx = start;
+            return Err(crate::ast::UnreadText { span: tok.span });
+        };
         let name_span = name.span;
         let table = Box::new(build_table_ref(
             p.id_gen.next(),
@@ -531,7 +809,7 @@ fn parse_unload_source(p: &mut Parser<'_>) -> Option<crate::ast::AstUnloadSource
             None,
             None,
         );
-        Some(crate::ast::AstUnloadSource::Table {
+        Ok(crate::ast::AstUnloadSource::Table {
             name_span,
             query: Box::new(crate::ast::AstStmt::Select(Box::new(query))),
         })
@@ -652,14 +930,34 @@ fn extract_inline_credentials(p: &mut Parser<'_>, out: &mut Vec<AstStageCredenti
 /// and consumed through its `)`; `None`, consuming nothing, where no list
 /// follows the word or an entry has no value. A value's kind is its one
 /// token's, `List` for a parenthesised value, and `Other` for any other.
-fn databricks_copy_options(p: &mut Parser<'_>) -> Option<Vec<AstCopyOption>> {
+fn databricks_copy_options(
+    p: &mut Parser<'_>,
+) -> Option<(Vec<AstCopyOption>, Option<crate::lexer::Span>)> {
     let (items, past) = p.property_list_items(p.idx + 1)?;
+    // `'mergeSchema' = 'true'`: the load may add the columns its files hold.
+    let decoded = |at: usize| {
+        p.tokens
+            .get(at)
+            .filter(|tok| tok.kind.is_string_literal())
+            .and_then(|tok| decode_string_literal(tok.lexeme(p.source), p.dialect))
+            .map(|d| d.value)
+    };
+    let merges_schema = items
+        .iter()
+        .find(|item| {
+            item.key_end == item.first + 1
+                && item.end == item.value_at + 1
+                && decoded(item.first).is_some_and(|key| key.eq_ignore_ascii_case("mergeSchema"))
+                && (decoded(item.value_at).is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                    || p.word_at(item.value_at, "TRUE"))
+        })
+        .and_then(|item| p.tokens_span(item.first, item.end));
     let options = items
         .iter()
         .map(|item| {
             let value_span = p.tokens_span(item.value_at, item.end)?;
             let value_kind = if item.end == item.value_at + 1 {
-                super::alter_session::setting_value_kind(&p.tokens[item.value_at].kind)
+                super::alter_session::setting_value_kind(&p.tokens[item.value_at], p.source)
             } else if p.parens_end(item.value_at) == Some(item.end) {
                 AstSettingValueKind::List
             } else {
@@ -675,7 +973,7 @@ fn databricks_copy_options(p: &mut Parser<'_>) -> Option<Vec<AstCopyOption>> {
         })
         .collect::<Option<Vec<_>>>()?;
     p.idx = past;
-    Some(options)
+    Some((options, merges_schema))
 }
 
 /// The entries of a Databricks `CREDENTIAL (<key> = <value>, …)` at the
@@ -724,7 +1022,7 @@ fn databricks_temporary_credentials(p: &mut Parser<'_>) -> Option<Vec<AstStageCr
 /// or no `=` follows — restores the position and returns `None`, so the
 /// caller advances one token and the bytes flow through as opaque
 /// from-clause content (zero-loss, mirroring `extract_inline_credentials`).
-fn try_parse_copy_option(p: &mut Parser<'_>) -> Option<AstCopyOption> {
+pub(crate) fn try_parse_copy_option(p: &mut Parser<'_>) -> Option<AstCopyOption> {
     let saved = p.idx;
 
     // Option name: an identifier or keyword token.
@@ -755,7 +1053,7 @@ fn try_parse_copy_option(p: &mut Parser<'_>) -> Option<AstCopyOption> {
             t.span.start,
             t.span.end,
             matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)),
-            super::alter_session::setting_value_kind(&t.kind),
+            super::alter_session::setting_value_kind(t, p.source),
         ),
         None => {
             p.idx = saved;

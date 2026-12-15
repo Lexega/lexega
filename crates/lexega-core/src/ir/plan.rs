@@ -111,6 +111,11 @@ pub enum RelPlan {
         /// item's whole span.
         select_span: Span,
         span: Span,
+        /// BigQuery `SELECT AS STRUCT | AS VALUE`: the shape of each row.
+        select_as: Option<SelectAs>,
+        /// The clauses written after the block's rows: locking, `FOR JSON |
+        /// XML | BROWSE`, `INTO` variables, `OPTION ( … )`.
+        tail: Option<Box<BlockTail>>,
     },
 
     /// `WHERE` or `QUALIFY`; `kind` records which clause produced the
@@ -141,6 +146,8 @@ pub enum RelPlan {
     Aggregate {
         input: Box<RelPlan>,
         grouping: GroupingSpec,
+        /// What the written `GROUP BY` says beyond its keys.
+        written_grouping: Option<Box<WrittenGrouping>>,
         aggregates: Vec<AggregateCall>,
         /// `HAVING`, folded in.
         having: Option<ScalarExpr>,
@@ -208,6 +215,8 @@ pub enum RelPlan {
         natural: bool,
         /// Snowflake `DIRECTED` join-order modifier.
         directed: bool,
+        /// What the join writes beyond its kind and condition.
+        written: Option<Box<JoinWritten>>,
         /// Set for `CROSS APPLY`, `OUTER APPLY` and `LATERAL` written
         /// before `JOIN`, and for every join of a chain whose first item
         /// is written `LATERAL` (`FROM t, LATERAL (…) s JOIN u ON …`: the
@@ -320,12 +329,21 @@ pub enum RelPlan {
         overwrite: Option<OverwriteScope>,
         /// Databricks `INSERT REPLACE INTO`.
         replace_into: bool,
-        /// Databricks `BY NAME`: each column the source returns is written
-        /// to the target's column of its name; `target_columns` are the
-        /// source's names where it names every column it places.
+        /// Databricks `BY NAME`, or a load that matches columns by name:
+        /// each column the source returns is written to the target's column
+        /// of its name; `target_columns` are the source's names where it
+        /// names every column it places.
         by_name: bool,
         /// PostgreSQL `OVERRIDING { SYSTEM | USER } VALUE`.
         overriding: Option<OverridingValue>,
+        /// The insert may add the columns its source returns that the
+        /// target lacks: Databricks `WITH SCHEMA EVOLUTION`, a load's
+        /// `'mergeSchema' = 'true'`. None of its written columns is then
+        /// checked against the target's catalog columns.
+        with_schema_evolution: bool,
+        /// The cap on the rows it adds, whatever its source: T-SQL `INSERT
+        /// TOP (n) [PERCENT]`.
+        top: Option<DmlTop>,
         /// PostgreSQL `RETURNING …`.
         returning: Option<Returning>,
         /// The columns `returning` reads under an updating conflict
@@ -376,6 +394,10 @@ pub enum RelPlan {
         returning: Option<Returning>,
         /// T-SQL `OUTPUT … [INTO …]`.
         output: Option<DmlOutput>,
+        /// T-SQL table hints written on the target where its reference is
+        /// no scan of the plan (`UPDATE t WITH (ROWLOCK) SET …`); a target
+        /// read as a FROM item carries its hints on that scan.
+        target_hints: Vec<ScanTableHint>,
         /// Per-node `/*+ ... */` directives. Default empty.
         hints: Vec<Hint>,
         node_id: NodeId,
@@ -407,6 +429,10 @@ pub enum RelPlan {
         returning: Option<Returning>,
         /// T-SQL `OUTPUT … [INTO …]`.
         output: Option<DmlOutput>,
+        /// T-SQL table hints written on the target where its reference is
+        /// no scan of the plan (`UPDATE t WITH (ROWLOCK) SET …`); a target
+        /// read as a FROM item carries its hints on that scan.
+        target_hints: Vec<ScanTableHint>,
         /// Per-node `/*+ ... */` directives. Default empty.
         hints: Vec<Hint>,
         node_id: NodeId,
@@ -431,6 +457,8 @@ pub enum RelPlan {
         branches: Vec<MergeBranch>,
         /// Databricks Delta `WITH SCHEMA EVOLUTION`.
         with_schema_evolution: bool,
+        /// Redshift `REMOVE DUPLICATES` in place of the branches.
+        remove_duplicates: bool,
         /// T-SQL `OUTPUT … [INTO …]`.
         output: Option<DmlOutput>,
         /// PostgreSQL `RETURNING …`.
@@ -439,6 +467,10 @@ pub enum RelPlan {
         /// each holds what one of the branches writes under it, or the
         /// stored column where a branch writes none.
         returned_merges: Vec<ReturnedMerge>,
+        /// T-SQL table hints written on the target where its reference is
+        /// no scan of the plan (`UPDATE t WITH (ROWLOCK) SET …`); a target
+        /// read as a FROM item carries its hints on that scan.
+        target_hints: Vec<ScanTableHint>,
         /// Per-node `/*+ ... */` directives. Default empty.
         hints: Vec<Hint>,
         node_id: NodeId,
@@ -452,6 +484,9 @@ pub enum RelPlan {
     /// semantics.
     MultiInsert {
         mode: MultiInsertMode,
+        /// Snowflake `INSERT OVERWRITE ALL` / `FIRST`: every target's rows
+        /// are replaced.
+        overwrite: Option<OverwriteScope>,
         /// Top-level unconditional `INTO` clauses (unconditional variant).
         unconditional_clauses: Vec<MultiInsertTarget>,
         /// `WHEN cond THEN INTO …` blocks (conditional variants).
@@ -557,6 +592,8 @@ pub enum RelPlan {
         ctes: Vec<CteBinding>,
         body: Box<RelPlan>,
         recursive: bool,
+        /// T-SQL `XMLNAMESPACES ( … )` at the head of the `WITH`.
+        xml_namespaces: Vec<XmlNamespace>,
         /// Per-node `/*+ ... */` directives. Default empty.
         hints: Vec<Hint>,
         node_id: NodeId,
@@ -588,6 +625,12 @@ pub enum RelPlan {
         alias_columns: Vec<IdentKey>,
         /// What each of `columns` is in the body, by position in `columns`.
         body_columns: Vec<SlotColumn>,
+        /// Written `LATERAL`, as `, LATERAL (…)` or `JOIN LATERAL (…)` write
+        /// it, or the right side of an `APPLY`.
+        lateral: bool,
+        /// The rows of a pipe query's earlier operators, which the next one
+        /// reads: no table the query writes.
+        piped: bool,
         /// Per-node `/*+ ... */` directives. Default empty.
         hints: Vec<Hint>,
         node_id: NodeId,
@@ -1095,7 +1138,7 @@ impl RelPlan {
                 } => cursor = inputs.first()?.as_ref(),
                 RelPlan::Project { input, items, .. } => return Some((input.as_ref(), items)),
                 RelPlan::SetOp {
-                    pairing: SetPairingKind::Name,
+                    pairing: SetPairingKind::Name { .. },
                     ..
                 }
                 | RelPlan::Scan { .. }
@@ -1151,7 +1194,9 @@ impl RelPlan {
                 RelPlan::CreateAsQuery { body, .. } => cursor = body.as_deref()?,
                 RelPlan::Insert { source, .. } => match source {
                     InsertSource::Query(query) => cursor = query.as_ref(),
-                    InsertSource::Values(_) | InsertSource::DefaultValues => return None,
+                    InsertSource::Values(_)
+                    | InsertSource::DefaultValues
+                    | InsertSource::FromClient => return None,
                 },
                 RelPlan::Project {
                     select_span, span, ..
@@ -1395,6 +1440,7 @@ impl ProjectExpr {
             | ScalarExpr::OperatorChain { .. }
             | ScalarExpr::UnaryOp { .. }
             | ScalarExpr::FuncCall { .. }
+            | ScalarExpr::Row { .. }
             | ScalarExpr::Case { .. }
             | ScalarExpr::Cast { .. }
             | ScalarExpr::InList { .. }
@@ -1477,6 +1523,10 @@ pub struct ProjectStar {
     /// long as each lists every column, then the first columns of the
     /// next source as far as that source places them.
     pub unplaced: usize,
+    /// How many items directly before the star its expansion produced:
+    /// one per column it yields that the plan lists. Zero for a star the
+    /// plan does not expand.
+    pub produced: usize,
     pub span: Span,
 }
 
@@ -1485,8 +1535,20 @@ pub struct ProjectStar {
 pub enum SetPairingKind {
     /// By position.
     Position,
-    /// By name: `BY NAME`, `CORRESPONDING`.
-    Name,
+    /// By name: `BY NAME`, `CORRESPONDING`, under the mode written.
+    Name { mode: Option<SetColumnMode> },
+}
+
+/// Which columns a set operation pairing by name keeps, as BigQuery writes
+/// it before the operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetColumnMode {
+    /// `INNER`: the columns every input has.
+    Inner,
+    /// `FULL [OUTER]`: every input's columns.
+    Full,
+    /// `LEFT [OUTER]`: the first input's columns.
+    Left,
 }
 
 /// An output column of a set operation.
@@ -1627,6 +1689,115 @@ pub struct ScanModifier {
     /// The storage credential a Databricks `WITH (CREDENTIAL <name>)` names,
     /// with where it is written.
     pub credential: Option<Box<ScanCredential>>,
+    /// What a query of a semantic view asks of it (Snowflake
+    /// `SEMANTIC_VIEW( … )`).
+    pub semantic: Option<Box<SemanticRequest>>,
+    /// A function source's column list, the names as written
+    /// (`AS r (id, tier)`, `AS r (id INT, tier TEXT)`).
+    pub column_list: Vec<(String, Span)>,
+    /// Where a function source writes `WITH ORDINALITY`.
+    pub with_ordinality: Option<Span>,
+    /// The options the read passes its data source (Databricks `WITH (key =
+    /// value, …)`), in order.
+    pub options: Vec<ReadOption>,
+    /// MySQL `PARTITION ( … )`: the partitions read, as written.
+    pub partitions: Vec<(String, Span)>,
+    /// Databricks `STREAM`: the table is read as a stream.
+    pub streaming: Option<Span>,
+    /// MySQL index hints, in written order.
+    pub index_hints: Vec<IndexHint>,
+    /// What a Snowflake stage read writes against the stage.
+    pub stage_read: Option<Box<StageRead>>,
+    /// Snowflake `RESAMPLE ( … )`: rows added for the time points the table
+    /// has none for.
+    pub resample: Option<Box<Resample>>,
+}
+
+/// Snowflake `RESAMPLE ( USING col INCREMENT BY step [PARTITION BY cols] )`.
+#[derive(Debug, Clone)]
+pub struct Resample {
+    /// The time-series column, as written.
+    pub using: (String, Span),
+    /// The step between rows.
+    pub increment: ScalarExpr,
+    /// The columns each series is kept apart by, as written.
+    pub partition_by: Vec<(String, Span)>,
+    pub span: Span,
+}
+
+/// A Snowflake stage read's path and options:
+/// `@stage/path (FILE_FORMAT => 'ff', PATTERN => 're')`.
+#[derive(Debug, Clone)]
+pub struct StageRead {
+    /// The path within the stage, as written after its `/`.
+    pub path: Option<(String, Span)>,
+    /// The file format's name, a string's quotes removed.
+    pub file_format: Option<(String, Span)>,
+    /// The regular expression the file names read match, its quotes removed.
+    pub pattern: Option<(String, Span)>,
+}
+
+/// One MySQL index hint: `FORCE INDEX FOR JOIN (PRIMARY)`.
+#[derive(Debug, Clone)]
+pub struct IndexHint {
+    pub kind: IndexHintKind,
+    /// `FOR JOIN | ORDER BY | GROUP BY`: the part of the query it applies
+    /// to; every part where none is written.
+    pub scope: Option<IndexHintScope>,
+    /// The indexes named, as written; none for `USE INDEX ()`.
+    pub indexes: Vec<(String, Span)>,
+    pub span: Span,
+}
+
+/// Closed enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexHintKind {
+    /// Consider only these indexes.
+    Use,
+    /// Use one of these; a table scan only where none can be.
+    Force,
+    /// Do not use these.
+    Ignore,
+}
+
+/// Closed enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexHintScope {
+    Join,
+    OrderBy,
+    GroupBy,
+}
+
+/// One option a read passes its data source.
+#[derive(Debug, Clone)]
+pub struct ReadOption {
+    /// The key as written, a string's quotes removed.
+    pub key: (String, Span),
+    /// The value where written as one literal, decoded.
+    pub value_literal: Option<(String, Span)>,
+}
+
+/// What a query of a semantic view asks of it.
+#[derive(Debug, Clone)]
+pub struct SemanticRequest {
+    pub metrics: Vec<SemanticItem>,
+    pub facts: Vec<SemanticItem>,
+    pub dimensions: Vec<SemanticItem>,
+    /// `WHERE` written: the view's rows are filtered.
+    pub filtered: bool,
+    /// The variables `VARIABLES` gives values, as written.
+    pub variables: Vec<(String, Span)>,
+}
+
+/// A metric, fact or dimension a semantic view query asks for.
+#[derive(Debug, Clone)]
+pub struct SemanticItem {
+    /// Its own name, where the item names one: `total_amount` in
+    /// `order_sv.total_amount`.
+    pub name: Option<(String, Span)>,
+    /// The item as written.
+    pub written: (String, Span),
+    pub alias: Option<(String, Span)>,
 }
 
 /// The storage credential a reference names.
@@ -1660,41 +1831,64 @@ pub enum ChangesInformation {
     AppendOnly,
 }
 
-/// `AT(OFFSET => …)` / `BEFORE(STATEMENT => …)` / `FOR SYSTEM_TIME AS OF …`
-/// and dialect-specific extensions.
-///
-/// Closed enum — every consumer matches exhaustively; no catch-all
-/// arms.
+/// A read of a table's history: `AT | BEFORE ( <point> => <value> )`,
+/// `FOR SYSTEM_TIME …`, `TIMESTAMP | VERSION AS OF …`, `@…`, `AS OF
+/// TIMESTAMP …`.
 #[derive(Debug, Clone)]
-pub enum TimeTravel {
-    // ── Snowflake `AT|BEFORE ( <kind> => <expr> )` ───────────────────
-    AtTimestamp(ScalarExpr),
-    AtOffset(ScalarExpr),
-    AtStatement(ScalarExpr),
-    AtStream(ScalarExpr),
-    BeforeTimestamp(ScalarExpr),
-    BeforeOffset(ScalarExpr),
-    BeforeStatement(ScalarExpr),
-    BeforeStream(ScalarExpr),
+pub struct TimeTravel {
+    /// `AT` / `AS OF` / `@`: the history at the point; `BEFORE`: just
+    /// before it. `None` for a range.
+    pub position: Option<TimePosition>,
+    /// What the value addresses. `None` for `FOR SYSTEM_TIME ALL`.
+    pub point: Option<TimePoint>,
+    /// T-SQL `FOR SYSTEM_TIME`'s period form; `None` elsewhere.
+    pub range: Option<TimeRange>,
+    /// The values written, in order: one for a point, two for a range's
+    /// bounds, none for `ALL`.
+    pub values: Vec<TimeValue>,
+    pub span: Span,
+}
 
-    // ── BigQuery `FOR SYSTEM_TIME [AS OF <expr>]` ────────────────────
-    /// `FOR SYSTEM_TIME AS OF <expr>`.
-    ForSystemTimeAsOf(ScalarExpr),
-    /// `FOR SYSTEM_TIME` with no `AS OF` argument (parser emits
-    /// `AstForSystemTime { expr: None }` for `ALL`, `FROM … TO …`,
-    /// `BETWEEN … AND …`, `CONTAINED IN (…)` — none of which are
-    /// structurally modeled in the AST today). Span points at the
-    /// full clause.
-    ForSystemTimeBare {
-        span: Span,
-    },
+/// One value of a [`TimeTravel`].
+#[derive(Debug, Clone)]
+pub struct TimeValue {
+    pub expr: ScalarExpr,
+    /// The value where it is written as one literal (a typed literal's
+    /// string), decoded, and where.
+    pub literal: Option<(String, Span)>,
+}
 
-    // ── Databricks Delta Lake ────────────────────────────────────────
-    DatabricksTimestampAsOf(ScalarExpr),
-    DatabricksVersionAsOf(ScalarExpr),
-    /// `table@v123` / `table@20190101`. The value is the expression
-    /// following the `@`.
-    DatabricksAtSign(ScalarExpr),
+/// Where a read stands relative to its point. Closed enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimePosition {
+    At,
+    Before,
+}
+
+/// What a history read's value addresses. Closed enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimePoint {
+    Timestamp,
+    /// Seconds before now.
+    Offset,
+    /// A statement's query id.
+    Statement,
+    /// A stream's offset.
+    Stream,
+    /// A table version (a snapshot id).
+    Version,
+    VersionTag,
+    VersionRef,
+}
+
+/// T-SQL `FOR SYSTEM_TIME`'s forms. Closed enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeRange {
+    AsOf,
+    FromTo,
+    Between,
+    ContainedIn,
+    All,
 }
 
 /// Shape of `PIVOT … IN (…)` list. Closed enum — every consumer
@@ -1805,6 +1999,10 @@ pub struct UnpivotColumn {
 #[derive(Debug, Clone)]
 pub struct Hint {
     pub text: String,
+    /// The hint's name, as written (`BROADCAST`, `MAX_EXECUTION_TIME`).
+    pub name: String,
+    /// Each argument between its parentheses, as written.
+    pub arguments: Vec<String>,
     pub span: Span,
 }
 
@@ -1951,6 +2149,30 @@ pub enum GroupingSpec {
     },
 }
 
+/// What a written `GROUP BY` says beyond its keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenGrouping {
+    /// The first `ROLLUP`, `CUBE` or `GROUPING SETS` written (`WITH ROLLUP`
+    /// and `WITH CUBE` included); `None` for keys alone.
+    pub operator: Option<GroupingOperator>,
+    /// The grouping sets the clause denotes, a duplicate counted each time
+    /// it is written; `None` where the count overflows.
+    pub set_count: Option<u64>,
+    /// `GROUP BY DISTINCT`: duplicate sets are dropped.
+    pub distinct: bool,
+    /// T-SQL `GROUP BY ALL`: every group, those no row of the WHERE reaches
+    /// included.
+    pub every_group: bool,
+}
+
+/// A grouping operator. Closed enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupingOperator {
+    Rollup,
+    Cube,
+    Sets,
+}
+
 /// The key columns of a grouping by sets, and the sets. A key column
 /// holds its key's value in the rows of the sets that group by it and
 /// NULL in the rows of the others.
@@ -2052,9 +2274,23 @@ pub struct AggregateCall {
     pub within_group_order: Vec<SortKey>,
     /// `RESPECT NULLS` / `IGNORE NULLS`.
     pub null_treatment: NullTreatment,
+    /// BigQuery `LIMIT n` inside the call: at most `n` of the input rows,
+    /// in `arg_order`'s order.
+    pub limit: Option<ScalarExpr>,
+    /// BigQuery `HAVING MAX | MIN expr` inside the call.
+    pub having: Option<Box<AggregateHaving>>,
     /// The `ColumnId` this aggregate produces.
     pub output: ColumnId,
     pub span: Span,
+}
+
+/// BigQuery `HAVING { MAX | MIN } expr` inside an aggregate call: only the
+/// input rows where `expr` is the group's maximum (`max`) or minimum are
+/// aggregated.
+#[derive(Debug, Clone)]
+pub struct AggregateHaving {
+    pub max: bool,
+    pub expr: ScalarExpr,
 }
 
 /// `RESPECT NULLS` / `IGNORE NULLS` (mostly window functions, some aggregates).
@@ -2128,6 +2364,201 @@ pub enum JoinOrigin {
     SelectListGenerator,
 }
 
+/// BigQuery `SELECT AS STRUCT | AS VALUE`. Closed enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectAs {
+    /// Each row is one struct of the select list's columns.
+    Struct,
+    /// Each row is the select list's one value.
+    Value,
+}
+
+/// The clauses a SELECT block writes after its rows.
+#[derive(Debug, Clone, Default)]
+pub struct BlockTail {
+    /// Each locking clause, in order.
+    pub locking: Vec<RowLock>,
+    /// T-SQL `FOR JSON | XML | BROWSE`.
+    pub result_format: Option<ResultFormat>,
+    /// `INTO @v, …` / `INTO :v, …`: the variables the row is assigned to,
+    /// as written.
+    pub into_variables: Vec<(String, Span)>,
+    /// T-SQL `OPTION ( … )`, each hint in order.
+    pub query_hints: Vec<QueryHint>,
+    /// Databricks `DISTRIBUTE BY | SORT BY | CLUSTER BY`, in order.
+    pub partitioning: Vec<PartitionClause>,
+    /// MySQL's select options, in order.
+    pub options: Vec<SelectOption>,
+    /// BigQuery `WITH DIFFERENTIAL_PRIVACY | AGGREGATION_THRESHOLD OPTIONS (
+    /// … )`.
+    pub privacy: Option<Box<Privacy>>,
+}
+
+/// A MySQL select option. Closed enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectOption {
+    HighPriority,
+    StraightJoin,
+    SqlSmallResult,
+    SqlBigResult,
+    SqlBufferResult,
+    SqlNoCache,
+    SqlCalcFoundRows,
+}
+
+/// A BigQuery privacy clause.
+#[derive(Debug, Clone)]
+pub struct Privacy {
+    pub kind: PrivacyKind,
+    /// Each `key = value`, its key lowercase, in order.
+    pub options: Vec<(String, ScalarExpr, Span)>,
+}
+
+/// Closed enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivacyKind {
+    /// Noise is added to each aggregate.
+    DifferentialPrivacy,
+    /// Groups of fewer privacy units than the threshold are dropped.
+    AggregationThreshold,
+}
+
+/// Databricks `DISTRIBUTE BY | SORT BY | CLUSTER BY <keys>`.
+#[derive(Debug, Clone)]
+pub struct PartitionClause {
+    pub kind: PartitionKind,
+    pub keys: Vec<SortKey>,
+    pub span: Span,
+}
+
+/// Closed enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionKind {
+    /// Rows of one key value go to one partition.
+    Distribute,
+    /// Rows are sorted within each partition.
+    Sort,
+    /// `DISTRIBUTE BY` and `SORT BY` the same keys.
+    Cluster,
+}
+
+/// One locking clause: `FOR UPDATE | NO KEY UPDATE | SHARE | KEY SHARE [OF
+/// …] [NOWAIT | SKIP LOCKED | WAIT n]`, `LOCK IN SHARE MODE`.
+#[derive(Debug, Clone)]
+pub struct RowLock {
+    pub strength: RowLockStrength,
+    /// The tables `OF` names, as written.
+    pub of: Vec<(String, Span)>,
+    pub wait: RowLockWait,
+    pub span: Span,
+}
+
+/// How strongly a locking clause locks the rows. Closed enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowLockStrength {
+    Update,
+    NoKeyUpdate,
+    Share,
+    KeyShare,
+}
+
+/// What a locking clause does about rows another transaction holds. Closed
+/// enum.
+#[derive(Debug, Clone)]
+pub enum RowLockWait {
+    /// No policy written: the statement waits.
+    Wait,
+    /// `WAIT <n>`: waits at most so many seconds.
+    Seconds(ScalarExpr),
+    NoWait,
+    SkipLocked,
+}
+
+/// T-SQL `FOR JSON | XML | BROWSE`: the form the result is returned in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResultFormat {
+    pub format: ResultFormatKind,
+    pub mode: Option<ResultMode>,
+    pub span: Span,
+}
+
+/// Closed enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultFormatKind {
+    Json,
+    Xml,
+    Browse,
+}
+
+/// `RAW | AUTO | EXPLICIT | PATH`. Closed enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultMode {
+    Raw,
+    Auto,
+    Explicit,
+    Path,
+}
+
+/// One hint of a T-SQL `OPTION ( … )`.
+#[derive(Debug, Clone)]
+pub struct QueryHint {
+    /// The hint's words, lowercased and joined by `_` (`recompile`,
+    /// `maxdop`, `hash_join`, `optimize_for_unknown`).
+    pub name: String,
+    /// The number written after the words (`MAXDOP 1`).
+    pub value: Option<u64>,
+    pub span: Span,
+}
+
+/// One namespace `WITH XMLNAMESPACES ( … )` declares.
+#[derive(Debug, Clone)]
+pub struct XmlNamespace {
+    /// `uri AS prefix`; `None` for `DEFAULT uri`.
+    pub prefix: Option<(String, Span)>,
+    /// The uri, decoded.
+    pub uri: (String, Span),
+}
+
+/// What a join writes beyond its kind and condition.
+#[derive(Debug, Clone)]
+pub struct JoinWritten {
+    /// `FIRST | LAST ( alias )`: the side read first.
+    pub read_first: Option<JoinSide>,
+    /// T-SQL `LOOP | HASH | MERGE | REMOTE`: how the server runs the join.
+    pub strategy: Option<JoinStrategy>,
+    pub nearest: Option<JoinNearest>,
+    /// `USING ( … ) AS <alias>`, as written.
+    pub using_alias: Option<(String, Span)>,
+}
+
+/// A side of a join. Closed enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinSide {
+    Left,
+    Right,
+}
+
+/// How a join hint asks the server to run a join. Closed enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinStrategy {
+    Loop,
+    Hash,
+    Merge,
+    Remote,
+}
+
+/// `[APPROX | EXACT] NEAREST [n] BY { DISTANCE | SIMILARITY } expr`: each left
+/// row joined with the right rows nearest it.
+#[derive(Debug, Clone)]
+pub struct JoinNearest {
+    pub approximate: bool,
+    /// How many right rows each left row is joined with.
+    pub count: Option<ScalarExpr>,
+    /// `BY SIMILARITY` (the largest values nearest); else `BY DISTANCE`.
+    pub by_similarity: bool,
+    pub expr: ScalarExpr,
+}
+
 /// Join kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinKind {
@@ -2155,6 +2586,36 @@ pub enum LimitKind {
     Percent,
 }
 
+/// How a CTE's rows are planned, ordered and bounded, as written.
+#[derive(Debug, Clone)]
+pub struct CteOptions {
+    /// `MATERIALIZED` (`true`) or `NOT MATERIALIZED` (`false`).
+    pub materialized: Option<bool>,
+    pub search: Option<CteSearch>,
+    pub cycle: Option<CteCycle>,
+    /// `MAX RECURSION LEVEL <n>`.
+    pub max_recursion: Option<ScalarExpr>,
+}
+
+/// `SEARCH { DEPTH | BREADTH } FIRST BY <columns> SET <column>`.
+#[derive(Debug, Clone)]
+pub struct CteSearch {
+    pub depth_first: bool,
+    /// The columns the order goes by, as written.
+    pub by: Vec<(String, Span)>,
+    /// The column the order is kept in, as written.
+    pub set: (String, Span),
+}
+
+/// `CYCLE <columns> SET <mark> USING <path>`.
+#[derive(Debug, Clone)]
+pub struct CteCycle {
+    /// The columns whose repeat ends the recursion, as written.
+    pub columns: Vec<(String, Span)>,
+    pub mark: (String, Span),
+    pub path: (String, Span),
+}
+
 /// Set-op kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetOpKind {
@@ -2174,6 +2635,9 @@ pub struct SortKey {
     /// `NULLS FIRST` / `NULLS LAST`. `None` means dialect default.
     pub nulls_first: Option<bool>,
     pub span: Span,
+    /// The collation the key sorts under, as written, where a `COLLATE` is
+    /// written over its whole expression (`ORDER BY s COLLATE c`).
+    pub collation: Option<(String, Span)>,
 }
 
 /// `TABLESAMPLE` / `SAMPLE` descriptor.
@@ -2227,6 +2691,8 @@ pub enum SampleSize {
 pub struct WithOffset {
     /// Optional alias for the offset column (`WITH OFFSET AS pos`).
     pub alias: Option<IdentKey>,
+    /// Where the alias is written.
+    pub alias_span: Option<Span>,
     /// Span covering the full `WITH OFFSET [AS alias]` clause.
     pub span: Span,
 }
@@ -2343,6 +2809,9 @@ pub struct RelationAlias {
 /// One CTE binding in a `WithScope`.
 #[derive(Debug, Clone)]
 pub struct CteBinding {
+    /// `[NOT] MATERIALIZED`, `SEARCH`, `CYCLE`, `MAX RECURSION LEVEL`,
+    /// where any is written.
+    pub options: Option<Box<CteOptions>>,
     pub name: IdentKey,
     /// Where the statement writes the CTE's name.
     pub name_span: Span,
@@ -2738,6 +3207,9 @@ pub enum InsertSource {
     /// PostgreSQL `DEFAULT VALUES` — produce one row where every column
     /// takes its declared default.
     DefaultValues,
+    /// T-SQL `INSERT BULK`: the rows a bulk-load client sends after the
+    /// statement; no part of the statement gives them.
+    FromClient,
 }
 
 /// PostgreSQL `OVERRIDING { SYSTEM | USER } VALUE`.
@@ -2951,6 +3423,9 @@ pub struct DmlOutput {
     pub items: Vec<ReturningItem>,
     pub into_target: Option<TableRef>,
     pub into_columns: Vec<ColumnId>,
+    /// The rows go to the caller: an `OUTPUT` with no `INTO`, or the one
+    /// after it.
+    pub to_caller: bool,
     pub span: Span,
 }
 
@@ -3029,8 +3504,14 @@ pub enum CreateAsKind {
         temp: bool,
     },
     /// `CREATE TABLE … AS SELECT …` (CTAS). `temp` / `transient`
-    /// mirror the corresponding `CREATE TABLE` modifiers.
-    Table { transient: bool, temp: bool },
+    /// mirror the corresponding `CREATE TABLE` modifiers. `select_into`:
+    /// written as a query that makes the table it fills (`SELECT … INTO
+    /// new_table`), a statement of kind `select`.
+    Table {
+        transient: bool,
+        temp: bool,
+        select_into: bool,
+    },
     /// `CREATE [OR REPLACE] [TRANSIENT] DYNAMIC [ICEBERG] TABLE …`.
     /// The structural (`TARGET_LAG`, `WAREHOUSE`, `REFRESH_MODE`, …)
     /// options travel in the outer `side_options` because they are

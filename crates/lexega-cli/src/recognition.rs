@@ -5,6 +5,7 @@
 //! structure determines, and templates are analyzed as written.
 
 use std::cell::RefCell;
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -15,11 +16,12 @@ use lexega_core::dialect::DialectRef;
 use lexega_core::ir::DialectCatalogs;
 use lexega_core::rules::Rule;
 use lexega_core::template::profile::{
-    project_target, NamespaceKey, ProfileError, ProfileRenderer, ProfileTarget, RenderedValue,
+    project_target, NamespaceKey, ProfileError, ProfileRenderer, ProfileTarget, ProjectReading,
+    RenderedValue,
 };
 use lexega_core::template::{
     has_jinja_syntax, project_root_above, render_substituted, ProjectsOnDisk, RenderArtifacts,
-    SubstitutionConfig, UnresolvedVariables, VariableContext,
+    SubstitutionConfig, UnresolvedVariables, VariableContext, PROJECT_FILE,
 };
 use lexega_core::Engine;
 
@@ -28,8 +30,8 @@ use crate::extension::{
     SessionOptions,
 };
 use crate::io::{
-    adapter_dialect_note, dialect_of_adapter, load_variable_context, project_of, resolve_dialect,
-    session_parts, SessionCatalogs,
+    load_variable_context, project_of, project_reading_note, resolve_dialect, session_parts,
+    SessionCatalogs,
 };
 use crate::usage::top_help;
 
@@ -184,10 +186,8 @@ pub struct RecognitionSession {
     /// What the profile of each dbt project gives, by the project's root
     /// (`None`: outside every project), read once a run.
     profiles: RefCell<BTreeMap<Option<PathBuf>, ProjectProfile>>,
-    /// The projects whose dialect the run has said it reads them in.
-    dialects_told: RefCell<std::collections::BTreeSet<PathBuf>>,
-    /// Each project whose adapter no dialect reads, as a run's note.
-    dialect_notes: RefCell<Vec<String>>,
+    /// The dialect each dbt project the run read was read in, by its root.
+    readings: RefCell<BTreeMap<PathBuf, ProjectReading>>,
 }
 
 /// What a dbt project's profile gives the run.
@@ -229,8 +229,7 @@ impl RecognitionSession {
             dialect: None,
             projects: options.projects.clone(),
             profiles: RefCell::default(),
-            dialects_told: RefCell::default(),
-            dialect_notes: RefCell::default(),
+            readings: RefCell::default(),
         })
     }
 
@@ -265,32 +264,20 @@ impl RecognitionSession {
         self.project_profile(source_file).1.namespace
     }
 
-    /// The dialect `source_file` is read in: `--dialect`'s, else that of
-    /// its dbt project's adapter ([`dialect_of_adapter`]), else the default.
-    /// Each project read so is said once; one whose adapter no dialect
-    /// reads is read in the default, and the run says so in its notes.
+    /// The dialect `source_file` is read in: outside every dbt project,
+    /// `--dialect`'s; in one, as its [`ProjectReading`] gives, which the
+    /// run records, and says ([`project_reading_note`]), the first time.
     fn dialect_of(&self, source_file: Option<&str>) -> Option<DialectRef> {
-        if self.dialect.is_some() {
+        let (Some(root), profile) = self.project_profile(source_file) else {
             return self.dialect.clone();
-        }
-        let (
-            Some(root),
-            ProjectProfile {
-                adapter: Some(adapter),
-                ..
-            },
-        ) = self.project_profile(source_file)
-        else {
-            return None;
         };
-        let dialect = dialect_of_adapter(&adapter);
-        if self.dialects_told.borrow_mut().insert(root.clone()) {
-            if let Some(told) = adapter_dialect_note(&root, &adapter, dialect.as_ref()) {
+        let reading = ProjectReading::new(self.dialect.as_ref(), profile.adapter.as_deref());
+        let dialect = reading.dialect();
+        if let Entry::Vacant(first) = self.readings.borrow_mut().entry(root) {
+            if let Some(told) = project_reading_note(first.key(), &reading) {
                 eprintln!("{told}");
-                if dialect.is_none() {
-                    self.dialect_notes.borrow_mut().push(told);
-                }
             }
+            first.insert(reading);
         }
         dialect
     }
@@ -362,12 +349,19 @@ impl Session for RecognitionSession {
     }
 
     fn render(&self, input: &str) -> Result<RenderArtifacts, String> {
-        self.render_in(input, &self.dialect_of(None))
+        let in_project = self.project_profile(None).0.is_some();
+        self.render_in(input, &self.dialect_of(None), in_project)
     }
 
     fn render_file(&self, path: Option<&Path>, input: &str) -> Result<RenderArtifacts, String> {
+        // A project file's SQL is its run hooks, which dbt renders as
+        // templates; its own text is not SQL.
+        if path.and_then(Path::file_name) == Some(std::ffi::OsStr::new(PROJECT_FILE)) {
+            return Err(NOT_RENDERED.to_string());
+        }
         let file = path.and_then(Path::to_str);
-        self.render_in(input, &self.dialect_of(file))
+        let in_project = self.project_profile(file).0.is_some();
+        self.render_in(input, &self.dialect_of(file), in_project)
     }
 
     fn analyze(
@@ -395,24 +389,33 @@ impl Session for RecognitionSession {
             session_unknown: Vec::new(),
             dialect,
             parameters: Vec::new(),
+            relations_before: None,
         };
         Engine::recognition()
             .analyze_risk_with_source_map(render, &config, catalog.as_deref(), source_file)
             .map_err(|e| format!("Analysis error: {}", e))
     }
 
-    fn dialect_notes(&self) -> Vec<String> {
-        self.dialect_notes.borrow().clone()
+    fn project_readings(&self) -> Vec<(PathBuf, ProjectReading)> {
+        self.readings
+            .borrow()
+            .iter()
+            .map(|(root, reading)| (root.clone(), reading.clone()))
+            .collect()
     }
 }
 
 impl RecognitionSession {
     /// `input`'s variables substituted as `dialect` reads them; a template
-    /// is not rendered.
+    /// is not rendered. In a dbt project (`in_project`) every Jinja
+    /// delimiter makes a template, one in a SQL comment too, as dbt renders
+    /// the whole file; outside one, only a delimiter outside the comments
+    /// (`writes_jinja`).
     fn render_in(
         &self,
         input: &str,
         dialect: &Option<DialectRef>,
+        in_project: bool,
     ) -> Result<RenderArtifacts, String> {
         render_substituted(
             input,
@@ -425,13 +428,16 @@ impl RecognitionSession {
                 }
             },
             |sql| {
-                if !has_jinja_syntax(sql) {
-                    return Ok(RenderArtifacts::raw(sql.to_string()));
-                }
-                // A text that is not Jinja is read as SQL.
                 let reading = dialect
                     .clone()
                     .unwrap_or_else(lexega_core::dialect::snowflake);
+                if !has_jinja_syntax(sql)
+                    || (!in_project
+                        && !lexega_core::parser::jinja_expr::writes_jinja(sql, reading.as_ref()))
+                {
+                    return Ok(RenderArtifacts::raw(sql.to_string()));
+                }
+                // A text that is not Jinja is read as SQL.
                 Ok(
                     match lexega_core::parser::jinja_expr::jinja_syntax(sql, reading.as_ref()) {
                         Ok(()) => {

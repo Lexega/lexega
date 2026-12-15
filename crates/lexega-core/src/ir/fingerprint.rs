@@ -262,6 +262,13 @@ fn push_arg_keyword(out: &mut String, keyword: ArgKeyword) {
                 AstTextSearchModifierKind::QueryExpansion => 3,
             },
         ),
+        ArgKeyword::FullText { kind, language, .. } => (
+            3,
+            match kind {
+                crate::ast::AstFullTextKind::Contains => 0,
+                crate::ast::AstFullTextKind::Freetext => 1,
+            } + 2 * u8::from(language),
+        ),
     };
     push_u8(out, kind);
     out.push('.');

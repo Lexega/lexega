@@ -60,6 +60,7 @@ pub(crate) fn try_parse_truncate_stmt_with_parser(
         .ok_or_eof(p.current_span(), vec!["TRUNCATE".to_string()])?; // TRUNCATE
     let keyword_span = kw.span;
     let mut span = keyword_span;
+    let mut unread: Option<crate::ast::UnreadText> = None;
     let mut _table_span: Option<Span> = None;
     let mut if_exists_span: Option<Span> = None;
 
@@ -150,7 +151,8 @@ pub(crate) fn try_parse_truncate_stmt_with_parser(
         };
         consume_truncate_options(p)?;
         if let Some(tail) = p.consume_unparsed_tail(|_| false) {
-            span.end = tail.end;
+            span.end = tail.span.end;
+            unread = Some(tail);
         }
         span.end = span.end.max(p.tokens[p.idx - 1].span.end);
         Some(names)
@@ -187,7 +189,7 @@ pub(crate) fn try_parse_truncate_stmt_with_parser(
         ));
     };
 
-    let stmt = crate::parser::sql_stmt::build_truncate(
+    let mut stmt = crate::parser::sql_stmt::build_truncate(
         p.id_gen.next(),
         span,
         keyword_span,
@@ -197,6 +199,7 @@ pub(crate) fn try_parse_truncate_stmt_with_parser(
         target_table,
         tables,
     );
+    stmt.unread = unread;
     Ok(AstStmt::Truncate(stmt))
 }
 
@@ -289,6 +292,13 @@ pub(crate) fn try_parse_drop_stmt_with_parser(
                 return p.try_parse_drop_prepare_stmt(keyword_span, drop_keyword_id);
             }
         }
+    }
+
+    // `DROP STATISTICS`.
+    if p.peek_non_trivia()
+        .is_some_and(|tok| tok.lexeme(p.source).eq_ignore_ascii_case("STATISTICS"))
+    {
+        return p.try_parse_drop_statistics(keyword_span);
     }
 
     // Check for NETWORK POLICY (requires special handling)
@@ -753,13 +763,13 @@ pub(crate) fn try_parse_drop_stmt_with_parser(
         {
             // It's DROP PUBLICATION (PostgreSQL logical replication)
             p.idx = saved_idx - 1; // Back to before DROP
-            return p.try_parse_pg_publication_stmt();
+            return p.try_parse_pg_publication_stmt(crate::ast::AstReplicationVerb::Drop);
         } else if matches!(tok.kind, TokenKind::Identifier { .. })
             && tok.lexeme(p.source).eq_ignore_ascii_case("SUBSCRIPTION")
         {
             // It's DROP SUBSCRIPTION (PostgreSQL logical replication)
             p.idx = saved_idx - 1; // Back to before DROP
-            return p.try_parse_pg_subscription_stmt();
+            return p.try_parse_pg_subscription_stmt(crate::ast::AstReplicationVerb::Drop);
         } else if matches!(tok.kind, TokenKind::Identifier { .. })
             && (tok.lexeme(p.source).eq_ignore_ascii_case("ROLE")
                 || tok.lexeme(p.source).eq_ignore_ascii_case("USER")
@@ -875,6 +885,7 @@ pub(crate) fn try_parse_drop_stmt_with_parser(
     }
 
     let mut span = keyword_span;
+    let mut unread: Option<crate::ast::UnreadText> = None;
     let mut object_type_span: Option<Span> = None;
     let mut if_exists_span: Option<Span> = None;
     let mut target_name: Option<crate::ast::AstObjectRef> = None;
@@ -931,7 +942,9 @@ pub(crate) fn try_parse_drop_stmt_with_parser(
     // Object names, then what follows them up to the terminator. CASCADE
     // and RESTRICT are not keywords in our lexer, so they are told by name.
     let cascade_or_restrict = |lexeme: &str| {
-        lexeme.eq_ignore_ascii_case("CASCADE") || lexeme.eq_ignore_ascii_case("RESTRICT")
+        lexeme.eq_ignore_ascii_case("CASCADE")
+            || lexeme.eq_ignore_ascii_case("RESTRICT")
+            || lexeme.eq_ignore_ascii_case("FORCE")
     };
     let name_start_idx = p.idx;
     if let Some((names, listed)) = p.parse_object_name_list() {
@@ -942,7 +955,7 @@ pub(crate) fn try_parse_drop_stmt_with_parser(
         // T-SQL's `… ON {SERVER | DATABASE | ALL SERVER | QUEUE name}` (an
         // event notification or session), `… ON table` (an index), `… WITH
         // NO DEPENDENTS` (an assembly) and `… AUTHORIZATION owner` (an
-        // external library).
+        // external library); Snowflake's account grace period.
         let clause_end = p
             .words_end(p.idx, &["ON"])
             .and_then(|k| {
@@ -957,13 +970,27 @@ pub(crate) fn try_parse_drop_stmt_with_parser(
             .or_else(|| {
                 p.words_end(p.idx, &["AUTHORIZATION"])
                     .and_then(|k| p.object_name_end(k))
+            })
+            // Snowflake's `DROP ACCOUNT name GRACE_PERIOD_IN_DAYS = <n>`.
+            .or_else(|| {
+                p.words_end(p.idx, &["GRACE_PERIOD_IN_DAYS"])
+                    .filter(|&k| {
+                        p.tokens.get(k).is_some_and(|t| {
+                            t.kind == TokenKind::Operator(crate::lexer::Operator::Eq)
+                        }) && p
+                            .tokens
+                            .get(k + 1)
+                            .is_some_and(|t| t.kind.literal_kind().is_some())
+                    })
+                    .map(|k| k + 2)
             });
         if let Some(end) = clause_end {
             p.idx = end;
             span.end = p.tokens[end - 1].span.end;
         }
         if let Some(tail) = p.consume_unparsed_tail(cascade_or_restrict) {
-            span.end = tail.end;
+            span.end = tail.span.end;
+            unread = Some(tail);
         }
     } else if let Some(end) = p
         .words_end(p.idx, &["ON"])
@@ -993,7 +1020,8 @@ pub(crate) fn try_parse_drop_stmt_with_parser(
         let names_id = p.id_gen.next();
         target_name = Some(p.object_ref_of_range(name_start_idx, end, names_id));
         if let Some(tail) = p.consume_unparsed_tail(cascade_or_restrict) {
-            span.end = tail.end;
+            span.end = tail.span.end;
+            unread = Some(tail);
         }
     } else {
         // No name the grammar reads: every token up to the terminator.
@@ -1018,14 +1046,15 @@ pub(crate) fn try_parse_drop_stmt_with_parser(
         }
     }
 
-    // Parse optional CASCADE or RESTRICT
+    // Parse optional CASCADE or RESTRICT, or Databricks' FORCE
     if let Some(tok) = p.peek_non_trivia() {
         if tok.lexeme(p.source).eq_ignore_ascii_case("CASCADE")
             || tok.lexeme(p.source).eq_ignore_ascii_case("RESTRICT")
+            || tok.lexeme(p.source).eq_ignore_ascii_case("FORCE")
         {
             let t = p
                 .advance()
-                .expect_invariant("DROP: CASCADE/RESTRICT confirmed by peek");
+                .expect_invariant("DROP: CASCADE/RESTRICT/FORCE confirmed by peek");
             cascade_restrict_span = Some(t.span);
             span.end = t.span.end;
         }
@@ -1042,6 +1071,7 @@ pub(crate) fn try_parse_drop_stmt_with_parser(
         target_name,
         targets,
         cascade_restrict_span,
+        unread,
     }))
 }
 
@@ -1894,6 +1924,76 @@ pub(crate) fn parse_update_set_assignments(
             }
         };
 
+        // T-SQL's mutators, `col .WRITE (…)` and `col.Method(…)`: the call
+        // writes its base column, with no `=`. A call written `col.method(`
+        // reads as a qualified call; its first part is the column.
+        let assigns = p
+            .peek()
+            .is_some_and(|t| matches!(t.kind, TokenKind::Operator(crate::lexer::Operator::Eq)))
+            || p.compound_assignment_at().is_some();
+        let mutated = if assigns {
+            None
+        } else if let crate::ast::AstExpr::MethodCall { base, .. } = &column {
+            matches!(base.as_ref(), crate::ast::AstExpr::Ident { .. })
+                .then(|| base.as_ref().clone())
+        } else if matches!(column, crate::ast::AstExpr::FunctionCall { .. })
+            && p.is_word_at(from)
+            && p.is_word_at(from + 2)
+            && p.tokens.get(from + 1).is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Punctuation(crate::lexer::Punctuation::Dot)
+                )
+            })
+            && p.tokens.get(from + 3).is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+                )
+            })
+        {
+            let tok = &p.tokens[from];
+            let name = crate::ast::AstIdentifier {
+                node_id: p.id_gen.next(),
+                span: tok.span,
+                kind: crate::ast::AstIdentifierKind::of(&tok.kind),
+                templated: None,
+            };
+            Some(crate::ast::AstExpr::Ident {
+                node_id: p.id_gen.next(),
+                column_ref: crate::ast::AstColumnRef {
+                    node_id: p.id_gen.next(),
+                    qualifier: None,
+                    name,
+                    outer_join_marker: None,
+                },
+            })
+        } else {
+            None
+        };
+        if let Some(base) = mutated {
+            {
+                set_assignments.push(crate::ast::AstSetAssignment {
+                    node_id: p.id_gen.next(),
+                    span: column.span(),
+                    column: Box::new(base),
+                    equals_span: None,
+                    value: Box::new(column),
+                    variable: None,
+                });
+                if p.peek().is_some_and(|t| {
+                    matches!(
+                        t.kind,
+                        TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+                    )
+                }) {
+                    p.advance();
+                    continue;
+                }
+                break;
+            }
+        }
+
         // T-SQL's compound assignment `col |= 4` assigns `col | 4`: its value
         // is that expression, the column written once.
         let compound = if matches!(column, crate::ast::AstExpr::Ident { .. }) {
@@ -1925,41 +2025,52 @@ pub(crate) fn parse_update_set_assignments(
             }
         };
 
+        // T-SQL's `@v = column = value`: the column takes the value, the
+        // variable the column's new value.
+        let mut set_variable = None;
+        let (column, equals_span) =
+            match (variable.filter(|name| column.span() == *name), &compound) {
+                (Some(_), None) => {
+                    let (resume, errors) = (p.idx, p.recovery_errors.len());
+                    match p.parse_add_expr_in_mode() {
+                        Ok(target @ crate::ast::AstExpr::Ident { .. })
+                            if p.peek().is_some_and(|t| {
+                                matches!(t.kind, TokenKind::Operator(crate::lexer::Operator::Eq))
+                            }) =>
+                        {
+                            let second = crate::error::ExpectInvariant::expect_invariant(
+                                p.advance(),
+                                "= after peek",
+                            )
+                            .span;
+                            set_variable = Some(Box::new(crate::ast::AstSetVariable {
+                                target: column,
+                                equals_span,
+                            }));
+                            (target, second)
+                        }
+                        Err(e) if e.kind.is_resource_exhaustion() => return Err(e),
+                        Ok(_) | Err(_) => {
+                            p.idx = resume;
+                            p.recovery_errors.truncate(errors);
+                            (column, equals_span)
+                        }
+                    }
+                }
+                (Some(_), Some(_)) | (None, _) => (column, equals_span),
+            };
+
         // Parse value expression
         let value = p.parse_expr()?;
         let value = if let (Some(compound), crate::ast::AstExpr::Ident { column_ref, .. }) =
             (compound, &column)
         {
-            {
-                let read = crate::ast::AstExpr::Ident {
-                    node_id: p.id_gen.next(),
-                    column_ref: crate::ast::AstColumnRef {
-                        node_id: p.id_gen.next(),
-                        qualifier: column_ref.qualifier.clone(),
-                        name: crate::ast::AstIdentifier {
-                            node_id: p.id_gen.next(),
-                            ..column_ref.name.clone()
-                        },
-                    },
-                };
-                let syntax_id = p
-                    .syntax_arena
-                    .alloc_binary_op(crate::syntax::SyntaxBinaryOp {
-                        op_token: compound.op_token,
-                        span: compound.op_span,
-                    });
-                crate::ast::AstExpr::BinaryOp {
-                    node_id: p.id_gen.next(),
-                    span: crate::lexer::Span {
-                        start: column.span().start,
-                        end: value.span().end,
-                    },
-                    left: Box::new(read),
-                    operator: compound.operator,
-                    syntax_id,
-                    right: Box::new(value),
-                }
-            }
+            p.compound_assigned_value(
+                &compound,
+                column_ref.qualifier.as_ref(),
+                &column_ref.name,
+                value,
+            )
         } else {
             value
         };
@@ -1968,15 +2079,18 @@ pub(crate) fn parse_update_set_assignments(
         }
 
         let assignment_span = crate::lexer::Span {
-            start: column.span().start,
+            start: set_variable
+                .as_ref()
+                .map_or(column.span().start, |variable| variable.target.span().start),
             end: value.span().end,
         };
 
         set_assignments.push(crate::ast::AstSetAssignment {
             node_id: p.id_gen.next(),
             column: Box::new(column),
-            equals_span,
+            equals_span: Some(equals_span),
             value: Box::new(value),
+            variable: set_variable,
             span: assignment_span,
         });
 
@@ -2067,8 +2181,9 @@ pub(crate) fn parse_set_assignments_natural(
         assignments.push(crate::ast::AstSetAssignment {
             node_id: p.id_gen.next(),
             column: Box::new(column),
-            equals_span,
+            equals_span: Some(equals_span),
             value: Box::new(value),
+            variable: None,
             span: assignment_span,
         });
 
@@ -2090,6 +2205,33 @@ pub(crate) fn parse_set_assignments_natural(
     }
 
     assignments
+}
+
+impl Parser<'_> {
+    /// `CURRENT OF [GLOBAL] cursor` after a `WHERE`, consumed: the row the
+    /// cursor is on. `None`, consuming nothing, where it is not written.
+    pub(crate) fn take_current_of(&mut self) -> Option<crate::ast::AstCurrentOf> {
+        let at = self.words_end(self.idx, &["CURRENT", "OF"])?;
+        let global = self.word_at(at, "GLOBAL")
+            && self.tokens.get(at + 1).is_some_and(|t| {
+                matches!(t.kind, TokenKind::Identifier { .. } | TokenKind::Keyword(_))
+            });
+        let name_at = at + usize::from(global);
+        let cursor = self
+            .tokens
+            .get(name_at)
+            .filter(|t| matches!(t.kind, TokenKind::Identifier { .. } | TokenKind::Keyword(_)))?;
+        let current_of = crate::ast::AstCurrentOf {
+            global: global.then(|| self.tokens[at].span),
+            cursor: cursor.span,
+            span: Span {
+                start: self.tokens[self.idx].span.start,
+                end: cursor.span.end,
+            },
+        };
+        self.idx = name_at + 1;
+        Some(current_of)
+    }
 }
 
 /// MySQL: trailing `ORDER BY ... LIMIT n` tail on single-table UPDATE/DELETE.
@@ -2184,9 +2326,21 @@ fn parse_delete_target(
     )))
 }
 
+/// The statement an `UPDATE` at the current token leads: `UPDATE
+/// STATISTICS` ([`Parser::updates_statistics_at`]), which updates no rows,
+/// or an `UPDATE` of rows.
 pub(crate) fn try_parse_update_stmt_with_parser(
     p: &mut Parser<'_>,
 ) -> crate::error::ParseResult<AstStmt> {
+    if p.updates_statistics_at(p.idx) {
+        return p.try_parse_update_statistics();
+    }
+    try_parse_update_dml(p)
+}
+
+/// The `UPDATE` of rows at the current token, a statement's or after its
+/// `WITH`.
+pub(crate) fn try_parse_update_dml(p: &mut Parser<'_>) -> crate::error::ParseResult<AstStmt> {
     use crate::error::{ExpectInvariant, ParseError, ParseErrorKind, ParseResultExt};
 
     // Consume UPDATE keyword
@@ -2299,12 +2453,18 @@ pub(crate) fn try_parse_update_stmt_with_parser(
 
     // Parse optional WHERE clause
     let mut where_keyword_span: Option<Span> = None;
+    let mut current_of: Option<crate::ast::AstCurrentOf> = None;
     let where_clause = if let Some(tok) = p.peek() {
         if matches!(tok.kind, TokenKind::Keyword(crate::lexer::Keyword::Where)) {
             where_keyword_span = Some(tok.span);
             p.advance().expect_invariant("WHERE after peek");
-            // A filter that does not parse leaves the statement unparsed.
-            Some(p.parse_expr()?)
+            // A positioned write: `WHERE CURRENT OF [GLOBAL] cursor`.
+            current_of = p.take_current_of();
+            match current_of {
+                Some(_) => None,
+                // A filter that does not parse leaves the statement unparsed.
+                None => Some(p.parse_expr()?),
+            }
         } else {
             None
         }
@@ -2384,6 +2544,7 @@ pub(crate) fn try_parse_update_stmt_with_parser(
     stmt.returning = returning;
     stmt.top = top;
     stmt.option_clauses = option_clauses;
+    stmt.current_of = current_of;
     Ok(AstStmt::Update(Box::new(stmt)))
 }
 
@@ -2627,12 +2788,17 @@ pub(crate) fn try_parse_delete_stmt_with_parser(
 
     // Parse optional WHERE clause
     let mut where_keyword_span: Option<Span> = None;
+    let mut current_of: Option<crate::ast::AstCurrentOf> = None;
     let where_clause = if let Some(tok) = p.peek() {
         if matches!(tok.kind, TokenKind::Keyword(crate::lexer::Keyword::Where)) {
             where_keyword_span = Some(tok.span);
             p.advance(); // consume WHERE
-            let expr = p.parse_expr()?;
-            Some(expr)
+                         // A positioned write: `WHERE CURRENT OF [GLOBAL] cursor`.
+            current_of = p.take_current_of();
+            match current_of {
+                Some(_) => None,
+                None => Some(p.parse_expr()?),
+            }
         } else {
             None
         }
@@ -2712,6 +2878,7 @@ pub(crate) fn try_parse_delete_stmt_with_parser(
     stmt.returning = returning;
     stmt.top = top;
     stmt.option_clauses = option_clauses;
+    stmt.current_of = current_of;
     Ok(AstStmt::Delete(Box::new(stmt)))
 }
 
@@ -2776,8 +2943,10 @@ pub(crate) fn try_parse_merge_stmt_with_parser(
     // INTO is optional (BigQuery omits it: MERGE `table` AS T USING ...)
     let mut into_span: Option<Span> = None;
     let mut merge_only_span: Option<Span> = None;
+    let mut merge_descendants_span: Option<Span> = None;
     let target_node_id = p.id_gen.next();
     let mut target_alias_span: Option<Span> = None;
+    let mut merge_target_hints: Option<Box<crate::ast::AstTableHintClause>> = None;
     if let Some(tok) = p.peek_non_trivia() {
         // Consume optional INTO keyword. The target span must exclude INTO
         // itself — it covers only the table reference tokens so that downstream
@@ -2825,14 +2994,17 @@ pub(crate) fn try_parse_merge_stmt_with_parser(
         if target_end_idx > target_start_idx {
             span.end = p.tokens[target_end_idx - 1].span.end;
             let name_node_id = p.id_gen.next();
-            let (target, alias) = p.dml_target(
+            let (target, alias, descendants) = p.dml_target_read(
                 target_start_idx,
                 target_end_idx,
                 crate::parser::insert::DmlTargetAlias::AsOptional,
+                crate::parser::insert::DescendantsStar::Read,
                 name_node_id,
             );
+            merge_target_hints = p.dml_target_hints(target_start_idx, target_end_idx)?;
             target_table = Some(target);
             target_alias_span = alias;
+            merge_descendants_span = descendants;
         }
     }
 
@@ -3453,6 +3625,34 @@ pub(crate) fn try_parse_merge_stmt_with_parser(
                             }
                         }
 
+                        // PostgreSQL: `OVERRIDING { SYSTEM | USER } VALUE`, then
+                        // `VALUES (…)` or `DEFAULT VALUES`.
+                        p.skip_trivia();
+                        let overriding_span = p
+                            .any_words_end(
+                                p.idx,
+                                &[
+                                    &["OVERRIDING", "SYSTEM", "VALUE"],
+                                    &["OVERRIDING", "USER", "VALUE"],
+                                ],
+                            )
+                            .and_then(|past| {
+                                let span = p.tokens_span(p.idx, past);
+                                p.idx = past;
+                                span
+                            });
+                        p.skip_trivia();
+                        if let Some(past) = p.words_end(p.idx, &["DEFAULT", "VALUES"]) {
+                            let end = p.tokens[past - 1].span.end;
+                            p.idx = past;
+                            action = crate::ast::AstMergeActionKind::InsertDefaultValues {
+                                insert_span: Span {
+                                    start: insert_start,
+                                    end,
+                                },
+                            };
+                        }
+
                         // Parse VALUES clause with expression parsing
                         let mut values_span_opt: Option<Span> = None;
                         let mut values: Vec<crate::ast::AstExpr> = Vec::new();
@@ -3534,10 +3734,14 @@ pub(crate) fn try_parse_merge_stmt_with_parser(
                         }
 
                         if let Some(values_span) = values_span_opt {
-                            // Allocate syntax entry if we have all required tokens
-                            let syntax_id = if let (Some(vkw), Some(vlp), Some(vrp)) =
-                                (values_keyword_id, values_lparen_id, values_rparen_id)
-                            {
+                            // Allocate syntax entry if we have all required tokens; an
+                            // `OVERRIDING` clause is printed with the action's text.
+                            let syntax_id = if let (Some(vkw), Some(vlp), Some(vrp), None) = (
+                                values_keyword_id,
+                                values_lparen_id,
+                                values_rparen_id,
+                                overriding_span,
+                            ) {
                                 Some(p.syntax_arena.alloc_merge_insert_values(
                                     crate::syntax::SyntaxMergeInsertValues {
                                         insert_keyword: insert_token_id,
@@ -3563,6 +3767,7 @@ pub(crate) fn try_parse_merge_stmt_with_parser(
                                 },
                                 columns_span,
                                 columns,
+                                overriding_span,
                                 values_span,
                                 values,
                                 syntax_id,
@@ -3628,6 +3833,19 @@ pub(crate) fn try_parse_merge_stmt_with_parser(
         clauses.push(clause);
     }
 
+    // Redshift: `REMOVE DUPLICATES` in place of the WHEN clauses.
+    let remove_duplicates_span = match p.words_end(p.idx, &["REMOVE", "DUPLICATES"]) {
+        Some(past) if clauses.is_empty() => {
+            let read = p.tokens_span(p.idx, past);
+            p.idx = past;
+            if let Some(read) = read {
+                span.end = read.end;
+            }
+            read
+        }
+        Some(_) | None => None,
+    };
+
     // MSSQL: optional OUTPUT clause after WHEN clauses
     let output = p.try_parse_output_clause(&[])?;
     if let Some(ref out) = output {
@@ -3663,11 +3881,14 @@ pub(crate) fn try_parse_merge_stmt_with_parser(
     );
     stmt.using_keyword_span = using_keyword_span;
     stmt.using_alias_columns = using_alias_columns;
+    stmt.target_hints = merge_target_hints;
     stmt.into_span = into_span;
     stmt.only_span = merge_only_span;
     stmt.output = output;
     stmt.returning = returning;
     stmt.option_clauses = option_clauses;
+    stmt.remove_duplicates_span = remove_duplicates_span;
+    stmt.descendants_span = merge_descendants_span;
     Ok(AstStmt::Merge(Box::new(stmt)))
 }
 
@@ -3703,6 +3924,7 @@ pub fn build_set_select(
         fetch_with_ties_span: None,
         offset_keyword_span: None,
         limit_offset_comma_span: None,
+        limit_all_span: None,
         outer_tail: None,
     }
 }
@@ -3755,6 +3977,8 @@ pub fn build_insert(
         node_id,
         span,
         keyword_span,
+        top: None,
+        bulk: None,
         into_span: None,
         overwrite_span,
         table_keyword_span: None,
@@ -3817,6 +4041,7 @@ pub fn build_delete(
     where_clause: Option<crate::ast::AstExpr>,
 ) -> crate::ast::AstDelete {
     crate::ast::AstDelete {
+        current_of: None,
         node_id,
         span,
         keyword_span,
@@ -3857,6 +4082,7 @@ pub fn build_update(
     where_clause: Option<crate::ast::AstExpr>,
 ) -> crate::ast::AstUpdate {
     crate::ast::AstUpdate {
+        current_of: None,
         node_id,
         span,
         keyword_span,
@@ -3904,6 +4130,7 @@ pub fn build_truncate(
         only_span,
         target_table,
         tables,
+        unread: None,
     }
 }
 
@@ -3935,6 +4162,7 @@ pub fn build_merge(
         target_table,
         target_node_id,
         target_alias_span,
+        target_hints: None,
         using_span,
         using_node_id,
         using_keyword_span: None,
@@ -3948,6 +4176,8 @@ pub fn build_merge(
         output: None,
         returning: None,
         option_clauses: Vec::new(),
+        descendants_span: None,
+        remove_duplicates_span: None,
         semicolon_token: None,
     }
 }
@@ -4509,6 +4739,7 @@ pub fn calculate_table_ref_span(
             crate::ast::AstTimeTravelClause::SnowflakeAtBefore(at) => at.span.end,
             crate::ast::AstTimeTravelClause::ForSystemTime(fst) => fst.span.end,
             crate::ast::AstTimeTravelClause::DatabricksAsOf(dbx) => dbx.span.end,
+            crate::ast::AstTimeTravelClause::AsOfTimestamp(as_of) => as_of.span.end,
         };
         if tt_end > end {
             end = tt_end;
@@ -4610,6 +4841,7 @@ pub fn build_table_ref(
         result_alias_columns: result_alias_columns.map(Box::new),
         lateral_keyword_span,
         only_span: None,
+        descendants_span: None,
         stream_span: None,
         time_travel,
         sample,
@@ -4624,6 +4856,7 @@ pub fn build_table_ref(
         partition_selection: None,
         for_path: None,
         watermark: None,
+        resample: None,
         options: None,
         syntax_id,
         suffix_inline_fragments: Box::new(Vec::new()),
@@ -4663,6 +4896,8 @@ pub fn build_select(
         node_id,
         span,
         select_options: Vec::new(),
+        optimizer_hints: Vec::new(),
+        privacy: None,
         select_span,
         select_as_qualifier,
         set_quantifier,
@@ -4687,6 +4922,7 @@ pub fn build_select(
         // Threaded post-build by the main SELECT parse path (the only
         // caller that parses LIMIT); early-return builders have no LIMIT.
         limit_offset_comma_span: None,
+        limit_all_span: None,
         for_update,
         for_json_xml: None,
         post_locking_extension_clauses: Box::new(Vec::new()),
@@ -4843,6 +5079,7 @@ fn try_parse_values_query_stmt(p: &mut Parser<'_>) -> crate::error::ParseResult<
         fetch_clause_span: limit_offset.fetch_clause_span,
         fetch_with_ties_span: limit_offset.fetch_with_ties_span,
         offset_keyword_span: limit_offset.offset_keyword_span,
+        limit_all_span: limit_offset.limit_all_span,
         paren_syntax_id: None,
         paren_span: None,
         outer_tail: None,

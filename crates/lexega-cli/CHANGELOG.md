@@ -1,5 +1,31 @@
 # Changelog
 
+## 3.3.0
+
+### Breaking
+
+- `extension::PolicyOutcome.places` gives what the policy did at each place of the report it decided. The driver records it on the report before `--min-severity` filters the report.
+- `extension::BlockedBy.rules` lists every rule a decision blocks on, as `BlockingRule { rule_id, description, exceptions_missed }`. `exceptions_missed` gives one sentence for each exception for the rule, saying why that exception applied to none of the rule's findings. It replaces the single `rule_id` and `description`. `output::findings_and_places` gives the total of findings and the number of places they are listed at.
+- `extension::Capability::Impact` is new. `review --impact` needs it, so `Extension::authorize` decides whether the run may use it. A `match` on `Capability` names it.
+- `BaseAnalysis::Findings` carries a `BasePairs`: `Compared(pairs)` where the session compared the base with the head, and `ByStructure` where it did not. The driver pairs a `ByStructure` base with `StatementPairs::structural`.
+- `extension::Session::dialect_notes` is gone. `Session::project_readings` gives each dbt project the run read, by its root and in root order, with the `lexega_core::template::profile::ProjectReading` it was read with. It is empty by default. The analyze driver lists a project as a project-file gap where neither its profile's adapter nor `--dialect` gave its dialect (`io::project_reading_gap`). It adds a run note for each project that `--dialect` reads in a dialect other than its adapter's (`io::project_reading_run_note`).
+- `io::dialect_of_adapter` and `io::adapter_dialect_note` are gone. `ProjectReading::new` decides a project's dialect, and `io::project_reading_note` is what a session says when it first reads a project.
+- `extension::Extension::held_text_note(cause)` names what reads the SQL text a statement runs that this build did not follow. The note is printed on the line of each path listed with that cause. It is `None` by default. `coverage::text`, `coverage::markdown` and `coverage::run_note` take the extension.
+- `io::collect_sql_files` and `io::collect_sql_files_named` list the `dbt_project.yml` of each project whose run hooks a recursive walk runs: one the walk meets, and the one whose source path holds the walked folder, where it may declare a hook (`template::RunHooks`). `RecognitionSession::render_file` refuses a project file as not rendered.
+
+### Added
+
+- `io::is_jinja_template` says whether a text is a Jinja template, as analysis decides it: the text holds a Jinja delimiter outside its SQL comments, and its Jinja is well formed. A `{{` inside a SQL comment makes no template. `fmt` decides by it, and reads a text that is not a template with `JinjaDelimiters::Text`.
+
+### Changed
+
+- `output::Thresholds::shows` is true for a finding a policy blocks, whatever its level. The counts of findings not shown leave such a finding out.
+- `io::list_uri`, `list_uri_recursive`, `write_uri` and `write_new_uri` refuse a location whose scheme is not `s3://`, `gs://` or `az://`, and so does `artifacts::write_report_artifact` (`--report-out`). Before, they read such a location as a local path.
+- `coverage::text`, `coverage::markdown` and `coverage::run_note` head the project files "N project files not fully checked". They said "not read, outside the run's paths".
+- The single-source report lists the run's project-file gaps in its coverage.
+- `io::SessionCatalogs::from_column_tags` reads names as the run's dialect reads them where no provider is named (`lexega_core::catalog_provider_by_name`). In MySQL and BigQuery, such a catalog now keeps a table name's case, as the facts do.
+- `output::print_fact_explanation` prints the scope kinds `quantified_subquery` and `function_input_subquery`.
+
 ## 3.2.0
 
 ### Breaking

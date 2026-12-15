@@ -109,8 +109,11 @@ fn test_embedding_model_extracted() {
     let span = cs.embedding_model_span.expect("embedding model captured");
     let raw = slice(CREATE_FULL, span.start, span.end);
     assert_eq!(raw.trim().trim_matches('\''), "snowflake-arctic-embed-m");
-    // The AS <query> body is captured (recognized, not analyzed).
-    assert!(cs.source_query_span.is_some(), "source query span captured");
+    // The AS <query> body is read as a query.
+    assert!(
+        matches!(cs.query, Some(Ok(_))),
+        "the query the service indexes is read"
+    );
 }
 
 #[test]

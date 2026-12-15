@@ -87,6 +87,7 @@ impl<'a> Parser<'a> {
         // Parse optional clauses: LOCATION (Databricks), STORAGE_LOCATIONS (Snowflake),
         // ALLOW_WRITES (Snowflake), COMMENT (both).
         let mut location_span: Option<Span> = None;
+        let mut location_string: Option<Span> = None;
         let mut comment_span: Option<Span> = None;
         let mut storage_locations_span: Option<Span> = None;
         let mut storage_locations: Vec<AstStorageLocation> = Vec::new();
@@ -115,6 +116,7 @@ impl<'a> Parser<'a> {
                     start: loc_start,
                     end: loc_end,
                 });
+                location_string = val_tok.kind.is_string_literal().then_some(val_tok.span);
                 end = loc_end;
             } else if matches!(tok.kind, TokenKind::Identifier { .. })
                 && lex.eq_ignore_ascii_case("STORAGE_LOCATIONS")
@@ -194,6 +196,7 @@ impl<'a> Parser<'a> {
             if_not_exists,
             or_clause: or_clause.clause(),
             volume_name_span,
+            location_string,
             location_span,
             comment_span,
             storage_locations_span,
@@ -449,7 +452,10 @@ impl<'a> Parser<'a> {
                 ));
             }
             let new_name_span = self.parse_qualified_name_span()?;
-            (AlterVolumeActionKind::RenameTo, new_name_span.end)
+            (
+                AlterVolumeActionKind::RenameTo { new_name_span },
+                new_name_span.end,
+            )
         } else if matches!(action_tok.kind, TokenKind::Keyword(Keyword::Owner)) {
             // OWNER TO principal (without SET)
             self.advance(); // consume OWNER

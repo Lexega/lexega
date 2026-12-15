@@ -192,9 +192,14 @@ pub struct DataType {
     pub kind: DataTypeKind,
     pub precision: Option<u32>,
     pub scale: Option<u32>,
+    /// The length of a character or binary type (`VARCHAR(200)`).
     pub length: Option<u32>,
+    /// The element of an array (`ARRAY<STRING>`, `int[]`), or the value of
+    /// a map.
     pub element_type: Option<Box<DataType>>,
+    /// The key of a map (`MAP<STRING, INT64>`).
     pub key_type: Option<Box<DataType>>,
+    /// The fields of a struct, in order (`STRUCT<city STRING, …>`).
     pub fields: Vec<DataTypeField>,
     pub timezone: Option<String>,
     /// Dialect-original spelling, preserved for `matches:` glob
@@ -254,6 +259,8 @@ pub enum DataTypeKind {
     Geography,
     Geometry,
     Vector,
+    /// SQL Server and PostgreSQL `xml`.
+    Xml,
 
     // Network
     Inet,

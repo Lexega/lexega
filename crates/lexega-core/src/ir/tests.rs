@@ -77,6 +77,7 @@ fn sort_key() -> SortKey {
         ascending: true,
         nulls_first: None,
         span: span(0, 0),
+        collation: None,
     }
 }
 
@@ -105,6 +106,8 @@ fn aggregate_call(out: ColumnId) -> AggregateCall {
         null_treatment: NullTreatment::default(),
         output: out,
         span: span(0, 0),
+        limit: None,
+        having: None,
     }
 }
 
@@ -231,6 +234,8 @@ fn relplan_project_span() {
         select_span: s,
         span: s,
         hints: Vec::new(),
+        select_as: None,
+        tail: None,
     };
     assert_eq!(plan.span(), s);
 }
@@ -266,6 +271,7 @@ fn relplan_aggregate_span() {
         node_id: nid(),
         span: s,
         hints: Vec::new(),
+        written_grouping: None,
     };
     assert_eq!(plan.span(), s);
 }
@@ -307,6 +313,7 @@ fn relplan_join_span() {
         span: s,
         clause_span: s,
         hints: Vec::new(),
+        written: None,
     };
     assert_eq!(plan.span(), s);
 }
@@ -377,6 +384,8 @@ fn relplan_insert_span() {
         replace_into: false,
         by_name: false,
         overriding: None,
+        with_schema_evolution: false,
+        top: None,
         returning: None,
         returned_merges: Vec::new(),
         output: None,
@@ -411,6 +420,7 @@ fn relplan_update_span() {
         node_id: nid(),
         span: s,
         hints: Vec::new(),
+        target_hints: Vec::new(),
     };
     assert_eq!(plan.span(), s);
 }
@@ -432,6 +442,7 @@ fn relplan_delete_span() {
         node_id: nid(),
         span: s,
         hints: Vec::new(),
+        target_hints: Vec::new(),
     };
     assert_eq!(plan.span(), s);
 }
@@ -454,12 +465,14 @@ fn relplan_merge_span() {
             span: span(0, 0),
         }],
         with_schema_evolution: false,
+        remove_duplicates: false,
         output: None,
         returning: None,
         returned_merges: Vec::new(),
         node_id: nid(),
         span: s,
         hints: Vec::new(),
+        target_hints: Vec::new(),
     };
     assert_eq!(plan.span(), s);
 }
@@ -487,12 +500,14 @@ fn relplan_with_scope_span() {
             slot_columns,
             node_id: nid(),
             span: span(0, 0),
+            options: None,
         }],
         body: Box::new(scan(&mut alloc, 1, span(0, 0))),
         recursive: false,
         node_id: nid(),
         span: s,
         hints: Vec::new(),
+        xml_namespaces: Vec::new(),
     };
     assert_eq!(plan.span(), s);
 }
@@ -699,6 +714,7 @@ fn relplan_match_recognize_typed_body_full_shape() {
             ascending: true,
             nulls_first: None,
             span: span(19, 27),
+            collation: None,
         }],
         measures: vec![MatchRecognizeMeasure {
             output: measure_out,
@@ -897,9 +913,11 @@ fn relplan_derived_table_span_and_schema() {
         columns: vec![c],
         alias_columns: Vec::new(),
         body_columns,
+        lateral: false,
         node_id: nid(),
         span: s,
         hints: Vec::new(),
+        piped: false,
     };
     assert_eq!(plan.span(), s);
     // Schema surfaces the fresh outer-scope columns, not the
@@ -1054,6 +1072,7 @@ fn scalar_scalar_subquery_span() {
         subquery: Box::new(scan(&mut alloc, 1, span(0, 0))),
         correlates_with: vec![ColumnId::new(9)],
         span: s,
+        function_input: false,
     };
     assert_eq!(e.span(), s);
 }
@@ -1342,7 +1361,7 @@ impl<'a> crate::ir::visitor::ScalarExprVisitor<'a> for Collector {
                     match step {
                         FieldStep::Field(n) => self.fields.push(n.clone()),
                         FieldStep::Index(i) => self.indexes.push(*i),
-                        FieldStep::IndexExpr(_) => {}
+                        FieldStep::IndexExpr(_) | FieldStep::Slice { .. } => {}
                     }
                 }
             }
@@ -1620,23 +1639,44 @@ fn scan_modifier_every_field_round_trips() {
     use crate::ir::derived_facts::{
         derive_scan_modifier_facts, ChangesTag, OriginTag, TimeTravelTag,
     };
-    use crate::ir::plan::{ChangesClause, ChangesInformation, Hint, OriginHint, TimeTravel};
+    use crate::ir::plan::{
+        ChangesClause, ChangesInformation, Hint, OriginHint, TimePoint, TimePosition, TimeTravel,
+    };
+    let point = |position: TimePosition, point: TimePoint, value: i64| TimeTravel {
+        position: Some(position),
+        point: Some(point),
+        range: None,
+        values: vec![crate::ir::plan::TimeValue {
+            expr: lit_int(value),
+            literal: None,
+        }],
+        span: span(0, 0),
+    };
+    let tag = |position: TimePosition, point: TimePoint| TimeTravelTag {
+        position: Some(position),
+        point: Some(point),
+        range: None,
+    };
 
     let columns = vec![ColumnId::new(0), ColumnId::new(1)];
     let modifier = ScanModifier {
-        time_travel: Some(TimeTravel::AtOffset(lit_int(-60))),
+        time_travel: Some(point(TimePosition::At, TimePoint::Offset, -60)),
         changes: Some(ChangesClause {
             information: ChangesInformation::AppendOnly,
-            at: Some(TimeTravel::AtTimestamp(lit_int(0))),
-            end: Some(TimeTravel::BeforeStatement(lit_int(0))),
+            at: Some(point(TimePosition::At, TimePoint::Timestamp, 0)),
+            end: Some(point(TimePosition::Before, TimePoint::Statement, 0)),
         }),
         hints: vec![
             Hint {
                 text: "/*+ NOLOCK */".into(),
+                name: "NOLOCK".into(),
+                arguments: Vec::new(),
                 span: span(0, 0),
             },
             Hint {
                 text: "/*+ INDEX(t pk) */".into(),
+                name: "INDEX".into(),
+                arguments: vec!["t pk".into()],
                 span: span(0, 0),
             },
         ],
@@ -1662,13 +1702,16 @@ fn scan_modifier_every_field_round_trips() {
     let f = &facts[0];
     assert_eq!(f.table, tref("orders"));
     assert_eq!(f.alias, Some(ident("o")));
-    assert_eq!(f.time_travel, Some(TimeTravelTag::AtOffset));
+    assert_eq!(
+        f.time_travel,
+        Some(tag(TimePosition::At, TimePoint::Offset))
+    );
     assert_eq!(
         f.changes,
         Some(ChangesTag {
             information: ChangesInformation::AppendOnly,
-            at: Some(TimeTravelTag::AtTimestamp),
-            end: Some(TimeTravelTag::BeforeStatement),
+            at: Some(tag(TimePosition::At, TimePoint::Timestamp)),
+            end: Some(tag(TimePosition::Before, TimePoint::Statement)),
         })
     );
     assert_eq!(f.hint_count, 2);
@@ -1703,6 +1746,7 @@ fn scan_modifier_walk_descends_through_wrappers() {
         span: span(5, 6),
         clause_span: span(5, 6),
         hints: Vec::new(),
+        written: None,
     };
     let filter = RelPlan::Filter {
         computed: Vec::new(),
@@ -1722,6 +1766,8 @@ fn scan_modifier_walk_descends_through_wrappers() {
         select_span: span(9, 10),
         span: span(9, 10),
         hints: Vec::new(),
+        select_as: None,
+        tail: None,
     };
     let cte_inner = scan(&mut alloc, 1, span(11, 12));
     let with_scope = RelPlan::WithScope {
@@ -1735,12 +1781,14 @@ fn scan_modifier_walk_descends_through_wrappers() {
             slot_columns: Vec::new(),
             node_id: nid(),
             span: span(13, 14),
+            options: None,
         }],
         body: Box::new(project),
         recursive: false,
         node_id: nid(),
         span: span(15, 16),
         hints: Vec::new(),
+        xml_namespaces: Vec::new(),
     };
 
     let facts = derive_scan_modifier_facts(&with_scope);

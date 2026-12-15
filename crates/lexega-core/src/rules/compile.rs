@@ -1504,9 +1504,13 @@ fn folded_name_form(path: &FieldPath) -> Option<NameForm> {
     }
 }
 
-fn fold_string_literal(lit: &PredicateLiteral, form: NameForm) -> Cow<'_, PredicateLiteral> {
+fn fold_string_literal(
+    lit: &PredicateLiteral,
+    form: NameForm,
+    kind: crate::dialect::NameKind,
+) -> Cow<'_, PredicateLiteral> {
     match lit {
-        PredicateLiteral::String(s) => Cow::Owned(PredicateLiteral::String(form.fold(s))),
+        PredicateLiteral::String(s) => Cow::Owned(PredicateLiteral::String(form.fold(s, kind))),
         other => Cow::Borrowed(other),
     }
 }
@@ -1621,80 +1625,115 @@ fn evaluate_scalar(
             // For paths targeting a dialect-folded identifier field
             // (`*.normalized`, `*.canonical`), apply the active
             // dialect's identifier normalizer to each string literal
-            // before comparison. Outside that path family the literal
-            // is used verbatim.
-            let fold = |lit| match name_form {
-                Some(form) => fold_string_literal(lit, form),
-                None => Cow::Borrowed(lit),
-            };
-            // A list holds an identifier's folded name where it holds each
-            // item folded as a literal is; any other field, ignoring case.
-            let held = |text: &str| {
-                lists.iter().any(|list| match name_form {
-                    Some(form) => list.holds_name(text, form),
-                    None => list.holds(text),
-                })
-            };
-            pass = match op {
-                ScalarOp::Eq(lit) | ScalarOp::EqExplicit(lit) => match_eq(v, &fold(lit)),
-                ScalarOp::Neq(lit) => !match_eq(v, &fold(lit)),
-                ScalarOp::Gt(lit) => compare_lit(v, &fold(lit), |a, b| a > b),
-                ScalarOp::Lt(lit) => compare_lit(v, &fold(lit), |a, b| a < b),
-                ScalarOp::Gte(lit) => compare_lit(v, &fold(lit), |a, b| a >= b),
-                ScalarOp::Lte(lit) => compare_lit(v, &fold(lit), |a, b| a <= b),
-                ScalarOp::Matches(glob) => match v {
-                    Value::String(s) => {
-                        let pat: std::borrow::Cow<'_, str> = match name_form {
-                            Some(form) => std::borrow::Cow::Owned(form.fold(glob)),
-                            None => std::borrow::Cow::Borrowed(glob.as_str()),
+            // before comparison, as a name of `kind` folds. Outside that
+            // path family the literal is used verbatim.
+            let decide = |kind: crate::dialect::NameKind| -> bool {
+                let fold = |lit| match name_form {
+                    Some(form) => fold_string_literal(lit, form, kind),
+                    None => Cow::Borrowed(lit),
+                };
+                // A list holds an identifier's folded name where it holds each
+                // item folded as a literal is; any other field, ignoring case.
+                let held = |text: &str| {
+                    lists.iter().any(|list| match name_form {
+                        Some(form) => list.holds_name(text, form, kind),
+                        None => list.holds(text),
+                    })
+                };
+                match op {
+                    ScalarOp::Eq(lit) | ScalarOp::EqExplicit(lit) => match_eq(v, &fold(lit)),
+                    ScalarOp::Neq(lit) => !match_eq(v, &fold(lit)),
+                    ScalarOp::Gt(lit) => compare_lit(v, &fold(lit), |a, b| a > b),
+                    ScalarOp::Lt(lit) => compare_lit(v, &fold(lit), |a, b| a < b),
+                    ScalarOp::Gte(lit) => compare_lit(v, &fold(lit), |a, b| a >= b),
+                    ScalarOp::Lte(lit) => compare_lit(v, &fold(lit), |a, b| a <= b),
+                    ScalarOp::Matches(glob) => match v {
+                        Value::String(s) => {
+                            let pat: std::borrow::Cow<'_, str> = match name_form {
+                                Some(form) => std::borrow::Cow::Owned(form.fold(glob, kind)),
+                                None => std::borrow::Cow::Borrowed(glob.as_str()),
+                            };
+                            glob_match(&pat, s)
+                        }
+                        _ => false,
+                    },
+                    ScalarOp::In(list) => list.iter().any(|lit| match_eq(v, &fold(lit))),
+                    ScalarOp::NotIn(list) => !list.iter().any(|lit| match_eq(v, &fold(lit))),
+                    ScalarOp::InList(_) => matches!(v, Value::String(text) if held(text)),
+                    ScalarOp::NotInList(_) => matches!(v, Value::String(text) if !held(text)),
+                    ScalarOp::Contains(lit) => match v {
+                        Value::Array(items) => items.iter().any(|e| match_eq(e, &fold(lit))),
+                        _ => false,
+                    },
+                    ScalarOp::ContainsAny(list) => match v {
+                        Value::Array(items) => list
+                            .iter()
+                            .any(|lit| items.iter().any(|e| match_eq(e, &fold(lit)))),
+                        _ => false,
+                    },
+                    ScalarOp::ContainsAll(list) => match v {
+                        Value::Array(items) => list
+                            .iter()
+                            .all(|lit| items.iter().any(|e| match_eq(e, &fold(lit)))),
+                        _ => false,
+                    },
+                    ScalarOp::Range {
+                        low,
+                        high,
+                        low_inclusive,
+                        high_inclusive,
+                    } => {
+                        let lo_ok = if *low_inclusive {
+                            compare_lit(v, low, |a, b| a >= b)
+                        } else {
+                            compare_lit(v, low, |a, b| a > b)
                         };
-                        glob_match(&pat, s)
+                        let hi_ok = if *high_inclusive {
+                            compare_lit(v, high, |a, b| a <= b)
+                        } else {
+                            compare_lit(v, high, |a, b| a < b)
+                        };
+                        lo_ok && hi_ok
                     }
-                    _ => false,
-                },
-                ScalarOp::In(list) => list.iter().any(|lit| match_eq(v, &fold(lit))),
-                ScalarOp::NotIn(list) => !list.iter().any(|lit| match_eq(v, &fold(lit))),
-                ScalarOp::InList(_) => matches!(v, Value::String(text) if held(text)),
-                ScalarOp::NotInList(_) => matches!(v, Value::String(text) if !held(text)),
-                ScalarOp::Contains(lit) => match v {
-                    Value::Array(items) => items.iter().any(|e| match_eq(e, &fold(lit))),
-                    _ => false,
-                },
-                ScalarOp::ContainsAny(list) => match v {
-                    Value::Array(items) => list
-                        .iter()
-                        .any(|lit| items.iter().any(|e| match_eq(e, &fold(lit)))),
-                    _ => false,
-                },
-                ScalarOp::ContainsAll(list) => match v {
-                    Value::Array(items) => list
-                        .iter()
-                        .all(|lit| items.iter().any(|e| match_eq(e, &fold(lit)))),
-                    _ => false,
-                },
-                ScalarOp::Range {
-                    low,
-                    high,
-                    low_inclusive,
-                    high_inclusive,
-                } => {
-                    let lo_ok = if *low_inclusive {
-                        compare_lit(v, low, |a, b| a >= b)
-                    } else {
-                        compare_lit(v, low, |a, b| a > b)
-                    };
-                    let hi_ok = if *high_inclusive {
-                        compare_lit(v, high, |a, b| a <= b)
-                    } else {
-                        compare_lit(v, high, |a, b| a < b)
-                    };
-                    lo_ok && hi_ok
+                    // Exists / IsNull / AllInField are handled by the earlier
+                    // match arms.
+                    ScalarOp::Exists(_) | ScalarOp::IsNull(_) | ScalarOp::AllInField(_) => {
+                        unreachable!()
+                    }
                 }
-                // Exists / IsNull / AllInField are handled by the earlier
-                // match arms.
-                ScalarOp::Exists(_) | ScalarOp::IsNull(_) | ScalarOp::AllInField(_) => {
-                    unreachable!()
+            };
+            // A `*.normalized` field holds one part of a name, folded as its
+            // kind folds it (a MySQL or BigQuery table's name keeps its
+            // case, its column's does not), which the path does not say:
+            // the literal names it folded as either; a negation holds where
+            // it names it as neither. A canonical name is a relation's.
+            pass = match name_form {
+                Some(NameForm::Part) => {
+                    let as_relation = decide(crate::dialect::NameKind::Relation);
+                    let as_name = decide(crate::dialect::NameKind::Column);
+                    match op {
+                        ScalarOp::Neq(_) | ScalarOp::NotIn(_) | ScalarOp::NotInList(_) => {
+                            as_relation && as_name
+                        }
+                        ScalarOp::Eq(_)
+                        | ScalarOp::EqExplicit(_)
+                        | ScalarOp::Gt(_)
+                        | ScalarOp::Lt(_)
+                        | ScalarOp::Gte(_)
+                        | ScalarOp::Lte(_)
+                        | ScalarOp::Matches(_)
+                        | ScalarOp::In(_)
+                        | ScalarOp::InList(_)
+                        | ScalarOp::Contains(_)
+                        | ScalarOp::ContainsAny(_)
+                        | ScalarOp::ContainsAll(_)
+                        | ScalarOp::Range { .. }
+                        | ScalarOp::Exists(_)
+                        | ScalarOp::IsNull(_)
+                        | ScalarOp::AllInField(_) => as_relation || as_name,
+                    }
                 }
+                Some(NameForm::Qualified) | None => decide(crate::dialect::NameKind::Relation),
             };
             if let Some(t) = trace {
                 let actual = t.render_actual(v);
@@ -2117,11 +2156,10 @@ fn match_eq(v: &Value, lit: &PredicateLiteral) -> bool {
             //   - Tagged enum: { "kind": "<variant>", ... } — variant
             //     discriminator strings are dialect-insensitive.
             //   - IdentName: { "raw": "...", "normalized": "..." } — the
-            //     `normalized` form is dialect-folded; apply the active
-            //     dialect's identifier normalizer to the rule literal
-            //     before comparing so `name: PUBLIC` matches whether
-            //     the dialect folds upper (Snowflake/MSSQL) or lower
-            //     (PostgreSQL/Databricks).
+            //     literal names it where it folds to `normalized` as the
+            //     name's own text did ([`literal_names`]), so `name:
+            //     PUBLIC` matches whether the dialect folds upper
+            //     (Snowflake/MSSQL) or lower (PostgreSQL/Databricks).
             //   - Externally-tagged newtype wrapping an IdentName:
             //     { "other": { "raw", "normalized" } } (e.g.
             //     `Privilege::Other`) — match against the inner
@@ -2131,26 +2169,69 @@ fn match_eq(v: &Value, lit: &PredicateLiteral) -> bool {
                 .and_then(Value::as_str)
                 .map(|k| k == b)
                 .unwrap_or_else(|| {
-                    map.get("normalized")
-                        .and_then(Value::as_str)
-                        .map(|n| n == crate::ir::normalize::normalize_identifier(b))
-                        .unwrap_or_else(|| {
-                            if map.len() != 1 {
-                                return false;
-                            }
-                            map.values()
-                                .next()
-                                .and_then(Value::as_object)
-                                .and_then(|inner| inner.get("normalized"))
-                                .and_then(Value::as_str)
-                                .map(|n| n == crate::ir::normalize::normalize_identifier(b))
-                                .unwrap_or(false)
-                        })
+                    literal_names(map, b).unwrap_or_else(|| {
+                        if map.len() != 1 {
+                            return false;
+                        }
+                        map.values()
+                            .next()
+                            .and_then(Value::as_object)
+                            .and_then(|inner| literal_names(inner, b))
+                            .unwrap_or(false)
+                    })
                 })
         }
         (_, PredicateLiteral::Typed(typed)) => match_eq_typed(v, typed),
         _ => false,
     }
+}
+
+/// Whether the rule literal `literal` names the name `name` holds, `None`
+/// where it holds no `normalized` form. A name is folded as its kind
+/// folds it (a MySQL table's name keeps its case, its column's does not; a
+/// routine's qualifiers as a database's, its own name as a routine's), and
+/// the fact does not say its kind: the literal names it where it folds to
+/// `normalized` as a kind that folds the name's own text, `raw`, to it
+/// does; as any kind where none does.
+fn literal_names(name: &serde_json::Map<String, Value>, literal: &str) -> Option<bool> {
+    use crate::dialect::NameKind as K;
+    use crate::ir::normalize::normalize_identifier_as;
+    /// How a name of one kind is folded: a part of a given kind, or a
+    /// routine's reference, part by part.
+    #[derive(Clone, Copy)]
+    enum Folding {
+        Part(K),
+        RoutineReference,
+    }
+    const FOLDINGS: [Folding; 7] = [
+        Folding::Part(K::Relation),
+        Folding::Part(K::TableAlias),
+        Folding::Part(K::Column),
+        Folding::Part(K::Principal),
+        Folding::Part(K::Routine),
+        Folding::Part(K::Object),
+        Folding::RoutineReference,
+    ];
+    let fold = |folding: Folding, text: &str| match folding {
+        Folding::Part(kind) => normalize_identifier_as(text, kind),
+        Folding::RoutineReference => {
+            let parts = crate::ir::lower_ddl::split_qualified(text);
+            let written: Vec<&str> = parts.iter().map(String::as_str).collect();
+            crate::dialect::normalize_routine_name(&written).join(".")
+        }
+    };
+    let normalized = name.get("normalized")?.as_str()?;
+    let raw = name.get("raw").and_then(Value::as_str);
+    let folds_raw = |folding: &&Folding| raw.is_none_or(|raw| fold(**folding, raw) == normalized);
+    let foldings: Vec<Folding> = match FOLDINGS.iter().filter(folds_raw).count() {
+        0 => FOLDINGS.to_vec(),
+        _ => FOLDINGS.iter().filter(folds_raw).copied().collect(),
+    };
+    Some(
+        foldings
+            .iter()
+            .any(|folding| fold(*folding, literal) == normalized),
+    )
 }
 
 fn match_eq_typed(_v: &Value, _lit: &LiteralValue) -> bool {
@@ -2281,46 +2362,7 @@ fn numeric_match(op: &NumericOp, len: u64) -> bool {
 // ─────────────────────────────────────────────────────────────────────
 
 pub(crate) fn glob_match(pattern: &str, input: &str) -> bool {
-    // Split pattern on '*'; each segment must appear in order.
-    let parts: Vec<&str> = pattern.split('*').collect();
-    let n = parts.len();
-
-    // No wildcards → exact match.
-    if n == 1 {
-        return pattern == input;
-    }
-
-    let mut cursor = 0usize;
-
-    // Anchor first segment unless pattern starts with '*'.
-    if !parts[0].is_empty() {
-        if !input[cursor..].starts_with(parts[0]) {
-            return false;
-        }
-        cursor += parts[0].len();
-    }
-
-    // Middle segments may match anywhere subsequent.
-    for part in &parts[1..n - 1] {
-        if part.is_empty() {
-            continue;
-        }
-        match input[cursor..].find(part) {
-            Some(idx) => cursor += idx + part.len(),
-            None => return false,
-        }
-    }
-
-    // Anchor last segment unless pattern ends with '*'.
-    let last = parts[n - 1];
-    if !last.is_empty() {
-        if !input[cursor..].ends_with(last) {
-            return false;
-        }
-        let _ = (input.len() as isize) - (last.len() as isize);
-    }
-
-    true
+    super::predicate::Glob::parse(pattern).is_ok_and(|glob| glob.matches(input))
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -2369,6 +2411,7 @@ mod tests {
             algebra: AlgebraFacts::default(),
             script_context: ScriptContext::default(),
             diff: None,
+            locations: Vec::new(),
         }
     }
 

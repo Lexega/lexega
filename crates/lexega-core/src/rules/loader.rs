@@ -44,7 +44,7 @@ use super::builtin_rules::{
 };
 use super::compile::{compile_with_lists, CompileError};
 use super::engine::{MessageTemplate, Rule, TriggersDigest};
-use super::finding::EmissionMode;
+use super::finding::{EmissionMode, RuleOrigin};
 use super::lists::{apply_file_lists, define_builtin_lists, ListChanges, ValueLists};
 use super::predicate::{names_a_list, parse_predicate, Predicate, Quantifier, RelationalMatch};
 use super::schema::{V1ListEntry, V1Lists, V1RuleEntry, V1RulesFile};
@@ -481,7 +481,10 @@ fn recompile_list_rules(
         .filter(|entry| ids.contains(&entry.id))
         .filter_map(|mut entry| {
             let triggers = entry.triggers.take()?;
-            Some(classify_full(entry, triggers, lists).map(|(rule, _)| (rule.id.clone(), rule)))
+            Some(
+                classify_full(entry, triggers, lists, RuleOrigin::BuiltIn)
+                    .map(|(rule, _)| (rule.id.clone(), rule)),
+            )
         })
         .collect()
 }
@@ -528,7 +531,7 @@ fn load_builtin_file(file: V1RulesFile) -> Result<BuiltinCorpus, LoadError> {
     let ClassifiedRules {
         entries,
         list_rule_ids,
-    } = classify_rules(rules, &lists)?;
+    } = classify_rules(rules, &lists, RuleOrigin::BuiltIn)?;
     Ok(BuiltinCorpus {
         rules: strict_rules(entries)?,
         lists,
@@ -542,7 +545,7 @@ fn build_ruleset_from_file(file: V1RulesFile) -> Result<LoadedRuleset, LoadError
     let (rules, lists, sets_masking) = file_parts(file)?;
     let builtin = builtin_lists().map_err(|e| LoadError::BuiltinCorpus(Box::new(e)))?;
     let (lists, list_changes) = apply_file_lists(builtin, lists)?;
-    let entries = classify_rules(rules, &lists)?.entries;
+    let entries = classify_rules(rules, &lists, RuleOrigin::Custom)?.entries;
     let former_id_overrides = former_id_overrides(&entries);
     Ok(LoadedRuleset {
         entries,
@@ -560,10 +563,12 @@ struct ClassifiedRules {
 }
 
 /// Classify each entry (full rule vs partial override), compiling full
-/// rules against `lists`, and enforce the id / former-id invariants.
+/// rules against `lists` as rules of `origin`, and enforce the id /
+/// former-id invariants.
 fn classify_rules(
     rules: Vec<V1RuleEntry>,
     lists: &ValueLists,
+    origin: RuleOrigin,
 ) -> Result<ClassifiedRules, LoadError> {
     let mut seen_ids = HashSet::with_capacity(rules.len());
     let mut entries = Vec::with_capacity(rules.len());
@@ -585,7 +590,7 @@ fn classify_rules(
         // post-classification); absence means partial override.
         let loaded = match entry.triggers.take() {
             Some(triggers) => {
-                let (rule, parsed) = classify_full(entry, triggers, lists)?;
+                let (rule, parsed) = classify_full(entry, triggers, lists, origin)?;
                 if names_a_list(&parsed) {
                     list_rule_ids.insert(rule.id.clone());
                 }
@@ -629,12 +634,13 @@ fn classify_rules(
     })
 }
 
-/// A full rule (its `triggers` taken out of `entry`) compiled against
-/// `lists`, with its parsed predicate.
+/// A full rule of `origin` (its `triggers` taken out of `entry`) compiled
+/// against `lists`, with its parsed predicate.
 fn classify_full(
     entry: V1RuleEntry,
     triggers: serde_json::Value,
     lists: &ValueLists,
+    origin: RuleOrigin,
 ) -> Result<(Rule, Predicate), LoadError> {
     let V1RuleEntry {
         id,
@@ -692,6 +698,7 @@ fn classify_full(
     let triggers_digest = TriggersDigest::of(&triggers, names_a_list(&parsed).then_some(lists));
     let rule = Rule {
         id,
+        origin,
         former_ids,
         description: message.clone(),
         risk_level,

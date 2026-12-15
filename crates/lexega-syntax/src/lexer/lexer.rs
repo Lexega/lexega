@@ -5,7 +5,7 @@ use phf::phf_map;
 
 use crate::dialect::{
     CaretOperator, Dialect, DollarNumber, DoubleAmpersand, NumberLiteralGrammar, RadixPrefix,
-    SnowflakeDialect,
+    SnowflakeDialect, MONEY_CURRENCY_SYMBOLS,
 };
 use crate::error::ExpectInvariant;
 use crate::lexer::token::{
@@ -328,6 +328,13 @@ pub struct Lexer<'src> {
     copy_rows: CopyRows,
     /// Whether a psql `\copy` command is being read: its line ends it.
     psql_copy_line: bool,
+    /// The `{% raw %}` and `{% endraw %}` tags of the source, in source
+    /// order, each `{% raw %}` followed by its `{% endraw %}`. Empty where
+    /// `{{`, `{%` and `{#` are read as text.
+    raw_tags: Vec<Span>,
+    /// The first of `raw_tags` not wholly before the position last asked
+    /// about; it only moves forward.
+    raw_cursor: std::cell::Cell<usize>,
 }
 
 /// What the statement being read is so far, as a `COPY … FROM STDIN`, whose
@@ -391,31 +398,84 @@ impl<'src> Lexer<'src> {
             client_delimiter: None,
             copy_rows: CopyRows::Start,
             psql_copy_line: false,
+            raw_tags: crate::lexer::raw_blocks(source)
+                .into_iter()
+                .flat_map(|(open, close)| [open, close])
+                .collect(),
+            raw_cursor: std::cell::Cell::new(0),
         }
     }
 
     /// This lexer reading `{{`, `{%` and `{#` as `jinja` says.
     pub fn reading_jinja(mut self, jinja: crate::lexer::JinjaDelimiters) -> Self {
         self.jinja = jinja;
+        match jinja {
+            crate::lexer::JinjaDelimiters::Blocks => {}
+            crate::lexer::JinjaDelimiters::Text => self.raw_tags.clear(),
+        }
         self
     }
 
-    /// Whether `{{`, `{%` and `{#` open Jinja blocks.
+    /// Whether `{{`, `{%` and `{#` open Jinja blocks here: not where the
+    /// source is no template, nor inside a `{% raw %}` block.
     fn reads_jinja_blocks(&self) -> bool {
         match self.jinja {
-            crate::lexer::JinjaDelimiters::Blocks => true,
+            crate::lexer::JinjaDelimiters::Blocks => !self.in_raw_block(),
             crate::lexer::JinjaDelimiters::Text => false,
         }
+    }
+
+    /// The index and span of the first raw tag that starts at or after the
+    /// position.
+    fn raw_tag_ahead(&self) -> Option<(usize, Span)> {
+        let mut at = self.raw_cursor.get();
+        while self
+            .raw_tags
+            .get(at)
+            .is_some_and(|tag| (tag.start as usize) < self.pos)
+        {
+            at += 1;
+        }
+        self.raw_cursor.set(at);
+        self.raw_tags.get(at).map(|tag| (at, *tag))
+    }
+
+    /// Whether the position is between a `{% raw %}` and its `{% endraw %}`:
+    /// the next tag is an `{% endraw %}`.
+    fn in_raw_block(&self) -> bool {
+        self.raw_tag_ahead().is_some_and(|(at, _)| at % 2 == 1)
+    }
+
+    /// The raw tag that starts at the position.
+    fn raw_tag_here(&self) -> Option<Span> {
+        self.raw_tag_ahead()
+            .map(|(_, tag)| tag)
+            .filter(|tag| tag.start as usize == self.pos)
+    }
+
+    /// At a raw tag: consume it and return its trivia.
+    fn take_raw_tag(&mut self) -> Option<Trivia> {
+        let span = self.raw_tag_here()?;
+        self.pos = span.end as usize;
+        Some(Trivia {
+            kind: TriviaKind::JinjaRawTag,
+            span,
+        })
     }
 
     /// Soft end of the lexable region: the dollar-body boundary when lexing a
     /// dollar-quoted body (so inner scanners stop at the close tag), else the
     /// real end of source. `None` body-end means no effect on normal lexing.
+    /// A raw tag ends it too: no scanner reads into one.
     #[inline]
     fn effective_end(&self) -> usize {
-        match self.dollar_bodies.last() {
+        let end = match self.dollar_bodies.last() {
             Some((end, _)) => *end,
             None => self.source.len(),
+        };
+        match self.raw_tag_ahead() {
+            Some((_, tag)) => end.min(tag.start as usize),
+            None => end,
         }
     }
 
@@ -828,6 +888,10 @@ impl<'src> Lexer<'src> {
         let mut trivia = Vec::new();
 
         loop {
+            if let Some(tag) = self.take_raw_tag() {
+                trivia.push(tag);
+                continue;
+            }
             if self.is_eof() {
                 break;
             }
@@ -1144,8 +1208,16 @@ impl<'src> Lexer<'src> {
         // (whitespace inside strings is content, not trivia).
         // BUT: if we're at a Jinja delimiter, handle that first.
         if self.in_interrupted_string {
+            // Raw tags inside the string lead the text after them.
+            if self.raw_tag_here().is_some() {
+                let mut tags = Vec::new();
+                while let Some(tag) = self.take_raw_tag() {
+                    tags.push(tag);
+                }
+                return self.lex_string_continuation(tags);
+            }
             // Check if we're at another Jinja block
-            if let Some('{') = self.peek_char() {
+            if let Some('{') = self.peek_char().filter(|_| self.reads_jinja_blocks()) {
                 if let Some(next) = self.peek_next_char() {
                     if next == '#' {
                         // A comment inside the string is a token of it, not
@@ -1267,8 +1339,12 @@ impl<'src> Lexer<'src> {
             // Dialect-aware: double-quote is an identifier in Snowflake/PostgreSQL,
             // but a string literal in MySQL (when ANSI_QUOTES is off).
             if self.dialect.supports_double_quoted_strings() {
-                // MySQL mode: "..." is a string literal
-                self.lex_double_quoted_string(leading_trivia)
+                if self.at_triple_quote('"') {
+                    self.lex_triple_quoted_string('"', leading_trivia)
+                } else {
+                    // MySQL mode: "..." is a string literal
+                    self.lex_double_quoted_string(leading_trivia)
+                }
             } else {
                 self.lex_quoted_identifier(leading_trivia)
             }
@@ -1322,10 +1398,16 @@ impl<'src> Lexer<'src> {
                 }
             }
             self.lex_number(leading_trivia)
+        } else if self.money_constant_at() {
+            self.lex_money(leading_trivia)
         } else if ch == '$' {
             self.lex_positional_or_identifier(leading_trivia)
         } else if ch == '\'' {
-            self.lex_string(leading_trivia)
+            if self.at_triple_quote('\'') {
+                self.lex_triple_quoted_string('\'', leading_trivia)
+            } else {
+                self.lex_string(leading_trivia)
+            }
         } else {
             self.lex_symbol_or_operator(leading_trivia, start)
         };
@@ -2365,6 +2447,73 @@ impl<'src> Lexer<'src> {
         }
     }
 
+    /// Whether the cursor is at three `quote`s in a row where the dialect
+    /// opens a string with them.
+    fn at_triple_quote(&self, quote: char) -> bool {
+        self.dialect.supports_triple_quoted_strings()
+            && self.source[self.pos..]
+                .chars()
+                .take(3)
+                .filter(|&c| c == quote)
+                .count()
+                == 3
+    }
+
+    /// A triple-quoted string, the cursor at its opener: every character
+    /// up to and including the next three unescaped `quote`s, a backslash
+    /// escaping the character after it where the dialect reads backslash
+    /// escapes. Unclosed, it is `Unknown` (the parser reports it), as an
+    /// unterminated plain string is; a fragment where a `$$` body or a `$$`
+    /// string written as words bounds it.
+    fn lex_triple_quoted_string(&mut self, quote: char, leading_trivia: Vec<Trivia>) -> Token {
+        let start = self.current_pos();
+        let backslash_escapes = self.dialect.backslash_escapes_in_single_quoted_strings();
+        for _ in 0..3 {
+            self.bump();
+        }
+        let mut closed = false;
+        let mut stopped_at_close = false;
+        while let Some(c) = self.peek_char() {
+            if self.at_dollar_words_close(start) {
+                stopped_at_close = true;
+                break;
+            }
+            if self.source[self.pos..]
+                .chars()
+                .take(3)
+                .filter(|&n| n == quote)
+                .count()
+                == 3
+            {
+                for _ in 0..3 {
+                    self.bump();
+                }
+                closed = true;
+                break;
+            }
+            self.bump();
+            if backslash_escapes && c == '\\' && self.peek_char().is_some() {
+                self.bump();
+            }
+        }
+        let kind = if closed {
+            TokenKind::Literal(LiteralKind::String)
+        } else if stopped_at_close || !self.dollar_bodies.is_empty() {
+            TokenKind::Literal(LiteralKind::StringFragment)
+        } else {
+            TokenKind::Unknown
+        };
+        Token {
+            kind,
+            span: Span {
+                start,
+                end: self.current_pos(),
+            },
+            leading_trivia,
+            trailing_trivia: Vec::new(),
+        }
+    }
+
     /// Lex an MSSQL national string literal: N'...'.
     /// Uses single-quote escaping rules (`''` for embedded quote).
     fn lex_national_string(&mut self, leading_trivia: Vec<Trivia>) -> Token {
@@ -2673,6 +2822,15 @@ impl<'src> Lexer<'src> {
             Some('_') if grammar.digit_separators => chars.next(),
             other => other,
         };
+        // T-SQL's empty binary string: `0x` alone.
+        let empty = letter.eq_ignore_ascii_case(&'x')
+            && grammar.empty_hexadecimal
+            && !first.is_some_and(is_digit);
+        if case_read && empty {
+            self.bump();
+            self.bump();
+            return true;
+        }
         if !case_read || !first.is_some_and(is_digit) {
             return false;
         }
@@ -2735,6 +2893,8 @@ impl<'src> Lexer<'src> {
         let backslash_escapes = self.dialect.backslash_escapes_in_single_quoted_strings();
         // Inside a `$$` string written as words, the quote ends at its closer.
         let mut stopped_at_close = false;
+        // Whether its closing quote is read.
+        let mut closed = false;
         // opening quote
         self.bump();
 
@@ -2788,8 +2948,13 @@ impl<'src> Lexer<'src> {
                 }
                 // String completed normally - clear interrupted state
                 self.in_interrupted_string = false;
+                closed = true;
                 break;
             }
+        }
+        // A raw tag interrupts the string as a Jinja block does.
+        if !closed && !stopped_at_close && self.raw_tag_here().is_some() {
+            self.in_interrupted_string = true;
         }
 
         let end = self.current_pos();
@@ -2830,7 +2995,7 @@ impl<'src> Lexer<'src> {
 
         while let Some(c) = self.peek_char() {
             // Check for another embedded Jinja block
-            if c == '{' {
+            if c == '{' && self.reads_jinja_blocks() {
                 if let Some(next) = self.peek_next_char() {
                     if next == '{' || next == '%' || next == '#' {
                         // Another Jinja block - keep in_interrupted_string = true
@@ -2853,8 +3018,9 @@ impl<'src> Lexer<'src> {
             }
         }
 
-        // If we hit EOF, clear the interrupted state to prevent infinite loop
-        if self.is_eof() {
+        // If we hit EOF, clear the interrupted state to prevent infinite loop;
+        // a raw tag is no end: the string goes on after it.
+        if self.is_eof() && self.raw_tag_here().is_none() {
             self.in_interrupted_string = false;
         }
 
@@ -3022,6 +3188,119 @@ impl<'src> Lexer<'src> {
         }
     }
 
+    /// Whether a money constant starts here: a currency symbol of
+    /// [`MONEY_CURRENCY_SYMBOLS`] where the dialect writes money, an
+    /// optional sign, and an amount (`$12`, `$-23`, `$.99`, `€5`).
+    fn money_constant_at(&self) -> bool {
+        if self.dialect.dollar_number() != DollarNumber::Money {
+            return false;
+        }
+        let mut chars = self.source[self.pos..self.effective_end()].chars();
+        if !chars
+            .next()
+            .is_some_and(|c| MONEY_CURRENCY_SYMBOLS.contains(&c))
+        {
+            return false;
+        }
+        let mut next = chars.next();
+        if matches!(next, Some('+' | '-')) {
+            next = chars.next();
+        }
+        match next {
+            Some(c) if c.is_ascii_digit() => true,
+            Some('.') => chars.next().is_some_and(|c| c.is_ascii_digit()),
+            _ => false,
+        }
+    }
+
+    /// A money constant ([`Self::money_constant_at`]): its currency symbol,
+    /// sign and amount.
+    fn lex_money(&mut self, leading_trivia: Vec<Trivia>) -> Token {
+        let start = self.current_pos();
+        self.bump();
+        if matches!(self.peek_char(), Some('+' | '-')) {
+            self.bump();
+        }
+        while self.peek_char().is_some_and(|c| c.is_ascii_digit()) {
+            self.bump();
+        }
+        self.bump_money_fraction();
+        Token {
+            kind: TokenKind::Literal(LiteralKind::Money),
+            span: Span {
+                start,
+                end: self.current_pos(),
+            },
+            leading_trivia,
+            trailing_trivia: Vec::new(),
+        }
+    }
+
+    /// The fraction of a money amount, where one follows: `.` and digits.
+    fn bump_money_fraction(&mut self) {
+        let fraction = self.peek_char() == Some('.')
+            && self.peek_next_char().is_some_and(|c| c.is_ascii_digit());
+        if fraction {
+            self.bump();
+            while self.peek_char().is_some_and(|c| c.is_ascii_digit()) {
+                self.bump();
+            }
+        }
+    }
+
+    /// T-SQL's two-character comparison operator written with whitespace
+    /// or comments between its characters (`> =`, `! <`, `< /* … */ >`),
+    /// consumed, where the dialect reads one so. The text between is the
+    /// operator's. `None`, the position unmoved, elsewhere.
+    fn spaced_comparison(&mut self, first: char) -> Option<Operator> {
+        if !self.dialect.spaced_comparison_operators() || !matches!(first, '<' | '>' | '!') {
+            return None;
+        }
+        let saved = self.pos;
+        self.bump();
+        let gap_from = self.pos;
+        loop {
+            match (self.peek_char(), self.peek_next_char()) {
+                (Some(c), _) if c.is_whitespace() => {
+                    self.bump();
+                }
+                (Some('/'), Some('*')) => {
+                    self.bump();
+                    self.bump();
+                    if !matches!(self.consume_block_comment_body(), BlockComment::Closed(_)) {
+                        break;
+                    }
+                }
+                (Some('-'), Some('-')) => {
+                    let start = self.current_pos();
+                    self.bump();
+                    self.bump();
+                    self.bump_dash_comment_body(start);
+                }
+                _ => break,
+            }
+        }
+        let operator = match (self.pos > gap_from, first, self.peek_char()) {
+            (true, '<', Some('=')) => Some(Operator::Le),
+            (true, '<', Some('>')) => Some(Operator::AngleNotEq),
+            (true, '>', Some('=')) => Some(Operator::Ge),
+            (true, '!', Some('=')) => Some(Operator::NotEq),
+            (true, '!', Some('<')) => Some(Operator::BangLt),
+            (true, '!', Some('>')) => Some(Operator::BangGt),
+            _ => None,
+        };
+        match operator {
+            Some(op) => {
+                self.bump();
+                Some(op)
+            }
+            None => {
+                self.pos = saved;
+                None
+            }
+        }
+    }
+
     fn lex_positional_or_identifier(&mut self, leading_trivia: Vec<Trivia>) -> Token {
         let start = self.current_pos();
         // consume '$'
@@ -3054,15 +3333,7 @@ impl<'src> Lexer<'src> {
                 DollarNumber::PositionalColumn => LiteralKind::Position,
                 DollarNumber::Parameter => LiteralKind::Parameter,
                 DollarNumber::Money => {
-                    // The fraction is part of the literal: `$1.50`.
-                    let fraction = self.peek_char() == Some('.')
-                        && self.peek_next_char().is_some_and(|c| c.is_ascii_digit());
-                    if fraction {
-                        self.bump();
-                        while self.peek_char().is_some_and(|c| c.is_ascii_digit()) {
-                            self.bump();
-                        }
-                    }
+                    self.bump_money_fraction();
                     LiteralKind::Money
                 }
             };
@@ -3146,6 +3417,17 @@ impl<'src> Lexer<'src> {
         let ch = self
             .peek_char()
             .expect_invariant("Character should be available in lex_symbol_or_operator");
+        if let Some(op) = self.spaced_comparison(ch) {
+            return Token {
+                kind: TokenKind::Operator(op),
+                span: Span {
+                    start,
+                    end: self.current_pos(),
+                },
+                leading_trivia,
+                trailing_trivia: Vec::new(),
+            };
+        }
 
         // Multi-char operators first
         let token = if ch == ':' {
@@ -3236,10 +3518,27 @@ impl<'src> Lexer<'src> {
                     trailing_trivia: Vec::new(),
                 }
             } else if let Some('~') = self.peek_next_char() {
-                // PostgreSQL regex not match: !~ or !~*
+                // PostgreSQL regex not match: !~ or !~*; NOT LIKE: !~~ or !~~*
                 self.bump(); // consume !
                 self.bump(); // consume ~
-                if let Some('*') = self.peek_char() {
+                if self.dialect.supports_tilde_like_operators() && self.peek_char() == Some('~') {
+                    self.bump(); // consume ~
+                    let op = if self.peek_char() == Some('*') {
+                        self.bump(); // consume *
+                        Operator::BangTildeTildeStar
+                    } else {
+                        Operator::BangTildeTilde
+                    };
+                    Token {
+                        kind: TokenKind::Operator(op),
+                        span: Span {
+                            start,
+                            end: self.current_pos(),
+                        },
+                        leading_trivia,
+                        trailing_trivia: Vec::new(),
+                    }
+                } else if let Some('*') = self.peek_char() {
                     self.bump(); // consume *
                     Token {
                         kind: TokenKind::Operator(Operator::RegexNotMatchI),
@@ -3743,8 +4042,13 @@ impl<'src> Lexer<'src> {
                     span: Span { start, end },
                 });
                 return self.next_token_with_leading_trivia(combined_trivia);
-            } else if self.dialect.hash_is_identifier_prefix() {
-                // T-SQL: # starts temp table name (#temp or ##global_temp)
+            } else if self.dialect.hash_is_identifier_prefix()
+                && self
+                    .peek_next_char()
+                    .is_some_and(|c| c == '#' || self.is_ident_continue(c))
+            {
+                // T-SQL, Redshift: # starts a temp table's name (#temp or
+                // ##global_temp); before anything else it is an operator.
                 self.lex_hash_identifier(leading_trivia)
             } else if let Some('>') = self.peek_next_char() {
                 // Check for #>> (JSON path text extraction)
@@ -3789,9 +4093,26 @@ impl<'src> Lexer<'src> {
                 }
             }
         } else if ch == '~' {
-            // PostgreSQL regex match: ~ or ~*
+            // PostgreSQL regex match: ~ or ~*; LIKE: ~~ or ~~*
             self.bump();
-            if let Some('*') = self.peek_char() {
+            if self.dialect.supports_tilde_like_operators() && self.peek_char() == Some('~') {
+                self.bump();
+                let op = if self.peek_char() == Some('*') {
+                    self.bump();
+                    Operator::TildeTildeStar
+                } else {
+                    Operator::TildeTilde
+                };
+                Token {
+                    kind: TokenKind::Operator(op),
+                    span: Span {
+                        start,
+                        end: self.current_pos(),
+                    },
+                    leading_trivia,
+                    trailing_trivia: Vec::new(),
+                }
+            } else if let Some('*') = self.peek_char() {
                 self.bump();
                 Token {
                     kind: TokenKind::Operator(Operator::RegexMatchI),
@@ -4008,9 +4329,8 @@ impl<'src> Lexer<'src> {
 const PSQL_COPY: &str = "\\copy";
 
 fn is_identifier_start(ch: char) -> bool {
-    // Allow ASCII letters and underscore for the first character.
-    // (Snowflake also supports broader Unicode identifier starts, which we can add later.)
-    ch.is_ascii_alphabetic() || ch == '_'
+    // A letter, ASCII or not (`éclair`, `日期`), or an underscore.
+    ch.is_ascii_alphabetic() || ch == '_' || (!ch.is_ascii() && ch.is_alphabetic())
 }
 
 pub(super) fn is_identifier_continue(ch: char) -> bool {

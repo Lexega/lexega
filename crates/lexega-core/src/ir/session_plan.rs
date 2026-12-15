@@ -137,7 +137,7 @@ pub(crate) fn lower_value_kind(k: AstSettingValueKind) -> SettingValueKind {
     match k {
         AstSettingValueKind::String => SettingValueKind::String,
         AstSettingValueKind::Number => SettingValueKind::Number,
-        AstSettingValueKind::Boolean => SettingValueKind::Boolean,
+        AstSettingValueKind::Boolean(_) => SettingValueKind::Boolean,
         AstSettingValueKind::Null => SettingValueKind::Null,
         AstSettingValueKind::Name => SettingValueKind::Name,
         AstSettingValueKind::List | AstSettingValueKind::Other => SettingValueKind::Other,

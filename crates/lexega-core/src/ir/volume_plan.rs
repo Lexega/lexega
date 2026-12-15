@@ -47,6 +47,7 @@ fn lower_storage_location(s: &AstStorageLocation, source: &str) -> IrStorageLoca
         encryption_type: s
             .encryption_type_span
             .and_then(|sp| unquote_upper(source, sp).map(|kind| (kind, sp))),
+        base_url: s.base_url_span,
     }
 }
 
@@ -60,6 +61,8 @@ pub struct VolumePlan {
     pub is_external: bool,
     /// True when the CREATE statement carries `LOCATION '<path>'`.
     pub location_present: bool,
+    /// The path string of a CREATE's `LOCATION '<path>'`, quotes included.
+    pub location: Option<Span>,
     /// True when the CREATE statement carries `COMMENT '<text>'`.
     pub comment_present: bool,
     /// Snowflake `ALLOW_WRITES = { TRUE | FALSE }`. `None` when absent
@@ -74,6 +77,8 @@ pub struct VolumePlan {
     /// exactly one action per statement; the `Vec` shape parallels
     /// [`super::CatalogPlan::actions`] for uniform projection.
     pub(crate) actions: Vec<IrVolumeAlterAction>,
+    /// The name `ALTER VOLUME … RENAME TO` gives the volume.
+    pub renamed_to: Option<VolumeTarget>,
     /// The principal `ALTER VOLUME … [SET] OWNER TO <principal>` makes the
     /// volume's owner; `None` for any other statement.
     pub(crate) new_owner: Option<super::privilege_plan::PrivilegeGrantee>,
@@ -96,6 +101,9 @@ pub(crate) struct IrStorageLocation {
     /// `ENCRYPTION ( TYPE = … )` value, normalized (e.g. `NONE`,
     /// `AWS_SSE_S3`, `AWS_SSE_KMS`), and where it is written.
     pub encryption_type: Option<(String, Span)>,
+    /// The `STORAGE_BASE_URL` string, quotes included: the storage the
+    /// location stands for.
+    pub base_url: Option<Span>,
 }
 
 /// IR-internal mirror of [`crate::ast::types::AlterVolumeActionKind`].
@@ -137,6 +145,7 @@ pub struct VolumeOptions {
 
 pub fn lower_create_volume_to_volume_plan(s: &AstCreateVolume, source: &str) -> VolumePlan {
     VolumePlan {
+        renamed_to: None,
         action: VolumeAction::Create,
         target: Some(target_from_span(source, s.volume_name_span)),
         options: VolumeOptions {
@@ -145,6 +154,7 @@ pub fn lower_create_volume_to_volume_plan(s: &AstCreateVolume, source: &str) -> 
         },
         is_external: s.is_external,
         location_present: s.location_span.is_some(),
+        location: s.location_string,
         comment_present: s.comment_span.is_some(),
         allow_writes: s.allow_writes,
         storage_locations: s
@@ -162,11 +172,20 @@ pub fn lower_create_volume_to_volume_plan(s: &AstCreateVolume, source: &str) -> 
 pub fn lower_alter_volume_to_volume_plan(s: &AstAlterVolume, source: &str) -> VolumePlan {
     let action = classify_alter_action(&s.action_kind);
     VolumePlan {
+        renamed_to: match &s.action_kind {
+            AlterVolumeActionKind::RenameTo { new_name_span } => {
+                Some(target_from_span(source, *new_name_span))
+            }
+            AlterVolumeActionKind::OwnerTo { .. }
+            | AlterVolumeActionKind::SetTags
+            | AlterVolumeActionKind::UnsetTags => None,
+        },
         action: VolumeAction::Alter,
         target: Some(target_from_span(source, s.volume_name_span)),
         options: VolumeOptions::default(),
         is_external: false,
         location_present: false,
+        location: None,
         comment_present: false,
         allow_writes: None,
         storage_locations: Vec::new(),
@@ -175,7 +194,7 @@ pub fn lower_alter_volume_to_volume_plan(s: &AstAlterVolume, source: &str) -> Vo
             AlterVolumeActionKind::OwnerTo { principal } => {
                 Some(super::privilege_plan::unqualified_grantee(*principal))
             }
-            AlterVolumeActionKind::RenameTo
+            AlterVolumeActionKind::RenameTo { .. }
             | AlterVolumeActionKind::SetTags
             | AlterVolumeActionKind::UnsetTags => None,
         },
@@ -186,6 +205,7 @@ pub fn lower_alter_volume_to_volume_plan(s: &AstAlterVolume, source: &str) -> Vo
 
 pub fn lower_drop_volume_to_volume_plan(s: &AstDropVolume, source: &str) -> VolumePlan {
     VolumePlan {
+        renamed_to: None,
         action: VolumeAction::Drop,
         target: Some(target_from_span(source, s.volume_name_span)),
         options: VolumeOptions {
@@ -194,6 +214,7 @@ pub fn lower_drop_volume_to_volume_plan(s: &AstDropVolume, source: &str) -> Volu
         },
         is_external: false,
         location_present: false,
+        location: None,
         comment_present: false,
         allow_writes: None,
         storage_locations: Vec::new(),
@@ -210,7 +231,7 @@ fn classify_alter_action(kind: &AlterVolumeActionKind) -> IrVolumeAlterAction {
     use AlterVolumeActionKind as K;
     use IrVolumeAlterAction as A;
     match kind {
-        K::RenameTo => A::RenameTo,
+        K::RenameTo { .. } => A::RenameTo,
         K::OwnerTo { .. } => A::OwnerTo,
         K::SetTags => A::SetTags,
         K::UnsetTags => A::UnsetTags,

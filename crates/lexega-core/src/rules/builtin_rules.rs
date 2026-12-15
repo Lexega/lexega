@@ -346,7 +346,6 @@ rules:
         assert!(ids.contains(&"Q-SUBQ-CORR-WHERE"));
         assert!(ids.contains(&"Q-AGG-NONDET"));
         assert!(ids.contains(&"Q-WIN-NONDET"));
-        assert!(ids.contains(&"Q-NONDET"));
         assert!(ids.contains(&"Q-WIN-MULTIPART"));
         // Catalog-aware rules.
         assert!(ids.contains(&"Q-TBL-UNBOUNDED-CENH"));

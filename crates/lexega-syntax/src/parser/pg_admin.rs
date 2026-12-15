@@ -18,11 +18,12 @@
 //! - ALTER TABLE ... ENABLE/DISABLE TRIGGER
 
 use crate::ast::types::{
-    AstMysqlUnlockTables, AstPgAlterTableTriggerState, AstPgCluster, AstPgCreateRule,
-    AstPgDropExtension, AstPgDropIndex, AstPgDropRule, AstPgDropSequence, AstPgDropType,
-    AstPgListen, AstPgLockTable, AstPgNotify, AstPgSet, AstPgSimpleUtility, AstPgUnlisten,
-    AstSettingValue, AstSettingValueKind, AstStmt, PgAlterTableTriggerStateAction,
-    PgAlterTableTriggerStateTarget, PgCascadeRestrict, PgSetKind,
+    AstDiscardTarget, AstMysqlUnlockTables, AstPgAlterTableTriggerState, AstPgCluster,
+    AstPgCreateRule, AstPgDiscard, AstPgDropExtension, AstPgDropIndex, AstPgDropRule,
+    AstPgDropSequence, AstPgDropType, AstPgListen, AstPgLockTable, AstPgNotify, AstPgSet,
+    AstPgSimpleUtility, AstPgUnlisten, AstSettingValue, AstSettingValueKind, AstStmt,
+    PgAlterTableTriggerStateAction, PgAlterTableTriggerStateTarget, PgCascadeRestrict, PgSetKind,
+    PgSetScope,
 };
 use crate::ast::AstOrWord;
 use crate::error::{ParseError, ParseErrorKind, ParseResult, ParseResultExt};
@@ -35,6 +36,40 @@ impl<'a> Parser<'a> {
     // =======================================================================
 
     /// Build a simple utility statement from a consumed span.
+    fn make_pg_replication(
+        &mut self,
+        start: u32,
+        end: u32,
+        verb: crate::ast::AstReplicationVerb,
+        names: Vec<crate::ast::AstObjectRef>,
+        constructor: fn(Box<crate::ast::AstPgReplicationStmt>) -> AstStmt,
+    ) -> AstStmt {
+        constructor(Box::new(crate::ast::AstPgReplicationStmt {
+            node_id: self.id_gen.next(),
+            span: Span { start, end },
+            verb,
+            names,
+        }))
+    }
+
+    /// The names a publication or subscription statement writes after its
+    /// object word, read without consuming them: one, or a list, `IF
+    /// EXISTS` skipped.
+    fn replication_names(&mut self) -> Vec<crate::ast::AstObjectRef> {
+        let mut at = self
+            .words_end(self.idx, &["IF", "EXISTS"])
+            .unwrap_or(self.idx);
+        let mut names = Vec::new();
+        while let Some((end, name)) = self.object_ref_at(at, self.id_gen.next()) {
+            names.push(name);
+            match self.tokens.get(end).map(|t| &t.kind) {
+                Some(TokenKind::Punctuation(Punctuation::Comma)) => at = end + 1,
+                Some(_) | None => break,
+            }
+        }
+        names
+    }
+
     fn make_pg_simple(
         &mut self,
         start: u32,
@@ -674,8 +709,7 @@ impl<'a> Parser<'a> {
             .ok_or_eof(self.current_span(), vec!["DISCARD".to_string()])?; // DISCARD
         let start = discard_tok.span.start;
 
-        // Must have a target keyword
-        let target = self.advance().ok_or_else(|| {
+        let missing = || {
             ParseError::new(
                 discard_tok.span,
                 ParseErrorKind::InvalidStatement {
@@ -683,9 +717,24 @@ impl<'a> Parser<'a> {
                         .to_string(),
                 },
             )
-        })?;
-        let end = target.span.end;
-        Ok(self.make_pg_simple(start, end, AstStmt::PgDiscard))
+        };
+        self.skip_trivia();
+        let target = [
+            ("ALL", AstDiscardTarget::All),
+            ("PLANS", AstDiscardTarget::Plans),
+            ("SEQUENCES", AstDiscardTarget::Sequences),
+            ("TEMPORARY", AstDiscardTarget::Temporary),
+            ("TEMP", AstDiscardTarget::Temporary),
+        ]
+        .into_iter()
+        .find_map(|(word, target)| self.is_word(self.peek(), word).then_some(target))
+        .ok_or_else(missing)?;
+        let end = self.advance().ok_or_else(missing)?.span.end;
+        Ok(AstStmt::PgDiscard(Box::new(AstPgDiscard {
+            node_id: self.id_gen.next(),
+            span: Span { start, end },
+            target,
+        })))
     }
 
     // =======================================================================
@@ -753,7 +802,10 @@ impl<'a> Parser<'a> {
     // DROP PUBLICATION name ...
     // =======================================================================
 
-    pub(crate) fn try_parse_pg_publication_stmt(&mut self) -> ParseResult<AstStmt> {
+    pub(crate) fn try_parse_pg_publication_stmt(
+        &mut self,
+        verb: crate::ast::AstReplicationVerb,
+    ) -> ParseResult<AstStmt> {
         let _depth = self.track_depth("pg_publication")?;
         let first_tok = self.advance().ok_or_eof(
             self.current_span(),
@@ -761,10 +813,11 @@ impl<'a> Parser<'a> {
         )?; // CREATE/ALTER/DROP
         let start = first_tok.span.start;
         self.advance(); // PUBLICATION (identifier)
+        let names = self.replication_names();
         let end = self
             .record_unparsed_secrets_of(|p| p.consume_nested_statement_rest())
             .map_or(start, |rest| rest.end);
-        Ok(self.make_pg_simple(start, end, AstStmt::PgPublication))
+        Ok(self.make_pg_replication(start, end, verb, names, AstStmt::PgPublication))
     }
 
     // =======================================================================
@@ -773,7 +826,10 @@ impl<'a> Parser<'a> {
     // DROP SUBSCRIPTION name ...
     // =======================================================================
 
-    pub(crate) fn try_parse_pg_subscription_stmt(&mut self) -> ParseResult<AstStmt> {
+    pub(crate) fn try_parse_pg_subscription_stmt(
+        &mut self,
+        verb: crate::ast::AstReplicationVerb,
+    ) -> ParseResult<AstStmt> {
         let _depth = self.track_depth("pg_subscription")?;
         let first_tok = self.advance().ok_or_eof(
             self.current_span(),
@@ -781,6 +837,7 @@ impl<'a> Parser<'a> {
         )?; // CREATE/ALTER/DROP
         let start = first_tok.span.start;
         self.advance(); // SUBSCRIPTION (identifier)
+        let names = self.replication_names();
 
         // `{CREATE | ALTER} SUBSCRIPTION name CONNECTION 'conninfo'`.
         let clause = self.idx + 1;
@@ -794,7 +851,7 @@ impl<'a> Parser<'a> {
         let end = self
             .record_unparsed_secrets_of(|p| p.consume_nested_statement_rest())
             .map_or(start, |rest| rest.end);
-        Ok(self.make_pg_simple(start, end, AstStmt::PgSubscription))
+        Ok(self.make_pg_replication(start, end, verb, names, AstStmt::PgSubscription))
     }
 
     // CREATE / ALTER / DROP { ROLE | USER | LOGIN } were folded into
@@ -1150,6 +1207,7 @@ impl<'a> Parser<'a> {
         let start = leading_tok.span.start;
         let leading_lexeme = leading_tok.lexeme(self.source).to_ascii_uppercase();
         let is_reset = leading_lexeme == "RESET";
+        let mut scope = PgSetScope::Session;
 
         // Optional SESSION | LOCAL prefix (SET only — RESET grammar
         // does not accept it). LOCAL is a `Keyword`; SESSION is lexed
@@ -1179,6 +1237,8 @@ impl<'a> Parser<'a> {
                     };
                     if !consume_scope {
                         self.idx = saved;
+                    } else if lex.eq_ignore_ascii_case("LOCAL") {
+                        scope = PgSetScope::Local;
                     }
                 }
             }
@@ -1223,6 +1283,10 @@ impl<'a> Parser<'a> {
                 }
             } else if lex.eq_ignore_ascii_case("ALL") && is_reset {
                 PgSetKind::ResetAll
+            } else if lex.eq_ignore_ascii_case("SCHEMA") && !is_reset && self.schema_alias_at() {
+                // "`SET SCHEMA 'value'` is an alias for `SET search_path TO
+                // value`" (PostgreSQL).
+                PgSetKind::SetSearchPath
             } else if lex.eq_ignore_ascii_case("SEARCH_PATH") {
                 if is_reset {
                     PgSetKind::ResetSearchPath
@@ -1357,11 +1421,24 @@ impl<'a> Parser<'a> {
             node_id: self.id_gen.next(),
             span,
             kind,
+            scope,
             search_path,
             parameter,
             value,
         };
         Ok(AstStmt::PgSet(Box::new(ast)))
+    }
+
+    /// Whether `SCHEMA` followed by a string is written next: `SET SCHEMA
+    /// 'value'`.
+    fn schema_alias_at(&self) -> bool {
+        let next = |from: usize| crate::parser::principal::next_non_trivia_idx(self.tokens, from);
+        next(self.idx)
+            .and_then(|schema| next(schema + 1))
+            .and_then(|value| self.tokens.get(value))
+            .is_some_and(
+                |value| matches!(&value.kind, TokenKind::Literal(kind) if kind.is_string()),
+            )
     }
 
     /// The index past what a `RESET` whose next token is `first` writes:
@@ -1466,7 +1543,9 @@ impl<'a> Parser<'a> {
         let value = span_of(value_from, end).map(|span| AstSettingValue {
             span,
             kind: match end - value_from {
-                1 => super::alter_session::setting_value_kind(&self.tokens[value_from].kind),
+                1 => {
+                    super::alter_session::setting_value_kind(&self.tokens[value_from], self.source)
+                }
                 _ => AstSettingValueKind::Other,
             },
         });

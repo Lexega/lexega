@@ -137,6 +137,7 @@ pub mod set_operations;
 pub mod setuser;
 pub mod snowflake_account_ddl;
 pub mod sql_stmt;
+pub mod statistics;
 pub mod storage_integration;
 pub mod stream;
 pub mod table_ref;

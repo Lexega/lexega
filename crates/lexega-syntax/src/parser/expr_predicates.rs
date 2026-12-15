@@ -703,6 +703,12 @@ impl<'a> Parser<'a> {
                 | TokenKind::Keyword(Keyword::Ilike)
                 | TokenKind::Keyword(Keyword::Rlike)
                 | TokenKind::Keyword(Keyword::Regexp)
+                | TokenKind::Operator(
+                    crate::lexer::Operator::TildeTilde
+                        | crate::lexer::Operator::TildeTildeStar
+                        | crate::lexer::Operator::BangTildeTilde
+                        | crate::lexer::Operator::BangTildeTildeStar
+                )
         );
 
         if is_like_op || is_not_followed_by_like {
@@ -723,6 +729,7 @@ impl<'a> Parser<'a> {
                 )
             })?;
 
+            let quantifier = self.like_quantifier();
             // Parse pattern - use parse_add_expr_in_mode to avoid recursion guard.
             // LIKE patterns are typically string literals or simple expressions,
             // never containing OR/AND which belong to the outer expression.
@@ -753,6 +760,7 @@ impl<'a> Parser<'a> {
                 expr: Box::new(expr),
                 not_span,
                 like_kind_span: like_tok.span,
+                quantifier,
                 pattern: Box::new(pattern),
                 escape_clause,
                 odbc_escape_span,

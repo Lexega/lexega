@@ -172,10 +172,39 @@ pub struct StatementFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_object: Option<super::ddl::SecurityObjectFacts>,
 
+    /// Each storage location the statement names by its URL or path, in
+    /// the order written, with whether it writes files there (or defines an
+    /// object over it) or reads files from it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locations: Vec<NamedLocation>,
+
     pub algebra: AlgebraFacts,
 
     pub script_context: ScriptContext,
     pub diff: Option<DiffFacts>,
+}
+
+/// A storage location a statement names by its URL or path
+/// (`LOCATION 's3://lake/orders'`, `COPY INTO 'gs://…'`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct NamedLocation {
+    /// The URL or path as written.
+    pub text: super::identity::WrittenText,
+    /// What the statement does with it.
+    pub access: LocationAccess,
+}
+
+/// What a statement does with a storage location it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LocationAccess {
+    /// It writes files there, or defines an object over it: a table's
+    /// files, a stage's or a volume's storage, an unload's target.
+    Written,
+    /// It reads files from it: a load's source.
+    Read,
 }
 
 /// The kind of SQL statement.
@@ -228,6 +257,20 @@ pub enum StatementKind {
     /// `CREATE SYNONYM name FOR object` — a named alias for a base object
     /// (the referent may be a four-part linked-server name).
     CreateSynonym,
+
+    // ───────────── Statistics DDL ─────────────
+    /// `CREATE STATISTICS` — a named statistics object on a table's
+    /// columns: T-SQL `CREATE STATISTICS name ON table (column, …)`,
+    /// PostgreSQL `CREATE STATISTICS name … ON column, … FROM table`.
+    /// `ddl.statistics.on` names the table.
+    CreateStatistics,
+    /// PostgreSQL `ALTER STATISTICS name …` — its owner, name, schema or
+    /// sample target.
+    AlterStatistics,
+    /// `DROP STATISTICS` — T-SQL `DROP STATISTICS table.name, …` (each
+    /// table in `ddl.statistics.on`), PostgreSQL `DROP STATISTICS [IF
+    /// EXISTS] name, …`.
+    DropStatistics,
 
     // ───────────── Schema DDL ─────────────
     CreateSchema,
@@ -339,6 +382,9 @@ pub enum StatementKind {
     /// aggregate. Its facts are in `ddl.function`.
     AlterRoutine,
     DropFunction,
+    /// PostgreSQL's `DROP ROUTINE`: of a function, a procedure or an
+    /// aggregate.
+    DropRoutine,
     /// Snowflake `CREATE EXTERNAL FUNCTION` — a UDF that ships row data to an
     /// external HTTPS endpoint via an API integration (data egress).
     CreateExternalFunction,
@@ -673,6 +719,10 @@ pub enum StatementKind {
     /// PostgreSQL `DROP TRIGGER [IF EXISTS] name ON table [CASCADE | RESTRICT]`.
     /// Cascade flows through the shared `ddl.options.cascade` flag.
     PgDropTrigger,
+    /// PostgreSQL `CREATE EVENT TRIGGER name ON event [WHEN …] EXECUTE
+    /// { FUNCTION | PROCEDURE } function_name()`: the function runs at each
+    /// such event in the database, with no call.
+    PgCreateEventTrigger,
     /// PostgreSQL `ALTER TABLE [IF EXISTS] [ONLY] name [*]
     /// { ENABLE [ALWAYS|REPLICA] | DISABLE } TRIGGER { name | ALL | USER }` —
     /// enables or disables triggers on a table.
@@ -705,7 +755,8 @@ pub enum StatementKind {
     /// PostgreSQL `DO [LANGUAGE name] $$ ... $$` — anonymous procedural code block.
     DoBlock,
     /// `ANALYZE` — refreshes table statistics: PostgreSQL `ANALYZE [VERBOSE]
-    /// [table [(column, ...)]]`, MySQL `ANALYZE TABLE t, …`.
+    /// [table [(column, ...)]]`, MySQL `ANALYZE TABLE t, …`, and T-SQL's
+    /// `UPDATE STATISTICS t […]`, whose target is the table.
     AnalyzeStmt,
     /// PostgreSQL `CLUSTER [VERBOSE] [table [USING index]]` — physically
     /// reorders a table according to an index.
@@ -847,16 +898,18 @@ pub enum StatementKind {
     /// `LIST ARCHIVE [<path> …]`: the archives the session has loaded.
     DbxListArchive,
 
-    /// Cross-dialect `CALL <procedure>(args)` — Snowflake, BigQuery,
-    /// PostgreSQL, MySQL, Databricks. Dialect-neutral counterpart to
-    /// [`Self::MssqlExec`]. Carries inter-procedural dynamic-SQL
-    /// findings when the called procedure's body contains a sink.
+    /// `CALL <procedure>(args)` in Snowflake, BigQuery, PostgreSQL, MySQL
+    /// and Databricks; SQL Server's `EXEC` is `mssql_exec`. A finding about
+    /// dynamic SQL in the called procedure's body is raised on the call.
     Call,
 
     // ───────────── MSSQL-specific ─────────────
     MssqlExec,
     /// T-SQL `WAITFOR { DELAY | TIME } …` — holds the connection for a time.
     MssqlWaitfor,
+    /// T-SQL `RECEIVE` — takes messages from a Service Broker queue, which
+    /// it removes from the queue or marks received.
+    MssqlReceive,
     /// T-SQL `PRINT` — a message to the client.
     MssqlPrint,
     /// T-SQL `THROW` — raises an error.
@@ -1003,6 +1056,8 @@ pub enum StatementKind {
     Assign,
     /// `NULL;`: a statement that does nothing.
     Null,
+    /// `ASYNC (<statement>)`: a statement run as an asynchronous child job.
+    Async,
     /// `AWAIT <job>`: wait for an asynchronous child job.
     Await,
     /// `CANCEL <job>`: stop an asynchronous child job.
@@ -1061,6 +1116,16 @@ impl StatementFacts {
                 targets.extend(target.iter().cloned());
             }
         };
+        // A load's target is the table its query writes.
+        if let (StatementKind::CopyIntoTable, Some(ddl), Some(query)) =
+            (self.kind, self.ddl.as_mut(), self.query.as_ref())
+        {
+            if ddl.target.is_none() {
+                ddl.target = query.writes_table.first().map(|write| {
+                    super::ObjectRef::new(super::ObjectKind::Table, write.table.clone())
+                });
+            }
+        }
         if let Some(ddl) = self.ddl.as_mut() {
             lone(&mut ddl.targets, &ddl.target);
         }
@@ -1108,6 +1173,7 @@ impl StatementFacts {
             algebra,
             script_context,
             diff,
+            locations,
         } = other;
         absorb_carrier(
             &mut self.query,
@@ -1133,6 +1199,11 @@ impl StatementFacts {
         absorb_carrier(&mut self.comment, comment);
         absorb_carrier(&mut self.handler, handler);
         self.dynamic_sql_calls.extend(dynamic_sql_calls);
+        for location in locations {
+            if !self.locations.contains(&location) {
+                self.locations.push(location);
+            }
+        }
         absorb_carrier(&mut self.mssql_exec, mssql_exec);
         absorb_carrier(&mut self.call, call);
         absorb_carrier(&mut self.declare, declare);

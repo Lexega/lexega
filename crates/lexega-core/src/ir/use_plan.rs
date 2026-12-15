@@ -20,7 +20,8 @@
 //! `SNW-ROLE-PRIV-USE`.
 
 use crate::ast::{AstUse, AstUseKind, NodeId};
-use crate::ir::normalize_identifier;
+use crate::ir::normalize::NameKind;
+use crate::ir::normalize_identifier_as;
 use crate::lexer::token::Span;
 
 #[derive(Debug, Clone)]
@@ -66,7 +67,14 @@ pub struct UseTarget {
 /// applied. Empty-name spans yield `target: None`.
 pub fn lower_use_to_use_plan(s: &AstUse, source: &str) -> UsePlan {
     let kind = lower_use_kind(s.kind);
-    let target = first_component_target(source, s.object_span);
+    // A role's name, or a relation's: a database's, a schema's.
+    let name_kind = match kind {
+        UseKind::Role | UseKind::SecondaryRoles => NameKind::Principal,
+        UseKind::Database | UseKind::Catalog | UseKind::Schema | UseKind::Warehouse => {
+            NameKind::Relation
+        }
+    };
+    let target = first_component_target(source, s.object_span, name_kind);
     UsePlan {
         kind,
         target,
@@ -93,7 +101,7 @@ pub(crate) fn use_object_name(source: &str, span: Span) -> Option<String> {
     Some(crate::ir::span_extract::string_literal_value(raw).unwrap_or_else(|| raw.to_string()))
 }
 
-fn first_component_target(source: &str, span: Span) -> Option<UseTarget> {
+fn first_component_target(source: &str, span: Span, kind: NameKind) -> Option<UseTarget> {
     let name = use_object_name(source, span)?;
     let raw = name.as_str();
     if raw.is_empty() {
@@ -105,7 +113,7 @@ fn first_component_target(source: &str, span: Span) -> Option<UseTarget> {
         .into_iter()
         .next()?;
     Some(UseTarget {
-        normalized: normalize_identifier(&first),
+        normalized: normalize_identifier_as(&first, kind),
         raw: first,
         span,
     })

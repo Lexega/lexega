@@ -23,7 +23,6 @@ use crate::context::RenderContext;
 use crate::cst::Cst;
 use crate::formatter::config::FormatterConfig;
 use crate::formatter::printer::Printer;
-use crate::lexer::tokenize_with_dialect;
 use std::fmt;
 
 /// The lines that start with a T-SQL `GO` that one tool may read as a batch
@@ -146,7 +145,11 @@ impl Formatter {
 
         // The formatter emits from the token stream, trivia attached.
         // Use the dialect from config for tokenization
-        let lex_result = tokenize_with_dialect(&source, self.config.dialect.as_ref());
+        let lex_result = crate::lexer::tokenize_with_jinja(
+            &source,
+            self.config.dialect.as_ref(),
+            self.config.jinja,
+        );
         let cst = Cst::new(lex_result.tokens);
 
         let mut printer = Printer::new(&self.config, &source, Some(&cst));
@@ -326,6 +329,7 @@ impl Formatter {
             // this combined arm into its own arm with the format function.
             AstStmt::ValuesQuery(_)
             | AstStmt::ReplaceInto(_)
+            | AstStmt::PgCreateEventTrigger(_)
             | AstStmt::AlterFunction(_)
             | AstStmt::AlterProcedure(_)
             | AstStmt::CreateDatabase(_)
@@ -372,6 +376,7 @@ impl Formatter {
             | AstStmt::MssqlEventDdl(_)
             | AstStmt::MssqlSecurityObjectDdl(_)
             | AstStmt::PgDropExtension(_)
+            | AstStmt::PgAlterExtension(_)
             | AstStmt::AlterView(_)
             | AstStmt::AlterMaterializedView(_)
             | AstStmt::PgAlterRule(_)
@@ -410,6 +415,10 @@ impl Formatter {
             | AstStmt::MssqlBackup(_)
             | AstStmt::MssqlRestore(_)
             | AstStmt::MssqlDbcc(_)
+            | AstStmt::UpdateStatistics(_)
+            | AstStmt::CreateStatistics(_)
+            | AstStmt::DropStatistics(_)
+            | AstStmt::AlterStatistics(_)
             | AstStmt::MssqlKeyManagement(_)
             | AstStmt::MssqlSecurityPolicy(_)
             | AstStmt::MssqlKeyBackup(_)
@@ -447,6 +456,7 @@ impl Formatter {
             | AstStmt::MysqlSet(_)
             | AstStmt::MysqlUnlockTables(_)
             | AstStmt::MssqlWaitfor(_)
+            | AstStmt::MssqlReceive(_)
             | AstStmt::MssqlGoto(_)
             | AstStmt::MssqlLabel(_)
             | AstStmt::CreateMssqlTrigger(_)
@@ -852,6 +862,7 @@ impl Formatter {
             | AstStmt::Let { .. }
             | AstStmt::LetCursor { .. }
             | AstStmt::Assign { .. }
+            | AstStmt::Async { .. }
             | AstStmt::Return { .. }
             | AstStmt::Raise { .. }
             | AstStmt::Signal { .. }

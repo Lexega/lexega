@@ -56,6 +56,145 @@ impl<'a> Parser<'a> {
     /// Returns the parsed expression (either FunctionCall or WindowFn). At
     /// [`CallSite::TableFunction`] an argument the expression reader cannot
     /// read is an [`crate::ast::AstFunctionArg::Unparsed`].
+    /// The column written at `name_span` with the cursor on a `(+)` after
+    /// it, marked as its outer join's inner side, the cursor moved past
+    /// the `)`. `None` where no `(+)` follows or the name is no column's.
+    fn take_outer_join_marked_column(&mut self, name_span: Span) -> Option<AstExpr> {
+        let tokens = self.tokens;
+        let comment =
+            |tok: &Token| matches!(tok.kind, TokenKind::LineComment | TokenKind::BlockComment);
+        let next = |from: usize| (from..tokens.len()).find(|&i| !comment(&tokens[i]));
+        let open = next(self.idx)?;
+        let plus = next(open + 1)?;
+        let close = next(plus + 1)?;
+        let marked = tokens[open].kind == TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
+            && tokens[plus].kind == TokenKind::Operator(crate::lexer::Operator::Plus)
+            && tokens[close].kind == TokenKind::Punctuation(crate::lexer::Punctuation::RParen);
+        if !marked {
+            return None;
+        }
+        // The name's parts: `name`, `t.name`, `s.t.name`, …
+        let mut parts: Vec<&Token> = tokens[..open]
+            .iter()
+            .rev()
+            .take_while(|tok| tok.span.start >= name_span.start)
+            .filter(|tok| !comment(tok))
+            .collect();
+        parts.reverse();
+        let shaped = parts.len() % 2 == 1
+            && parts.iter().enumerate().all(|(i, tok)| match i % 2 {
+                0 => self.can_be_identifier_token(tok),
+                _ => tok.kind == TokenKind::Punctuation(crate::lexer::Punctuation::Dot),
+            });
+        if !shaped {
+            return None;
+        }
+        let name_tok = *parts.last()?;
+        let qualifier = match parts.len() {
+            1 => None,
+            n => Some(crate::ast::AstObjectRef {
+                name_kind: crate::ast::AstTableNameKind::Catalog,
+                node_id: self.id_gen.next(),
+                span: Span {
+                    start: parts[0].span.start,
+                    end: parts[n - 3].span.end,
+                },
+                parts: None, // column qualifier; see AstObjectRef::parts
+                identifier: None,
+            }),
+        };
+        let marker = Span {
+            start: tokens[open].span.start,
+            end: tokens[close].span.end,
+        };
+        self.idx = close + 1;
+        Some(AstExpr::Ident {
+            node_id: self.id_gen.next(),
+            column_ref: crate::ast::AstColumnRef {
+                node_id: self.id_gen.next(),
+                qualifier,
+                name: AstIdentifier {
+                    node_id: self.id_gen.next(),
+                    span: name_tok.span,
+                    kind: crate::ast::AstIdentifierKind::of(&name_tok.kind),
+                    templated: None,
+                },
+                outer_join_marker: Some(marker),
+            },
+        })
+    }
+
+    /// The rest of a SQL Server full-text predicate after its name, from
+    /// its `(`: the columns, the search, a `LANGUAGE` term.
+    fn parse_full_text_predicate(
+        &mut self,
+        name_span: Span,
+        kind: crate::ast::AstFullTextKind,
+    ) -> ParseResult<AstExpr> {
+        use crate::ast::AstFullTextColumns;
+        use crate::lexer::{Operator, Punctuation};
+        let is = |parser: &Self, at: usize, punctuation: Punctuation| {
+            parser.tokens.get(at).is_some_and(
+                |tok| matches!(tok.kind, TokenKind::Punctuation(p) if p == punctuation),
+            )
+        };
+        let expect = |parser: &mut Self, punctuation: Punctuation, what: &str| {
+            if is(parser, parser.idx, punctuation) {
+                Ok(parser
+                    .advance()
+                    .expect_invariant("punctuation checked above")
+                    .span)
+            } else {
+                Err(ParseError::unexpected_token(
+                    parser.current_span(),
+                    vec![what.to_string()],
+                    parser.peek().map_or_else(String::new, |tok| {
+                        Parser::token_description(tok, parser.source)
+                    }),
+                ))
+            }
+        };
+        expect(self, Punctuation::LParen, "(")?;
+        let columns = if self
+            .peek()
+            .is_some_and(|tok| matches!(tok.kind, TokenKind::Operator(Operator::Star)))
+        {
+            AstFullTextColumns::All(self.advance().expect_invariant("star checked above").span)
+        } else if is(self, self.idx, Punctuation::LParen) {
+            self.advance();
+            let mut listed = vec![self.parse_add_expr_in_mode()?];
+            while is(self, self.idx, Punctuation::Comma) {
+                self.advance();
+                listed.push(self.parse_add_expr_in_mode()?);
+            }
+            expect(self, Punctuation::RParen, ")")?;
+            AstFullTextColumns::Listed(listed)
+        } else {
+            AstFullTextColumns::Listed(vec![self.parse_add_expr_in_mode()?])
+        };
+        expect(self, Punctuation::Comma, ",")?;
+        let search = self.parse_add_expr_in_mode()?;
+        let language =
+            if is(self, self.idx, Punctuation::Comma) && self.word_at(self.idx + 1, "LANGUAGE") {
+                self.idx += 2; // `,` LANGUAGE
+                Some(Box::new(self.parse_add_expr_in_mode()?))
+            } else {
+                None
+            };
+        let close = expect(self, Punctuation::RParen, ")")?;
+        Ok(AstExpr::FullTextPredicate {
+            node_id: self.id_gen.next(),
+            kind,
+            columns,
+            search: Box::new(search),
+            language,
+            span: Span {
+                start: name_span.start,
+                end: close.end,
+            },
+        })
+    }
+
     pub(crate) fn parse_function_call_from_lparen(
         &mut self,
         func_name_span: Span,
@@ -63,6 +202,29 @@ impl<'a> Parser<'a> {
         site: CallSite,
     ) -> ParseResult<AstExpr> {
         let _guard = track_depth("parse_function_call_from_lparen", func_name_span)?;
+        // `col(+)`: a column, not a call (Snowflake, Redshift).
+        if matches!(site, CallSite::Expression) && self.dialect.supports_outer_join_marker() {
+            if let Some(column) = self.take_outer_join_marked_column(func_name_span) {
+                return Ok(column);
+            }
+        }
+        // SQL Server `CONTAINS ( … )` / `FREETEXT ( … )`.
+        if matches!(site, CallSite::Expression) && self.dialect.supports_full_text_predicates() {
+            let name = self
+                .source
+                .get(func_name_span.start as usize..func_name_span.end as usize)
+                .unwrap_or("");
+            let kind = if name.eq_ignore_ascii_case("CONTAINS") {
+                Some(crate::ast::AstFullTextKind::Contains)
+            } else if name.eq_ignore_ascii_case("FREETEXT") {
+                Some(crate::ast::AstFullTextKind::Freetext)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                return self.parse_full_text_predicate(func_name_span, kind);
+            }
+        }
         // A table function's arguments close before its statement or batch
         // ends: its reader keeps an argument it can't read as text up to
         // the `)`.
@@ -166,6 +328,7 @@ impl<'a> Parser<'a> {
         // MySQL GROUP_CONCAT `SEPARATOR 'str'` tail (dialect-gated);
         // captured after the last argument or after in-args ORDER BY.
         let mut separator_span: Option<Span> = None;
+        let mut having_extreme: Option<Box<crate::ast::AstHavingExtreme>> = None;
 
         // T-SQL `OPENROWSET(BULK '<file>', …)`: the `BULK` prefix on the first
         // argument is not an expression, so the generic arg parser below can't
@@ -315,6 +478,9 @@ impl<'a> Parser<'a> {
                     order_by_span: None,
                     inline_order_by: None,
                     separator_span: None,
+                    having_extreme: None,
+                    null_handling: null_handling_ast,
+                    limit: None,
                     within_group,
                     filter,
                     span: func_span,
@@ -442,6 +608,9 @@ impl<'a> Parser<'a> {
                                 order_by_span: None,
                                 inline_order_by: None,
                                 separator_span: None,
+                                having_extreme: None,
+                                null_handling: null_handling_ast,
+                                limit: None,
                                 within_group,
                                 filter,
                                 span: func_span,
@@ -476,7 +645,12 @@ impl<'a> Parser<'a> {
                         self.parse_function_arg(is_openrowset, lparen.span)?
                     }
                     (CallSite::TableFunction, Some(_) | None) => {
-                        match self.table_argument(errors_before)? {
+                        match self
+                            .relation_argument(func_name_span, args.len())
+                            .map_or_else(
+                                || self.table_argument(errors_before),
+                                |arg| Ok(Some(arg)),
+                            )? {
                             Some(arg) => arg,
                             None => match self.columns_argument(arg_from)? {
                                 Some(arg) => arg,
@@ -558,6 +732,28 @@ impl<'a> Parser<'a> {
             // e.g., LAST_VALUE(expr IGNORE NULLS) OVER (...)
             let inner_null_handling = self.parse_null_handling_inside_parens();
 
+            // BigQuery `HAVING { MAX | MIN } <expr>` after an aggregate's argument.
+            if having_extreme.is_none()
+                && self.word_at(self.idx, "HAVING")
+                && (self.word_at(self.idx + 1, "MAX") || self.word_at(self.idx + 1, "MIN"))
+            {
+                let start = self.tokens[self.idx].span.start;
+                let max = self.word_at(self.idx + 1, "MAX");
+                self.idx += 2; // HAVING, MAX | MIN
+                let expr = self.parse_add_expr_in_mode()?;
+                having_extreme = Some(Box::new(crate::ast::AstHavingExtreme {
+                    max,
+                    span: Span {
+                        start,
+                        end: expr.span().end,
+                    },
+                    expr: Box::new(expr),
+                }));
+            }
+
+            // BigQuery `LIMIT n` with no ORDER BY before it.
+            let mut limit = self.parse_call_limit()?;
+
             // Check for comma (more arguments), ORDER BY (aggregate ordering), or closing paren
             if let Some(next) = self.peek() {
                 match &next.kind {
@@ -598,42 +794,11 @@ impl<'a> Parser<'a> {
                             end: order_by_end,
                         });
 
-                        // Check for LIMIT inside aggregate function (BigQuery extension)
-                        // e.g., ARRAY_AGG(DISTINCT name ORDER BY name LIMIT 10)
-                        let order_by_span = if let Some(limit_tok) = self.peek() {
-                            if matches!(limit_tok.kind, TokenKind::Keyword(Keyword::Limit)) {
-                                let _limit =
-                                    self.advance().expect_invariant("LIMIT keyword after peek");
-                                // Parse the limit value expression
-                                if let Some(val_tok) = self.peek() {
-                                    if !matches!(
-                                        val_tok.kind,
-                                        TokenKind::Punctuation(crate::lexer::Punctuation::RParen)
-                                    ) {
-                                        let limit_val =
-                                            self.advance().expect_invariant("LIMIT value");
-                                        Some(Span {
-                                            start: order_by_start,
-                                            end: limit_val.span.end,
-                                        })
-                                    } else {
-                                        Some(Span {
-                                            start: order_by_start,
-                                            end: _limit.span.end,
-                                        })
-                                    }
-                                } else {
-                                    Some(Span {
-                                        start: order_by_start,
-                                        end: _limit.span.end,
-                                    })
-                                }
-                            } else {
-                                order_by_span
-                            }
-                        } else {
-                            order_by_span
-                        };
+                        // BigQuery `LIMIT n` after the ordering:
+                        // ARRAY_AGG(DISTINCT name ORDER BY name LIMIT 10).
+                        if limit.is_none() {
+                            limit = self.parse_call_limit()?;
+                        }
 
                         // MySQL GROUP_CONCAT `SEPARATOR 'str'` after in-args
                         // ORDER BY: GROUP_CONCAT(x ORDER BY x SEPARATOR '|').
@@ -792,6 +957,9 @@ impl<'a> Parser<'a> {
                                 Some(order_items)
                             },
                             separator_span,
+                            having_extreme,
+                            null_handling: null_handling_ast,
+                            limit,
                             within_group,
                             filter,
                             span: func_span,
@@ -901,6 +1069,9 @@ impl<'a> Parser<'a> {
                             order_by_span: None,
                             inline_order_by: None,
                             separator_span,
+                            having_extreme,
+                            null_handling: null_handling_ast,
+                            limit,
                             within_group,
                             filter,
                             span: func_span,
@@ -1049,8 +1220,14 @@ impl<'a> Parser<'a> {
                 }
             } else if self.can_be_identifier_token(tok) {
                 let next = self.peek_ahead(1);
+                // `name => value`, or PostgreSQL's older `name := value`.
                 let is_named_arrow = next.is_some_and(|t| {
-                    matches!(t.kind, TokenKind::Operator(crate::lexer::Operator::EqGt))
+                    matches!(
+                        t.kind,
+                        TokenKind::Operator(
+                            crate::lexer::Operator::EqGt | crate::lexer::Operator::ColonEq
+                        )
+                    )
                 });
                 let is_lambda_arrow = next.is_some_and(|t| {
                     matches!(
@@ -1064,9 +1241,10 @@ impl<'a> Parser<'a> {
                     let name_tok = self
                         .advance()
                         .ok_or_eof(self.current_span(), vec!["identifier".to_string()])?;
-                    let arrow_tok = self
-                        .advance()
-                        .ok_or_eof(self.current_span(), vec!["=>".to_string()])?;
+                    let arrow_tok = self.advance().ok_or_eof(
+                        self.current_span(),
+                        vec!["=>".to_string(), ":=".to_string()],
+                    )?;
                     // A literal given to a name that names a secret
                     // (`password => '…'`) is one.
                     if crate::secrets::is_secret_name(name_tok.lexeme(self.source)) {
@@ -1440,6 +1618,51 @@ impl<'a> Parser<'a> {
                 TokenKind::Punctuation(Punctuation::Comma | Punctuation::RParen)
                     | TokenKind::Keyword(Keyword::As)
             )
+        })
+    }
+
+    /// The argument at the current token where the dialect says it names a
+    /// relation the table function `function` reads at `position`, written
+    /// with no `TABLE` (Snowflake `ERROR_TABLE(t)`, `DIRECTORY(@stage)`):
+    /// the name, as a table argument, up to the call's next `,` or `)`.
+    /// `None`, consuming nothing, for any other argument.
+    fn relation_argument(
+        &mut self,
+        function: Span,
+        position: usize,
+    ) -> Option<crate::ast::AstFunctionArg> {
+        use crate::lexer::Punctuation;
+        let name = self
+            .source
+            .get(function.start as usize..function.end as usize)?;
+        if !self.dialect.names_read_relation(name, position) {
+            return None;
+        }
+        let (next, relation) = match self.stage_name_at(self.idx) {
+            Some(stage) => stage,
+            None => self.object_ref_at(self.idx, self.id_gen.next())?,
+        };
+        let ends = self.tokens.get(next).is_some_and(|t| {
+            matches!(
+                t.kind,
+                TokenKind::Punctuation(Punctuation::Comma | Punctuation::RParen)
+            )
+        });
+        if !ends {
+            return None;
+        }
+        // From the argument's first token: a stage's `@` included.
+        let span = Span {
+            start: self.tokens[self.idx].span.start,
+            end: relation.span.end,
+        };
+        self.idx = next;
+        Some(crate::ast::AstFunctionArg::Table {
+            table_keyword: None,
+            name: Box::new(relation),
+            partition_by: Vec::new(),
+            order_by: Vec::new(),
+            span,
         })
     }
 
@@ -2393,6 +2616,25 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// BigQuery `LIMIT n` inside an aggregate call's parentheses, where the
+    /// current token is `LIMIT`.
+    fn parse_call_limit(&mut self) -> ParseResult<Option<Box<crate::ast::AstCallLimit>>> {
+        let Some(start) = self
+            .peek()
+            .filter(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::Limit)))
+            .map(|tok| tok.span.start)
+        else {
+            return Ok(None);
+        };
+        self.advance(); // LIMIT
+        let value = self.parse_add_expr_in_mode()?;
+        let span = Span {
+            start,
+            end: value.span().end,
+        };
+        Ok(Some(Box::new(crate::ast::AstCallLimit { value, span })))
+    }
+
     /// Parse optional IGNORE NULLS / RESPECT NULLS clause for window functions
     /// Returns Some((is_ignore, span, ignore_respect_token_id, nulls_token_id))
     fn parse_null_handling(
@@ -2881,6 +3123,111 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A window frame of `kind`, its keyword at the cursor: `<kind> <bound>`
+    /// or `<kind> BETWEEN <bound> AND <bound>`, then an optional `EXCLUDE …`.
+    /// `None` where the text is no frame.
+    fn window_frame(
+        &mut self,
+        kind: crate::ast::AstWindowFrameKind,
+    ) -> Option<crate::ast::AstWindowFrame> {
+        let kind_span = self.advance()?.span;
+        let (between_span, start, and_span, end) = if self.word_at(self.idx, "BETWEEN") {
+            let between_span = self.advance()?.span;
+            let start = self.frame_bound()?;
+            if !self.word_at(self.idx, "AND") {
+                return None;
+            }
+            let and_span = self.advance()?.span;
+            let end = self.frame_bound()?;
+            (Some(between_span), start, Some(and_span), Some(end))
+        } else {
+            (None, self.frame_bound()?, None, None)
+        };
+        let exclusion = self.frame_exclusion();
+        Some(crate::ast::AstWindowFrame {
+            node_id: self.id_gen.next(),
+            kind_span,
+            kind,
+            between_span,
+            start,
+            and_span,
+            end,
+            exclusion,
+        })
+    }
+
+    /// A frame bound at the cursor: `UNBOUNDED { PRECEDING | FOLLOWING }`,
+    /// `CURRENT ROW`, or an offset (a literal, a parameter, an interval or
+    /// another expression) then `PRECEDING` or `FOLLOWING`.
+    fn frame_bound(&mut self) -> Option<crate::ast::AstFrameBound> {
+        use crate::ast::AstFrameBoundKind;
+        let start = self.peek()?.span.start;
+        let direction = |parser: &Self, preceding, following| {
+            if parser.word_at(parser.idx, "PRECEDING") {
+                Some(preceding)
+            } else if parser.word_at(parser.idx, "FOLLOWING") {
+                Some(following)
+            } else {
+                None
+            }
+        };
+        let (kind, value) = if self.word_at(self.idx, "UNBOUNDED") {
+            self.advance()?;
+            let kind = direction(
+                self,
+                AstFrameBoundKind::UnboundedPreceding,
+                AstFrameBoundKind::UnboundedFollowing,
+            )?;
+            (kind, None)
+        } else if self.word_at(self.idx, "CURRENT") {
+            self.advance()?;
+            if !self.word_at(self.idx, "ROW") {
+                return None;
+            }
+            (AstFrameBoundKind::CurrentRow, None)
+        } else {
+            let value = self.parse_expr().ok()?;
+            let kind = direction(
+                self,
+                AstFrameBoundKind::Preceding,
+                AstFrameBoundKind::Following,
+            )?;
+            (kind, Some(Box::new(value)))
+        };
+        let end = self.advance()?.span.end;
+        Some(crate::ast::AstFrameBound {
+            node_id: self.id_gen.next(),
+            kind,
+            value,
+            span: Span { start, end },
+        })
+    }
+
+    /// `EXCLUDE { CURRENT ROW | GROUP | TIES | NO OTHERS }` at the cursor.
+    fn frame_exclusion(&mut self) -> Option<crate::ast::AstFrameExclusion> {
+        use crate::ast::AstFrameExclusionKind;
+        if !self.word_at(self.idx, "EXCLUDE") {
+            return None;
+        }
+        let (kind, words) = [
+            (AstFrameExclusionKind::CurrentRow, &["CURRENT", "ROW"][..]),
+            (AstFrameExclusionKind::Group, &["GROUP"][..]),
+            (AstFrameExclusionKind::Ties, &["TIES"][..]),
+            (AstFrameExclusionKind::NoOthers, &["NO", "OTHERS"][..]),
+        ]
+        .into_iter()
+        .find(|(_, words)| self.words_end(self.idx + 1, words).is_some())?;
+        let start = self.advance()?.span.start;
+        let mut end = start;
+        for _ in words {
+            end = self.advance()?.span.end;
+        }
+        Some(crate::ast::AstFrameExclusion {
+            kind,
+            span: Span { start, end },
+        })
+    }
+
     /// [`Self::parse_parenthesized_window_spec`]; `None` where the text
     /// after the `(` is no specification or no `)` ends it.
     fn window_spec_in_parens(
@@ -2978,613 +3325,21 @@ impl<'a> Parser<'a> {
                     }
                 }
                 TokenKind::Keyword(Keyword::Rows) => {
-                    let rows_tok = self.advance()?;
-                    let rows_span = rows_tok.span;
-
-                    // Check if next token is BETWEEN or a shorthand bound
-                    let next_tok = self.peek();
-                    let has_between = next_tok
-                        .is_some_and(|t| t.lexeme(self.source).eq_ignore_ascii_case("BETWEEN"));
-
-                    if has_between {
-                        // Full syntax: ROWS BETWEEN <start> AND <end>
-                        let between_tok = self.advance()?;
-                        let between_span = between_tok.span;
-
-                        // Parse start bound: UNBOUNDED PRECEDING | N PRECEDING | CURRENT ROW
-                        let start_bound = if let Some(first_tok) = self.peek() {
-                            if matches!(first_tok.kind, TokenKind::Keyword(Keyword::Unbounded))
-                                || first_tok
-                                    .lexeme(self.source)
-                                    .eq_ignore_ascii_case("UNBOUNDED")
-                            {
-                                // UNBOUNDED PRECEDING
-                                let unbounded_tok = self.advance()?;
-                                let prec_tok = self.advance()?;
-                                let is_prec =
-                                    matches!(prec_tok.kind, TokenKind::Keyword(Keyword::Preceding))
-                                        || prec_tok
-                                            .lexeme(self.source)
-                                            .eq_ignore_ascii_case("PRECEDING");
-                                if !is_prec {
-                                    break;
-                                }
-                                crate::ast::AstFrameBound {
-                                    node_id: self.id_gen.next(),
-                                    kind: crate::ast::AstFrameBoundKind::UnboundedPreceding,
-                                    value: None,
-                                    span: Span {
-                                        start: unbounded_tok.span.start,
-                                        end: prec_tok.span.end,
-                                    },
-                                }
-                            } else if matches!(first_tok.kind, TokenKind::Keyword(Keyword::Current))
-                                || first_tok
-                                    .lexeme(self.source)
-                                    .eq_ignore_ascii_case("CURRENT")
-                            {
-                                // CURRENT ROW
-                                let current_tok = self.advance()?;
-                                let row_tok = self.advance()?;
-                                let is_row =
-                                    matches!(row_tok.kind, TokenKind::Keyword(Keyword::Row))
-                                        || row_tok.lexeme(self.source).eq_ignore_ascii_case("ROW");
-                                if !is_row {
-                                    break;
-                                }
-                                crate::ast::AstFrameBound {
-                                    node_id: self.id_gen.next(),
-                                    kind: crate::ast::AstFrameBoundKind::CurrentRow,
-                                    value: None,
-                                    span: Span {
-                                        start: current_tok.span.start,
-                                        end: row_tok.span.end,
-                                    },
-                                }
-                            } else if matches!(first_tok.kind, TokenKind::Literal { .. }) {
-                                // N PRECEDING or N FOLLOWING
-                                let value_expr = match self.parse_expr() {
-                                    Ok(e) => e,
-                                    Err(_) => break,
-                                };
-                                let value_span_start = value_expr.span().start;
-                                if let Some(dir_tok) = self.advance() {
-                                    if matches!(
-                                        dir_tok.kind,
-                                        TokenKind::Keyword(Keyword::Preceding)
-                                    ) || dir_tok
-                                        .lexeme(self.source)
-                                        .eq_ignore_ascii_case("PRECEDING")
-                                    {
-                                        crate::ast::AstFrameBound {
-                                            node_id: self.id_gen.next(),
-                                            kind: crate::ast::AstFrameBoundKind::Preceding,
-                                            value: Some(Box::new(value_expr)),
-                                            span: Span {
-                                                start: value_span_start,
-                                                end: dir_tok.span.end,
-                                            },
-                                        }
-                                    } else if matches!(
-                                        dir_tok.kind,
-                                        TokenKind::Keyword(Keyword::Following)
-                                    ) || dir_tok
-                                        .lexeme(self.source)
-                                        .eq_ignore_ascii_case("FOLLOWING")
-                                    {
-                                        crate::ast::AstFrameBound {
-                                            node_id: self.id_gen.next(),
-                                            kind: crate::ast::AstFrameBoundKind::Following,
-                                            value: Some(Box::new(value_expr)),
-                                            span: Span {
-                                                start: value_span_start,
-                                                end: dir_tok.span.end,
-                                            },
-                                        }
-                                    } else {
-                                        break;
-                                    }
-                                } else {
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break;
-                        };
-
-                        // Parse AND
-                        let and_tok = self.advance()?;
-                        let and_span = and_tok.span;
-                        if !and_tok.lexeme(self.source).eq_ignore_ascii_case("AND") {
-                            break;
-                        }
-
-                        // Parse end bound: CURRENT ROW | N FOLLOWING | UNBOUNDED FOLLOWING
-                        let end_bound = if let Some(end_tok) = self.peek() {
-                            if matches!(end_tok.kind, TokenKind::Keyword(Keyword::Current))
-                                || end_tok.lexeme(self.source).eq_ignore_ascii_case("CURRENT")
-                            {
-                                // CURRENT ROW
-                                let current_tok = self.advance()?;
-                                let row_tok = self.advance()?;
-                                let is_row =
-                                    matches!(row_tok.kind, TokenKind::Keyword(Keyword::Row))
-                                        || row_tok.lexeme(self.source).eq_ignore_ascii_case("ROW");
-                                if !is_row {
-                                    break;
-                                }
-                                crate::ast::AstFrameBound {
-                                    node_id: self.id_gen.next(),
-                                    kind: crate::ast::AstFrameBoundKind::CurrentRow,
-                                    value: None,
-                                    span: Span {
-                                        start: current_tok.span.start,
-                                        end: row_tok.span.end,
-                                    },
-                                }
-                            } else if matches!(end_tok.kind, TokenKind::Keyword(Keyword::Unbounded))
-                                || end_tok
-                                    .lexeme(self.source)
-                                    .eq_ignore_ascii_case("UNBOUNDED")
-                            {
-                                // UNBOUNDED FOLLOWING
-                                let unbounded_tok = self.advance()?;
-                                let foll_tok = self.advance()?;
-                                let is_foll =
-                                    matches!(foll_tok.kind, TokenKind::Keyword(Keyword::Following))
-                                        || foll_tok
-                                            .lexeme(self.source)
-                                            .eq_ignore_ascii_case("FOLLOWING");
-                                if !is_foll {
-                                    break;
-                                }
-                                crate::ast::AstFrameBound {
-                                    node_id: self.id_gen.next(),
-                                    kind: crate::ast::AstFrameBoundKind::UnboundedFollowing,
-                                    value: None,
-                                    span: Span {
-                                        start: unbounded_tok.span.start,
-                                        end: foll_tok.span.end,
-                                    },
-                                }
-                            } else if matches!(end_tok.kind, TokenKind::Literal { .. }) {
-                                // N FOLLOWING
-                                let value_expr = match self.parse_expr() {
-                                    Ok(e) => e,
-                                    Err(_) => break,
-                                };
-                                let value_span_start = value_expr.span().start;
-                                let foll_tok = self.advance()?;
-                                let is_foll =
-                                    matches!(foll_tok.kind, TokenKind::Keyword(Keyword::Following))
-                                        || foll_tok
-                                            .lexeme(self.source)
-                                            .eq_ignore_ascii_case("FOLLOWING");
-                                if !is_foll {
-                                    break;
-                                }
-                                crate::ast::AstFrameBound {
-                                    node_id: self.id_gen.next(),
-                                    kind: crate::ast::AstFrameBoundKind::Following,
-                                    value: Some(Box::new(value_expr)),
-                                    span: Span {
-                                        start: value_span_start,
-                                        end: foll_tok.span.end,
-                                    },
-                                }
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break;
-                        };
-
-                        frame_opt = Some(crate::ast::AstWindowFrame {
-                            node_id: self.id_gen.next(),
-                            kind_span: rows_span,
-                            kind: crate::ast::AstWindowFrameKind::Rows,
-                            between_span: Some(between_span),
-                            start: start_bound,
-                            and_span: Some(and_span),
-                            end: Some(end_bound),
-                        });
-                    } else {
-                        // Shorthand syntax: ROWS UNBOUNDED PRECEDING | ROWS N PRECEDING | ROWS CURRENT ROW
-                        // Parse the single bound
-                        let bound = if let Some(tok) = self.peek() {
-                            if matches!(tok.kind, TokenKind::Keyword(Keyword::Unbounded))
-                                || tok.lexeme(self.source).eq_ignore_ascii_case("UNBOUNDED")
-                            {
-                                let unbounded_tok = self.advance()?;
-                                let prec_tok = self.advance()?;
-                                if !matches!(prec_tok.kind, TokenKind::Keyword(Keyword::Preceding))
-                                    && !prec_tok
-                                        .lexeme(self.source)
-                                        .eq_ignore_ascii_case("PRECEDING")
-                                {
-                                    break;
-                                }
-                                crate::ast::AstFrameBound {
-                                    node_id: self.id_gen.next(),
-                                    kind: crate::ast::AstFrameBoundKind::UnboundedPreceding,
-                                    value: None,
-                                    span: Span {
-                                        start: unbounded_tok.span.start,
-                                        end: prec_tok.span.end,
-                                    },
-                                }
-                            } else if matches!(tok.kind, TokenKind::Keyword(Keyword::Current))
-                                || tok.lexeme(self.source).eq_ignore_ascii_case("CURRENT")
-                            {
-                                let current_tok = self.advance()?;
-                                let row_tok = self.advance()?;
-                                if !matches!(row_tok.kind, TokenKind::Keyword(Keyword::Row))
-                                    && !row_tok.lexeme(self.source).eq_ignore_ascii_case("ROW")
-                                {
-                                    break;
-                                }
-                                crate::ast::AstFrameBound {
-                                    node_id: self.id_gen.next(),
-                                    kind: crate::ast::AstFrameBoundKind::CurrentRow,
-                                    value: None,
-                                    span: Span {
-                                        start: current_tok.span.start,
-                                        end: row_tok.span.end,
-                                    },
-                                }
-                            } else if matches!(tok.kind, TokenKind::Literal { .. }) {
-                                let value_expr = match self.parse_expr() {
-                                    Ok(e) => e,
-                                    Err(_) => break,
-                                };
-                                let value_span_start = value_expr.span().start;
-                                let dir_tok = self.advance()?;
-                                if matches!(dir_tok.kind, TokenKind::Keyword(Keyword::Preceding))
-                                    || dir_tok
-                                        .lexeme(self.source)
-                                        .eq_ignore_ascii_case("PRECEDING")
-                                {
-                                    crate::ast::AstFrameBound {
-                                        node_id: self.id_gen.next(),
-                                        kind: crate::ast::AstFrameBoundKind::Preceding,
-                                        value: Some(Box::new(value_expr)),
-                                        span: Span {
-                                            start: value_span_start,
-                                            end: dir_tok.span.end,
-                                        },
-                                    }
-                                } else {
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break;
-                        };
-
-                        frame_opt = Some(crate::ast::AstWindowFrame {
-                            node_id: self.id_gen.next(),
-                            kind_span: rows_span,
-                            kind: crate::ast::AstWindowFrameKind::Rows,
-                            between_span: None,
-                            start: bound,
-                            and_span: None,
-                            end: None,
-                        });
+                    match self.window_frame(crate::ast::AstWindowFrameKind::Rows) {
+                        Some(frame) => frame_opt = Some(frame),
+                        None => break,
                     }
                 }
                 TokenKind::Keyword(Keyword::Range) => {
-                    let range_tok = self.advance()?;
-                    let range_span = range_tok.span;
-
-                    // Check if next token is BETWEEN or a shorthand bound
-                    let next_tok = self.peek();
-                    let has_between = next_tok
-                        .is_some_and(|t| t.lexeme(self.source).eq_ignore_ascii_case("BETWEEN"));
-
-                    if has_between {
-                        // Full syntax: RANGE BETWEEN <start> AND <end>
-                        let between_tok = self.advance()?;
-                        let between_span = between_tok.span;
-
-                        // Parse start bound - same logic as ROWS but handle INTERVAL expressions
-                        let start_bound = if let Some(first_tok) = self.peek() {
-                            if matches!(first_tok.kind, TokenKind::Keyword(Keyword::Unbounded))
-                                || first_tok
-                                    .lexeme(self.source)
-                                    .eq_ignore_ascii_case("UNBOUNDED")
-                            {
-                                // UNBOUNDED PRECEDING
-                                let unbounded_tok = self.advance()?;
-                                let prec_tok = self.advance()?;
-                                let is_prec =
-                                    matches!(prec_tok.kind, TokenKind::Keyword(Keyword::Preceding))
-                                        || prec_tok
-                                            .lexeme(self.source)
-                                            .eq_ignore_ascii_case("PRECEDING");
-                                if !is_prec {
-                                    break;
-                                }
-                                crate::ast::AstFrameBound {
-                                    node_id: self.id_gen.next(),
-                                    kind: crate::ast::AstFrameBoundKind::UnboundedPreceding,
-                                    value: None,
-                                    span: Span {
-                                        start: unbounded_tok.span.start,
-                                        end: prec_tok.span.end,
-                                    },
-                                }
-                            } else if matches!(first_tok.kind, TokenKind::Keyword(Keyword::Current))
-                                || first_tok
-                                    .lexeme(self.source)
-                                    .eq_ignore_ascii_case("CURRENT")
-                            {
-                                // CURRENT ROW
-                                let current_tok = self.advance()?;
-                                let row_tok = self.advance()?;
-                                let is_row =
-                                    matches!(row_tok.kind, TokenKind::Keyword(Keyword::Row))
-                                        || row_tok.lexeme(self.source).eq_ignore_ascii_case("ROW");
-                                if !is_row {
-                                    break;
-                                }
-                                crate::ast::AstFrameBound {
-                                    node_id: self.id_gen.next(),
-                                    kind: crate::ast::AstFrameBoundKind::CurrentRow,
-                                    value: None,
-                                    span: Span {
-                                        start: current_tok.span.start,
-                                        end: row_tok.span.end,
-                                    },
-                                }
-                            } else {
-                                // INTERVAL '...' DAY/HOUR/etc PRECEDING/FOLLOWING or numeric N PRECEDING/FOLLOWING
-                                let value_expr = match self.parse_expr() {
-                                    Ok(e) => e,
-                                    Err(_) => break,
-                                };
-                                let value_span_start = value_expr.span().start;
-
-                                // Check for PRECEDING or FOLLOWING
-                                if let Some(dir_tok) = self.advance() {
-                                    if matches!(
-                                        dir_tok.kind,
-                                        TokenKind::Keyword(Keyword::Preceding)
-                                    ) || dir_tok
-                                        .lexeme(self.source)
-                                        .eq_ignore_ascii_case("PRECEDING")
-                                    {
-                                        crate::ast::AstFrameBound {
-                                            node_id: self.id_gen.next(),
-                                            kind: crate::ast::AstFrameBoundKind::Preceding,
-                                            value: Some(Box::new(value_expr)),
-                                            span: Span {
-                                                start: value_span_start,
-                                                end: dir_tok.span.end,
-                                            },
-                                        }
-                                    } else if matches!(
-                                        dir_tok.kind,
-                                        TokenKind::Keyword(Keyword::Following)
-                                    ) || dir_tok
-                                        .lexeme(self.source)
-                                        .eq_ignore_ascii_case("FOLLOWING")
-                                    {
-                                        crate::ast::AstFrameBound {
-                                            node_id: self.id_gen.next(),
-                                            kind: crate::ast::AstFrameBoundKind::Following,
-                                            value: Some(Box::new(value_expr)),
-                                            span: Span {
-                                                start: value_span_start,
-                                                end: dir_tok.span.end,
-                                            },
-                                        }
-                                    } else {
-                                        break;
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                        } else {
-                            break;
-                        };
-
-                        // Parse AND
-                        let and_tok = self.advance()?;
-                        let and_span = and_tok.span;
-                        if !and_tok.lexeme(self.source).eq_ignore_ascii_case("AND") {
-                            break;
-                        }
-
-                        // Parse end bound
-                        let end_bound = if let Some(end_tok) = self.peek() {
-                            if matches!(end_tok.kind, TokenKind::Keyword(Keyword::Current))
-                                || end_tok.lexeme(self.source).eq_ignore_ascii_case("CURRENT")
-                            {
-                                // CURRENT ROW
-                                let current_tok = self.advance()?;
-                                let row_tok = self.advance()?;
-                                let is_row =
-                                    matches!(row_tok.kind, TokenKind::Keyword(Keyword::Row))
-                                        || row_tok.lexeme(self.source).eq_ignore_ascii_case("ROW");
-                                if !is_row {
-                                    break;
-                                }
-                                crate::ast::AstFrameBound {
-                                    node_id: self.id_gen.next(),
-                                    kind: crate::ast::AstFrameBoundKind::CurrentRow,
-                                    value: None,
-                                    span: Span {
-                                        start: current_tok.span.start,
-                                        end: row_tok.span.end,
-                                    },
-                                }
-                            } else if matches!(end_tok.kind, TokenKind::Keyword(Keyword::Unbounded))
-                                || end_tok
-                                    .lexeme(self.source)
-                                    .eq_ignore_ascii_case("UNBOUNDED")
-                            {
-                                // UNBOUNDED FOLLOWING
-                                let unbounded_tok = self.advance()?;
-                                let foll_tok = self.advance()?;
-                                let is_foll =
-                                    matches!(foll_tok.kind, TokenKind::Keyword(Keyword::Following))
-                                        || foll_tok
-                                            .lexeme(self.source)
-                                            .eq_ignore_ascii_case("FOLLOWING");
-                                if !is_foll {
-                                    break;
-                                }
-                                crate::ast::AstFrameBound {
-                                    node_id: self.id_gen.next(),
-                                    kind: crate::ast::AstFrameBoundKind::UnboundedFollowing,
-                                    value: None,
-                                    span: Span {
-                                        start: unbounded_tok.span.start,
-                                        end: foll_tok.span.end,
-                                    },
-                                }
-                            } else {
-                                // INTERVAL '...' DAY/HOUR/etc FOLLOWING or N FOLLOWING
-                                let value_expr = match self.parse_expr() {
-                                    Ok(e) => e,
-                                    Err(_) => break,
-                                };
-                                let value_span_start = value_expr.span().start;
-                                let foll_tok = self.advance()?;
-                                let is_foll =
-                                    matches!(foll_tok.kind, TokenKind::Keyword(Keyword::Following))
-                                        || foll_tok
-                                            .lexeme(self.source)
-                                            .eq_ignore_ascii_case("FOLLOWING");
-                                if !is_foll {
-                                    break;
-                                }
-                                crate::ast::AstFrameBound {
-                                    node_id: self.id_gen.next(),
-                                    kind: crate::ast::AstFrameBoundKind::Following,
-                                    value: Some(Box::new(value_expr)),
-                                    span: Span {
-                                        start: value_span_start,
-                                        end: foll_tok.span.end,
-                                    },
-                                }
-                            }
-                        } else {
-                            break;
-                        };
-
-                        frame_opt = Some(crate::ast::AstWindowFrame {
-                            node_id: self.id_gen.next(),
-                            kind_span: range_span,
-                            kind: crate::ast::AstWindowFrameKind::Range,
-                            between_span: Some(between_span),
-                            start: start_bound,
-                            and_span: Some(and_span),
-                            end: Some(end_bound),
-                        });
-                    } else {
-                        // Shorthand syntax: RANGE <single_bound>
-                        // This is shorthand for: RANGE BETWEEN <bound> AND CURRENT ROW
-                        let bound = if let Some(first_tok) = self.peek() {
-                            if matches!(first_tok.kind, TokenKind::Keyword(Keyword::Unbounded))
-                                || first_tok
-                                    .lexeme(self.source)
-                                    .eq_ignore_ascii_case("UNBOUNDED")
-                            {
-                                // UNBOUNDED PRECEDING
-                                let unbounded_tok = self.advance()?;
-                                let prec_tok = self.advance()?;
-                                let is_prec =
-                                    matches!(prec_tok.kind, TokenKind::Keyword(Keyword::Preceding))
-                                        || prec_tok
-                                            .lexeme(self.source)
-                                            .eq_ignore_ascii_case("PRECEDING");
-                                if !is_prec {
-                                    break;
-                                }
-                                crate::ast::AstFrameBound {
-                                    node_id: self.id_gen.next(),
-                                    kind: crate::ast::AstFrameBoundKind::UnboundedPreceding,
-                                    value: None,
-                                    span: Span {
-                                        start: unbounded_tok.span.start,
-                                        end: prec_tok.span.end,
-                                    },
-                                }
-                            } else if matches!(first_tok.kind, TokenKind::Keyword(Keyword::Current))
-                                || first_tok
-                                    .lexeme(self.source)
-                                    .eq_ignore_ascii_case("CURRENT")
-                            {
-                                // CURRENT ROW
-                                let current_tok = self.advance()?;
-                                let row_tok = self.advance()?;
-                                let is_row =
-                                    matches!(row_tok.kind, TokenKind::Keyword(Keyword::Row))
-                                        || row_tok.lexeme(self.source).eq_ignore_ascii_case("ROW");
-                                if !is_row {
-                                    break;
-                                }
-                                crate::ast::AstFrameBound {
-                                    node_id: self.id_gen.next(),
-                                    kind: crate::ast::AstFrameBoundKind::CurrentRow,
-                                    value: None,
-                                    span: Span {
-                                        start: current_tok.span.start,
-                                        end: row_tok.span.end,
-                                    },
-                                }
-                            } else {
-                                // INTERVAL '...' DAY/HOUR/etc PRECEDING or N PRECEDING
-                                let value_expr = match self.parse_expr() {
-                                    Ok(e) => e,
-                                    Err(_) => break,
-                                };
-                                let value_span_start = value_expr.span().start;
-
-                                // Check for PRECEDING
-                                if let Some(dir_tok) = self.advance() {
-                                    if matches!(
-                                        dir_tok.kind,
-                                        TokenKind::Keyword(Keyword::Preceding)
-                                    ) || dir_tok
-                                        .lexeme(self.source)
-                                        .eq_ignore_ascii_case("PRECEDING")
-                                    {
-                                        crate::ast::AstFrameBound {
-                                            node_id: self.id_gen.next(),
-                                            kind: crate::ast::AstFrameBoundKind::Preceding,
-                                            value: Some(Box::new(value_expr)),
-                                            span: Span {
-                                                start: value_span_start,
-                                                end: dir_tok.span.end,
-                                            },
-                                        }
-                                    } else {
-                                        break;
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                        } else {
-                            break;
-                        };
-
-                        frame_opt = Some(crate::ast::AstWindowFrame {
-                            node_id: self.id_gen.next(),
-                            kind_span: range_span,
-                            kind: crate::ast::AstWindowFrameKind::Range,
-                            between_span: None, // Shorthand has no BETWEEN
-                            start: bound,
-                            and_span: None, // Shorthand has no AND
-                            end: None,      // Shorthand has no explicit end (implicit CURRENT ROW)
-                        });
+                    match self.window_frame(crate::ast::AstWindowFrameKind::Range) {
+                        Some(frame) => frame_opt = Some(frame),
+                        None => break,
+                    }
+                }
+                TokenKind::Identifier { .. } if self.word_at(self.idx, "GROUPS") => {
+                    match self.window_frame(crate::ast::AstWindowFrameKind::Groups) {
+                        Some(frame) => frame_opt = Some(frame),
+                        None => break,
                     }
                 }
                 _ => break,

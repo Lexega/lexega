@@ -9,10 +9,8 @@
 //! `derive_facts_from_external_data_source_plan` folds into the public
 //! `StatementFacts.ddl.external_data_source` carrier.
 //!
-//! Carries neutral recognition primitives only — the location URI scheme,
-//! the typed TYPE class, whether a credential is referenced, and PUSHDOWN.
-//! The raw LOCATION literal is dropped at the AST→IR boundary because
-//! PolyBase connection strings can embed credentials.
+//! Carries the LOCATION literal and its URI scheme, the typed TYPE class,
+//! whether a credential is referenced, and PUSHDOWN.
 
 use super::ddl_plan::CreateDisposition;
 use crate::ast::types::{
@@ -37,6 +35,9 @@ pub struct ExternalDataSourcePlan {
     pub disposition: CreateDisposition,
     /// True when a LOCATION clause is present.
     pub location_present: bool,
+    /// The LOCATION literal, quotes included: the endpoint the source
+    /// stands for.
+    pub location: Option<Span>,
     /// Lowercased URI scheme of the LOCATION value (`hdfs`, `wasbs`, …).
     pub location_scheme: Option<String>,
     /// Typed TYPE class, when one of the documented values is named.
@@ -80,6 +81,7 @@ pub fn lower_create_external_data_source_to_plan(
         name_span: s.name_span,
         disposition: CreateDisposition::of(s.or_clause, s.if_not_exists),
         location_present: s.location.is_some(),
+        location: s.location,
         location_scheme: location_scheme(s.location, source),
         source_type: s.source_type.map(lower_source_type),
         credential_present: s.credential_present,
@@ -105,6 +107,7 @@ pub fn lower_alter_external_data_source_to_plan(
         // ALTER carries neither modifier.
         disposition: CreateDisposition::Create,
         location_present: s.location.is_some(),
+        location: s.location,
         location_scheme: location_scheme(s.location, source),
         source_type: s.source_type.map(lower_source_type),
         credential_present: s.credential_present,

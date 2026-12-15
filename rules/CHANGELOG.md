@@ -3,6 +3,122 @@
 The rule corpus is versioned in lockstep with the Lexega engine. Entries
 describe rules added, removed or renamed, and changes in what a rule matches.
 
+## 3.3.0
+
+**Added.** Seven new rules. Lexega now has 1,038 built-in rules: 103 critical, 100 high, 322 medium, 204 low and 309 info.
+
+*Critical*
+- `MSSQL-OLE-AUTOMATION`: `EXEC sp_OACreate 'WScript.Shell', @o OUT`. It also fires on `sp_OAMethod`, `sp_OAGetProperty` and `sp_OASetProperty`. A COM object such as `WScript.Shell` runs operating-system commands as the SQL Server service account.
+
+*High*
+- `DBX-TBL-HISTORY-TRUNC`: `ALTER TABLE t DROP FEATURE deletionVectors TRUNCATE HISTORY`, which removes the table's history older than 24 hours. It checks the new `ddl.table.history_truncated`.
+
+*Medium*
+- `DML-MERGE-WHEN-RANDOM`: `MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND rand() < 0.5 THEN DELETE`. The call is a `query.function_calls` entry at site `merge_when`.
+- `DBX-RECIPIENT-OWNER-CHG` and `DBX-PROVIDER-OWNER-CHG`: ``ALTER RECIPIENT other_org SET OWNER TO `dana@partner.example` `` and the same `ALTER PROVIDER`. Both statements now give the new owner in `ddl.new_owner`.
+- `DBX-REFRESH-FULL`: `REFRESH STREAMING TABLE st FULL`, and `REFRESH MATERIALIZED VIEW … FULL`. It checks `ddl.options.full_refresh`.
+
+*Info*
+- `INFO-DBX-VOL-UNDROP`: `UNDROP VOLUME v`.
+
+**Changed.** These built-in rules fire on more or fewer statements than in 3.2, or say more.
+
+**Subqueries.** `query.scopes` now lists the scope of every subquery in an expression. Its kind is `exists_subquery`, `in_subquery`, `scalar_subquery`, `quantified_subquery` (`x > ANY (SELECT …)`) or `function_input_subquery` (`ARRAY(SELECT …)`). A `LATERAL` subquery's scope is `lateral_subquery`, where it was `derived_table`. Every rule that checks `query.scopes` now checks these scopes too. `Q-JOIN-LEFT-FILT` now fires on `SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o LEFT JOIN payments p ON p.order_id = o.id WHERE o.customer_id = c.id AND p.status = 'paid')`.
+- `Q-NULL-NEQ`, `Q-NULL-EQ` and `Q-JOIN-CROSS-CENH` now report a comparison or join inside a subquery once. `SELECT c.id FROM customers c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.note = NULL)` raises `Q-NULL-EQ`.
+- `DML-WRITE-LIMIT-UNORDERED` fires on a `LIMIT` without `ORDER BY` in a subquery of a write, as in `INSERT INTO picked SELECT id FROM s WHERE id IN (SELECT id FROM u LIMIT 10)`. It doesn't fire on a `LIMIT` inside an `EXISTS` subquery.
+- `query.scopes[].joins` now lists a join with a `VALUES` list, with `right_source: values`, a new value. `Q-JOIN-DISTINCT-MASK` doesn't check such a join, so it fires on the same statements as before.
+
+**Quantified subqueries.** `Q-SUBQ-CORR-WHERE` also fires on a correlated `ANY` or `ALL` subquery: `SELECT o.id FROM orders o WHERE o.amount > ANY (SELECT r.amount FROM refunds r WHERE r.customer_id = o.customer_id)`. An expression's `subquery.kind` has three new values: `any`, `all` and `function_input`.
+
+**Clones and `SELECT … INTO`.** `CREATE TABLE … CLONE` is kind `clone_table`, where it was `create_table`. `SNW-TBL-RETENTION-ZERO`, `TBL-REPLACE`, `DBX-TBL-RETENTION-LOW`, `DBX-TBL-LOGRET-LOW`, `DBX-TBL-CLONE-SHALLOW` and `INFO-TBL-CLONE` check the new kind and fire as before. A Databricks `CLONE` with neither `SHALLOW` nor `DEEP` has `ddl.table.clone.kind: deep`, Databricks' default. PostgreSQL, Redshift and SQL Server `SELECT … INTO new_table` is kind `select`, where it was `create_table`. It lists the new table in `query.writes_table` with `access_kind: created`. `DML-WRITE-LIMIT-UNORDERED` now fires on `SELECT TOP 10 id INTO archive FROM dbo.orders`. A custom rule on `kind: create_table` needs `clone_table` or `select` added to match these statements.
+
+**Multi-table inserts.** `TBL-OVERWRITE` fires on Snowflake's `INSERT OVERWRITE ALL INTO a INTO b SELECT id FROM s`. `DML-WRITE-MULTITBL` and `DML-WRITE-XSCHEMA` fire on kind `multi_insert` too. `query.multi_insert.mode` is `all` or `first`. Each of `query.multi_insert.branches` has its `kind` (`when`, `else`, `unconditional`) and `targets`. A branch's `WHEN` condition is a predicate at site `multi_insert_when`.
+
+**Snowflake secrets.** `ddl.secret.properties` lists each property that `CREATE SECRET` or `ALTER SECRET … SET` sets, with its value. `CRED-PWD-LEAK` fires on a secret's `PASSWORD`, `CRED-APIKEY-LEAK` on its `SECRET_STRING` or `OAUTH_REFRESH_TOKEN`, and `CRED-DUMMY-VALUE` where one of them is a dummy value. `CREATE SECRET s TYPE = PASSWORD USERNAME = 'svc' PASSWORD = 'Hunter2!x'` raises `CRED-PWD-LEAK`.
+
+**Connection tokens.** `CRED-APIKEY-LEAK` also fires on a Databricks `CREATE CONNECTION` or `ALTER CONNECTION` that sets `bearer_token` or `client_secret` to a literal in `ddl.connection.options`, as in `CREATE CONNECTION c TYPE HTTP OPTIONS (host 'https://api.example.com', bearer_token '…')`.
+
+**Passwords set, not only written.** `MSSQL-LOGIN-PWD-CHG` and `SNW-USER-PWD-NO-CHANGE` now check `ddl.principal.password_set`, so they fire wherever a statement sets a password. `CREATE USER u PASSWORD = ? MUST_CHANGE_PASSWORD = FALSE` raises `SNW-USER-PWD-NO-CHANGE`. Before, they needed `ddl.principal.password_literal`, a password written in the statement. In a procedure, `ALTER LOGIN app_user WITH PASSWORD = @NewPwd` raises `MSSQL-LOGIN-PWD-CHG`.
+
+**Agent job steps.** `MSSQL-AGENTJOB-CMDEXEC` also fires on a step whose subsystem is `PowerShell` or `ActiveScripting`: `EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @step_name = N's', @subsystem = N'PowerShell', @command = N'Get-Process'`.
+
+**Database Mail.** `dynamic_sql_calls.surface` has a new value, `own_session_argument`. It marks SQL text that a routine runs at once in a session of its own, such as Database Mail's `@query`. `DYNSQL`, `DYNSQL-NO-PARAM`, `PROC-DYNSQL` and `UDF-DYNSQL` fire on it, as they do on `job_step`. In a procedure that runs `SELECT @q = body FROM dbo.jobs`, `EXEC msdb.dbo.sp_send_dbmail @recipients = N'ops@example.com', @query = @q` raises `PROC-DYNSQL`. `MSSQL-DBMAIL-EGRESS` now fires on `@file_attachments` passed by position, the tenth argument (`position: 9`). Before, it checked only from the twelfth argument on.
+
+**Random order.** `DML-WRITE-LIMIT-UNORDERED` also fires where the scope with the `LIMIT` orders its rows by a random call, as in `INSERT INTO t SELECT * FROM s ORDER BY rand() LIMIT 10`. It fires on the same random functions as `DML-MERGE-ON-RANDOM`, such as `newid()`.
+
+**Unknown write targets.** `DML-WRITE-TARGET-UNKNOWN`'s message now says why Lexega can't tell the table: a name computed when the statement runs, a name missing a part the session gives, or files written by path as a table, as in ``INSERT INTO delta.`/mnt/data/out` SELECT * FROM t``. It fires on the same statements as before.
+
+**Predicates.** `Q-PRED-TAUTOLOGY` no longer fires on `(a = 1 AND x = 'v') OR (b = 2 AND x <> 'v')`. `Q-PRED-CONTRA` no longer fires on `k = 2 AND (k = 1 OR a = 1)`.
+
+**C functions.** `MYSQL-UDF-SONAME` (critical) also fires on a PostgreSQL `LANGUAGE C` function, which runs a shared library's code inside the server, as `CREATE FUNCTION add_one(integer) RETURNS integer AS 'add_one_lib', 'add_one' LANGUAGE C` does. Its message names both forms. `ddl.function.loadable_library` gives the object file. The new `ddl.function.link_symbol` gives the symbol, where the statement writes one.
+
+**Removed.** `Q-NONDET` (medium). `Q-AGG-NONDET` and `Q-WIN-NONDET` (medium) now report a non-deterministic aggregate or window function inside a subquery, once. `SELECT c.id, (SELECT MAX(RANDOM()) FROM orders o) AS r FROM customers c` raises `Q-AGG-NONDET`. A policy entry for `Q-NONDET` stops the run with `P010`. An exception for it no longer applies.
+
+**Routine calls.** `script_context.routine_calls` lists each call to a procedure, or to a function that may run statements, with its `name` and `definition`. `definition` is `this_file`, `another_file` (another file you checked with `--cross-script`, which Lexega read first), `read_text` (SQL text the script runs) or `not_found`. With a license key, `reading` says how Lexega read the call: `walked` where it followed the body into the call, `past_depth` or `past_budget` where the call nests too deep or the script is too large to follow, `summarised` where it didn't follow the body, such as for a procedure in another file, `not_run` where the routine runs nothing for the arguments, `body_not_read` where the body is in a language Lexega doesn't read, and `not_found`. Calls to SQL Server's own functions, such as `SERVERPROPERTY('ProductVersion')`, are not listed. Calls to an `xml` value's methods, such as `x.value('.', 'int')`, and to functions written with `sys.`, such as `sys.dm_exec_sql_text(@h)`, are still listed, with `definition: not_found`. This file reports every call to a routine that Lexega doesn't find:
+
+```yaml
+rules:
+  - id: CALL-OUTSIDE
+    risk_level: low
+    message: "Calls a procedure defined outside this file."
+    triggers:
+      script_context.routine_calls:
+        exists:
+          definition: not_found
+```
+
+**Names in MySQL and BigQuery.** Lexega now compares table, view and database names with their case, as both databases do. `sales.Orders` and `sales.orders` are two tables. A rule that compares a `normalized` name with a literal keeps the case too, so `table.name.normalized: orders` no longer matches `Orders` in these dialects. Column names still match in any case.
+
+**New facts on writes.**
+- `query.conflict`: what an `INSERT` does with a row that conflicts with an existing one. `action` is `update_row` for PostgreSQL `ON CONFLICT … DO UPDATE` and MySQL `ON DUPLICATE KEY UPDATE`, `skip_row` for `INSERT IGNORE`, and `replace_row` for `REPLACE INTO`. `target_columns` and `target_constraint` give the conflict target of PostgreSQL's `ON CONFLICT`. `row_alias` gives the name MySQL's `INSERT … AS new` gives the new row. The `WHERE` of `DO UPDATE` is a predicate at site `conflict_update_where`.
+- `query.returns_rows`: true where a write returns rows, with `RETURNING` or with an `OUTPUT` that has no `INTO`.
+- A T-SQL `OUTPUT … INTO` lists its table in `query.writes_table` as `inserted_into`. So `DELETE FROM dbo.orders OUTPUT DELETED.id INTO dbo.audit_ids WHERE id = 1` writes two tables. `query.schemas_touched` counts that table and a created table too.
+- `query.writes_table[].alias` and `query.reads_table[].alias`: the alias a statement gives the table.
+- `query.merge.remove_duplicates`: Redshift's `MERGE … REMOVE DUPLICATES`.
+- `query.written_columns` lists the columns an `INSERT` lists. With a license key, each has the tags of the source column at its position. `Q-FLOW-TAINT-WRITE` now fires on `INSERT INTO t (email) SELECT email FROM …` where the target column lacks the source's tag.
+- `query.insert_schema_evolution`: true for Databricks `INSERT WITH SCHEMA EVOLUTION INTO t …` and for a `COPY INTO` with `COPY_OPTIONS ('mergeSchema' = 'true')`.
+
+**New facts on definitions and expressions.**
+- `ddl.type_definition.properties`: the settings a PostgreSQL base type is defined with, such as its `INPUT` and `OUTPUT` functions in `CREATE TYPE t (INPUT = t_in, OUTPUT = t_out)`.
+- An expression of kind `slice_access` is an array slice, `a[1:2]`, with its `collection`, `lower` and `upper`.
+
+**New facts on tables and views.**
+- `ddl.table.on_commit` (`preserve_rows`, `delete_rows`, `drop`): `CREATE TEMP TABLE scratch (id int) ON COMMIT DROP` has `drop`.
+- `ddl.table.unlogged`, `ddl.table.with_no_data`, `ddl.view.with_no_data`, `ddl.table.durability`, `ddl.table.history_table`, `ddl.table.history_retention`, `ddl.table.row_retention`, `ddl.table.storage_lifecycle_policy`, `ddl.table.rows_moved_remote` and `ddl.table.ignore_duplicate_keys`. A SQL Server table `WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.hist_history, HISTORY_RETENTION_PERIOD = 6 MONTHS))` has `history_table` `dbo.hist_history` and `history_retention` `6 MONTHS`.
+- A column's `data_type` gives its `precision`, `scale`, `length`, `element_type`, `key_type` and `fields`. `numeric(10,2)` has `precision: 10` and `scale: 2`. `data_type.kind` has a new value, `xml`.
+- `ddl.table.columns[].not_null` is also true for a primary-key column and an identity column.
+- `ddl.table.properties` and `ddl.view.properties` list the options a vendor writes as `key = value`, such as Snowflake's `CHANGE_TRACKING = TRUE`, BigQuery's `OPTIONS (…)` and MySQL's `ENCRYPTION = 'Y'`. A BigQuery `description` option also sets the comment. Lexega keeps a value as written. A typed literal keeps its type keyword. An interval, in any written form, sets `value_hours`.
+- `ddl.options.if_not_exists` is now true wherever `CREATE TABLE`, `CREATE TABLE … AS`, `CREATE VIEW` or `CREATE MATERIALIZED VIEW` writes `IF NOT EXISTS`.
+- `ddl.options.cascade` is true where a `DROP` also drops what depends on the table. A bare Snowflake or Databricks `DROP TABLE` has `cascade: true`. `ddl.options.restrict` is true where the database refuses the `DROP` while anything depends on the table. That is where `RESTRICT` is written, and on a bare PostgreSQL or Redshift `DROP TABLE`, their default. A MySQL `DROP` has neither.
+- `ddl.options.like_source`: the table `CREATE TABLE … LIKE` copies.
+- `ddl.view.properties`: the entries of a view's `TBLPROPERTIES (…)` and of `ALTER [MATERIALIZED] VIEW … SET` or `UNSET TBLPROPERTIES`. `DBX-TBL-RETENTION-LOW` and `DBX-TBL-LOGRET-LOW` also fire on `CREATE MATERIALIZED VIEW` and `ALTER MATERIALIZED VIEW`. `DBX-TBL-RESET-ALLOWED` also fires on `ALTER MATERIALIZED VIEW`. `ddl.view.action` has two new values, `set_tbl_properties` and `unset_tbl_properties`.
+
+**New facts on queries.**
+- On each `query.reads_table` entry: `time_travel`, `changes`, `sample`, `resample`, `only`, `partitions`, `options`, `streaming`, `stage` (`path`, `file_format`, `pattern`) and `semantic` for a `SEMANTIC_VIEW`. `SELECT * FROM orders AT (OFFSET => -3600)` has `time_travel.position: at` and `time_travel.point: offset`.
+- On each `query.scopes` entry: `locking`, `result_format`, `select_as`, `privacy`, `modifiers`, `partitioning`, `grouping_sets`, `pivots`, `unpivots`, `match_recognize`, `connect_by`, `limit.percent` and `limit.with_ties`. `SELECT id FROM orders WHERE id = 1 FOR UPDATE NOWAIT` has a `locking` entry with `strength: update` and `wait: nowait`.
+- A CTE's scope kind has `columns`, `materialized`, `search`, `cycle` and `max_recursion`.
+- On each join: `directed`, `read_first`, `hint`, `nearest`, `using_alias` and `keeps_unmatched_left`.
+- On each star: `excluded`, `replacements`, `renames` and `ilike`. `SELECT * EXCLUDE (secret) RENAME (id AS order_id) FROM orders` fills `excluded` and `renames`.
+- On each set operation: `by_name` and `column_mode`.
+- On the statement: `query.assigns_variables`, `query.query_hints` (T-SQL `OPTION (MAXRECURSION 10)`), `query.index_hints` (MySQL `FORCE INDEX (ix_date)`), `query.hints` (optimizer hints written `/*+ … */`) and `query.xml_namespaces`.
+- In expressions: `binary_op.escape` is the `ESCAPE` of a `LIKE`. `binary_op.op` has four regex operators: `matches_regex`, `matches_regex_insensitive` (PostgreSQL's `~*`), `not_matches_regex` and `not_matches_regex_insensitive`. `LIKE ANY (…)` is a `quantified_cmp` with `op: like`. `full_text_search` is SQL Server's `CONTAINS` or `FREETEXT`. A row constructor `(a, b)` is a `tuple`, where it was a `func_call`.
+- On each aggregate: `order_by`, `limit`, `ignore_nulls`, `having_max`, `having_min` and `approximate`. `string_agg(name, ',' ORDER BY name)` has an `order_by`.
+- On each table function: `with_offset`, `with_ordinality`, `columns` and `rows_from`.
+
+**Facts that were wrong.** An aggregate or window function in a select list is a projection of kind `aggregate` or `window`, where it was `column`. `LIMIT ALL` sets no `has_limit`, and neither does an `OFFSET` alone. `ORDER BY 3` refers to the third column of the select list. MySQL's `CROSS JOIN … ON` is an inner join. PostgreSQL's `DISTINCT ON` no longer sets a scope's `has_distinct`, or `query.has_distinct`. A Snowflake or SQL Server CTE is `recursive` only where its body refers to itself.
+
+**New statement kinds.** `drop_routine` is PostgreSQL's `DROP ROUTINE`. `FUNC-DROP` fires on it, and `PROC-DROP` doesn't. `create_statistics`, `alter_statistics` and `drop_statistics` are the statistics statements, with the table in `ddl.statistics.on`. SQL Server's `UPDATE STATISTICS` is `analyze_stmt`. `mssql_receive` is T-SQL `RECEIVE`, `async` is a Snowflake `ASYNC (…)` statement and `pg_create_event_trigger` is PostgreSQL `CREATE EVENT TRIGGER`. `ALTER EXTENSION e DROP TABLE t` is `pg_alter_extension`, no longer `drop_table`.
+
+**Cursors.** A cursor declaration, such as `DECLARE c CURSOR FOR SELECT id FROM orders`, is now kind `declare_cursor`, where it was `select`. It has its query's facts. SQL Server's `SET @c = CURSOR … FOR query` is a cursor declaration too. `declare.cursor` gives the cursor's `name`. Its `held_by` is `variable` for `SET @c = CURSOR`, and `name` otherwise. `options` lists the cursor's options, such as `global`, `scroll_locks` or PostgreSQL's `with_hold`. `updatability` is `read_only`, or `update` with the `columns` of `FOR UPDATE OF`. `INFO-Q-PRED-TEMPORAL` and the SQL Server hint rules `MSSQL-HINT-DIRTYREAD`, `MSSQL-HINT-XLOCK`, `MSSQL-HINT-INDEX`, `MSSQL-HINT-FORCESCAN`, `MSSQL-HINT-FORCESEEK` and `INFO-MSSQL-HINT` check `declare_cursor` too, so they still fire on a cursor's query. `DECLARE c CURSOR FOR SELECT id FROM orders WITH (NOLOCK)` raises `MSSQL-HINT-DIRTYREAD`. A custom rule on `kind: select` needs `declare_cursor` added to check a cursor's query.
+
+**Handlers.** A handler written as one statement, as in `DECLARE EXIT HANDLER FOR SQLEXCEPTION SET x = 2`, is kind `set`, an assignment to the block's variable. It was `set_parameter`.
+
+**DDL actions.** `ddl.action` has a new value, `lock`, for `LOCK TABLE`, which was `configure`. `REINDEX` is now `maintenance`, and `ALTER SYSTEM` is `alter`. `CREATE PUBLICATION` and `CREATE SUBSCRIPTION` are now `create`, where they were `configure`. `DROP PUBLICATION` and `DROP SUBSCRIPTION` are now `drop`, where they were `alter`. Snowflake `LIST @stage` is `inspect`, as `SHOW` is. No built-in rule checks `ddl.action`, but a custom rule that does may need its values updated.
+
+**Stages and paths.** A query that reads from a stage now gives the stage's name. `SELECT $1 FROM @db.s.stg/path` has a `query.reads_table` entry `db.s.stg` with `unknown.cause: stage` and `stage.path: path`. Before, the entry was a table named `@db.s.stg/path`. `locations` lists each storage URL or path a statement writes or reads. `ddl.stage.source_stage` is the named stage a `COPY INTO <table>` loads from. `ddl.also_changes` lists what a statement changes besides its targets: a rename's new name, a swap's partner and an append's source.
+
+**Patterns and functions.** A `matches:` pattern now takes `?` for any one character. A pattern that contains `[` or `]` now stops the run with an error that names the rule. Before, it loaded and never matched. `sha2`, `md5` and the other hash functions are now deterministic, so a rule on `is_deterministic: false` no longer fires on `sha2(email, 256)`.
+
 ## 3.2.0
 
 **Added.** Sixty-three new rules. The corpus now has 102 critical, 99 high, 319 medium, 204 low and 308 info rules.

@@ -25,8 +25,7 @@ use crate::parser::tag::TagListShape;
 
 // Reuse helpers from alter_function
 use super::alter_function::{
-    consume_balanced_parens, parse_signature_type_list, take_alteration, take_depends_on_extension,
-    take_set_schema,
+    consume_balanced_parens, take_alteration, take_depends_on_extension, take_set_schema,
 };
 
 /// Parse ALTER PROCEDURE statement.
@@ -65,17 +64,12 @@ pub(crate) fn try_parse_alter_procedure(p: &mut Parser<'_>) -> ParseResult<AstSt
     // Procedure name (qualified name)
     let name_span = p.parse_qualified_name_span()?;
 
-    // Signature: (type, type, ...); MySQL and PostgreSQL may write the name
-    // alone.
-    let signature_span = match p.peek_non_trivia() {
-        Some(tok) if matches!(tok.kind, TokenKind::Punctuation(Punctuation::LParen)) => {
-            Some(parse_signature_type_list(p)?)
-        }
-        Some(_) | None => None,
-    };
+    // Signature: `([argmode] [argname] argtype, …)`; MySQL and PostgreSQL
+    // may write the name alone.
+    let mut extras: Vec<AstUnknownClause> = Vec::new();
+    let (signature_span, params) = p.parse_altered_routine_signature(&mut extras)?;
 
     // Parse action
-    let mut extras: Vec<AstUnknownClause> = Vec::new();
     p.record_setting_secrets(p.idx);
     let action = parse_alter_procedure_action(p, &mut extras)?;
     let action_span = action.span;
@@ -93,6 +87,7 @@ pub(crate) fn try_parse_alter_procedure(p: &mut Parser<'_>) -> ParseResult<AstSt
         if_exists_span,
         name_span,
         signature_span,
+        params,
         action_span,
         action,
         extras,

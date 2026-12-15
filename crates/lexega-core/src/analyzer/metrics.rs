@@ -61,6 +61,7 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::CopyIntoTable
         | K::PgCopy
         | K::MssqlBulkInsert
+        | K::MssqlReceive
         | K::BqLoadData
         | K::MysqlLoadData
         | K::DbxRestore => StatementClassification::DmlWrite,
@@ -169,6 +170,9 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::CreateIndex
         | K::AlterIndex
         | K::PgDropIndex
+        | K::CreateStatistics
+        | K::AlterStatistics
+        | K::DropStatistics
         | K::CreateSynonym
         | K::CreateSchema
         | K::AlterSchema
@@ -212,6 +216,7 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::AlterFunction
         | K::AlterRoutine
         | K::DropFunction
+        | K::DropRoutine
         | K::CreateExternalFunction
         | K::CreateDataMetricFunction
         | K::DropDataMetricFunction
@@ -221,6 +226,7 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::PgCreateTrigger
         | K::PgAlterTrigger
         | K::PgDropTrigger
+        | K::PgCreateEventTrigger
         | K::PgAlterTableTriggerState
         | K::CreateStage
         | K::AlterStage
@@ -494,6 +500,7 @@ pub fn classify_statement_kind(kind: StatementKind) -> StatementClassification {
         | K::Continue
         | K::Assign
         | K::Null
+        | K::Async
         | K::Await
         | K::Cancel
         | K::Goto
@@ -557,9 +564,9 @@ pub struct StatementSemantics {
     /// The statement is in the body of a routine, trigger, event, task or
     /// rule, which the statement creating it defines and does not run.
     pub defined: bool,
-    /// The kind of `ddl_target`, where the statement changes it: none
-    /// for a target the statement only reads.
-    pub(crate) changed_object_kind: Option<ObjectKind>,
+    /// The kind of `ddl_target`, where the statement acts on it (changes
+    /// or locks it): none for a target the statement only reads.
+    pub(crate) acted_object_kind: Option<ObjectKind>,
 
     /// The object whose privileges a GRANT, REVOKE or DENY changes, and
     /// its kind.
@@ -578,11 +585,15 @@ pub struct StatementSemantics {
     pub(crate) further_reads: Vec<(ObjectKind, TableRef)>,
 
     /// What the statement reads from that it cannot name, as written, with
-    /// its kind: each table function the function catalog does not hold
-    /// (`read_files`, `OPENROWSET`, a user's function), whose rows may come
-    /// from any table or file; and the files a load into a table reads, a
-    /// stage, named by the URL the statement writes where it writes one.
-    pub(crate) unnamed_reads: Vec<(ObjectKind, String)>,
+    /// its kind and where it writes it as a value: each table function the
+    /// dialect does not define, whose rows may come from any table or file,
+    /// and each storage location it reads files from.
+    pub(crate) unnamed_reads: Vec<(ObjectKind, String, Option<Span>)>,
+
+    /// What the statement writes or defines an object over that it cannot
+    /// name, as written, with its kind and where it writes it as a value:
+    /// each storage location it writes files to.
+    pub(crate) unnamed_objects: Vec<(ObjectKind, String, Option<Span>)>,
 
     /// The tables of the three lists that an attached catalog is asked
     /// for, from every fact of the statement.
@@ -867,11 +878,12 @@ impl StatementLedger {
                     | crate::facts::ObjectKind::ExternalTable
             )
         });
-        // The objects after the first of a list (`DROP TABLE a, b`).
+        // The objects after the first of a list (`DROP TABLE a, b`), and
+        // those it changes besides (a rename's new name, a swap's partner).
         let further_ddl: Vec<TableRef> = fact
             .ddl
             .iter()
-            .flat_map(|d| d.targets.iter().skip(1))
+            .flat_map(|d| d.targets.iter().skip(1).chain(&d.also_changes))
             .map(|obj| facts_tableref_to_metadata(&obj.name))
             .collect();
         let tables_modified_ddl: Vec<TableRef> = ddl_target
@@ -911,16 +923,19 @@ impl StatementLedger {
         }
 
         // Maintenance statements (REPAIR / OPTIMIZE / VACUUM /
-        // RESTORE / DESCRIBE HISTORY / CACHE / UNCACHE) touch their
-        // target table — `query: None` on the maintenance projection
+        // RESTORE / DESCRIBE HISTORY / CACHE / UNCACHE / REINDEX) touch
+        // their target table — `query: None` on the maintenance projection
         // means the ledger has no other path to record the access.
         // `RESTORE` is a write (it rewrites the table state to a
         // prior version); every other maintenance form is read-only
-        // metadata / partition reorganization.
-        if matches!(
-            fact.ddl.as_ref().map(|d| d.action),
-            Some(crate::facts::DdlAction::Maintenance)
-        ) && tables_read.is_empty()
+        // metadata / partition reorganization. A target that is no
+        // relation (`REINDEX INDEX`, `REINDEX SCHEMA`) is no table read.
+        if fact.ddl.as_ref().is_some_and(|d| {
+            d.action == crate::facts::DdlAction::Maintenance
+                && d.target
+                    .as_ref()
+                    .is_some_and(|target| crate::ir::lower_dispatch::names_a_relation(target.kind))
+        }) && tables_read.is_empty()
             && tables_written.is_empty()
         {
             if let Some(target) = &ddl_target {
@@ -1003,34 +1018,13 @@ impl StatementLedger {
             });
         }
 
-        // Whether the target is changed follows from what the statement
+        // Whether the statement acts on its target follows from what it
         // does to it, whatever else it reads.
-        let changes_target = fact.ddl.as_ref().is_some_and(|ddl| {
-            use crate::facts::DdlAction;
-            match ddl.action {
-                DdlAction::Create
-                | DdlAction::Alter
-                | DdlAction::Drop
-                | DdlAction::Rename
-                | DdlAction::Truncate
-                | DdlAction::Comment
-                | DdlAction::Refresh
-                // Vacuum, optimize, restore and repair rewrite a table;
-                // the few that only read it are counted with them.
-                | DdlAction::Maintenance
-                | DdlAction::BulkLoad
-                | DdlAction::Restore
-                | DdlAction::Grant
-                | DdlAction::Revoke => true,
-                DdlAction::Configure
-                | DdlAction::Inspect
-                | DdlAction::ControlFlow
-                | DdlAction::Transaction
-                | DdlAction::Backup
-                | DdlAction::Execute => false,
-            }
-        });
-        let changed_object_kind = ddl_object.map(|obj| obj.kind).filter(|_| changes_target);
+        let acts_on_target = fact
+            .ddl
+            .as_ref()
+            .is_some_and(|ddl| ddl.action.acts_on_its_target());
+        let acted_object_kind = ddl_object.map(|obj| obj.kind).filter(|_| acts_on_target);
         // The routine, task or prepared statement it runs.
         let run_target = fact
             .ddl
@@ -1043,11 +1037,11 @@ impl StatementLedger {
             .as_ref()
             .and_then(|p| p.target.as_ref())
             .map(|obj| (obj.kind, facts_tableref_to_metadata(&obj.name)));
-        let changed_further = fact
+        let acted_further = fact
             .ddl
             .iter()
-            .filter(|_| changes_target)
-            .flat_map(|d| d.targets.iter().skip(1));
+            .filter(|_| acts_on_target)
+            .flat_map(|d| d.targets.iter().skip(1).chain(&d.also_changes));
         let granted_further = fact.privilege.iter().flat_map(|p| p.targets.iter().skip(1));
         // A flow writes its target table, whatever the statement names.
         let flow_target = fact
@@ -1055,7 +1049,7 @@ impl StatementLedger {
             .iter()
             .filter_map(|ddl| ddl.flow.as_ref()?.target.as_ref())
             .map(|table| (ObjectKind::Table, facts_tableref_to_metadata(table)));
-        let further_objects: Vec<(ObjectKind, TableRef)> = changed_further
+        let further_objects: Vec<(ObjectKind, TableRef)> = acted_further
             .chain(granted_further)
             .map(|obj| (obj.kind, facts_tableref_to_metadata(&obj.name)))
             .chain(flow_target)
@@ -1066,11 +1060,17 @@ impl StatementLedger {
             .iter()
             .filter(|ddl| ddl.action == crate::facts::DdlAction::Inspect)
             .filter_map(|ddl| ddl.target.as_ref());
+        // The stage a load reads its files from.
+        let source_stage = fact
+            .ddl
+            .iter()
+            .filter_map(|ddl| ddl.stage.as_ref()?.source_stage.as_ref());
         let further_reads: Vec<(ObjectKind, TableRef)> = fact
             .ddl
             .iter()
             .filter_map(|ddl| ddl.options.clone_source.as_ref())
             .chain(inspected)
+            .chain(source_stage)
             .map(|object| (object.kind, facts_tableref_to_metadata(&object.name)))
             .collect();
         // Every function the statement reads rows from, a subquery's too.
@@ -1082,46 +1082,26 @@ impl StatementLedger {
                 crate::facts::query::FunctionOrigin::User => true,
                 crate::facts::query::FunctionOrigin::BuiltIn => false,
             })
-            .map(|function| (ObjectKind::Function, function.name.raw.clone()));
-        // The files a load into a table reads: a path or a stage, which no
-        // catalog names; named by the URL where the statement writes one.
-        let loads_files = fact.ddl.as_ref().filter(|ddl| {
-            use crate::facts::DdlAction;
-            let loads = match ddl.action {
-                DdlAction::BulkLoad => true,
-                DdlAction::Create
-                | DdlAction::Alter
-                | DdlAction::Drop
-                | DdlAction::Rename
-                | DdlAction::Truncate
-                | DdlAction::Comment
-                | DdlAction::Refresh
-                | DdlAction::Maintenance
-                | DdlAction::Restore
-                | DdlAction::Grant
-                | DdlAction::Revoke
-                | DdlAction::Configure
-                | DdlAction::Inspect
-                | DdlAction::ControlFlow
-                | DdlAction::Transaction
-                | DdlAction::Backup
-                | DdlAction::Execute => false,
-            };
-            loads
-                && ddl
-                    .target
-                    .as_ref()
-                    .is_some_and(|target| target.kind == ObjectKind::Table)
-        });
-        let files_loaded = loads_files.map(|ddl| {
-            let source = ddl
-                .stage
-                .as_ref()
-                .and_then(|stage| stage.url_literal.as_ref())
-                .map_or_else(String::new, |url| url.text.clone());
-            (ObjectKind::Stage, source)
-        });
-        let unnamed_reads: Vec<(ObjectKind, String)> = functions_read.chain(files_loaded).collect();
+            .map(|function| (ObjectKind::Function, function.name.raw.clone(), None));
+        // The storage locations it names, by what it does with each: no
+        // catalog names a path.
+        let locations = |access: crate::facts::LocationAccess| {
+            fact.locations
+                .iter()
+                .filter(move |location| location.access == access)
+                .map(|location| {
+                    (
+                        ObjectKind::StoragePath,
+                        location.text.text.clone(),
+                        location.text.origin.span(),
+                    )
+                })
+        };
+        let unnamed_reads: Vec<(ObjectKind, String, Option<Span>)> = functions_read
+            .chain(locations(crate::facts::LocationAccess::Read))
+            .collect();
+        let unnamed_objects: Vec<(ObjectKind, String, Option<Span>)> =
+            locations(crate::facts::LocationAccess::Written).collect();
 
         let semantics = StatementSemantics {
             classification,
@@ -1136,12 +1116,13 @@ impl StatementLedger {
             tables_written,
             tables_modified_ddl,
             ddl_target,
-            changed_object_kind,
+            acted_object_kind,
             privilege_target,
             further_objects,
             run_target,
             further_reads,
             unnamed_reads,
+            unnamed_objects,
             catalog_subjects,
         };
 
@@ -1211,42 +1192,43 @@ impl StatementLedger {
             .filter(|s| s.classification == StatementClassification::Control)
             .count();
 
-        // Databases accessed
-        let databases: HashSet<String> = self
-            .entries
-            .values()
-            .flat_map(|s| {
-                s.tables_read()
-                    .iter()
-                    .chain(s.tables_written_dml().iter())
-                    .chain(s.ddl_object())
-                    .cloned()
-                    .filter_map(|t| t.db)
-                    .map(|db| db.to_uppercase())
-            })
-            .collect();
-
-        // Schemas accessed
-        let schemas: HashSet<String> = self
-            .entries
-            .values()
-            .flat_map(|s| {
-                s.tables_read()
-                    .iter()
-                    .chain(s.tables_written_dml().iter())
-                    .chain(s.ddl_object())
-                    .cloned()
-                    .filter_map(|t| {
-                        t.schema.as_ref().map(|schema| {
-                            if let Some(db) = &t.db {
-                                format!("{}.{}", db.to_uppercase(), schema.to_uppercase())
-                            } else {
-                                schema.to_uppercase()
-                            }
-                        })
-                    })
-            })
-            .collect();
+        // Databases and schemas accessed, each once by how the dialect
+        // compares its name, as first written.
+        let mut databases: BTreeMap<String, String> = BTreeMap::new();
+        let mut schemas: BTreeMap<(Option<String>, String), String> = BTreeMap::new();
+        let accessed = self.entries.values().flat_map(|s| {
+            s.tables_read()
+                .iter()
+                .chain(s.tables_written_dml().iter())
+                .chain(s.ddl_object())
+                .cloned()
+        });
+        for table in accessed {
+            let db_key = table
+                .db
+                .as_deref()
+                .map(|s| crate::ir::normalize_identifier_as(s, crate::dialect::NameKind::Relation));
+            if let (Some(key), Some(db)) = (&db_key, &table.db) {
+                databases.entry(key.clone()).or_insert_with(|| db.clone());
+            }
+            if let Some(schema) = &table.schema {
+                let written = match &table.db {
+                    Some(db) => format!("{db}.{schema}"),
+                    None => schema.clone(),
+                };
+                schemas
+                    .entry((
+                        db_key,
+                        crate::ir::normalize_identifier_as(
+                            schema,
+                            crate::dialect::NameKind::Relation,
+                        ),
+                    ))
+                    .or_insert(written);
+            }
+        }
+        let databases: HashSet<String> = databases.into_values().collect();
+        let schemas: HashSet<String> = schemas.into_values().collect();
 
         // Cross-database and cross-schema flags
         let cross_database = databases.len() > 1;
@@ -1274,9 +1256,9 @@ impl StatementLedger {
 
         // One subject per statement, in script order: the tables it writes
         // (a DML statement's, a change flow's target, the table a
-        // `CREATE TABLE … AS` fills), then the object its DDL changes and
-        // the object whose privileges it changes, each unless already
-        // named.
+        // `CREATE TABLE … AS` fills), then the objects its DDL changes or
+        // locks and the object whose privileges it changes, each unless
+        // already named.
         let subjects: Vec<StatementSubject> = self
             .entries
             .values()
@@ -1299,7 +1281,7 @@ impl StatementLedger {
                         objects.push(object);
                     }
                 }
-                let changed = s.changed_object_kind.zip(s.ddl_target.as_ref());
+                let acted = s.acted_object_kind.zip(s.ddl_target.as_ref());
                 let granted = s
                     .privilege_target
                     .as_ref()
@@ -1309,8 +1291,22 @@ impl StatementLedger {
                     .iter()
                     .map(|(kind, target)| (*kind, target));
                 let run = s.run_target.as_ref().map(|(kind, target)| (*kind, target));
-                for (kind, target) in changed.into_iter().chain(granted).chain(further).chain(run) {
-                    let object = SubjectObject::of(kind, target);
+                let named = acted
+                    .into_iter()
+                    .chain(granted)
+                    .chain(further)
+                    .chain(run)
+                    .map(|(kind, target)| SubjectObject::of(kind, target));
+                let unnamed =
+                    s.unnamed_objects
+                        .iter()
+                        .map(|(kind, name, value_at)| SubjectObject {
+                            kind: *kind,
+                            name: name.clone(),
+                            parts: Vec::new(),
+                            value_at: *value_at,
+                        });
+                for object in named.chain(unnamed) {
                     if !objects.iter().any(|o| o.is(&object)) {
                         objects.push(object);
                     }
@@ -1319,17 +1315,21 @@ impl StatementLedger {
                 let named = s
                     .tables_read()
                     .iter()
-                    .map(|table| SubjectObject::of(ObjectKind::Table, table))
+                    .filter_map(SubjectObject::read)
                     .chain(
                         s.further_reads
                             .iter()
                             .map(|(kind, target)| SubjectObject::of(*kind, target)),
                     );
-                let unnamed = s.unnamed_reads.iter().map(|(kind, name)| SubjectObject {
-                    kind: *kind,
-                    name: name.clone(),
-                    parts: Vec::new(),
-                });
+                let unnamed = s
+                    .unnamed_reads
+                    .iter()
+                    .map(|(kind, name, value_at)| SubjectObject {
+                        kind: *kind,
+                        name: name.clone(),
+                        parts: Vec::new(),
+                        value_at: *value_at,
+                    });
                 for read in named.chain(unnamed) {
                     if !reads.iter().any(|r| r.is(&read)) {
                         reads.push(read);
@@ -1410,6 +1410,11 @@ pub struct SubjectObject {
     #[serde(skip)]
     #[cfg_attr(feature = "schema", schemars(skip))]
     pub parts: Vec<String>,
+    /// Where the statement writes `name` as a value (a storage path): a
+    /// report masks each secret it holds there. Never written to a report.
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub value_at: Option<Span>,
 }
 
 impl SubjectObject {
@@ -1419,9 +1424,37 @@ impl SubjectObject {
         self.parts == other.parts && self.name == other.name
     }
 
+    /// The object the statement reads as `table`: a stage's files as the
+    /// stage, with its parts (a table's own stage, the table's); a
+    /// location's as the location, a value a report masks; an earlier
+    /// statement's result in a flow as none; any other as a table.
+    fn read(table: &TableRef) -> Option<Self> {
+        use crate::context::node_metadata::UnknownName;
+        Some(match table.unknown {
+            Some(UnknownName::StatementResult { .. }) => return None,
+            Some(UnknownName::Stage | UnknownName::TableStage) => {
+                let object = Self::of(ObjectKind::Stage, table);
+                Self {
+                    parts: crate::facts::identity::split_canonical(&object.name),
+                    ..object
+                }
+            }
+            Some(UnknownName::UserStage) => Self::of(ObjectKind::Stage, table),
+            Some(UnknownName::Location) => Self {
+                kind: ObjectKind::StoragePath,
+                name: table.name.clone(),
+                parts: Vec::new(),
+                value_at: table.span,
+            },
+            Some(UnknownName::AtRunTime | UnknownName::SessionParts(_) | UnknownName::FilePath)
+            | None => Self::of(ObjectKind::Table, table),
+        })
+    }
+
     /// The object of `kind` the statement names as `table`.
     fn of(kind: ObjectKind, table: &TableRef) -> Self {
-        let key = crate::context::node_metadata::TableKey::of(table).to_string();
+        let key =
+            crate::context::node_metadata::TableKey::of_object(table, kind.name_kind()).to_string();
         // A name the check does not know has no parts a policy can match.
         let parts = match table.unknown {
             Some(_) => Vec::new(),
@@ -1431,6 +1464,7 @@ impl SubjectObject {
             kind,
             parts,
             name: key,
+            value_at: None,
         }
     }
 }
@@ -1459,7 +1493,7 @@ pub struct DerivedMetrics {
 /// identifier representation: facts use `IdentName` (raw + normalized),
 /// the report shape uses bare `String`. We forward `raw` to preserve
 /// the source spelling on the rendered report.
-fn facts_tableref_to_metadata(t: &crate::facts::identity::TableRef) -> TableRef {
+pub(crate) fn facts_tableref_to_metadata(t: &crate::facts::identity::TableRef) -> TableRef {
     TableRef {
         server: t.server.as_ref().map(|id| id.raw.clone()),
         db: t.database.as_ref().map(|id| id.raw.clone()),
@@ -1549,13 +1583,14 @@ mod tests {
                 tables_read: Vec::new(),
                 tables_written: written,
                 tables_modified_ddl: Vec::new(),
-                changed_object_kind: changed.as_ref().map(|(kind, _)| *kind),
+                acted_object_kind: changed.as_ref().map(|(kind, _)| *kind),
                 ddl_target: changed.map(|(_, target)| target),
                 privilege_target: None,
                 further_objects: Vec::new(),
                 run_target: None,
                 further_reads: Vec::new(),
                 unnamed_reads: Vec::new(),
+                unnamed_objects: Vec::new(),
                 catalog_subjects: Vec::new(),
             },
         );
@@ -1598,6 +1633,7 @@ mod tests {
                 kind: ObjectKind::View,
                 name: "DB.V".to_string(),
                 parts: vec!["DB".to_string(), "V".to_string()],
+                value_at: None,
             }]
         );
     }

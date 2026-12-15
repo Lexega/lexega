@@ -148,10 +148,36 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
         // SELECT keyword
         printer.push_keyword_span(select.select_span);
 
-        // BigQuery SELECT AS STRUCT / SELECT AS VALUE qualifier
-        if let Some(ref qualifier_span) = select.select_as_qualifier {
+        // BigQuery's privacy clause, as written.
+        if let Some(privacy) = &select.privacy {
             printer.push(" ");
-            printer.push_span(*qualifier_span);
+            printer.push_span(privacy.span);
+        }
+
+        // BigQuery `AS STRUCT` / `AS VALUE`, before or after ALL / DISTINCT
+        // as written.
+        let qualifier_first = select.select_as_qualifier.filter(|qualifier| {
+            select
+                .set_quantifier_span
+                .is_none_or(|quantifier| qualifier.start < quantifier.start)
+        });
+        if let Some(qualifier_span) = qualifier_first {
+            printer.push(" ");
+            printer.push_span(qualifier_span);
+        }
+
+        // TOP before ALL / DISTINCT where so written (Redshift `SELECT TOP 10
+        // DISTINCT …`).
+        let top_first = select
+            .top
+            .as_ref()
+            .zip(select.set_quantifier_span)
+            .is_some_and(|(top, quantifier)| top.span.start < quantifier.start);
+        if top_first {
+            if let Some(ref top) = select.top {
+                printer.push(" ");
+                format_top_clause(printer, top)?;
+            }
         }
 
         // Set quantifier (DISTINCT/ALL)
@@ -249,8 +275,16 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
             }
         }
 
+        if let Some(qualifier_span) = select
+            .select_as_qualifier
+            .filter(|_| qualifier_first.is_none())
+        {
+            printer.push(" ");
+            printer.push_span(qualifier_span);
+        }
+
         // TOP clause (Snowflake/SQL Server)
-        if let Some(ref top) = select.top {
+        if let Some(top) = select.top.as_ref().filter(|_| !top_first) {
             printer.push(" ");
             format_top_clause(printer, top)?;
         }
@@ -267,37 +301,14 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
             _ => false,
         };
 
-        // `INTO :var1, :var2` (Snowflake / MySQL / Oracle / PL/pgSQL), where
-        // it was written: PL/pgSQL may write it before the select list.
-        let format_into_vars = |printer: &mut Printer, vars: &[Span], strict_span: Option<Span>| {
+        // The INTO, where it was written: PL/pgSQL may write it before the
+        // select list, MySQL after the FROM's clauses or the locking clause.
+        let into_place = select_into_place(select);
+        if let (Some(into), Some(IntoPlace::BeforeList)) =
+            (select.into_target.as_deref(), into_place)
+        {
             printer.push(" ");
-            printer.push_keyword("INTO");
-            if let Some(strict_span) = strict_span {
-                printer.space();
-                printer.push_span(strict_span);
-            }
-            for (idx, var_span) in vars.iter().enumerate() {
-                if idx > 0 {
-                    printer.push_comma();
-                }
-                if printer.config().space_after_comma || idx == 0 {
-                    printer.space();
-                }
-                printer.push_span(*var_span);
-            }
-        };
-        let leading_into = match select.into_target.as_deref() {
-            Some(crate::ast::AstSelectIntoTarget::ScriptingVars { vars, strict_span })
-                if vars
-                    .first()
-                    .is_some_and(|var| var.start < select.projection.span.start) =>
-            {
-                Some((vars.as_slice(), *strict_span))
-            }
-            Some(_) | None => None,
-        };
-        if let Some((vars, strict_span)) = leading_into {
-            format_into_vars(printer, vars, strict_span);
+            format_select_into(printer, into)?;
         }
 
         if multiline_projection {
@@ -312,50 +323,14 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
             format_projection(printer, &select.projection, false)?;
         }
 
-        // INTO clause. Two shapes:
-        //   - ScriptingVars: `INTO :var1, :var2` (Snowflake / MySQL / Oracle).
-        //   - NewTable: `INTO [TEMP|TEMPORARY|UNLOGGED] tbl [ON filegroup]`
-        //     (MSSQL / PostgreSQL CTAS).
-        if let Some(it) = select
-            .into_target
-            .as_deref()
-            .filter(|_| leading_into.is_none())
+        // INTO after the select list: `INTO :var1, :var2` (Snowflake /
+        // MySQL / Oracle), `INTO [TEMP] tbl` (MSSQL / PostgreSQL), MySQL's
+        // `INTO OUTFILE 'f'`.
+        if let (Some(into), Some(IntoPlace::AfterList)) =
+            (select.into_target.as_deref(), into_place)
         {
-            match it {
-                crate::ast::AstSelectIntoTarget::ScriptingVars { vars, strict_span }
-                    if !vars.is_empty() =>
-                {
-                    format_into_vars(printer, vars, *strict_span);
-                }
-                crate::ast::AstSelectIntoTarget::ScriptingVars { .. } => {
-                    // Empty list — no INTO emission.
-                }
-                crate::ast::AstSelectIntoTarget::NewTable(nt) => {
-                    printer.push(" ");
-                    printer.push_keyword_span(nt.into_span);
-                    if let Some(kw_span) = nt.temp_keyword_span {
-                        printer.space();
-                        printer.push_keyword_span(kw_span);
-                    }
-                    printer.space();
-                    printer.push_span(nt.name.span);
-                    if let Some(fg) = &nt.on_filegroup {
-                        printer.space();
-                        printer.push_keyword_span(fg.on_span);
-                        printer.space();
-                        printer.push_span(fg.filegroup_span);
-                    }
-                }
-                crate::ast::AstSelectIntoTarget::OutFile(of) => {
-                    // MySQL file export. Trailing-position INTO (written
-                    // after FROM/WHERE/LIMIT) is emitted after the LIMIT
-                    // section below to preserve source order.
-                    if !into_outfile_is_trailing(select, of) {
-                        printer.push(" ");
-                        format_into_outfile(printer, of)?;
-                    }
-                }
-            }
+            printer.push(" ");
+            format_select_into(printer, into)?;
         }
 
         // FROM clause
@@ -462,7 +437,12 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
             .as_ref()
             .map(|o| o.span.start)
             .into_iter()
-            .chain(select.pre_limit_extension_clauses.iter().map(|s| s.start))
+            .chain(
+                select
+                    .pre_limit_extension_clauses
+                    .iter()
+                    .map(|c| c.span.start),
+            )
             .min();
         let (window_before, window_after) = match (&select.window_clause, ordering_start) {
             (Some(window), Some(start)) if window.span.start > start => (None, Some(window)),
@@ -490,9 +470,9 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
         }
 
         // Dialect extension clauses that occur before LIMIT/OFFSET.
-        for clause_span in select.pre_limit_extension_clauses.iter() {
+        for clause in select.pre_limit_extension_clauses.iter() {
             printer.newline_if_needed();
-            printer.push_span(*clause_span);
+            printer.push_span(clause.span);
         }
         if let Some(window_clause) = window_after {
             printer.newline_if_needed();
@@ -520,16 +500,16 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
             select.fetch_clause_span,
             select.offset_keyword_span,
             select.limit_offset_comma_span,
+            select.limit_all_span,
             limit_prev_end,
         )?;
 
-        // Trailing-position INTO OUTFILE/DUMPFILE (MySQL writes it after
-        // FROM/WHERE/LIMIT, before the locking clause).
-        if let Some(crate::ast::AstSelectIntoTarget::OutFile(of)) = select.into_target.as_deref() {
-            if into_outfile_is_trailing(select, of) {
-                printer.newline_if_needed();
-                format_into_outfile(printer, of)?;
-            }
+        // MySQL's INTO after FROM/WHERE/LIMIT, before the locking clause.
+        if let (Some(into), Some(IntoPlace::AfterFrom)) =
+            (select.into_target.as_deref(), into_place)
+        {
+            printer.newline_if_needed();
+            format_select_into(printer, into)?;
         }
 
         // Format FOR UPDATE/SHARE locking clauses if present
@@ -576,10 +556,18 @@ fn format_select_inner(printer: &mut Printer, select: &AstSelect) -> Result<(), 
             }
         }
 
-        // MSSQL FOR JSON / FOR XML clause (raw span pass-through)
-        if let Some(for_json_xml_span) = select.for_json_xml {
+        // MySQL's INTO after the locking clause.
+        if let (Some(into), Some(IntoPlace::AfterLocking)) =
+            (select.into_target.as_deref(), into_place)
+        {
             printer.newline_if_needed();
-            printer.push_span(for_json_xml_span);
+            format_select_into(printer, into)?;
+        }
+
+        // MSSQL FOR JSON / FOR XML clause (raw span pass-through)
+        if let Some(for_json_xml) = select.for_json_xml {
+            printer.newline_if_needed();
+            printer.push_span(for_json_xml.span);
         }
 
         // Dialect extension clauses that trail standard SELECT clauses.
@@ -668,6 +656,7 @@ pub(crate) fn format_outer_tail(
         tail.fetch_clause_span,
         tail.offset_keyword_span,
         tail.limit_offset_comma_span,
+        tail.limit_all_span,
         limit_prev_end,
     )
 }
@@ -700,9 +689,25 @@ pub fn format_with_clause(
             printer.push(" ");
         }
 
-        let cte_count = with.ctes.len();
+        // T-SQL's `XMLNAMESPACES ( … )`, as written, is the clause's first
+        // item.
+        let first = usize::from(with.xml_namespaces.is_some());
+        let cte_count = with.ctes.len() + first;
         let mut prev_cte_end: Option<u32> = None;
+        if let Some(namespaces) = &with.xml_namespaces {
+            if leading_comma && ctes_on_newline && cte_count > 1 {
+                let padding = if printer.config().space_after_comma {
+                    2
+                } else {
+                    1
+                };
+                printer.push_alignment_padding(padding);
+            }
+            printer.push_span(namespaces.span);
+            prev_cte_end = Some(namespaces.span.end);
+        }
         for (i, cte_item) in with.ctes.iter().enumerate() {
+            let i = i + first;
             // First item: add alignment padding for leading comma style
             if i == 0 && leading_comma && ctes_on_newline && cte_count > 1 {
                 let padding = if printer.config().space_after_comma {
@@ -774,6 +779,10 @@ pub fn format_with_clause(
                         printer.push(")");
                     }
 
+                    if let Some(limit) = &cte.recursion_limit {
+                        printer.push(" ");
+                        printer.push_span(limit.span);
+                    }
                     printer.push(" ");
                     printer.push_token_id(syntax.as_keyword);
                     if let Some((not, word)) = syntax.materialized {
@@ -838,6 +847,16 @@ pub fn format_with_clause(
 
                     // Push the closing paren from syntax node with trivia preserved
                     printer.push_token_id(syntax.r_paren);
+                    for clause in [
+                        cte.search.as_ref().map(|s| s.span),
+                        cte.cycle.as_ref().map(|c| c.span),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        printer.push(" ");
+                        printer.push_span(clause);
+                    }
                     prev_cte_end = Some(cte.span.end);
                 }
             }
@@ -1527,8 +1546,16 @@ fn format_projection_item(
                 printer.push(" ");
             }
 
-            // Recursively format expression
-            format_expression(printer, &select_item.expr)?;
+            // Recursively format expression; a compound assignment's
+            // (`@v += e`, read as `@v + e`) is its value as written.
+            match select_item
+                .assign_target
+                .as_ref()
+                .and_then(|at| at.compound_value)
+            {
+                Some(value) => printer.push_span(value),
+                None => format_expression(printer, &select_item.expr)?,
+            }
 
             // Measure the width of the last line only (for multi-line expressions)
             // We trim leading whitespace (indentation) since alignment is relative to content
@@ -1643,8 +1670,16 @@ fn format_projection_item_collect_alignment(
                 printer.push(" ");
             }
 
-            // Recursively format expression
-            format_expression(printer, &select_item.expr)?;
+            // Recursively format expression; a compound assignment's
+            // (`@v += e`, read as `@v + e`) is its value as written.
+            match select_item
+                .assign_target
+                .as_ref()
+                .and_then(|at| at.compound_value)
+            {
+                Some(value) => printer.push_span(value),
+                None => format_expression(printer, &select_item.expr)?,
+            }
 
             // Measure the width of the last line only (for multi-line expressions)
             // We trim leading whitespace (indentation) since alignment is relative to content
@@ -2088,15 +2123,89 @@ fn jinja_block_has_trailing_commas_in_branches(jinja: &crate::ast::JinjaBlock) -
 /// Helper to extract the span from a FromItem (either TableRef or JinjaBlock)
 /// Whether an INTO OUTFILE/DUMPFILE clause was written in the trailing
 /// position (after FROM) rather than directly after the projection.
-fn into_outfile_is_trailing(
-    select: &crate::ast::AstSelect,
-    of: &crate::ast::AstSelectIntoOutfile,
-) -> bool {
-    select
+/// Where a SELECT's INTO is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntoPlace {
+    BeforeList,
+    AfterList,
+    AfterFrom,
+    AfterLocking,
+}
+
+/// Where `select`'s INTO is written; `None` where it has none to print.
+fn select_into_place(select: &crate::ast::AstSelect) -> Option<IntoPlace> {
+    use crate::ast::AstSelectIntoTarget as Into;
+    let start = match select.into_target.as_deref()? {
+        Into::ScriptingVars { vars, strict_span } => strict_span
+            .map(|strict| strict.start)
+            .or_else(|| vars.first().map(|var| var.start))?,
+        Into::NewTable(table) => table.into_span.start,
+        Into::OutFile(file) => file.into_span.start,
+    };
+    if start < select.projection.span.start {
+        return Some(IntoPlace::BeforeList);
+    }
+    let after_locking = select
+        .for_update
+        .iter()
+        .flat_map(|locks| locks.iter())
+        .next()
+        .is_some_and(|lock| start > lock.span.start);
+    if after_locking {
+        return Some(IntoPlace::AfterLocking);
+    }
+    let after_from = select
         .from
         .first()
         .map(get_from_item_span)
-        .is_some_and(|from_span| of.into_span.start > from_span.start)
+        .is_some_and(|from_span| start > from_span.start);
+    Some(if after_from {
+        IntoPlace::AfterFrom
+    } else {
+        IntoPlace::AfterList
+    })
+}
+
+/// A SELECT's `INTO …`, from its keyword.
+fn format_select_into(
+    printer: &mut Printer,
+    into: &crate::ast::AstSelectIntoTarget,
+) -> Result<(), FormatterError> {
+    match into {
+        crate::ast::AstSelectIntoTarget::ScriptingVars { vars, strict_span } => {
+            printer.push_keyword("INTO");
+            if let Some(strict_span) = strict_span {
+                printer.space();
+                printer.push_span(*strict_span);
+            }
+            for (idx, var_span) in vars.iter().enumerate() {
+                if idx > 0 {
+                    printer.push_comma();
+                }
+                if printer.config().space_after_comma || idx == 0 {
+                    printer.space();
+                }
+                printer.push_span(*var_span);
+            }
+        }
+        crate::ast::AstSelectIntoTarget::NewTable(nt) => {
+            printer.push_keyword_span(nt.into_span);
+            if let Some(kw_span) = nt.temp_keyword_span {
+                printer.space();
+                printer.push_keyword_span(kw_span);
+            }
+            printer.space();
+            printer.push_span(nt.name.span);
+            if let Some(fg) = &nt.on_filegroup {
+                printer.space();
+                printer.push_keyword_span(fg.on_span);
+                printer.space();
+                printer.push_span(fg.filegroup_span);
+            }
+        }
+        crate::ast::AstSelectIntoTarget::OutFile(of) => format_into_outfile(printer, of)?,
+    }
+    Ok(())
 }
 
 /// Emit `INTO OUTFILE 'file' [options]` / `INTO DUMPFILE 'file'`.
@@ -2688,6 +2797,8 @@ pub fn format_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<()
 
         match &table.source {
             AstTableSource::Joined(joined) => format_joined_source(printer, table, joined)?,
+            // A semantic view query, as written.
+            AstTableSource::SemanticView(semantic) => printer.push_span(semantic.span),
             AstTableSource::Subquery(subquery) => {
                 if table.lateral_keyword_span.is_some() {
                     printer.push_keyword("LATERAL");
@@ -2874,8 +2985,18 @@ pub fn format_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<()
         }
 
         // Format MySQL partition selection: tbl PARTITION (p0, p1) — between
-        // the table name and the alias.
-        if let Some(ref ps) = table.partition_selection {
+        // the table name and the alias, or after the alias where a DELETE's
+        // target writes it there.
+        let partition_after_alias = table
+            .partition_selection
+            .as_ref()
+            .zip(table.alias.as_deref())
+            .is_some_and(|(ps, alias)| alias.span.start < ps.span.start);
+        if let Some(ps) = table
+            .partition_selection
+            .as_ref()
+            .filter(|_| !partition_after_alias)
+        {
             printer.push(" ");
             printer.push_span(ps.span);
         }
@@ -2936,6 +3057,18 @@ pub fn format_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<()
         if time_travel_first {
             format_table_time_travel(printer, table)?;
         }
+        // Snowflake `CHANGES ( … ) AT ( … )` may come before the alias.
+        let changes_first = table
+            .changes
+            .as_ref()
+            .zip(table.alias.as_deref())
+            .is_some_and(|(changes, alias)| changes.span.start < alias.span.start);
+        if changes_first {
+            if let Some(ref changes) = table.changes {
+                printer.push(" ");
+                format_changes_clause(printer, changes)?;
+            }
+        }
         // Databricks and BigQuery write `TABLESAMPLE (…)` before the alias.
         let sample_first = table
             .sample
@@ -2952,12 +3085,25 @@ pub fn format_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<()
         // Format alias if present and NOT deferred
         if !defer_alias {
             format_table_alias_helper(printer, table)?;
-            // A table function's column-definition list, as written.
+            if let Some(ps) = table
+                .partition_selection
+                .as_ref()
+                .filter(|_| partition_after_alias)
+            {
+                printer.push(" ");
+                printer.push_span(ps.span);
+            }
+            // A table function's column-definition list, as written, with
+            // the `AS` before it where no alias is written.
             if let Some(definitions) = tail.and_then(|tail| tail.column_definitions_span) {
+                if let Some(as_span) = tail.and_then(|tail| tail.definitions_as_span) {
+                    printer.space();
+                    printer.push_keyword_span(as_span);
+                    printer.space();
+                }
                 printer.push_span(definitions);
             }
         }
-
         // Format WITH OFFSET [AS alias] (BigQuery UNNEST modifier)
         if let Some(with_offset) = tail.and_then(|tail| tail.with_offset.as_ref()) {
             printer.space();
@@ -2974,34 +3120,57 @@ pub fn format_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<()
             }
         }
 
-        // Format T-SQL table hints: WITH (NOLOCK), WITH (UPDLOCK, HOLDLOCK), etc.
-        if let Some(ref hints) = table.table_hints {
-            printer.push(" ");
-            printer.push_span(hints.span);
+        // The clauses after the alias, each where it is written: Snowflake
+        // `RESAMPLE ( … )`, T-SQL hints (`WITH (NOLOCK)`), MySQL index hints
+        // (`USE INDEX (…)`), and a history, sample or changes clause not
+        // written before the alias.
+        enum Trailing<'t> {
+            Resample(Span),
+            Hint(Span),
+            TimeTravel,
+            Sample(&'t crate::ast::AstSampleClause),
+            Changes(&'t crate::ast::AstChangesClause),
         }
-
-        // Format MySQL index hints: USE INDEX (...), FORCE INDEX FOR JOIN (...)
-        if let Some(ref index_hints) = table.index_hints {
-            for hint in index_hints.iter() {
-                printer.push(" ");
-                printer.push_span(hint.span);
+        let mut trailing: Vec<(u32, Trailing<'_>)> = Vec::new();
+        if let Some(resample) = &table.resample {
+            trailing.push((resample.span.start, Trailing::Resample(resample.span)));
+        }
+        if let Some(hints) = &table.table_hints {
+            trailing.push((hints.span.start, Trailing::Hint(hints.span)));
+        }
+        for hint in table.index_hints.as_deref().into_iter().flatten() {
+            trailing.push((hint.span.start, Trailing::Hint(hint.span)));
+        }
+        if let Some(clause) = table.time_travel.as_deref().filter(|_| !time_travel_first) {
+            trailing.push((time_travel_span(clause).start, Trailing::TimeTravel));
+        }
+        if let Some(sample) = table.sample.as_deref().filter(|_| !sample_first) {
+            trailing.push((sample.span.start, Trailing::Sample(sample)));
+        }
+        if let Some(changes) = table.changes.as_deref().filter(|_| !changes_first) {
+            trailing.push((changes.span.start, Trailing::Changes(changes)));
+        }
+        trailing.sort_by_key(|(start, _)| *start);
+        for (_, clause) in trailing {
+            match clause {
+                Trailing::Resample(span) => {
+                    printer.space();
+                    printer.push_span(span);
+                }
+                Trailing::Hint(span) => {
+                    printer.push(" ");
+                    printer.push_span(span);
+                }
+                Trailing::TimeTravel => format_table_time_travel(printer, table)?,
+                Trailing::Sample(sample) => {
+                    printer.push(" ");
+                    format_sample_clause(printer, sample)?;
+                }
+                Trailing::Changes(changes) => {
+                    printer.push(" ");
+                    format_changes_clause(printer, changes)?;
+                }
             }
-        }
-
-        if !time_travel_first {
-            format_table_time_travel(printer, table)?;
-        }
-
-        // Format sample clause: SAMPLE BERNOULLI (10) SEED (42)
-        if let Some(sample) = table.sample.as_ref().filter(|_| !sample_first) {
-            printer.push(" ");
-            format_sample_clause(printer, sample)?;
-        }
-
-        // Format changes clause: CHANGES (INFORMATION => DEFAULT) AT (...)
-        if let Some(ref changes) = table.changes {
-            printer.push(" ");
-            format_changes_clause(printer, changes)?;
         }
 
         // Format PIVOT clause: PIVOT (aggregate FOR column IN (values))
@@ -3140,7 +3309,8 @@ fn function_tail(source: &AstTableSource) -> Option<&crate::ast::AstTableFunctio
         | AstTableSource::Subquery(_)
         | AstTableSource::Values(_)
         | AstTableSource::Stage(_)
-        | AstTableSource::Joined(_) => None,
+        | AstTableSource::Joined(_)
+        | AstTableSource::SemanticView(_) => None,
     }
 }
 
@@ -3160,6 +3330,15 @@ fn format_table_function_call(
     match (&function.form, table.lateral_keyword_span) {
         // Databricks/Spark generator form: keep the phrase as written.
         (AstTableFunctionForm::LateralView, _) => printer.push_span(function.span),
+        // T-SQL `::fn(…)`: the `::`, then the call.
+        (AstTableFunctionForm::DoubleColon { colons, .. }, lateral) => {
+            if lateral.is_some() {
+                printer.push_keyword("LATERAL");
+                printer.space();
+            }
+            printer.push_span(*colons);
+            format_expression(printer, call)?;
+        }
         // LATERAL UDTF (e.g., LATERAL FLATTEN(...)) — emit LATERAL keyword then function
         (
             AstTableFunctionForm::Table
@@ -3197,6 +3376,10 @@ fn format_table_name(printer: &mut Printer, table: &AstTableRef, span: Span) {
         Some(stream_span) => printer.push_span(stream_span),
         None => printer.push_identifier_span_v2(span),
     }
+    if let Some(star) = table.descendants_span {
+        printer.space();
+        printer.push_span(star);
+    }
 }
 
 /// Format AT/BEFORE time travel clause
@@ -3207,6 +3390,7 @@ fn time_travel_span(clause: &crate::ast::AstTimeTravelClause) -> Span {
         crate::ast::AstTimeTravelClause::SnowflakeAtBefore(tt) => tt.span,
         crate::ast::AstTimeTravelClause::ForSystemTime(fst) => fst.span,
         crate::ast::AstTimeTravelClause::DatabricksAsOf(dbx) => dbx.span,
+        crate::ast::AstTimeTravelClause::AsOfTimestamp(as_of) => as_of.span,
     }
 }
 
@@ -3227,6 +3411,9 @@ fn format_table_time_travel(
             }
             crate::ast::AstTimeTravelClause::DatabricksAsOf(dbx) => {
                 printer.push_span(dbx.span);
+            }
+            crate::ast::AstTimeTravelClause::AsOfTimestamp(as_of) => {
+                printer.push_span(as_of.span);
             }
         }
     }
@@ -3250,6 +3437,15 @@ pub fn format_pipe_query(
     pipe: &crate::ast::AstPipeQuery,
 ) -> Result<(), FormatterError> {
     use crate::ast::AstPipeInput;
+    // A parenthesized query's `(`, from it on, so the comments after it
+    // are its own
+    if let Some(paren_id) = pipe.paren_syntax_id {
+        if let Some(parens) = printer.get_subquery(paren_id) {
+            printer.reset_token_index_at(parens.span.start);
+            printer.emit_comments_before(parens.span.start);
+        }
+        push_open_parens(printer, paren_id);
+    }
     if let Some(with) = pipe.with_clause.as_deref() {
         format_with_clause(printer, with)?;
         printer.end_line();
@@ -3264,6 +3460,9 @@ pub fn format_pipe_query(
         printer.end_line();
         printer.push_span(operator.arrow_span);
         format_pipe_operator(printer, operator)?;
+    }
+    if let Some(paren_id) = pipe.paren_syntax_id {
+        push_close_parens(printer, paren_id, None)?;
     }
     Ok(())
 }
@@ -3322,10 +3521,12 @@ fn format_pipe_operator(
             let mut previous: Option<u32> = None;
             for assignment in assignments {
                 push_list_comma(printer, previous, assignment.span.start);
-                format_expression(printer, &assignment.column)?;
-                printer.space();
-                printer.push_span(assignment.equals_span);
-                printer.space();
+                if let Some(equals_span) = assignment.equals_span {
+                    format_expression(printer, &assignment.column)?;
+                    printer.space();
+                    printer.push_span(equals_span);
+                    printer.space();
+                }
                 format_expression(printer, &assignment.value)?;
                 previous = Some(assignment.span.end);
             }
@@ -3668,6 +3869,27 @@ fn format_changes_clause(
                 printer.push(" ");
                 format_expression(printer, expr)?;
             }
+            AstTimeTravelKind::Version(expr) => {
+                printer.push_keyword("VERSION");
+                printer.push(" ");
+                printer.push("=>");
+                printer.push(" ");
+                format_expression(printer, expr)?;
+            }
+            AstTimeTravelKind::VersionTag(expr) => {
+                printer.push_keyword("VERSION_TAG");
+                printer.push(" ");
+                printer.push("=>");
+                printer.push(" ");
+                format_expression(printer, expr)?;
+            }
+            AstTimeTravelKind::VersionRef(expr) => {
+                printer.push_keyword("VERSION_REF");
+                printer.push(" ");
+                printer.push("=>");
+                printer.push(" ");
+                format_expression(printer, expr)?;
+            }
         }
 
         printer.push(")");
@@ -3762,7 +3984,10 @@ fn format_pivot_clause(
                     // Format expression
                     format_expression(printer, &item.expr)?;
                     // Format ASC/DESC
-                    if let Some(asc) = item.asc {
+                    if let Some(using) = item.using {
+                        printer.push(" ");
+                        printer.push_span(using);
+                    } else if let Some(asc) = item.asc {
                         printer.push(" ");
                         printer.push_keyword(if asc { "ASC" } else { "DESC" });
                     }
@@ -4069,7 +4294,10 @@ fn format_match_recognize(
                 printer.push(" ");
             }
             format_expression(printer, &item.expr)?;
-            if let Some(asc) = item.asc {
+            if let Some(using) = item.using {
+                printer.push(" ");
+                printer.push_span(using);
+            } else if let Some(asc) = item.asc {
                 printer.push(" ");
                 printer.push_keyword(if asc { "ASC" } else { "DESC" });
             }
@@ -4656,6 +4884,11 @@ fn format_match_recognize(
         }
     }
 
+    if let Some(options) = mr.options {
+        printer.push(" ");
+        printer.push_span(options);
+    }
+
     if expanded {
         printer.indent_down();
         printer.newline();
@@ -4757,6 +4990,14 @@ fn format_join_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<(
                 (Some(_), AstTableFunctionForm::LateralView, _) | (None, _, _) => {
                     printer.push_identifier_span_v2(function.span)
                 }
+                (Some(call), AstTableFunctionForm::DoubleColon { colons, .. }, lateral) => {
+                    if lateral.is_some() {
+                        printer.push_keyword("LATERAL");
+                        printer.push(" ");
+                    }
+                    printer.push_span(*colons);
+                    format_expression(printer, call)?;
+                }
                 (
                     Some(call),
                     AstTableFunctionForm::Table
@@ -4782,9 +5023,10 @@ fn format_join_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<(
         }
         AstTableSource::Named(name) => format_object_ref(printer, name)?,
         AstTableSource::Stage(stage) => format_object_ref(printer, &stage.name)?,
-        AstTableSource::Values(_) | AstTableSource::RowsFrom(_) | AstTableSource::Joined(_) => {
-            printer.push_identifier_span_v2(table.source.span())
-        }
+        AstTableSource::Values(_)
+        | AstTableSource::RowsFrom(_)
+        | AstTableSource::Joined(_)
+        | AstTableSource::SemanticView(_) => printer.push_identifier_span_v2(table.source.span()),
     }
 
     // Format TVF schema clause: OPENJSON(...) WITH (colName type path, ...)
@@ -4803,18 +5045,32 @@ fn format_join_table_ref(printer: &mut Printer, table: &AstTableRef) -> Result<(
     Ok(())
 }
 
+/// Whether `join` writes Snowflake's `DIRECTED` as its first word, before
+/// its type (`DIRECTED LEFT JOIN`), not between its type and `JOIN`.
+fn directed_first(join: &crate::ast::AstJoin) -> bool {
+    join.directed_keyword_span
+        .is_some_and(|directed| directed.start == join.span.start)
+}
+
 /// Prints the T-SQL join hint `join` is written with, before its `JOIN`.
 fn push_join_hint(printer: &mut Printer, join: &crate::ast::AstJoin) {
+    // Snowflake's `DIRECTED`, written between the join's type and `JOIN`.
+    if join.directed_keyword_span.is_some() && !directed_first(join) {
+        printer.push_keyword("DIRECTED");
+        printer.push(" ");
+    }
     if let Some(hint) = join.join_hint {
         printer.push_keyword_span(hint.span);
         printer.push(" ");
     }
 }
 
-/// The width the join hint of `join` adds to its join keywords.
+/// The width the join hint of `join`, and its `DIRECTED`, add to its join
+/// keywords.
 fn join_hint_width(join: &crate::ast::AstJoin) -> usize {
     join.join_hint
         .map_or(0, |hint| (hint.span.end - hint.span.start) as usize + 1)
+        + join.directed_keyword_span.map_or(0, |_| "DIRECTED ".len())
 }
 
 fn format_join(
@@ -4836,12 +5092,6 @@ fn format_join(
     // Reset token index to the start of this join's span so that keyword lookup
     // functions like has_keyword_before() can find keywords for THIS join, not a prior one.
     printer.reset_token_index_at(join.span.start);
-
-    // Emit DIRECTED keyword if present (comes before join type)
-    if join.directed_keyword_span.is_some() {
-        printer.push_keyword("DIRECTED");
-        printer.push(" ");
-    }
 
     // `LATERAL VIEW [OUTER] generator(…) [alias] [AS col, …]`: no join
     // keyword; the clause as written, its keywords cased.
@@ -4907,6 +5157,11 @@ fn format_join(
         return Ok(());
     }
 
+    // `DIRECTED` written before the join's type.
+    if directed_first(join) {
+        printer.push_keyword("DIRECTED");
+        printer.push(" ");
+    }
     let join_keyword_width = match join.kind {
         // MySQL `STRAIGHT_JOIN`, written in place of `JOIN`.
         AstJoinKind::Inner if join.straight_join_span.is_some() => {
@@ -4923,8 +5178,9 @@ fn format_join(
                 printer.push_keyword("JOIN");
                 "INNER JOIN".len() + join_hint_width(join)
             } else {
+                push_join_hint(printer, join);
                 printer.push_keyword("JOIN");
-                "JOIN".len()
+                "JOIN".len() + join_hint_width(join)
             }
         }
         AstJoinKind::LeftOuter => {
@@ -5091,6 +5347,11 @@ fn format_join(
         printer.push(" ");
         printer.push_span(match_cond.span);
     }
+    // Databricks `… NEAREST … BY …`, as written.
+    if let Some(ref nearest) = join.nearest {
+        printer.push(" ");
+        printer.push_span(nearest.span);
+    }
 
     // Calculate table reference width for ON clause alignment
     let table_end_pos = printer.output_string().len();
@@ -5164,6 +5425,12 @@ fn format_join(
                 prev_end = Some(col.span.end);
             }
             printer.push_span(using.rparen_span);
+            if let Some(alias) = &using.alias {
+                printer.push(" ");
+                printer.push_keyword_span(alias.as_span);
+                printer.push(" ");
+                format_identifier(printer, &alias.name)?;
+            }
 
             // Restore indent if we added it
             if printer.config().join_on_clause_on_newline && printer.config().indent_join_on_clause
@@ -5174,6 +5441,10 @@ fn format_join(
         AstJoinConstraint::None => {
             // No constraint (e.g., CROSS JOIN, NATURAL JOIN)
         }
+    }
+    if let Some(read_order) = &join.read_order {
+        printer.push(" ");
+        printer.push_span(read_order.span);
     }
 
     emit_suffix_inline_fragments(printer, &join.suffix_inline_fragments);
@@ -5273,6 +5544,10 @@ fn format_group_by_clause_tracked(
         printer.push_keyword_after("GROUP", after_pos);
         printer.push(" ");
         printer.push_keyword("BY");
+    }
+    if let Some(quantifier) = group_by.quantifier {
+        printer.push(" ");
+        printer.push_keyword_span(quantifier.span);
     }
 
     format_group_by_body(printer, group_by)?;
@@ -5697,7 +5972,10 @@ fn format_order_by_body(
         format_expression(printer, &item.expr)?;
 
         // Format ASC/DESC
-        if let Some(asc) = item.asc {
+        if let Some(using) = item.using {
+            printer.push(" ");
+            printer.push_span(using);
+        } else if let Some(asc) = item.asc {
             printer.push(" ");
             printer.push_keyword(if asc { "ASC" } else { "DESC" });
         }
@@ -5767,7 +6045,10 @@ fn format_within_group_clause(
         format_expression(printer, &item.expr)?;
 
         // Format ASC/DESC
-        if let Some(asc) = item.asc {
+        if let Some(using) = item.using {
+            printer.push(" ");
+            printer.push_span(using);
+        } else if let Some(asc) = item.asc {
             printer.push(" ");
             printer.push_keyword(if asc { "ASC" } else { "DESC" });
         }
@@ -5799,7 +6080,8 @@ fn format_filter_clause(
 /// ANSI `OFFSET … FETCH`, MySQL `LIMIT off, cnt`, and Snowflake `LIMIT … OFFSET`
 /// orderings. `prev_end` is the source position of the clause immediately
 /// before LIMIT/OFFSET (ORDER BY end, or the query body end when absent), used
-/// to locate the keyword in source. Shared by the SELECT and set-op formatters.
+/// to locate the keyword in source. `limit_all_span` is the `ALL` of a
+/// `LIMIT ALL`. Shared by the SELECT and set-op formatters.
 pub(crate) fn format_limit_offset_tail(
     printer: &mut Printer,
     limit: Option<&AstExpr>,
@@ -5808,6 +6090,7 @@ pub(crate) fn format_limit_offset_tail(
     fetch_clause_span: Option<crate::lexer::Span>,
     offset_keyword_span: Option<crate::lexer::Span>,
     limit_offset_comma_span: Option<crate::lexer::Span>,
+    limit_all_span: Option<crate::lexer::Span>,
     prev_end: u32,
 ) -> Result<(), FormatterError> {
     // ANSI: OFFSET precedes FETCH. Snowflake: LIMIT precedes OFFSET.
@@ -5847,10 +6130,21 @@ pub(crate) fn format_limit_offset_tail(
         if let Some(limit) = limit {
             printer.newline_if_needed();
             format_limit_clause_tracked(printer, limit, prev_end, fetch_clause_span)?;
+        } else if let Some(all) = limit_all_span {
+            printer.newline_if_needed();
+            match limit_keyword_span {
+                Some(kw_span) => printer.push_keyword_span(kw_span),
+                None => printer.push_keyword("LIMIT"),
+            }
+            printer.push(" ");
+            printer.push_keyword_span(all);
         }
         if let Some(offset) = offset {
             printer.newline_if_needed();
-            let search_after = limit.map(|e| e.span().end).unwrap_or(prev_end);
+            let search_after = limit
+                .map(|e| e.span().end)
+                .or(limit_all_span.map(|all| all.end))
+                .unwrap_or(prev_end);
             format_offset_clause_tracked(printer, offset, search_after, offset_keyword_span)?;
         }
     }
@@ -5990,6 +6284,7 @@ fn binary_operator_text(operator: crate::ast::BinaryOperator) -> &'static str {
         BinaryOperator::MemberOf => "MEMBER OF",
         // Prefix operators
         BinaryOperator::BitwiseNot => "~",
+        BinaryOperator::Positive => "+",
         BinaryOperator::Assign => ":=",
         BinaryOperator::SquareRoot => "|/",
         BinaryOperator::AbsoluteValue => "@",
@@ -6065,6 +6360,10 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
                 printer.push(".");
             }
             format_identifier(printer, &col_ref.name)?;
+            // An outer join's `(+)`, as written.
+            if let Some(marker) = col_ref.outer_join_marker {
+                printer.push_span(marker);
+            }
             Ok(())
         }
 
@@ -6267,6 +6566,7 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
             } else if matches!(
                 operator,
                 BinaryOperator::BitwiseNot
+                    | BinaryOperator::Positive
                     | BinaryOperator::SquareRoot
                     | BinaryOperator::AbsoluteValue
                     | BinaryOperator::BinaryCast
@@ -7303,6 +7603,7 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
             expr,
             not_span,
             like_kind_span,
+            quantifier,
             pattern,
             escape_clause,
             odbc_escape_span,
@@ -7318,6 +7619,10 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
             printer.push(" ");
             printer.push_keyword_span(*like_kind_span);
             printer.push(" ");
+            if let Some((_, word)) = quantifier {
+                printer.push_keyword_span(*word);
+                printer.push(" ");
+            }
 
             format_expression(printer, pattern)?;
 
@@ -7508,6 +7813,12 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
             Ok(())
         }
 
+        // SQL Server full-text predicate, as written.
+        AstExpr::FullTextPredicate { span, .. } => {
+            printer.push_span(*span);
+            Ok(())
+        }
+
         AstExpr::MatchAgainst {
             match_call,
             against_span,
@@ -7692,11 +8003,21 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
             args,
             order_by_span,
             separator_span,
+            having_extreme,
+            null_handling,
+            limit,
             within_group,
             filter,
             span,
             ..
         } => {
+            // `IGNORE | RESPECT NULLS` inside the parentheses ends before the
+            // call does; one after them, after it.
+            let (nulls_inside, nulls_after) = match null_handling {
+                Some((_, at)) if at.end < span.end => (Some(*at), None),
+                Some((_, at)) => (None, Some(*at)),
+                None => (None, None),
+            };
             // ODBC escape form ({fn F(args)}): span covers the braces — emit
             // verbatim (Pattern A) so the escape survives round-trips.
             if odbc_fn.is_some() {
@@ -7753,10 +8074,27 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
                 prev_end = Some(get_function_arg_span(arg).end);
             }
 
+            if let Some(at) = nulls_inside {
+                printer.push(" ");
+                printer.push_span(at);
+            }
+
+            // BigQuery `HAVING { MAX | MIN } …`, as written.
+            if let Some(having) = having_extreme {
+                printer.push(" ");
+                printer.push_span(having.span);
+            }
+
             // Aggregate ORDER BY clause (e.g., ARRAY_AGG(x ORDER BY y DESC))
             if let Some(ob_span) = order_by_span {
                 printer.push(" ");
                 printer.push_span(*ob_span);
+            }
+
+            // BigQuery `LIMIT n`, as written.
+            if let Some(limit) = limit {
+                printer.push(" ");
+                printer.push_span(limit.span);
             }
 
             // MySQL GROUP_CONCAT SEPARATOR 'str' tail
@@ -7776,6 +8114,11 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
             // FILTER (WHERE ...) clause
             if let Some(ref fc) = filter {
                 format_filter_clause(printer, fc)?;
+            }
+
+            if let Some(at) = nulls_after {
+                printer.push(" ");
+                printer.push_span(at);
             }
 
             Ok(())
@@ -7854,6 +8197,29 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
             printer.push_token_id(syntax_subscript.l_bracket);
             format_expression(printer, index)?;
             printer.push_token_id(syntax_subscript.r_bracket);
+            Ok(())
+        }
+
+        AstExpr::ArraySlice {
+            syntax_id,
+            base,
+            lower,
+            upper,
+            ..
+        } => {
+            format_expression(printer, base)?;
+            let syntax_slice = printer
+                .get_array_slice(*syntax_id)
+                .ok_or_else(|| FormatterError::MissingSyntaxNode("SyntaxArraySlice".to_string()))?;
+            printer.push_token_id(syntax_slice.l_bracket);
+            if let Some(lower) = lower {
+                format_expression(printer, lower)?;
+            }
+            printer.push_token_id(syntax_slice.colon);
+            if let Some(upper) = upper {
+                format_expression(printer, upper)?;
+            }
+            printer.push_token_id(syntax_slice.r_bracket);
             Ok(())
         }
 
@@ -7951,6 +8317,45 @@ pub fn format_expression(printer: &mut Printer, expr: &AstExpr) -> Result<(), Fo
                 prev_end = Some(arg.span().end);
             }
             // Emit ) from source
+            printer.push_span(*rparen_span);
+            Ok(())
+        }
+
+        AstExpr::NextValueFor {
+            keywords_span,
+            sequence,
+            ..
+        } => {
+            printer.push_keyword_span(*keywords_span);
+            printer.space();
+            format_object_ref(printer, sequence)?;
+            Ok(())
+        }
+
+        AstExpr::StaticMethodCall {
+            type_span,
+            colons_span,
+            method_name_span,
+            args,
+            lparen_span,
+            rparen_span,
+            ..
+        } => {
+            printer.push_span(*type_span);
+            printer.push_span(*colons_span);
+            printer.push_span(*method_name_span);
+            printer.push_span(*lparen_span);
+            let mut prev_end: Option<u32> = None;
+            for arg in args.iter() {
+                if let Some(prev) = prev_end {
+                    printer.push_comma_from_source(prev, arg.span().start);
+                    if printer.config().space_after_comma {
+                        printer.space();
+                    }
+                }
+                format_expression(printer, arg)?;
+                prev_end = Some(arg.span().end);
+            }
             printer.push_span(*rparen_span);
             Ok(())
         }
@@ -8207,6 +8612,7 @@ fn format_expression_with_boolean_splitting(
             if matches!(
                 operator,
                 BinaryOperator::BitwiseNot
+                    | BinaryOperator::Positive
                     | BinaryOperator::SquareRoot
                     | BinaryOperator::AbsoluteValue
                     | BinaryOperator::BinaryCast
@@ -8458,9 +8864,15 @@ fn format_function_arg(
     use crate::ast::AstFunctionArg;
     match arg {
         AstFunctionArg::Positional(expr) => format_expression(printer, expr),
-        AstFunctionArg::Named { name, value, .. } => {
+        AstFunctionArg::Named {
+            name,
+            arrow_span,
+            value,
+        } => {
             format_identifier(printer, name)?;
-            printer.push(" => ");
+            printer.space();
+            printer.push_span(*arrow_span);
+            printer.space();
             format_expression(printer, value)
         }
         AstFunctionArg::Lambda { params, body, .. } => {
@@ -8545,6 +8957,7 @@ fn format_type_argument(
             syntax_id,
             name_span,
             precision_span,
+            span: _,
         } => {
             let syntax = printer.get_type_precision(*syntax_id).ok_or_else(|| {
                 FormatterError::MissingSyntaxNode("SyntaxTypePrecision".to_string())
@@ -8559,6 +8972,7 @@ fn format_type_argument(
             name_span,
             precision_span,
             scale_span,
+            span: _,
         } => {
             let syntax = printer
                 .get_type_precision_scale(*syntax_id)
@@ -8728,7 +9142,10 @@ fn format_window_spec(
                 .syntax_id
                 .and_then(|id| printer.get_order_item(id));
 
-            if let Some(asc) = order_item.asc {
+            if let Some(using) = order_item.using {
+                printer.push(" ");
+                printer.push_span(using);
+            } else if let Some(asc) = order_item.asc {
                 printer.push(" ");
                 if let Some(syntax) = syntax_node {
                     if let Some(dir_token_id) = syntax.direction_keyword {
@@ -8821,6 +9238,10 @@ fn format_window_spec(
             }
             printer.push(" ");
             format_frame_bound(printer, end)?;
+        }
+        if let Some(exclusion) = &frame.exclusion {
+            printer.push(" ");
+            printer.push_span(exclusion.span);
         }
     }
 

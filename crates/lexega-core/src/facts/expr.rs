@@ -108,6 +108,16 @@ pub enum Expr {
     /// Index access into an array / map — `arr[idx]`.
     IndexAccess { index_access: IndexAccessExpr },
 
+    /// A slice of an array — `arr[lower:upper]`, either bound optional: an
+    /// array of the elements in that range.
+    SliceAccess { slice_access: SliceAccessExpr },
+
+    /// SQL Server `CONTAINS ( … )` / `FREETEXT ( … )`: a full-text search
+    /// of columns.
+    FullTextSearch {
+        full_text_search: FullTextSearchExpr,
+    },
+
     /// Expression could not be fully typed. Match `kind: opaque` plus
     /// `opaque.reason: <reason>`; `rendered` is display-only.
     Opaque { opaque: OpaqueExpr },
@@ -155,6 +165,10 @@ pub struct BinaryOpExpr {
     pub op: BinaryOp,
     pub left: Box<Expr>,
     pub right: Box<Expr>,
+    /// The escape character a `LIKE` / `ILIKE` / `SIMILAR TO` pattern is
+    /// written with (`ESCAPE '!'`). Omitted where none is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escape: Option<Box<Expr>>,
 }
 
 /// Two or more operands joined by the same `AND` / `OR`: the one shape
@@ -215,7 +229,7 @@ pub struct OperatorChainExpr {
     pub operators: Vec<BinaryOp>,
 }
 
-/// The connective joining a [`LogicalChainExpr`]'s operands.
+/// The connective joining a logical chain's operands: `and` or `or`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -278,6 +292,15 @@ pub enum BinaryOp {
     ArrayContains,
     ArrayOverlap,
 
+    // Regular-expression match: `RLIKE`, `REGEXP`, PostgreSQL `~`
+    MatchesRegex,
+    /// `NOT RLIKE`, `NOT REGEXP`, PostgreSQL `!~`.
+    NotMatchesRegex,
+    /// PostgreSQL `~*`: the match ignores case.
+    MatchesRegexInsensitive,
+    /// PostgreSQL `!~*`.
+    NotMatchesRegexInsensitive,
+
     /// Dialect-specific operator. Predicate `op.kind: other` +
     /// `op.other.raw: { matches: "@>" }` for matching.
     Other(IdentName),
@@ -321,6 +344,10 @@ impl BinaryOp {
             | Self::JsonGetText
             | Self::ArrayContains
             | Self::ArrayOverlap
+            | Self::MatchesRegex
+            | Self::NotMatchesRegex
+            | Self::MatchesRegexInsensitive
+            | Self::NotMatchesRegexInsensitive
             | Self::Other(_) => None,
         }
     }
@@ -348,6 +375,9 @@ pub struct QuantifiedCmpExpr {
     pub negated: bool,
     pub lhs: Box<Expr>,
     pub rhs: QuantifiedRhsExpr,
+    /// The `ESCAPE` of a pattern match (`LIKE ANY (…) ESCAPE '!'`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escape: Option<Box<Expr>>,
     pub source_span: Option<Span>,
 }
 
@@ -384,6 +414,13 @@ pub enum ComparisonOp {
     LtEq,
     Gt,
     GtEq,
+    /// `LIKE ANY | SOME | ALL ( … )`: a pattern match with each pattern.
+    Like,
+    ILike,
+    /// `RLIKE ANY ( … )`, PostgreSQL `~ ANY (…)`.
+    MatchesRegex,
+    /// `SIMILAR TO ANY ( … )`.
+    Similar,
 }
 
 /// Quantifier on a quantified comparison. `Any` covers both `ANY` and
@@ -410,6 +447,8 @@ pub enum UnaryOp {
     IsFalse,
     IsUnknown,
     IsNotUnknown,
+    /// `CONNECT BY`'s `PRIOR`: the value of the parent row.
+    Prior,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -486,6 +525,45 @@ pub enum SubqueryKind {
     InSubquery,
     NotInSubquery,
     Lateral,
+    /// The right side of a comparison with `ANY` or `SOME` (`x > ANY
+    /// (SELECT …)`): true where it holds for some row. `= ANY` is
+    /// `in_subquery`.
+    Any,
+    /// The right side of a comparison with `ALL` (`x > ALL (SELECT …)`):
+    /// true where it holds for every row. `<> ALL` is `not_in_subquery`.
+    All,
+    /// A function's argument, written without parentheses of its own
+    /// (`ARRAY(SELECT …)`): the function takes every row it yields.
+    FunctionInput,
+}
+
+/// A full-text search predicate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct FullTextSearchExpr {
+    pub predicate: FullTextPredicate,
+    /// The columns searched; empty with `all_columns`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<Expr>,
+    /// `*`: every full-text indexed column of the table.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_columns: bool,
+    /// The search condition (`CONTAINS`) or text (`FREETEXT`).
+    pub search: Box<Expr>,
+    /// `LANGUAGE term`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<Box<Expr>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FullTextPredicate {
+    /// `CONTAINS`: words, phrases and prefixes.
+    Contains,
+    /// `FREETEXT`: text matched by meaning.
+    Freetext,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -494,8 +572,17 @@ pub enum SubqueryKind {
 pub struct StarExpr {
     pub qualifier: Option<TableRef>,
     pub exclude: Vec<IdentName>,
-    pub replace: Vec<StarRename>,
+    pub replace: Vec<StarReplacement>,
     pub rename: Vec<StarRename>,
+}
+
+/// A column a star's `REPLACE (<expr> AS <column>)` gives another value;
+/// the select item the star yields for it holds the expression.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct StarReplacement {
+    pub column: IdentName,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -601,6 +688,21 @@ pub struct FieldAccessExpr {
 pub struct IndexAccessExpr {
     pub collection: Box<Expr>,
     pub index: Box<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct SliceAccessExpr {
+    pub collection: Box<Expr>,
+    /// The first position of the slice; absent where none is written
+    /// (`arr[:n]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower: Option<Box<Expr>>,
+    /// The last position of the slice; absent where none is written
+    /// (`arr[n:]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper: Option<Box<Expr>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

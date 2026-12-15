@@ -432,8 +432,8 @@ fn a_model_is_named_by_each_part_as_written() {
             "CREATE MODEL `my-proj`.`S1`.`m_churn_x` OPTIONS (model_type = 'linear_reg') AS SELECT 1 AS label;",
             "my-proj|S1|m_churn_x",
         ),
-        ("DROP MODEL `my-proj`.ds.`Churn`;", "my-proj|DS|Churn"),
-        ("DROP MODEL d1.s1.m_churn;", "D1|S1|M_CHURN"),
+        ("DROP MODEL `my-proj`.ds.`Churn`;", "my-proj|ds|Churn"),
+        ("DROP MODEL d1.s1.m_churn;", "d1|s1|M_CHURN"),
     ] {
         let mut config = bq_analysis_config();
         config.trace_mode = true;

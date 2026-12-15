@@ -24,9 +24,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::context::node_metadata::{IdentKey, PredicateFact};
+use crate::context::node_metadata::{IdentKey, OperandStanding, OrOperand, PredicateFact};
 use crate::ir::column::BindingTable;
-use crate::ir::normalize_identifier;
+use crate::ir::normalize_identifier_as;
 use crate::lexer::Span;
 
 // ────────────────────────────────────────────────────────────────────────
@@ -179,7 +179,7 @@ impl IrConstraintSet {
 ///   2. The literal `qualifier` string captured at AST construction.
 ///   3. The bare column name.
 ///
-/// All three layers normalize via [`normalize_identifier`] so the
+/// All three layers normalize via [`normalize_identifier`](crate::ir::normalize_identifier) so the
 /// resulting [`IdentKey`] is the case-folded canonical form; every
 /// consumer that buckets predicates by column uses this one key.
 ///
@@ -196,7 +196,10 @@ pub fn pred_to_col_key(pred: &PredicateFact, bindings: &BindingTable) -> IdentKe
         Some(key) => {
             IdentKey::from_normalized(format!("{}{}", key.as_str(), pred.field_path.suffix_text()))
         }
-        None => IdentKey::new(&pred_column_identity(&pred.column)),
+        None => IdentKey::new_as(
+            &pred_column_identity(&pred.column),
+            crate::dialect::NameKind::Column,
+        ),
     }
 }
 
@@ -214,7 +217,12 @@ pub fn column_id_to_col_key(
     column_id: Option<crate::ir::column::ColumnId>,
     _bindings: &BindingTable,
 ) -> Option<IdentKey> {
-    column_id.map(|cid| IdentKey::new(&format!("cid:{}", cid.as_u32())))
+    column_id.map(|cid| {
+        IdentKey::new_as(
+            &format!("cid:{}", cid.as_u32()),
+            crate::dialect::NameKind::Column,
+        )
+    })
 }
 
 /// User-visible column display string, each part folded. `T.col` when
@@ -222,8 +230,10 @@ pub fn column_id_to_col_key(
 /// when the lineage didn't reach a base table. The folded form of the
 /// `column` field on the customer-facing `ColumnConstraintEvent`.
 pub fn pred_column_identity(col: &crate::context::node_metadata::ColumnRef) -> String {
-    let name = normalize_identifier(&col.name);
-    match pred_column_qualifier(col, normalize_identifier) {
+    let name = normalize_identifier_as(&col.name, crate::dialect::NameKind::Column);
+    match pred_column_qualifier(col, |s| {
+        normalize_identifier_as(s, crate::dialect::NameKind::TableAlias)
+    }) {
         Some(qualifier) => format!("{qualifier}.{name}"),
         None => name,
     }
@@ -320,6 +330,56 @@ fn witness_span(a: Span, b: Span) -> Span {
     }
 }
 
+/// Whether `a` and `b` are operands apart of one `OR`, each the operand
+/// whole ([`PredicateFact::disjunct`]). An atom that is one conjunct of an
+/// operand is none, and so is one under a `NOT`, where an `OR` is read as
+/// an `AND`.
+fn operands_apart(a: &PredicateFact, b: &PredicateFact) -> bool {
+    match (a.disjunct, b.disjunct) {
+        (Some(left), Some(right)) => {
+            left.or == right.or
+                && a.or_branch_id != b.or_branch_id
+                && stands_whole(left)
+                && stands_whole(right)
+        }
+        (Some(_), None) | (None, Some(_)) | (None, None) => false,
+    }
+}
+
+/// Whether `a` and `b` are whole operands apart of one `OR`
+/// ([`operands_apart`]), neither negated: together they pass every row
+/// either passes.
+fn disjuncts_apart(a: &PredicateFact, b: &PredicateFact) -> bool {
+    operands_apart(a, b) && !a.is_negated && !b.is_negated
+}
+
+/// Whether an atom standing at `place` is its operand.
+fn stands_whole(place: OrOperand) -> bool {
+    match place.standing {
+        OperandStanding::Whole => true,
+        OperandStanding::Conjunct { .. } | OperandStanding::Within => false,
+    }
+}
+
+/// Whether `p` is one of the two conjuncts of an operand of the `OR` that
+/// `negative`, a `NOT BETWEEN`, is a whole operand of, another operand than
+/// it, `p` not negated: a bound of the interval that operand is.
+fn interval_bound_beside(p: &PredicateFact, negative: &PredicateFact) -> bool {
+    match (p.disjunct, negative.disjunct) {
+        (Some(bound), Some(other)) => {
+            bound.or == other.or
+                && p.or_branch_id != negative.or_branch_id
+                && stands_whole(other)
+                && !p.is_negated
+                && match bound.standing {
+                    OperandStanding::Conjunct { count } => count == 2,
+                    OperandStanding::Whole | OperandStanding::Within => false,
+                }
+        }
+        (Some(_), None) | (None, Some(_)) | (None, None) => false,
+    }
+}
+
 /// What [`detect_tautologies_in_scope`] buckets atoms by: a column's
 /// key, or the variable a reflexive variable atom reads.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -336,8 +396,9 @@ enum AtomKey {
 /// - `x IS NULL OR x IS NOT NULL`
 /// - `x >= N OR x < N` / `x > N OR x <= N` (complementary ranges)
 ///
-/// Only predicates whose `scope_id` and `join_scope_id` match the targets
-/// are considered. `column` carries the column's bucket key and `span` the
+/// Each witness is an operand of one `OR`, apart from the others
+/// (`disjuncts_apart`). Only predicates whose `scope_id` and
+/// `join_scope_id` match the targets are considered. `column` carries the column's bucket key and `span` the
 /// leftmost witness predicate.
 pub fn detect_tautologies_in_scope(
     predicates: &[PredicateFact],
@@ -404,7 +465,7 @@ pub fn detect_tautologies_in_scope(
 
         for eq in &eq_preds {
             for neq in &neq_preds {
-                if eq.or_branch_id != neq.or_branch_id {
+                if disjuncts_apart(eq, neq) {
                     if let (Some(ref ev), Some(ref nv)) = (&eq.literal_value, &neq.literal_value) {
                         if literal_equality(ev, nv) == LiteralEquality::Equal {
                             findings.push(TautologyFinding {
@@ -436,7 +497,7 @@ pub fn detect_tautologies_in_scope(
         if !null_preds.is_empty() && !not_null_preds.is_empty() {
             for null_p in &null_preds {
                 for not_null_p in &not_null_preds {
-                    if null_p.or_branch_id != not_null_p.or_branch_id {
+                    if disjuncts_apart(null_p, not_null_p) {
                         findings.push(TautologyFinding {
                             message: format!(
                                 "{} IS NULL OR {} IS NOT NULL is always true (tautology)",
@@ -486,7 +547,7 @@ pub fn detect_tautologies_in_scope(
 
         'range_union: for lo in &lower_preds {
             for up in &upper_preds {
-                if lo.or_branch_id == up.or_branch_id {
+                if !disjuncts_apart(lo, up) {
                     continue;
                 }
                 let (Some(b_val), Some(a_val)) =
@@ -549,7 +610,7 @@ pub fn detect_tautologies_in_scope(
         };
         'in_complement: for inp in &in_preds {
             for notinp in &not_in_preds {
-                if inp.or_branch_id == notinp.or_branch_id {
+                if !disjuncts_apart(inp, notinp) {
                     continue;
                 }
                 let (Some(iv), Some(nv)) = (&inp.in_list_values, &notinp.in_list_values) else {
@@ -620,11 +681,12 @@ pub fn detect_tautologies_in_scope(
         // only.
         let bounds_eq =
             |a: &str, b: &str| matches!(compare_values(a, b), std::cmp::Ordering::Equal);
-        let positive_covers = |lo: &str, hi: &str, exclude_branch: u32| -> bool {
-            // Direct `Between` atom with matching bounds, distinct branch.
+        let positive_covers = |lo: &str, hi: &str, negative: &PredicateFact| -> bool {
+            // Direct `Between` atom with matching bounds, another operand of
+            // the negative one's `OR`.
             let direct = preds.iter().any(|p| {
                 matches!(p.operator, PredicateOp::Between)
-                    && p.or_branch_id != exclude_branch
+                    && operands_apart(p, negative)
                     && p.between_bounds
                         .as_ref()
                         .is_some_and(|b| bounds_eq(&b.low, lo) && bounds_eq(&b.high, hi))
@@ -632,16 +694,19 @@ pub fn detect_tautologies_in_scope(
             if direct {
                 return true;
             }
-            // Decomposed `>= lo` AND `<= hi` sharing one distinct branch.
+            // `>= lo` AND `<= hi`, the two conjuncts of one operand of that
+            // `OR`, written so or read from a BETWEEN.
             preds.iter().any(|p| {
-                p.or_branch_id != exclude_branch
+                interval_bound_beside(p, negative)
                     && preds.iter().any(|q| {
                         q.or_branch_id == p.or_branch_id
+                            && interval_bound_beside(q, negative)
                             && matches!(q.operator, PredicateOp::Compare(ComparisonOp::GtEq))
                             && q.literal_value.as_deref().is_some_and(|v| bounds_eq(v, lo))
                     })
                     && preds.iter().any(|q| {
                         q.or_branch_id == p.or_branch_id
+                            && interval_bound_beside(q, negative)
                             && matches!(q.operator, PredicateOp::Compare(ComparisonOp::LtEq))
                             && q.literal_value.as_deref().is_some_and(|v| bounds_eq(v, hi))
                     })
@@ -654,7 +719,7 @@ pub fn detect_tautologies_in_scope(
             let Some(b) = &nb.between_bounds else {
                 continue;
             };
-            if positive_covers(&b.low, &b.high, nb.or_branch_id) {
+            if positive_covers(&b.low, &b.high, nb) {
                 findings.push(TautologyFinding {
                     message: format!(
                         "{} BETWEEN {} AND {} OR {} NOT BETWEEN {} AND {} is always true (tautology)",
@@ -674,7 +739,7 @@ pub fn detect_tautologies_in_scope(
         // covers the full SQL boolean+NULL value domain. Boolean is the
         // sole SQL type whose entire domain is enumerable from literal
         // atoms alone (no catalog lookup needed). Requires all three
-        // witnesses in distinct OR branches — if any two share a
+        // witnesses to be operands apart of one OR — if any two share a
         // branch they're AND'd at that level and don't form the
         // disjunctive cover.
         let bool_true_preds: Vec<&&PredicateFact> = preds
@@ -699,10 +764,7 @@ pub fn detect_tautologies_in_scope(
         'pat4: for t in &bool_true_preds {
             for f in &bool_false_preds {
                 for n in &null_preds {
-                    if t.or_branch_id != f.or_branch_id
-                        && t.or_branch_id != n.or_branch_id
-                        && f.or_branch_id != n.or_branch_id
-                    {
+                    if disjuncts_apart(t, f) && disjuncts_apart(t, n) && disjuncts_apart(f, n) {
                         let leftmost = witness_span(witness_span(t.span, f.span), n.span);
                         findings.push(TautologyFinding {
                             message: format!(
@@ -894,7 +956,7 @@ mod tests {
     use crate::ir::scalar::ComparisonOp;
 
     /// An atom on a column `name` the plan gave no id, in OR branch
-    /// `branch`.
+    /// `branch` of one `OR`.
     fn atom(name: &str, operator: PredicateOp, branch: u32) -> PredicateFact {
         PredicateFact {
             column: ColumnRef::new(name.to_string()),
@@ -909,6 +971,10 @@ mod tests {
             context: PredicateContext::Where,
             logical_operator: None,
             or_branch_id: branch,
+            disjunct: Some(OrOperand {
+                or: Span::default(),
+                standing: OperandStanding::Whole,
+            }),
             not_isolation_id: 0,
             scope_id: 0,
             join_scope_id: 0,

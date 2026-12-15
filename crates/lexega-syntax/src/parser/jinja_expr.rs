@@ -1542,25 +1542,43 @@ const JINJA_BLOCKS: &[(&str, &str)] = &[
     ("autoescape", "endautoescape"),
 ];
 
-/// The offset just past the `{% endraw %}` (a `-` beside either delimiter
-/// allowed) that first follows `from` in `source`.
-fn raw_block_end(source: &str, from: usize) -> Option<usize> {
-    let mut at = from;
-    loop {
-        let open = at + source.get(at..)?.find("{%")?;
-        let close = open + source.get(open..)?.find("%}")?;
-        let tag = source.get(open + 2..close)?.trim_matches('-').trim();
-        if tag == "endraw" {
-            return Some(close + 2);
-        }
-        at = open + 2;
-    }
+/// Whether `source` writes Jinja: holds a `{{`, `{%` or `{#` outside the
+/// SQL comments `dialect`'s lexer reads in it, Jinja read first. A
+/// delimiter in a comment is the comment's text, so `/* '{{x}}' */` writes
+/// none; one in a string, a quoted name or a body, as `'{{ ds }}'` or
+/// `"{{ schema }}".t`, writes Jinja.
+pub fn writes_jinja(source: &str, dialect: &dyn crate::dialect::Dialect) -> bool {
+    use crate::lexer::{JinjaDelimiters, TriviaKind};
+    let lexed = crate::lexer::tokenize_with_jinja(source, dialect, JinjaDelimiters::Blocks);
+    let comments: Vec<Span> = lexed
+        .tokens
+        .iter()
+        .flat_map(|token| token.leading_trivia.iter().chain(&token.trailing_trivia))
+        .filter(|trivia| {
+            matches!(
+                trivia.kind,
+                TriviaKind::LineComment | TriviaKind::BlockComment
+            )
+        })
+        .map(|trivia| trivia.span)
+        .collect();
+    ["{{", "{%", "{#"]
+        .iter()
+        .flat_map(|delimiter| source.match_indices(delimiter))
+        .any(|(at, _)| {
+            let at = at as u32;
+            let after = comments.partition_point(|comment| comment.end <= at);
+            !comments
+                .get(after)
+                .is_some_and(|comment| comment.start <= at)
+        })
 }
 
 /// Whether `source`, lexed in `dialect`, is Jinja: each `{{`, `{%` and `{#`
 /// closed, each `{{ … }}` an expression that parses, and each block tag
 /// closing the block open where it is. A tag that opens no block this
-/// knows of is taken as Jinja; a `{% raw %}` block's text is not read.
+/// knows of is taken as Jinja; a `{% raw %}` block, which the lexer reads as
+/// trivia and SQL, is not read.
 pub fn jinja_syntax(source: &str, dialect: &dyn crate::dialect::Dialect) -> Result<(), NotJinja> {
     use crate::lexer::{JinjaDelimiters, TriviaKind};
     let tokens = crate::lexer::tokenize_with_jinja(source, dialect, JinjaDelimiters::Blocks).tokens;
@@ -1618,15 +1636,10 @@ pub fn jinja_syntax(source: &str, dialect: &dyn crate::dialect::Dialect) -> Resu
         };
         let assigns = inner.iter().any(|t| text(t.span) == "=");
         if tag == "raw" {
-            // Its text is not Jinja: read on from past its `{% endraw %}`.
-            let tag_end = tokens
-                .get(close)
-                .map_or(source.len(), |t| t.span.end as usize);
-            let end = raw_block_end(source, tag_end).ok_or(NotJinja::UnclosedBlock(start))?;
-            i = tokens
-                .iter()
-                .position(|t| t.span.start as usize >= end)
-                .unwrap_or(tokens.len());
+            // A closed one is trivia: this one has no `{% endraw %}`.
+            return Err(NotJinja::UnclosedBlock(start));
+        } else if tag == "endraw" {
+            return Err(NotJinja::StrayTag(start));
         } else if tag == "set" && !assigns {
             open.push(("set", "endset", start));
         } else if let Some((opens, closes)) = JINJA_BLOCKS.iter().find(|(opens, _)| *opens == tag) {

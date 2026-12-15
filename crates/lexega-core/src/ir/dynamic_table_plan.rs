@@ -79,6 +79,10 @@ pub struct DynamicTableAlterFlags {
     pub resumed: bool,
     pub renamed: bool,
     pub swapped: bool,
+    /// The name `RENAME TO` gives the table.
+    pub renamed_to: Option<DynamicTableTarget>,
+    /// The table `SWAP WITH` exchanges this one with.
+    pub swapped_with: Option<DynamicTableTarget>,
     pub tag_set: bool,
     pub tag_unset: bool,
     pub row_access_policy_added: bool,
@@ -124,7 +128,7 @@ pub fn lower_alter_dynamic_table_to_dynamic_table_plan(
     source: &str,
 ) -> DynamicTablePlan {
     let mut flags = DynamicTableAlterFlags::default();
-    classify_alter_action(&s.action.kind, &mut flags);
+    classify_alter_action(&s.action.kind, source, &mut flags);
 
     DynamicTablePlan {
         clone_origin: None,
@@ -184,14 +188,23 @@ pub fn lower_drop_dynamic_table_to_dynamic_table_plan(
 /// into per-category flags.
 fn classify_alter_action(
     kind: &AstAlterDynamicTableActionKind,
+    source: &str,
     flags: &mut DynamicTableAlterFlags,
 ) {
     use AstAlterDynamicTableActionKind as K;
     match kind {
         K::Suspend { .. } | K::SuspendRecluster { .. } => flags.suspended = true,
         K::Resume { .. } | K::ResumeRecluster { .. } => flags.resumed = true,
-        K::RenameTo { .. } => flags.renamed = true,
-        K::SwapWith { .. } => flags.swapped = true,
+        K::RenameTo { new_name_span, .. } => {
+            flags.renamed = true;
+            flags.renamed_to = Some(target_from_span(source, *new_name_span));
+        }
+        K::SwapWith {
+            other_table_span, ..
+        } => {
+            flags.swapped = true;
+            flags.swapped_with = Some(target_from_span(source, *other_table_span));
+        }
         K::SetTag { .. } | K::SetColumnTag { .. } => flags.tag_set = true,
         K::UnsetTag { .. } | K::UnsetColumnTag { .. } => flags.tag_unset = true,
         K::AddRowAccessPolicy { .. } => flags.row_access_policy_added = true,

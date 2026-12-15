@@ -45,9 +45,9 @@
 use std::collections::HashMap;
 
 use crate::context::node_metadata::{
-    ColumnRef, ColumnSourceType, FunctionCallFact, IdentKey, LogicalOperator, PredicateContext,
-    PredicateFact, PredicateOp, PredicateQuantifier, ScopeDescriptor, ScopeKind,
-    ScopedPredicateFact, TableRef,
+    ColumnRef, ColumnSourceType, FunctionCallFact, IdentKey, LogicalOperator, OperandStanding,
+    OrOperand, PredicateContext, PredicateFact, PredicateOp, PredicateQuantifier, ScopeDescriptor,
+    ScopeKind, ScopedPredicateFact, TableRef,
 };
 use crate::ir::column::{BindingTable, ColumnId, ColumnOrigin};
 use crate::ir::expression_fact::ScanIndex;
@@ -164,6 +164,11 @@ pub(crate) fn span_text(source: &str, span: crate::lexer::Span) -> &str {
 /// Does not descend into subquery plans.
 fn collect_function_calls(source: &str, expr: &ScalarExpr, out: &mut Vec<FunctionCallFact>) {
     match expr {
+        ScalarExpr::Row { elements, .. } => {
+            for e in elements {
+                collect_function_calls(source, e, out);
+            }
+        }
         ScalarExpr::FuncCall {
             func,
             args,
@@ -269,6 +274,9 @@ fn collect_function_calls(source: &str, expr: &ScalarExpr, out: &mut Vec<Functio
 
 fn scalar_has_temporal(expr: &ScalarExpr, catalog: &crate::ir::catalog::FunctionCatalog) -> bool {
     match expr {
+        ScalarExpr::Row { elements, .. } => {
+            elements.iter().any(|e| scalar_has_temporal(e, catalog))
+        }
         ScalarExpr::FuncCall {
             func,
             args,
@@ -397,6 +405,7 @@ fn scalar_has_subquery(expr: &ScalarExpr) -> bool {
         ScalarExpr::Between {
             expr, low, high, ..
         } => scalar_has_subquery(expr) || scalar_has_subquery(low) || scalar_has_subquery(high),
+        ScalarExpr::Row { elements, .. } => elements.iter().any(scalar_has_subquery),
         ScalarExpr::FuncCall {
             args, named_args, ..
         } => {
@@ -732,6 +741,11 @@ fn collect_subquery_plans_with_lift_info<'a>(
                 collect_subquery_plans_with_lift_info(e, outer_is_negated, outer_in_or, false, out);
             }
         }
+        ScalarExpr::Row { elements, .. } => {
+            for e in elements {
+                collect_subquery_plans_with_lift_info(e, outer_is_negated, outer_in_or, false, out);
+            }
+        }
         ScalarExpr::FuncCall {
             args, named_args, ..
         } => {
@@ -889,7 +903,7 @@ fn collect_scope_owned_identities(
             InsertSource::Values(p) | InsertSource::Query(p) => {
                 collect_scope_owned_identities(p, cols, scan_nodes)
             }
-            InsertSource::DefaultValues => {}
+            InsertSource::DefaultValues | InsertSource::FromClient => {}
         },
         RelPlan::Update { from, .. } => {
             if let Some(f) = from {
@@ -1198,7 +1212,8 @@ fn argument_nullness(
                 Nullness::Unknown
             }
         }
-        ScalarExpr::BinOp { .. }
+        ScalarExpr::Row { .. }
+        | ScalarExpr::BinOp { .. }
         | ScalarExpr::LogicalChain { .. }
         | ScalarExpr::OperatorChain { .. }
         | ScalarExpr::UnaryOp { .. }
@@ -1259,6 +1274,7 @@ fn operand_column(expr: &ScalarExpr) -> Option<(ColumnId, FieldPath)> {
         | ScalarExpr::OperatorChain { .. }
         | ScalarExpr::UnaryOp { .. }
         | ScalarExpr::FuncCall { .. }
+        | ScalarExpr::Row { .. }
         | ScalarExpr::Case { .. }
         | ScalarExpr::Cast { .. }
         | ScalarExpr::InList { .. }
@@ -1319,12 +1335,89 @@ fn operand_variable(source: &str, expr: &ScalarExpr) -> Option<(IdentKey, Column
     Some((key, ColumnRef::new(written).with_span(*span)))
 }
 
+/// The connective `expr` is: an `AND` or an `OR`, binary or n-ary; `None`
+/// for any other expression.
+fn connective_of(expr: &ScalarExpr) -> Option<crate::ir::scalar::LogicalOp> {
+    match expr {
+        ScalarExpr::BinOp { op, .. } => op.as_logical_op(),
+        ScalarExpr::LogicalChain { op, .. } => Some(*op),
+        ScalarExpr::Column { .. }
+        | ScalarExpr::OuterRef { .. }
+        | ScalarExpr::Lit { .. }
+        | ScalarExpr::OperatorChain { .. }
+        | ScalarExpr::UnaryOp { .. }
+        | ScalarExpr::FuncCall { .. }
+        | ScalarExpr::Row { .. }
+        | ScalarExpr::Case { .. }
+        | ScalarExpr::Cast { .. }
+        | ScalarExpr::InList { .. }
+        | ScalarExpr::Between { .. }
+        | ScalarExpr::Like { .. }
+        | ScalarExpr::Exists { .. }
+        | ScalarExpr::ScalarSubquery { .. }
+        | ScalarExpr::QuantifiedCmp { .. }
+        | ScalarExpr::RowCmp { .. }
+        | ScalarExpr::WindowFn { .. }
+        | ScalarExpr::FieldAccess { .. }
+        | ScalarExpr::Lambda { .. }
+        | ScalarExpr::PatternVarRef { .. }
+        | ScalarExpr::Opaque { .. } => None,
+    }
+}
+
+/// The operands of the tree of `connective` at `expr`, in order: an
+/// operand that is the same connective is read through, so `(a OR b) OR c`
+/// and `a OR b OR c` have the same three.
+fn connective_operands<'e>(
+    expr: &'e ScalarExpr,
+    connective: crate::ir::scalar::LogicalOp,
+    out: &mut Vec<&'e ScalarExpr>,
+) {
+    match expr {
+        ScalarExpr::BinOp {
+            op, left, right, ..
+        } if op.as_logical_op() == Some(connective) => {
+            connective_operands(left, connective, out);
+            connective_operands(right, connective, out);
+        }
+        ScalarExpr::LogicalChain { op, operands, .. } if *op == connective => {
+            for operand in operands {
+                connective_operands(operand, connective, out);
+            }
+        }
+        ScalarExpr::BinOp { .. }
+        | ScalarExpr::LogicalChain { .. }
+        | ScalarExpr::Column { .. }
+        | ScalarExpr::OuterRef { .. }
+        | ScalarExpr::Lit { .. }
+        | ScalarExpr::OperatorChain { .. }
+        | ScalarExpr::UnaryOp { .. }
+        | ScalarExpr::FuncCall { .. }
+        | ScalarExpr::Row { .. }
+        | ScalarExpr::Case { .. }
+        | ScalarExpr::Cast { .. }
+        | ScalarExpr::InList { .. }
+        | ScalarExpr::Between { .. }
+        | ScalarExpr::Like { .. }
+        | ScalarExpr::Exists { .. }
+        | ScalarExpr::ScalarSubquery { .. }
+        | ScalarExpr::QuantifiedCmp { .. }
+        | ScalarExpr::RowCmp { .. }
+        | ScalarExpr::WindowFn { .. }
+        | ScalarExpr::FieldAccess { .. }
+        | ScalarExpr::Lambda { .. }
+        | ScalarExpr::PatternVarRef { .. }
+        | ScalarExpr::Opaque { .. } => out.push(expr),
+    }
+}
+
 /// Where an atom sits in its predicate.
 #[derive(Clone, Copy)]
 struct AtomPlace {
     context: PredicateContext,
     logical_operator: Option<LogicalOperator>,
     or_branch_id: u32,
+    disjunct: Option<OrOperand>,
     not_isolation_id: u32,
     scope_id: u32,
     is_negated: bool,
@@ -1357,6 +1450,7 @@ fn variable_atom(
             context: place.context,
             logical_operator: place.logical_operator,
             or_branch_id: place.or_branch_id,
+            disjunct: place.disjunct,
             not_isolation_id: place.not_isolation_id,
             scope_id: place.scope_id,
             join_scope_id: 0,
@@ -1525,8 +1619,8 @@ impl PredWithCorr {
 /// - `context`: `Where` or `Having` (or `JoinCondition` for ON clauses,
 ///   not called from here directly).
 /// - `scope_id`: enclosing scope depth counter (0 = main query).
-/// - `or_counter`: monotonically incremented each time an OR branch is
-///   entered; drives `or_branch_id` tracking.
+/// - `or_counter`: incremented for each operand of an OR entered; the
+///   `or_branch_id` each operand's atoms get.
 /// - `not_isolation_counter`: monotonically incremented each time a
 ///   `NOT` is entered. Used to generate fresh `not_isolation_id`s so
 ///   the constraint-detection algebra can treat each NOT subtree
@@ -1537,6 +1631,9 @@ impl PredWithCorr {
 /// - `is_negated`: whether this sub-tree is inside a `NOT`.
 /// - `parent_logical_op`: `AND`/`OR` connector from the enclosing
 ///   logical expression.
+/// - `branch`: the `or_branch_id` of the conjunction `expr` stands in.
+/// - `place`: where `expr` stands in the operand of the innermost `OR`
+///   around it ([`PredicateFact::disjunct`]); `None` outside every `OR`.
 pub(crate) fn extract_scalar_predicates(
     source: &str,
     expr: &ScalarExpr,
@@ -1550,104 +1647,69 @@ pub(crate) fn extract_scalar_predicates(
     current_not_isolation: u32,
     is_negated: bool,
     parent_logical_op: Option<LogicalOperator>,
+    branch: u32,
+    place: Option<OrOperand>,
     out: &mut Vec<PredWithCorr>,
 ) {
     match expr {
-        // ── Logical AND: recurse both sides, keep the same or_branch_id
+        // ── AND / OR, binary or n-ary: the operands of a tree of one
+        // connective, read as one connective whatever their nesting. Under
+        // a `NOT` the connective is read through De Morgan: `NOT (a OR b)`
+        // is `NOT a AND NOT b`, `NOT (a AND b)` is `NOT a OR NOT b`. Each
+        // operand of an OR read so gets a fresh or_branch_id, so one id is
+        // one conjunction, and the conjuncts beside an OR keep theirs.
         ScalarExpr::BinOp {
-            op: crate::ir::scalar::BinOpKind::And,
-            left,
-            right,
+            op:
+                crate::ir::scalar::BinOpKind::And
+                | crate::ir::scalar::BinOpKind::Or
+                | crate::ir::scalar::BinOpKind::LogicalOr,
+            span,
             ..
-        } => {
-            extract_scalar_predicates(
-                source,
-                left,
-                bindings,
-                scan_index,
-                func_catalog,
-                context,
-                scope_id,
-                or_counter,
-                not_isolation_counter,
-                current_not_isolation,
-                is_negated,
-                Some(LogicalOperator::And),
-                out,
-            );
-            extract_scalar_predicates(
-                source,
-                right,
-                bindings,
-                scan_index,
-                func_catalog,
-                context,
-                scope_id,
-                or_counter,
-                not_isolation_counter,
-                current_not_isolation,
-                is_negated,
-                Some(LogicalOperator::And),
-                out,
-            );
         }
-
-        // ── Logical OR: each branch gets a fresh or_branch_id
-        ScalarExpr::BinOp {
-            op: crate::ir::scalar::BinOpKind::Or,
-            left,
-            right,
-            ..
-        } => {
-            extract_scalar_predicates(
-                source,
-                left,
-                bindings,
-                scan_index,
-                func_catalog,
-                context,
-                scope_id,
-                or_counter,
-                not_isolation_counter,
-                current_not_isolation,
-                is_negated,
-                Some(LogicalOperator::Or),
-                out,
-            );
-            *or_counter += 1;
-            extract_scalar_predicates(
-                source,
-                right,
-                bindings,
-                scan_index,
-                func_catalog,
-                context,
-                scope_id,
-                or_counter,
-                not_isolation_counter,
-                current_not_isolation,
-                is_negated,
-                Some(LogicalOperator::Or),
-                out,
-            );
-        }
-
-        // ── N-ary spelling of the two arms above. `AND` keeps one
-        // or_branch_id across all conjuncts; `OR` opens a fresh one
-        // before every operand after the first. That reproduces the
-        // exact id sequence the left-nested `BinOp` walk assigns to
-        // `a OR b OR c`, which the diff layer's `PredicateFact`
-        // multiset equality keys on.
-        ScalarExpr::LogicalChain { op, operands, .. } => {
-            let logical_op = match op {
+        | ScalarExpr::LogicalChain { span, .. } => {
+            let Some(connective) = connective_of(expr) else {
+                return;
+            };
+            let mut operands = Vec::new();
+            connective_operands(expr, connective, &mut operands);
+            let parent = Some(match connective {
                 crate::ir::scalar::LogicalOp::And => LogicalOperator::And,
                 crate::ir::scalar::LogicalOp::Or => LogicalOperator::Or,
+            });
+            let read_as_or = match (connective, is_negated) {
+                (crate::ir::scalar::LogicalOp::Or, false)
+                | (crate::ir::scalar::LogicalOp::And, true) => true,
+                (crate::ir::scalar::LogicalOp::Or, true)
+                | (crate::ir::scalar::LogicalOp::And, false) => false,
             };
-            let is_or = matches!(op, crate::ir::scalar::LogicalOp::Or);
-            for (idx, operand) in operands.iter().enumerate() {
-                if is_or && idx > 0 {
-                    *or_counter += 1;
-                }
+            let count = u32::try_from(operands.len()).unwrap_or(u32::MAX);
+            for operand in operands {
+                let (operand_branch, operand_place, isolation) = match read_as_or {
+                    true => {
+                        *or_counter += 1;
+                        (
+                            *or_counter,
+                            Some(OrOperand {
+                                or: *span,
+                                standing: OperandStanding::Whole,
+                            }),
+                            current_not_isolation,
+                        )
+                    }
+                    // A conjunct of a negated OR is a negation of its own,
+                    // read as the inverted atom where it is one.
+                    false => (
+                        branch,
+                        place.map(|held| held.conjunct(count)),
+                        match is_negated {
+                            true => {
+                                *not_isolation_counter += 1;
+                                *not_isolation_counter
+                            }
+                            false => current_not_isolation,
+                        },
+                    ),
+                };
                 extract_scalar_predicates(
                     source,
                     operand,
@@ -1658,9 +1720,11 @@ pub(crate) fn extract_scalar_predicates(
                     scope_id,
                     or_counter,
                     not_isolation_counter,
-                    current_not_isolation,
+                    isolation,
                     is_negated,
-                    Some(logical_op),
+                    parent,
+                    operand_branch,
+                    operand_place,
                     out,
                 );
             }
@@ -1680,7 +1744,8 @@ pub(crate) fn extract_scalar_predicates(
         // layer's `PredicateFact` multiset equality keys on
         // `or_branch_id` and must remain stable across `NOT (cmp)` ↔
         // `inv-cmp` rewrites (gap5a semantic-equivalence pin in
-        // `test_diff_semantic_equivalence`).
+        // `test_diff_semantic_equivalence`). An atom under it stands
+        // within the operand of an OR around the NOT, not as it.
         ScalarExpr::UnaryOp {
             op: crate::ir::scalar::UnaryOpKind::Not,
             arg,
@@ -1701,6 +1766,8 @@ pub(crate) fn extract_scalar_predicates(
                 new_isolation,
                 !is_negated,
                 parent_logical_op,
+                branch,
+                place.map(OrOperand::within),
                 out,
             );
         }
@@ -1743,7 +1810,8 @@ pub(crate) fn extract_scalar_predicates(
                         in_list_values: None,
                         context,
                         logical_operator: parent_logical_op,
-                        or_branch_id: *or_counter,
+                        or_branch_id: branch,
+                        disjunct: place,
                         not_isolation_id: current_not_isolation,
                         scope_id,
                         join_scope_id: 0,
@@ -1797,7 +1865,8 @@ pub(crate) fn extract_scalar_predicates(
                             between_bounds: None,
                             context,
                             logical_operator: parent_logical_op,
-                            or_branch_id: *or_counter,
+                            or_branch_id: branch,
+                            disjunct: place,
                             not_isolation_id: current_not_isolation,
                             scope_id,
                             join_scope_id: 0,
@@ -1820,7 +1889,8 @@ pub(crate) fn extract_scalar_predicates(
                     let place = AtomPlace {
                         context,
                         logical_operator: parent_logical_op,
-                        or_branch_id: *or_counter,
+                        or_branch_id: branch,
+                        disjunct: place,
                         not_isolation_id: current_not_isolation,
                         scope_id,
                         is_negated,
@@ -1861,6 +1931,7 @@ pub(crate) fn extract_scalar_predicates(
                     | ScalarExpr::OperatorChain { .. }
                     | ScalarExpr::UnaryOp { .. }
                     | ScalarExpr::FuncCall { .. }
+                    | ScalarExpr::Row { .. }
                     | ScalarExpr::Case { .. }
                     | ScalarExpr::Cast { .. }
                     | ScalarExpr::InList { .. }
@@ -1908,7 +1979,8 @@ pub(crate) fn extract_scalar_predicates(
                         between_bounds: None,
                         context,
                         logical_operator: parent_logical_op,
-                        or_branch_id: *or_counter,
+                        or_branch_id: branch,
+                        disjunct: place,
                         not_isolation_id: current_not_isolation,
                         scope_id,
                         join_scope_id: 0,
@@ -1962,7 +2034,8 @@ pub(crate) fn extract_scalar_predicates(
                         in_list_values,
                         context,
                         logical_operator: parent_logical_op,
-                        or_branch_id: *or_counter,
+                        or_branch_id: branch,
+                        disjunct: place,
                         not_isolation_id: current_not_isolation,
                         scope_id,
                         // `is_negated` is the outer-NOT context, not the
@@ -1988,7 +2061,8 @@ pub(crate) fn extract_scalar_predicates(
                 let place = AtomPlace {
                     context,
                     logical_operator: parent_logical_op,
-                    or_branch_id: *or_counter,
+                    or_branch_id: branch,
+                    disjunct: place,
                     not_isolation_id: current_not_isolation,
                     scope_id,
                     is_negated,
@@ -2014,6 +2088,9 @@ pub(crate) fn extract_scalar_predicates(
         // BETWEEN arm doesn't currently set up. Non-literal bounds also
         // fall back to the opaque form.
         ScalarExpr::Between { expr, low, high, negated, span } => {
+            // `low <= x AND x <= high`: the two atoms a BETWEEN is read as are
+            // the operand's two conjuncts where it is an OR's operand whole.
+            let interval = place.map(|held| held.conjunct(2));
             if let Some((column, field_path)) = operand_column(expr) {
                 let col_ref = column_path_ref(column, &field_path, bindings, scan_index);
                 let has_temporal = scalar_has_temporal(low, func_catalog)
@@ -2065,7 +2142,8 @@ pub(crate) fn extract_scalar_predicates(
                             in_list_values: None,
                             context,
                             logical_operator: parent_logical_op,
-                            or_branch_id: *or_counter,
+                            or_branch_id: branch,
+                            disjunct: interval,
                             not_isolation_id: current_not_isolation,
                             scope_id,
                             join_scope_id: 0,
@@ -2096,7 +2174,8 @@ pub(crate) fn extract_scalar_predicates(
                             in_list_values: None,
                             context,
                             logical_operator: parent_logical_op,
-                            or_branch_id: *or_counter,
+                            or_branch_id: branch,
+                            disjunct: interval,
                             not_isolation_id: current_not_isolation,
                             scope_id,
                             join_scope_id: 0,
@@ -2131,7 +2210,8 @@ pub(crate) fn extract_scalar_predicates(
                             between_bounds,
                             context,
                             logical_operator: parent_logical_op,
-                            or_branch_id: *or_counter,
+                            or_branch_id: branch,
+                            disjunct: place,
                             not_isolation_id: current_not_isolation,
                             scope_id,
                             join_scope_id: 0,
@@ -2155,7 +2235,8 @@ pub(crate) fn extract_scalar_predicates(
                     let place = AtomPlace {
                         context,
                         logical_operator: parent_logical_op,
-                        or_branch_id: *or_counter,
+                        or_branch_id: branch,
+                        disjunct: interval,
                         not_isolation_id: current_not_isolation,
                         scope_id,
                         is_negated,
@@ -2253,7 +2334,8 @@ pub(crate) fn extract_scalar_predicates(
                         in_list_values: None,
                         context,
                         logical_operator: parent_logical_op,
-                        or_branch_id: *or_counter,
+                        or_branch_id: branch,
+                        disjunct: place,
                         not_isolation_id: current_not_isolation,
                         scope_id,
                         join_scope_id: 0,
@@ -2275,6 +2357,7 @@ pub(crate) fn extract_scalar_predicates(
         | ScalarExpr::Lit { .. }
         | ScalarExpr::Cast { .. }
         | ScalarExpr::Case { .. }
+        | ScalarExpr::Row { .. }
         | ScalarExpr::FuncCall { .. }
         | ScalarExpr::WindowFn { .. }
         | ScalarExpr::FieldAccess { .. }
@@ -2541,6 +2624,7 @@ fn walk_plan(
             };
             if let Some((context, mut local_or)) = read {
                 let mut local_preds: Vec<PredWithCorr> = Vec::new();
+                let top = local_or;
                 extract_scalar_predicates(
                     source,
                     predicate,
@@ -2553,6 +2637,8 @@ fn walk_plan(
                     not_isolation_counter,
                     0,
                     false,
+                    None,
+                    top,
                     None,
                     &mut local_preds,
                 );
@@ -2619,6 +2705,8 @@ fn walk_plan(
                     not_isolation_counter,
                     0,
                     false,
+                    None,
+                    0,
                     None,
                     &mut local_preds,
                 );
@@ -2834,6 +2922,8 @@ fn walk_plan(
                     0,
                     false,
                     None,
+                    *or_counter,
+                    None,
                     &mut local_preds,
                 );
                 *or_counter = local_or;
@@ -2897,6 +2987,8 @@ fn walk_plan(
                     not_isolation_counter,
                     0,
                     false,
+                    None,
+                    *or_counter,
                     None,
                     &mut local_preds,
                 );
@@ -2965,6 +3057,8 @@ fn walk_plan(
                 0,
                 false,
                 None,
+                0,
+                None,
                 &mut on_preds,
             );
             result.scoped_predicates.extend(wrap_in_scope(
@@ -3017,6 +3111,8 @@ fn walk_plan(
                         0,
                         false,
                         None,
+                        0,
+                        None,
                         &mut local_preds,
                     );
                     result
@@ -3051,6 +3147,8 @@ fn walk_plan(
                             not_isolation_counter,
                             0,
                             false,
+                            None,
+                            0,
                             None,
                             &mut on_into_branch,
                         );
@@ -3225,6 +3323,8 @@ fn walk_plan(
                     not_isolation_counter,
                     0,
                     false,
+                    None,
+                    *or_counter,
                     None,
                     &mut local_preds,
                 );
@@ -3551,7 +3651,7 @@ fn walk_insert_source(
                 result,
             );
         }
-        InsertSource::DefaultValues => {}
+        InsertSource::DefaultValues | InsertSource::FromClient => {}
     }
 }
 
@@ -3763,6 +3863,7 @@ mod tests {
             | ScalarExpr::OperatorChain { .. }
             | ScalarExpr::UnaryOp { .. }
             | ScalarExpr::FuncCall { .. }
+            | ScalarExpr::Row { .. }
             | ScalarExpr::Case { .. }
             | ScalarExpr::Cast { .. }
             | ScalarExpr::InList { .. }

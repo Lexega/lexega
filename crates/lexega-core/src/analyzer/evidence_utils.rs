@@ -53,6 +53,22 @@ impl TextPosition {
 pub struct LineIndex {
     /// Byte offsets where each line starts (0-indexed positions)
     line_starts: Vec<usize>,
+    /// What the text holds before the first character at or after every
+    /// [`CHECKPOINT_BYTES`]th byte: a column is counted from the checkpoint
+    /// before it, not from its line's start, so a long line costs no more
+    /// per place than a short one.
+    checkpoints: Vec<UnitsBefore>,
+}
+
+/// The bytes between two checkpoints of a [`LineIndex`].
+const CHECKPOINT_BYTES: usize = 256;
+
+/// The characters and UTF-16 code units a text holds before byte `offset`.
+#[derive(Debug, Clone, Copy, Default)]
+struct UnitsBefore {
+    offset: usize,
+    chars: usize,
+    utf16: usize,
 }
 
 /// Result of resolving a span to line numbers
@@ -80,12 +96,44 @@ impl LineIndex {
     /// Build line index from source (O(n) - do once per file)
     pub fn new(src: &str) -> Self {
         let mut line_starts = vec![0];
+        let mut checkpoints = Vec::new();
+        let mut units = UnitsBefore::default();
         for (i, c) in src.char_indices() {
+            if i >= checkpoints
+                .last()
+                .map_or(0, |last: &UnitsBefore| last.offset + CHECKPOINT_BYTES)
+            {
+                checkpoints.push(UnitsBefore { offset: i, ..units });
+            }
+            units.chars += 1;
+            units.utf16 += c.len_utf16();
             if c == '\n' {
                 line_starts.push(i + 1);
             }
         }
-        Self { line_starts }
+        Self {
+            line_starts,
+            checkpoints,
+        }
+    }
+
+    /// The characters and UTF-16 code units `text`, the text this index was
+    /// built from, holds before byte `offset`, a character boundary.
+    fn units_before(&self, text: &str, offset: usize) -> UnitsBefore {
+        let at = self
+            .checkpoints
+            .partition_point(|checkpoint| checkpoint.offset <= offset);
+        let from = at
+            .checked_sub(1)
+            .and_then(|at| self.checkpoints.get(at))
+            .copied()
+            .unwrap_or_default();
+        let tail = text.get(from.offset..offset).unwrap_or_default();
+        UnitsBefore {
+            offset,
+            chars: from.chars + tail.chars().count(),
+            utf16: from.utf16 + tail.encode_utf16().count(),
+        }
     }
 
     /// Get 1-indexed line number for a span (O(log n) via binary search)
@@ -110,7 +158,15 @@ impl LineIndex {
             .get(line.saturating_sub(1))
             .copied()
             .unwrap_or(0);
-        TextPosition::line_start(line.max(1)).after(text.get(start..offset).unwrap_or_default())
+        let (before, line_before) = (
+            self.units_before(text, offset),
+            self.units_before(text, start),
+        );
+        TextPosition {
+            line: line.max(1),
+            column: 1 + before.chars.saturating_sub(line_before.chars),
+            utf16_column: 1 + before.utf16.saturating_sub(line_before.utf16),
+        }
     }
 
     /// The byte offset in `text`, the text this index was built from, of

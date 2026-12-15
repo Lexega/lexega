@@ -261,11 +261,110 @@ impl FieldName {
 // Parser — serde value → typed AST.
 // ─────────────────────────────────────────────────────────────────────
 
+/// A glob over a name or a text: `*` for any run of characters, `?` for
+/// any one, every other character itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Glob {
+    items: Vec<GlobItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobItem {
+    Char(char),
+    AnyRun,
+    AnyOne,
+}
+
+/// Why a text is no glob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlobError {
+    /// It holds `[` or `]`, a character class of another glob syntax.
+    OtherWildcard(char),
+}
+
+impl std::fmt::Display for GlobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GlobError::OtherWildcard(c) => write!(
+                f,
+                "a pattern takes `*` for any characters and `?` for one; it holds `{c}`, \
+                 which no pattern supports"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for GlobError {}
+
+impl Glob {
+    pub fn parse(text: &str) -> Result<Self, GlobError> {
+        if let Some(c) = text.chars().find(|c| matches!(c, '[' | ']')) {
+            return Err(GlobError::OtherWildcard(c));
+        }
+        Ok(Self {
+            items: text
+                .chars()
+                .map(|c| match c {
+                    '*' => GlobItem::AnyRun,
+                    '?' => GlobItem::AnyOne,
+                    c => GlobItem::Char(c),
+                })
+                .collect(),
+        })
+    }
+
+    /// Whether the glob matches the whole of `text`, character for
+    /// character: each `*` tried at its shortest run first, and widened
+    /// only when what follows fails.
+    pub fn matches(&self, text: &str) -> bool {
+        let text: Vec<char> = text.chars().collect();
+        let glob = &self.items;
+        let (mut g, mut t) = (0, 0);
+        let mut star: Option<(usize, usize)> = None;
+        while t < text.len() {
+            match glob.get(g) {
+                Some(GlobItem::AnyOne) => {
+                    g += 1;
+                    t += 1;
+                }
+                Some(GlobItem::Char(c)) if *c == text[t] => {
+                    g += 1;
+                    t += 1;
+                }
+                Some(GlobItem::AnyRun) => {
+                    star = Some((g, t));
+                    g += 1;
+                }
+                Some(GlobItem::Char(_)) | None => match star {
+                    Some((star_g, star_t)) => {
+                        g = star_g + 1;
+                        t = star_t + 1;
+                        star = Some((star_g, star_t + 1));
+                    }
+                    None => return false,
+                },
+            }
+        }
+        glob[g..].iter().all(|item| *item == GlobItem::AnyRun)
+    }
+
+    /// Whether it holds wildcards only: it matches any text it is long
+    /// enough for.
+    pub fn is_wildcards_only(&self) -> bool {
+        self.items.iter().all(|item| match item {
+            GlobItem::AnyRun | GlobItem::AnyOne => true,
+            GlobItem::Char(_) => false,
+        })
+    }
+}
+
 /// Errors raised during the parse stage (YAML/JSON value → typed AST).
 /// Distinct from compile-time errors (type mismatches against the
 /// `StatementFacts` schema), which surface in `compile.rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
+    /// A `matches:` pattern holds a wildcard of another syntax.
+    BadGlob(GlobError),
     /// The predicate node was empty (no recognized keys).
     EmptyPredicate,
     /// More than one logical-combinator key (`all_of` / `any_of` / `not`)
@@ -294,6 +393,7 @@ pub enum ParseError {
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ParseError::BadGlob(e) => write!(f, "{e}"),
             Self::EmptyPredicate => write!(f, "predicate is empty"),
             Self::AmbiguousCombinator { keys } => {
                 write!(f, "ambiguous combinator at predicate node: {:?}", keys)
@@ -542,6 +642,7 @@ fn parse_scalar_op(
                 })
             }
         };
+        Glob::parse(&s).map_err(ParseError::BadGlob)?;
         return Ok(ScalarOp::Matches(s));
     }
     if let Some(v) = get!("in") {

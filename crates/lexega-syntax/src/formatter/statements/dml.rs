@@ -25,56 +25,61 @@ pub fn format_insert(printer: &mut Printer, insert: &AstInsert) -> Result<(), Fo
     // INSERT keyword - use push_keyword_span to emit trivia
     printer.push_keyword_span(insert.keyword_span);
 
-    // MySQL: LOW_PRIORITY / HIGH_PRIORITY, then IGNORE
-    if let Some(ref priority) = insert.priority {
+    // T-SQL: TOP (n) [PERCENT], straight after INSERT
+    if let Some(ref top) = insert.top {
         printer.space();
-        printer.push_keyword_span(priority.span());
-    }
-    if let Some(ignore_span) = insert.ignore_span {
-        printer.space();
-        printer.push_keyword_span(ignore_span);
+        super::select::format_top_clause(printer, top)?;
     }
 
-    // Databricks, in a flow: ONCE
-    if let Some(once_span) = insert.once_span {
+    // The words between INSERT and the target, in the order the source
+    // writes them: MySQL's priority and IGNORE; Databricks' ONCE (in a flow,
+    // before or after INTO), WITH SCHEMA EVOLUTION, OR REPLACE and TABLE;
+    // OVERWRITE; INTO (optional in MySQL)
+    let mut modifiers: Vec<(Span, bool)> = [
+        (
+            insert.priority.as_ref().map(|priority| priority.span()),
+            true,
+        ),
+        (insert.ignore_span, true),
+        (insert.once_span, true),
+        (insert.with_schema_evolution_span, false),
+        (insert.overwrite_span, true),
+        (insert.replace_span, false),
+        (insert.into_span, true),
+        (insert.table_keyword_span, true),
+    ]
+    .into_iter()
+    .filter_map(|(span, keyword)| span.map(|span| (span, keyword)))
+    .collect();
+    modifiers.sort_by_key(|(span, _)| span.start);
+    for (span, keyword) in modifiers {
         printer.space();
-        printer.push_keyword_span(once_span);
+        match keyword {
+            true => printer.push_keyword_span(span),
+            false => printer.push_span(span),
+        }
     }
 
-    // Databricks: WITH SCHEMA EVOLUTION
-    if let Some(evolution_span) = insert.with_schema_evolution_span {
+    // T-SQL: BULK, before the target
+    if let Some(bulk) = &insert.bulk {
         printer.space();
-        printer.push_span(evolution_span);
-    }
-
-    // OVERWRITE (if present)
-    if let Some(overwrite_span) = insert.overwrite_span {
-        printer.space();
-        printer.push_keyword_span(overwrite_span);
-    }
-
-    // OR REPLACE (Databricks, if present)
-    if let Some(replace_span) = insert.replace_span {
-        printer.space();
-        printer.push_span(replace_span);
-    }
-
-    // INTO keyword — optional in MySQL, so only emit when present
-    if let Some(into_span) = insert.into_span {
-        printer.space();
-        printer.push_keyword_span(into_span);
-    }
-
-    // Databricks: TABLE before the target
-    if let Some(table_span) = insert.table_keyword_span {
-        printer.space();
-        printer.push_keyword_span(table_span);
+        printer.push_keyword_span(bulk.bulk_span);
     }
 
     // Target table - use push_identifier_span_v2 for identifier casing
     if let Some(target) = &insert.target_table {
         printer.space();
         printer.push_identifier_span_v2(written_target(target, insert.target_alias_span));
+    }
+
+    // T-SQL `INSERT BULK`: the column definitions and options, as written
+    if let Some(bulk) = &insert.bulk {
+        printer.space();
+        printer.push_span(bulk.columns_span);
+        if let Some(options) = bulk.options_span {
+            printer.space();
+            printer.push_span(options);
+        }
     }
 
     // MySQL: PARTITION (p, ...) selection
@@ -89,6 +94,17 @@ pub fn format_insert(printer: &mut Printer, insert: &AstInsert) -> Result<(), Fo
         printer.push_span(hints.span);
     }
 
+    // A clause written before the column list (Snowflake `DELETING WHERE`).
+    let replace_first = insert.replace.as_ref().filter(|replace| {
+        insert
+            .columns_span
+            .is_some_and(|columns| replace.span().start < columns.start)
+    });
+    if let Some(replace) = replace_first {
+        printer.newline();
+        printer.push_span(replace.span());
+    }
+
     // Column list (if present)
     if let Some(columns_span) = insert.columns_span {
         printer.space();
@@ -101,8 +117,8 @@ pub fn format_insert(printer: &mut Printer, insert: &AstInsert) -> Result<(), Fo
         printer.push_span(by_name_span);
     }
 
-    // Databricks: REPLACE WHERE | USING | ON
-    if let Some(ref replace) = insert.replace {
+    // Databricks: REPLACE WHERE | USING | ON; Snowflake: DELETING WHERE
+    if let Some(replace) = insert.replace.as_ref().filter(|_| replace_first.is_none()) {
         printer.newline();
         printer.push_span(replace.span());
     }
@@ -303,6 +319,8 @@ pub fn format_insert(printer: &mut Printer, insert: &AstInsert) -> Result<(), Fo
                 printer.push_span(body_span);
             }
         }
+        // The client sends the rows: nothing follows the definitions.
+        AstInsertSourceKind::Bulk => {}
         // The EXEC statement is printed as written.
         AstInsertSourceKind::Execute | AstInsertSourceKind::Unknown => {
             // Fallback: extract body as-is
@@ -380,6 +398,19 @@ fn format_update_assignment(
 ) -> Result<(), FormatterError> {
     use crate::formatter::statements::select::format_expression;
 
+    // A T-SQL mutator is the call alone, its base the column.
+    let Some(equals_span) = assignment.equals_span else {
+        return format_expression(printer, &assignment.value);
+    };
+
+    // T-SQL's `@v =` before the column
+    if let Some(variable) = &assignment.variable {
+        format_expression(printer, &variable.target)?;
+        printer.space();
+        printer.push_span(variable.equals_span);
+        printer.space();
+    }
+
     // Track position before formatting column
     let start_pos = printer.output_pos();
 
@@ -403,7 +434,7 @@ fn format_update_assignment(
     }
 
     // Equals operator - use push_span to preserve trailing trivia (comments after =)
-    printer.push_span(assignment.equals_span);
+    printer.push_span(equals_span);
     printer.space();
 
     // Format value expression; a compound assignment's (`col |= 4`) is read
@@ -577,6 +608,15 @@ pub fn format_update(printer: &mut Printer, update: &AstUpdate) -> Result<(), Fo
         }
     }
 
+    // WHERE CURRENT OF cursor
+    if let (Some(current_of), Some(where_kw_span)) = (update.current_of, update.where_keyword_span)
+    {
+        printer.newline_if_needed();
+        printer.push_keyword_span(where_kw_span);
+        printer.space();
+        printer.push_span(current_of.span);
+    }
+
     // WHERE clause (if present)
     if let Some(where_expr) = &update.where_clause {
         printer.newline_if_needed();
@@ -735,6 +775,15 @@ pub fn format_delete(printer: &mut Printer, delete: &AstDelete) -> Result<(), Fo
         }
     }
 
+    // WHERE CURRENT OF cursor
+    if let (Some(current_of), Some(where_kw_span)) = (delete.current_of, delete.where_keyword_span)
+    {
+        printer.newline();
+        printer.push_keyword_span(where_kw_span);
+        printer.space();
+        printer.push_span(current_of.span);
+    }
+
     // WHERE clause (if present)
     if let Some(where_expr) = &delete.where_clause {
         printer.newline();
@@ -811,7 +860,10 @@ pub fn format_merge(printer: &mut Printer, merge: &AstMerge) -> Result<(), Forma
     }
     if let Some(target) = &merge.target_table {
         printer.space();
-        let written = written_target(target, merge.target_alias_span);
+        let mut written = written_target(target, merge.target_alias_span);
+        if let Some(star) = merge.descendants_span {
+            written.end = written.end.max(star.end);
+        }
         printer.push_span(written);
         // T-SQL table hints written after a target with no alias.
         if let Some(hints) = merge
@@ -932,6 +984,12 @@ pub fn format_merge(printer: &mut Printer, merge: &AstMerge) -> Result<(), Forma
     // WHEN clauses
     for clause in &merge.clauses {
         format_merge_clause(printer, clause)?;
+    }
+
+    // REMOVE DUPLICATES (Redshift), in place of them
+    if let Some(remove_duplicates) = merge.remove_duplicates_span {
+        printer.newline();
+        printer.push_span(remove_duplicates);
     }
 
     // OUTPUT clause (MSSQL)
@@ -1060,7 +1118,8 @@ fn format_merge_action(
             printer.push_keyword_span(*name_span);
         }
         AstMergeActionKind::InsertStar { insert_span, .. }
-        | AstMergeActionKind::InsertRow { insert_span } => {
+        | AstMergeActionKind::InsertRow { insert_span }
+        | AstMergeActionKind::InsertDefaultValues { insert_span } => {
             printer.newline();
             printer.push_span(*insert_span);
         }
@@ -1068,6 +1127,7 @@ fn format_merge_action(
             insert_span,
             columns_span: _,
             columns,
+            overriding_span: _,
             values_span: _,
             values,
             syntax_id,
@@ -1157,6 +1217,7 @@ fn format_returning(
                 }
                 format_returning_item(printer, item)?;
             }
+            format_returning_into(printer, returning.into.as_ref());
 
             return Ok(());
         }
@@ -1180,8 +1241,31 @@ fn format_returning(
         }
         format_returning_item(printer, item)?;
     }
+    format_returning_into(printer, returning.into.as_ref());
 
     Ok(())
+}
+
+/// Format PL/pgSQL's `INTO [STRICT] target, …` after a RETURNING list.
+fn format_returning_into(printer: &mut Printer, into: Option<&crate::ast::AstReturningInto>) {
+    let Some(into) = into else {
+        return;
+    };
+    printer.space();
+    printer.push_keyword_span(into.into_span);
+    if let Some(strict_span) = into.strict_span {
+        printer.space();
+        printer.push_keyword_span(strict_span);
+    }
+    for (idx, target) in into.targets.iter().enumerate() {
+        if idx > 0 {
+            printer.push_comma();
+        }
+        if printer.config().space_after_comma || idx == 0 {
+            printer.space();
+        }
+        printer.push_span(*target);
+    }
 }
 
 /// Format a single RETURNING item: expr [AS alias]
