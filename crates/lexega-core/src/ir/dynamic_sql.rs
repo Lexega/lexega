@@ -1477,9 +1477,11 @@ fn scalar_text_node(expr: &ScalarExpr) -> TextNode<'_, ScalarExpr> {
         ScalarExpr::Lit { value, span } => match value {
             Lit::Str(_) => TextNode::String(*span),
             Lit::Integer(_) | Lit::Float(_) | Lit::Bool(_) | Lit::Null => TextNode::Fixed(*span),
-            Lit::Bytes { .. } | Lit::Typed { .. } | Lit::Variant(_) | Lit::Variable { .. } => {
-                TextNode::Other
-            }
+            Lit::Default
+            | Lit::Bytes { .. }
+            | Lit::Typed { .. }
+            | Lit::Variant(_)
+            | Lit::Variable { .. } => TextNode::Other,
         },
         ScalarExpr::BinOp {
             op: super::scalar::BinOpKind::Concat | super::scalar::BinOpKind::Add,
@@ -3250,14 +3252,21 @@ pub(crate) fn routine_calls<'a>(
     };
     use crate::driver::SiteRuns;
     let mut out = Vec::new();
-    if let AstStmt::MssqlExec(e) = stmt {
+    // The `EXEC` the statement runs: itself, or the one whose rows a T-SQL
+    // `INSERT … EXEC` inserts.
+    let exec = if let AstStmt::Insert(insert) = stmt {
+        insert.execute.as_deref().unwrap_or(stmt)
+    } else {
+        stmt
+    };
+    if let AstStmt::MssqlExec(e) = exec {
         match e.called_name_span() {
-            Some(name) if sql_run(stmt, source, synonyms).is_none() => out.push(RoutineCall {
+            Some(name) if sql_run(exec, source, synonyms).is_none() => out.push(RoutineCall {
                 node: stmt.node_id(),
                 name,
                 arguments: call_args(&e.args),
                 table: false,
-                span: stmt.span(),
+                span: exec.span(),
                 runs: SiteRuns::Once,
                 evaluation: None,
             }),
@@ -4188,7 +4197,7 @@ pub fn set_assignment_variables(assignment: &crate::ast::AstSetAssignment) -> Ve
     let mut written = Vec::new();
     expr_column_reads(&assignment.column, &mut |column| match column.name.kind {
         crate::ast::AstIdentifierKind::Variable => written.push(column.name.span),
-        crate::ast::AstIdentifierKind::Name => {}
+        crate::ast::AstIdentifierKind::Name | crate::ast::AstIdentifierKind::Default => {}
     });
     written
 }
@@ -5836,12 +5845,13 @@ fn column_parts<'a>(
     column: &'a crate::ast::AstCreateTableColumn,
     meet: &mut dyn FnMut(StatementPart<'a>),
 ) {
-    for expr in [
-        &column.default_expr,
-        &column.virtual_expr,
-        &column.check_expr,
-    ] {
+    for expr in [&column.default_expr, &column.virtual_expr] {
         expr_parts(expr.as_deref(), meet);
+    }
+    for own in &column.constraints {
+        if let crate::ast::AstConstraintKind::Check { condition } = &own.kind {
+            expr_parts(condition.as_deref(), meet);
+        }
     }
 }
 
@@ -6680,6 +6690,44 @@ impl<'a> RelPlanVisitor<'a> for CrossServerCallCollector<'_> {
         }
         walk_scalar_expr(self, expr);
     }
+}
+
+/// The table a write through `call` writes, where `call` runs a query on
+/// another server (T-SQL `OPENQUERY(srv, 'q')`): named by the function, on
+/// the server the call names, its cause [`UnknownName::RemoteQuery`].
+///
+/// [`UnknownName::RemoteQuery`]: crate::context::node_metadata::UnknownName::RemoteQuery
+pub(crate) fn remote_query_table(
+    call: &ScalarExpr,
+    source: &str,
+) -> Option<crate::context::node_metadata::TableRef> {
+    let ScalarExpr::FuncCall {
+        func: ResolvedFunc::Unresolved { raw_name, .. },
+        args,
+        span,
+        ..
+    } = call
+    else {
+        return None;
+    };
+    let (surface, _, server) = function_run(raw_name, args)?;
+    if surface != DynamicSqlSurfaceIr::DblinkExec {
+        return None;
+    }
+    let mut table = crate::context::node_metadata::TableRef::new(raw_name.clone());
+    table.server = server
+        .and_then(|position| args.get(position))
+        .map(|server| {
+            let at = scalar_expr_span(server);
+            source
+                .get(at.start as usize..at.end as usize)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        });
+    table.span = Some(*span);
+    table.unknown = Some(crate::context::node_metadata::UnknownName::RemoteQuery);
+    Some(table)
 }
 
 /// Where a call of the function named `raw_name` with `args` runs SQL

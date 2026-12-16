@@ -157,6 +157,11 @@ pub enum UnknownName {
     /// The result of statement `position` of a Snowflake flow (`FROM $1`):
     /// `name` is the `$n` as written.
     StatementResult { position: u32 },
+    /// The rows of a query another server runs (T-SQL `OPENQUERY(srv,
+    /// 'q')`, `OPENROWSET(…)`), read or written as a table: `name` is the
+    /// function, `server` the server it runs on where the call names one;
+    /// the table the query reads is in its text.
+    RemoteQuery,
 }
 
 impl PartialEq for TableRef {

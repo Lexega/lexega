@@ -6674,7 +6674,7 @@ rules:
 
   - id: Q-FLOW-TAINT-WRITE
     risk_level: medium
-    message: "Column {witness.table.name.raw}.{witness.column.raw} is written with the value of a classified source (catalog tag) that the column itself does not carry. Masking policies and access controls on the source do not protect the written column. Tag the column, or give it its own masking policy or access controls."
+    message: "Column {witness.table.name.raw}.{witness.column.raw} is written with the value of a classified source (catalog tag), and the catalog does not show that tag on the column. Masking policies and access controls on the source do not protect the written column. Tag the column, or give it its own masking policy or access controls."
     triggers:
       all_of:
         - query.written_columns:

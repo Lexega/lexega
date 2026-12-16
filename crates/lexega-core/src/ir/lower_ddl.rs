@@ -441,6 +441,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                     ),
                     transient: s.persistence == Some(crate::ast::AstTablePersistence::Transient),
                     copy_grants: s.copy_grants_span.is_some(),
+                    copy_tags: s.copy_tags_span.is_some() || s.copies.contains(&crate::ast::AstCopiedMetadata::Tags),
+                    copy_comments: s.copies.contains(&crate::ast::AstCopiedMetadata::Comments),
                     private: s.private_span.is_some(),
                     ..DdlOptions::default()
                 },
@@ -471,6 +473,8 @@ fn lower_ddl_plan(stmt: &AstStmt, inputs: &IrLowerInputs) -> Option<DdlPlan> {
                     volatile: s.volatile_span.is_some(),
                     recursive: s.recursive_span.is_some(),
                     copy_grants: s.copy_grants_span.is_some(),
+                    copy_tags: s.copies.contains(&crate::ast::AstCopiedMetadata::Tags),
+                    copy_comments: s.copies.contains(&crate::ast::AstCopiedMetadata::Comments),
                     private: s.private_span.is_some(),
                     ..DdlOptions::default()
                 },

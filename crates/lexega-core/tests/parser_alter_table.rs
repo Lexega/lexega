@@ -1743,15 +1743,20 @@ fn an_action_kept_as_written_is_named_by_its_leading_words() {
             panic!("a constraint expected: {sql}: {:?}", alter.actions[0].kind);
         };
         let columns = match &details.kind {
-            lexega_core::ast::AstConstraintKind::Unique { columns } => {
+            lexega_core::ast::AstConstraintKind::Unique { columns, .. } => {
                 assert!(unique, "{sql}");
                 columns
             }
-            lexega_core::ast::AstConstraintKind::PrimaryKey { columns } => {
+            lexega_core::ast::AstConstraintKind::PrimaryKey { columns, .. } => {
                 assert!(!unique, "{sql}");
                 columns
             }
             lexega_core::ast::AstConstraintKind::ForeignKey { .. }
+            | lexega_core::ast::AstConstraintKind::Check { .. }
+            | lexega_core::ast::AstConstraintKind::Exclude { .. }
+            | lexega_core::ast::AstConstraintKind::NotNull { .. }
+            | lexega_core::ast::AstConstraintKind::Default { .. }
+            | lexega_core::ast::AstConstraintKind::Connection { .. }
             | lexega_core::ast::AstConstraintKind::Expect { .. } => panic!("{sql}"),
         };
         assert_eq!(details.name.map(|span| spanned(sql, span)), name, "{sql}");

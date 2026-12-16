@@ -32,7 +32,7 @@ fn test_primary_key_parses_successfully() {
 
     // Check constraint kind
     match &details.kind {
-        AstConstraintKind::PrimaryKey { columns } => {
+        AstConstraintKind::PrimaryKey { columns, .. } => {
             assert_eq!(columns.len(), 1);
             let col_span = columns[0];
             assert_eq!(&src[col_span.start as usize..col_span.end as usize], "id");
@@ -61,7 +61,7 @@ fn test_primary_key_multi_column() {
     assert!(details.name.is_none());
 
     match &details.kind {
-        AstConstraintKind::PrimaryKey { columns } => {
+        AstConstraintKind::PrimaryKey { columns, .. } => {
             assert_eq!(columns.len(), 2);
             assert_eq!(
                 &src[columns[0].start as usize..columns[0].end as usize],
@@ -93,7 +93,7 @@ fn test_unique_constraint_parses() {
     let details = constraint.details.as_ref().unwrap();
 
     match &details.kind {
-        AstConstraintKind::Unique { columns } => {
+        AstConstraintKind::Unique { columns, .. } => {
             assert_eq!(columns.len(), 1);
             assert_eq!(
                 &src[columns[0].start as usize..columns[0].end as usize],
@@ -129,7 +129,7 @@ fn test_unique_named_constraint() {
     );
 
     match &details.kind {
-        AstConstraintKind::Unique { columns } => {
+        AstConstraintKind::Unique { columns, .. } => {
             assert_eq!(columns.len(), 2);
         }
         _ => panic!("Expected Unique variant"),
@@ -157,6 +157,7 @@ fn test_foreign_key_parses() {
             columns,
             references_table,
             references_columns,
+            ..
         } => {
             assert_eq!(columns.len(), 1);
             assert_eq!(
@@ -208,6 +209,7 @@ fn test_foreign_key_named_multi_column() {
             columns,
             references_table,
             references_columns,
+            ..
         } => {
             assert_eq!(columns.len(), 2);
             assert_eq!(
@@ -314,7 +316,7 @@ fn test_constraint_span_still_valid() {
 }
 
 #[test]
-fn test_check_constraint_falls_back_to_span() {
+fn test_check_constraint_is_read_with_its_condition() {
     let src = "CREATE TABLE t (age INT, CHECK (age > 0))";
 
     let script = parse_sql(src).expect("script");
@@ -326,11 +328,15 @@ fn test_check_constraint_falls_back_to_span() {
     assert_eq!(ct.constraints.len(), 1);
     let constraint = &ct.constraints[0];
 
-    // CHECK constraints should fall back to span-only (details = None)
-    assert!(
-        constraint.details.is_none(),
-        "CHECK constraints should not be parsed yet"
-    );
+    let details = constraint.details.as_ref().expect("a CHECK is read");
+    let AstConstraintKind::Check {
+        condition: Some(condition),
+    } = &details.kind
+    else {
+        panic!("not a CHECK with its condition: {:?}", details.kind);
+    };
+    let span = condition.span();
+    assert_eq!(&src[span.start as usize..span.end as usize], "age > 0");
 
     // But full_span should still be valid
     let full_text = &src[constraint.full_span.start as usize..constraint.full_span.end as usize];

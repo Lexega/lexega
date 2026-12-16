@@ -433,6 +433,11 @@ pub enum UnknownTable {
     /// `FROM $1` reads statement `position`'s. `name` is the `$n` as
     /// written.
     StatementResult { position: u32 },
+    /// The rows of a query another server runs, read or written as a
+    /// table (SQL Server `INSERT INTO OPENQUERY(srv, 'q') …`, `UPDATE
+    /// OPENQUERY(…) SET …`): `name` is the function and `server` the server
+    /// it runs on; the table the query reads is in its text.
+    RemoteQuery,
 }
 
 /// A part of a relation's name the session may give.
@@ -473,6 +478,7 @@ impl UnknownTable {
             UnknownName::StatementResult { position } => UnknownTable::StatementResult {
                 position: *position,
             },
+            UnknownName::RemoteQuery => UnknownTable::RemoteQuery,
         }
     }
 
@@ -498,6 +504,7 @@ impl UnknownTable {
             UnknownTable::StatementResult { position } => UnknownName::StatementResult {
                 position: *position,
             },
+            UnknownTable::RemoteQuery => UnknownName::RemoteQuery,
         }
     }
 }

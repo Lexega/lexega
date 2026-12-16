@@ -1787,8 +1787,11 @@ mod tests {
 
         let ins = RelPlan::Insert {
             target: tref("tgt"),
+            target_call: None,
             target_node: nid(),
             target_read_columns: Vec::new(),
+            partitions: Vec::new(),
+            partition_values: Vec::new(),
             target_columns: vec![alloc.fresh_test(), alloc.fresh_test()],
             unplaced_columns: Vec::new(),
             defaulted_columns: Vec::new(),
@@ -1812,17 +1815,22 @@ mod tests {
 
         let upd = RelPlan::Update {
             target: tref("tgt"),
+            target_call: None,
             target_node: nid(),
             target_read_columns: Vec::new(),
+            partitions: Vec::new(),
             only: None,
             assignments: vec![Assignment {
                 written_node: nid(),
+                parts: vec![crate::ir::plan::WrittenPart::Whole; 1],
+                variables: Vec::new(),
                 columns: vec![alloc.fresh_test()],
                 value: AssignedValue::Row(vec![lit_int(1)]),
             }],
             from: None,
             target_row: None,
             predicate: None,
+            current_of: None,
             top: None,
             returning: None,
             output: None,
@@ -1835,12 +1843,16 @@ mod tests {
 
         let del = RelPlan::Delete {
             target: tref("tgt"),
+            target_call: None,
             target_node: nid(),
             target_read_columns: Vec::new(),
+            partitions: Vec::new(),
+            only: None,
             using: None,
             target_row: None,
             deleted_sources: Vec::new(),
             predicate: None,
+            current_of: None,
             top: None,
             returning: None,
             output: None,
@@ -1856,6 +1868,7 @@ mod tests {
             target_node: nid(),
             target_read_columns: Vec::new(),
             only: None,
+            top: None,
             source: Box::new(src),
             on: lit_int(1),
             branches: vec![MergeBranch {

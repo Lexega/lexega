@@ -135,7 +135,12 @@ pub(crate) fn expectation_of(
         }
         crate::ast::AstConstraintKind::PrimaryKey { .. }
         | crate::ast::AstConstraintKind::Unique { .. }
-        | crate::ast::AstConstraintKind::ForeignKey { .. } => None,
+        | crate::ast::AstConstraintKind::ForeignKey { .. }
+        | crate::ast::AstConstraintKind::Check { .. }
+        | crate::ast::AstConstraintKind::Exclude { .. }
+        | crate::ast::AstConstraintKind::NotNull { .. }
+        | crate::ast::AstConstraintKind::Default { .. }
+        | crate::ast::AstConstraintKind::Connection { .. } => None,
     }
 }
 
@@ -452,6 +457,63 @@ pub(crate) struct TableAttrs {
     pub(crate) durability: Option<crate::facts::ddl::TableDurability>,
     /// The policy `STORAGE LIFECYCLE POLICY name ON (…)` names.
     pub(crate) storage_lifecycle_policy: Option<TableTarget>,
+    /// The constraints a `CREATE TABLE` declares, or an `ALTER TABLE`
+    /// adds, in the order written; expectations are not among them.
+    pub(crate) constraints: Vec<IrConstraint>,
+    /// The policies, tags, contacts and options a `CREATE TABLE` declares.
+    pub(crate) governance: GovernanceIr,
+}
+
+/// A constraint a table declares, as read, with the column it is declared
+/// on.
+#[derive(Debug, Clone)]
+pub(crate) struct IrConstraint {
+    /// The column a column's own constraint is declared on.
+    pub(crate) column: Option<Span>,
+    pub(crate) details: crate::ast::AstConstraintDetails,
+}
+
+/// The constraints `columns` and `constraints` declare, in the order
+/// written: a column's own, each with its column, and the table's. A
+/// pipeline expectation is no constraint here.
+pub(crate) fn declared_constraints(
+    columns: &[crate::ast::AstCreateTableColumn],
+    constraints: &[crate::ast::AstCreateTableConstraint],
+) -> Vec<IrConstraint> {
+    let own = columns.iter().flat_map(|column| {
+        column.constraints.iter().map(|details| IrConstraint {
+            column: column.name_span,
+            details: details.clone(),
+        })
+    });
+    let table = constraints
+        .iter()
+        .filter_map(|constraint| constraint.details.as_ref())
+        .map(|details| IrConstraint {
+            column: None,
+            details: details.clone(),
+        });
+    let mut declared: Vec<IrConstraint> = own
+        .chain(table)
+        .filter(|constraint| !is_expectation(&constraint.details.kind))
+        .collect();
+    declared.sort_by_key(|constraint| constraint.details.span.start);
+    declared
+}
+
+/// Whether `kind` is a pipeline expectation.
+fn is_expectation(kind: &crate::ast::AstConstraintKind) -> bool {
+    match kind {
+        crate::ast::AstConstraintKind::Expect { .. } => true,
+        crate::ast::AstConstraintKind::PrimaryKey { .. }
+        | crate::ast::AstConstraintKind::Unique { .. }
+        | crate::ast::AstConstraintKind::ForeignKey { .. }
+        | crate::ast::AstConstraintKind::Check { .. }
+        | crate::ast::AstConstraintKind::Exclude { .. }
+        | crate::ast::AstConstraintKind::NotNull { .. }
+        | crate::ast::AstConstraintKind::Default { .. }
+        | crate::ast::AstConstraintKind::Connection { .. } => false,
+    }
 }
 
 /// The entry of `entries` whose key is `key`.
@@ -507,6 +569,73 @@ pub(crate) struct TableColumnIr {
     pub(crate) mask: Option<TableTarget>,
     /// The string of the column's `COMMENT`.
     pub(crate) comment: Option<Span>,
+    pub(crate) governance: ColumnGovernanceIr,
+}
+
+/// The policies, tags, masks and options a column is declared with, as
+/// read.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ColumnGovernanceIr {
+    /// What its masking policy or mask is given (`USING (…)`).
+    pub(crate) mask_using: Vec<Span>,
+    pub(crate) projection_policy: Option<crate::ast::AstObjectRef>,
+    pub(crate) tags: Vec<crate::ast::AstTagRef>,
+    /// Its `OPTIONS (…)` entries (BigQuery).
+    pub(crate) options: Vec<crate::ast::AstTableProperty>,
+    /// The function string of T-SQL's `MASKED WITH (FUNCTION = '…')`.
+    pub(crate) masked_with: Option<Span>,
+    /// The entries of T-SQL's `ENCRYPTED WITH (…)`.
+    pub(crate) encryption: Vec<crate::ast::AstTableProperty>,
+    pub(crate) hidden: bool,
+}
+
+/// The policies, tags, contacts and options an object is created with, as
+/// read.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GovernanceIr {
+    /// The row access policy or Databricks row filter, and its columns.
+    pub(crate) row_access: Option<(crate::ast::AstObjectRef, Vec<Span>)>,
+    /// The aggregation policy, and its `ENTITY KEY`.
+    pub(crate) aggregation: Option<(crate::ast::AstObjectRef, Vec<Span>)>,
+    /// The join policy, and its `ALLOWED JOIN KEYS`.
+    pub(crate) join: Option<(crate::ast::AstObjectRef, Vec<Span>)>,
+    pub(crate) tags: Vec<crate::ast::AstTagRef>,
+    pub(crate) contacts: Vec<crate::ast::AstContact>,
+    /// The options written `KEY = value` or in `OPTIONS (…)`.
+    pub(crate) options: Vec<crate::ast::AstTableProperty>,
+}
+
+impl GovernanceIr {
+    /// What `s` declares.
+    pub(crate) fn of_table(s: &AstCreateTable) -> Self {
+        let policy = |policy: &Option<crate::ast::AstObjectRef>, columns: &[Span]| {
+            policy.clone().map(|policy| (policy, columns.to_vec()))
+        };
+        Self {
+            row_access: policy(&s.row_access_policy, &s.row_access_policy_columns)
+                .or_else(|| policy(&s.row_filter_function, &s.row_filter_columns)),
+            aggregation: policy(&s.aggregation_policy, &s.aggregation_entity_key),
+            join: policy(&s.join_policy, &s.join_allowed_keys),
+            tags: s.tags.clone(),
+            contacts: s.contacts.clone(),
+            options: s.properties.clone(),
+        }
+    }
+
+    /// What `v` declares.
+    pub(crate) fn of_view(v: &crate::ast::AstCreateView) -> Self {
+        let policy = |policy: &Option<crate::ast::AstObjectRef>, columns: &[Span]| {
+            policy.clone().map(|policy| (policy, columns.to_vec()))
+        };
+        Self {
+            row_access: policy(&v.row_access_policy, &v.row_access_policy_columns),
+            aggregation: policy(&v.aggregation_policy, &v.aggregation_entity_key),
+            join: policy(&v.join_policy, &v.join_allowed_keys),
+            tags: v.tags.clone(),
+            contacts: v.contacts.clone(),
+            options: v.properties.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -540,6 +669,10 @@ pub struct TableOptions {
     pub restrict: bool,
     /// Snowflake `COPY GRANTS`: the replaced table's grants are kept.
     pub copy_grants: bool,
+    /// Snowflake `COPY TAGS`, `COPY = (… TAGS …)`.
+    pub copy_tags: bool,
+    /// Snowflake `COPY = (… COMMENTS …)`.
+    pub copy_comments: bool,
     /// Databricks `PRIVATE`: a pipeline's streaming table kept out of the
     /// catalog.
     pub private: bool,
@@ -689,6 +822,9 @@ pub fn lower_create_table_to_table_plan(s: &AstCreateTable, source: &str) -> Tab
             cascade: false,
             restrict: false,
             copy_grants: s.copy_grants_span.is_some(),
+            copy_tags: s.copy_tags_span.is_some()
+                || s.copies.contains(&crate::ast::AstCopiedMetadata::Tags),
+            copy_comments: s.copies.contains(&crate::ast::AstCopiedMetadata::Comments),
             private: s.private_span.is_some(),
         },
         // A column mask, a row filter or a tag declared with the table is
@@ -829,8 +965,9 @@ pub fn lower_create_table_to_table_plan(s: &AstCreateTable, source: &str) -> Tab
                         data_type: column.data_type_span,
                         data_type_read: column.data_type.clone(),
                         not_null: column.not_null,
-                        primary_key: column.key == Some(crate::ast::AstColumnKey::PrimaryKey)
-                            || table_key_names(s, name, source),
+                        primary_key: column.constraints.iter().any(|own| {
+                            matches!(own.kind, crate::ast::AstConstraintKind::PrimaryKey { .. })
+                        }) || table_key_names(s, name, source),
                         default: column.default_expr_span.is_some(),
                         generated: column.virtual_expr_span.is_some(),
                         identity: column.identity_or_autoincrement_span.is_some(),
@@ -839,6 +976,18 @@ pub fn lower_create_table_to_table_plan(s: &AstCreateTable, source: &str) -> Tab
                             .as_ref()
                             .map(|policy| target_from_name(source, policy)),
                         comment: column.comment,
+                        governance: ColumnGovernanceIr {
+                            mask_using: column.masking_policy_using.clone(),
+                            projection_policy: column.projection_policy.clone(),
+                            tags: column.tags.clone(),
+                            options: column.options.clone(),
+                            masked_with: column
+                                .dynamic_mask
+                                .as_ref()
+                                .and_then(|mask| mask.function),
+                            encryption: column.encryption.clone(),
+                            hidden: column.hidden.is_some(),
+                        },
                     })
                 })
                 .collect(),
@@ -852,6 +1001,8 @@ pub fn lower_create_table_to_table_plan(s: &AstCreateTable, source: &str) -> Tab
                 )
             }),
             new_owner: None,
+            constraints: declared_constraints(&s.columns, &s.constraints),
+            governance: GovernanceIr::of_table(s),
         },
         expectations: s
             .constraints
@@ -883,7 +1034,7 @@ fn table_key_names(s: &AstCreateTable, name: Span, source: &str) -> bool {
             .details
             .as_ref()
             .is_some_and(|details| match &details.kind {
-                crate::ast::AstConstraintKind::PrimaryKey { columns } => {
+                crate::ast::AstConstraintKind::PrimaryKey { columns, .. } => {
                     columns.iter().any(|key| {
                         crate::dialect::normalize_identifier_as(
                             crate::ir::utils::slice_span(source, *key).unwrap_or_default(),
@@ -893,6 +1044,11 @@ fn table_key_names(s: &AstCreateTable, name: Span, source: &str) -> bool {
                 }
                 crate::ast::AstConstraintKind::Unique { .. }
                 | crate::ast::AstConstraintKind::ForeignKey { .. }
+                | crate::ast::AstConstraintKind::Check { .. }
+                | crate::ast::AstConstraintKind::Exclude { .. }
+                | crate::ast::AstConstraintKind::NotNull { .. }
+                | crate::ast::AstConstraintKind::Default { .. }
+                | crate::ast::AstConstraintKind::Connection { .. }
                 | crate::ast::AstConstraintKind::Expect { .. } => false,
             })
     })
@@ -951,6 +1107,8 @@ pub fn lower_alter_table_to_table_plan(s: &AstAlterTable, source: &str) -> Table
             cascade: false,
             restrict: false,
             copy_grants: false,
+            copy_tags: false,
+            copy_comments: false,
             private: false,
         },
         alter_flags: flags,
@@ -1001,6 +1159,8 @@ pub fn lower_drop_table_to_table_plan(s: &AstDrop, temporary: bool, source: &str
             cascade,
             restrict,
             copy_grants: false,
+            copy_tags: false,
+            copy_comments: false,
             private: false,
         },
         alter_flags: TableAlterFlags::default(),
@@ -1052,6 +1212,8 @@ pub fn lower_truncate_to_table_plan(s: &AstTruncate, source: &str) -> TablePlan 
             cascade: false,
             restrict: false,
             copy_grants: false,
+            copy_tags: false,
+            copy_comments: false,
             private: false,
         },
         alter_flags: TableAlterFlags::default(),
@@ -1102,6 +1264,8 @@ pub fn lower_select_into_to_table_plan(
             cascade: false,
             restrict: false,
             copy_grants: false,
+            copy_tags: false,
+            copy_comments: false,
             private: false,
         },
         alter_flags: TableAlterFlags::default(),
@@ -1214,6 +1378,13 @@ fn classify_alter_action(
         // ───────────── Column shape ─────────────
         // A column added with a mask puts one on it.
         K::AddColumn { columns, .. } => {
+            let created: Vec<crate::ast::AstCreateTableColumn> = columns
+                .iter()
+                .filter_map(|column| column.definition.as_deref().cloned())
+                .collect();
+            attrs
+                .constraints
+                .extend(declared_constraints(&created, &[]));
             flags.column_added = true;
             flags.masking_policy_added |= columns.iter().any(|column| {
                 column.masking_policy.is_some()
@@ -1320,10 +1491,22 @@ fn classify_alter_action(
             flags.swapped_with = Some(target_from_span(source, *other_table_span));
         }
 
+        K::AddConstraint {
+            details: Some(details),
+            ..
+        } => {
+            if !is_expectation(&details.kind) {
+                attrs.constraints.push(IrConstraint {
+                    column: None,
+                    details: details.clone(),
+                });
+            }
+        }
+
         K::RenameColumn { .. }
         | K::ChangeColumn { .. }
         | K::AlterColumnList { .. }
-        | K::AddConstraint { .. }
+        | K::AddConstraint { details: None, .. }
         | K::DropConstraint { .. }
         | K::DropClusteringKey { .. }
         | K::SuspendRecluster { .. }

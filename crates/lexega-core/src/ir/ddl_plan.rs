@@ -1076,6 +1076,10 @@ pub struct DdlOptions {
     pub overwrite: bool,
     /// Snowflake `COPY GRANTS`: the replaced object's grants are kept.
     pub copy_grants: bool,
+    /// Snowflake `COPY TAGS`, `COPY = (… TAGS …)`: its tags are kept.
+    pub copy_tags: bool,
+    /// Snowflake `COPY = (… COMMENTS …)`: its comments are kept.
+    pub copy_comments: bool,
     /// Databricks `PRIVATE`: a pipeline's materialized view or streaming
     /// table kept out of the catalog.
     pub private: bool,

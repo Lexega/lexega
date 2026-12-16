@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.4.0
+
+### Changed
+
+- Built for a `*-linux-musl` target, the `lexega` binary uses `mimalloc` as its global allocator. musl's own allocator made analysis 1.5 to 1.8 times slower. Builds for other targets are unchanged.
+
 ## 3.3.0
 
 ### Breaking

@@ -290,14 +290,22 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
 
         // ── DML ─────────────────────────────────────────────────────────
         RelPlan::Insert {
+            target_call,
             source,
             on_conflict,
             overwrite,
+            partition_values,
             top,
             returning,
             output,
             ..
         } => {
+            if let Some(call) = target_call {
+                v.visit_scalar_expr(call);
+            }
+            for value in partition_values.iter().filter_map(|p| p.value.as_ref()) {
+                v.visit_scalar_expr(value);
+            }
             // `target_hints` carries no scalar children — the typed
             // [`ScanTableHintKind`] variants are either keyword-only
             // (`NoLock`, `TabLock`, …) or carry only spans
@@ -308,6 +316,9 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
             }
             if let Some(t) = top {
                 v.visit_scalar_expr(&t.count);
+                for key in &t.order_by {
+                    v.visit_scalar_expr(&key.expr);
+                }
             }
             walk_insert_source(v, source);
             if let Some(oc) = on_conflict {
@@ -322,6 +333,7 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
         }
 
         RelPlan::Update {
+            target_call,
             assignments,
             from,
             predicate,
@@ -330,6 +342,9 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
             output,
             ..
         } => {
+            if let Some(call) = target_call {
+                v.visit_scalar_expr(call);
+            }
             if let Some(f) = from {
                 v.visit_rel_plan(f);
             }
@@ -339,6 +354,9 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
             }
             if let Some(t) = top {
                 v.visit_scalar_expr(&t.count);
+                for key in &t.order_by {
+                    v.visit_scalar_expr(&key.expr);
+                }
             }
             if let Some(r) = returning {
                 walk_returning(v, r);
@@ -349,6 +367,7 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
         }
 
         RelPlan::Delete {
+            target_call,
             using,
             predicate,
             top,
@@ -356,6 +375,9 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
             output,
             ..
         } => {
+            if let Some(call) = target_call {
+                v.visit_scalar_expr(call);
+            }
             if let Some(u) = using {
                 v.visit_rel_plan(u);
             }
@@ -364,6 +386,9 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
             }
             if let Some(t) = top {
                 v.visit_scalar_expr(&t.count);
+                for key in &t.order_by {
+                    v.visit_scalar_expr(&key.expr);
+                }
             }
             if let Some(r) = returning {
                 walk_returning(v, r);
@@ -374,6 +399,7 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
         }
 
         RelPlan::Merge {
+            top,
             source,
             on,
             branches,
@@ -381,6 +407,9 @@ pub fn walk_rel_plan<'a, V: RelPlanVisitor<'a>>(v: &mut V, plan: &'a RelPlan) {
             returning,
             ..
         } => {
+            if let Some(t) = top {
+                v.visit_scalar_expr(&t.count);
+            }
             v.visit_rel_plan(source);
             v.visit_scalar_expr(on);
             for b in branches {
@@ -1315,14 +1344,22 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
         }
 
         RelPlan::Insert {
+            target_call,
             source,
             on_conflict,
             overwrite,
+            partition_values,
             top,
             returning,
             output,
             ..
         } => {
+            if let Some(call) = target_call {
+                m.visit_scalar_expr_mut(call);
+            }
+            for value in partition_values.iter_mut().filter_map(|p| p.value.as_mut()) {
+                m.visit_scalar_expr_mut(value);
+            }
             // No scalar children inside `target_hints` — typed
             // [`ScanTableHintKind`] variants carry either no payload
             // or span-only payloads (see read-only walker for the
@@ -1332,6 +1369,9 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
             }
             if let Some(t) = top {
                 m.visit_scalar_expr_mut(&mut t.count);
+                for key in &mut t.order_by {
+                    m.visit_scalar_expr_mut(&mut key.expr);
+                }
             }
             walk_insert_source_mut(m, source);
             if let Some(oc) = on_conflict {
@@ -1346,6 +1386,7 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
         }
 
         RelPlan::Update {
+            target_call,
             assignments,
             from,
             predicate,
@@ -1354,6 +1395,9 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
             output,
             ..
         } => {
+            if let Some(call) = target_call {
+                m.visit_scalar_expr_mut(call);
+            }
             if let Some(f) = from {
                 m.visit_rel_plan_mut(f);
             }
@@ -1363,6 +1407,9 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
             }
             if let Some(t) = top {
                 m.visit_scalar_expr_mut(&mut t.count);
+                for key in &mut t.order_by {
+                    m.visit_scalar_expr_mut(&mut key.expr);
+                }
             }
             if let Some(r) = returning {
                 walk_returning_mut(m, r);
@@ -1373,6 +1420,7 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
         }
 
         RelPlan::Delete {
+            target_call,
             using,
             predicate,
             top,
@@ -1380,6 +1428,9 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
             output,
             ..
         } => {
+            if let Some(call) = target_call {
+                m.visit_scalar_expr_mut(call);
+            }
             if let Some(u) = using {
                 m.visit_rel_plan_mut(u);
             }
@@ -1388,6 +1439,9 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
             }
             if let Some(t) = top {
                 m.visit_scalar_expr_mut(&mut t.count);
+                for key in &mut t.order_by {
+                    m.visit_scalar_expr_mut(&mut key.expr);
+                }
             }
             if let Some(r) = returning {
                 walk_returning_mut(m, r);
@@ -1398,6 +1452,7 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
         }
 
         RelPlan::Merge {
+            top,
             source,
             on,
             branches,
@@ -1405,6 +1460,9 @@ pub fn walk_rel_plan_mut<M: RelPlanMutator>(m: &mut M, plan: &mut RelPlan) {
             returning,
             ..
         } => {
+            if let Some(t) = top {
+                m.visit_scalar_expr_mut(&mut t.count);
+            }
             m.visit_rel_plan_mut(source);
             m.visit_scalar_expr_mut(on);
             for b in branches {

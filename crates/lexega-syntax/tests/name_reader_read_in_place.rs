@@ -7,7 +7,7 @@
 
 use lexega_syntax::ast::{
     AstAlterTableActionKind, AstAlterViewActionKind, AstConstraintDetails, AstConstraintKind,
-    AstCreateTable, AstCreateTableVariant, AstObjectRef,
+    AstCreateTable, AstCreateTableColumn, AstCreateTableVariant, AstObjectRef,
 };
 use lexega_syntax::{
     dialect, format_sql_with_config, parse_sql_with_dialect, verify_formatting_safe_with_dialect,
@@ -450,6 +450,14 @@ fn create_stage_keeps_the_stage_a_clone_names() {
     }
 }
 
+/// The foreign key among `column`'s own constraints.
+fn column_foreign_key(column: &AstCreateTableColumn) -> Option<&AstConstraintDetails> {
+    column
+        .constraints
+        .iter()
+        .find(|own| matches!(own.kind, AstConstraintKind::ForeignKey { .. }))
+}
+
 /// The columns, referenced table and referenced columns of a foreign key.
 fn foreign_key_texts<'a>(
     sql: &'a str,
@@ -459,6 +467,7 @@ fn foreign_key_texts<'a>(
         columns,
         references_table,
         references_columns,
+        ..
     } = &details
         .unwrap_or_else(|| panic!("{sql}: no foreign key"))
         .kind
@@ -512,14 +521,16 @@ fn create_table_keeps_the_table_a_columns_references_names() {
         let column = table
             .columns
             .iter()
-            .find(|c| c.foreign_key.is_some())
+            .find(|c| column_foreign_key(c).is_some())
             .unwrap_or_else(|| panic!("{sql}: no column with a foreign key"));
         let (columns, table_text, referenced_columns) =
-            foreign_key_texts(sql, column.foreign_key.as_ref());
-        assert_eq!(columns, ["account_id"], "{sql}");
+            foreign_key_texts(sql, column_foreign_key(column));
+        // A column's own foreign key is of that column alone.
+        assert_eq!(text(sql, column.name_span), "account_id", "{sql}");
+        assert!(columns.is_empty(), "{sql}");
         assert_eq!(table_text, target, "{sql}");
         assert_eq!(referenced_columns, referenced, "{sql}");
-        assert!(table.columns[0].foreign_key.is_none(), "{sql}");
+        assert!(column_foreign_key(&table.columns[0]).is_none(), "{sql}");
         formats_token_safe(&dialect, sql);
     }
 }
@@ -528,7 +539,7 @@ fn create_table_keeps_the_table_a_columns_references_names() {
 fn a_columns_references_keeps_the_constraint_name() {
     let sql = "CREATE TABLE crm.o (account_id INT CONSTRAINT fk_acct REFERENCES accounts (id));";
     let table = table_in(&dialect::snowflake(), sql);
-    let details = table.columns[0].foreign_key.as_ref().expect("foreign key");
+    let details = column_foreign_key(&table.columns[0]).expect("foreign key");
     assert_eq!(text(sql, details.name), "fk_acct");
 }
 
@@ -631,9 +642,16 @@ fn alter_table_add_column_keeps_the_references_target() {
     let AstAlterTableActionKind::AddColumn { columns, .. } = &alter.actions[0].kind else {
         panic!("{sql}: not ADD COLUMN");
     };
-    let (key_columns, table_text, referenced) =
-        foreign_key_texts(sql, columns[0].foreign_key.as_ref());
-    assert_eq!(key_columns, ["account_id"], "{sql}");
+    let (key_columns, table_text, referenced) = foreign_key_texts(
+        sql,
+        columns[0]
+            .definition
+            .as_deref()
+            .and_then(column_foreign_key),
+    );
+    // A column's own foreign key is of that column alone.
+    assert_eq!(text(sql, columns[0].name_span), "account_id", "{sql}");
+    assert!(key_columns.is_empty(), "{sql}");
     assert_eq!(table_text, "d1.s1.accounts", "{sql}");
     assert_eq!(referenced, ["id"], "{sql}");
     formats_token_safe(&snowflake, sql);

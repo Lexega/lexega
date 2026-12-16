@@ -848,6 +848,12 @@ pub fn format_merge(printer: &mut Printer, merge: &AstMerge) -> Result<(), Forma
         printer.push_span(with_schema_span);
     }
 
+    // T-SQL: optional TOP clause
+    if let Some(ref top) = merge.top {
+        printer.space();
+        super::select::format_top_clause(printer, top)?;
+    }
+
     // INTO target_table [AS alias]; the INTO keyword (when present in the
     // source) is carried separately via `into_span`.
     if let Some(into_span) = merge.into_span {

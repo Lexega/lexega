@@ -1411,8 +1411,13 @@ fn a_money_literal_is_no_column_reference() {
         ["name", "price"]
     );
     for (sql, expected) in [
-        ("UPDATE items SET price = $5 WHERE id = 1;", vec!["id"]),
-        ("INSERT INTO items (price) VALUES ($100);", vec![]),
+        // The column an assignment or an INSERT writes is a reference of
+        // the table written; the money literal is none.
+        (
+            "UPDATE items SET price = $5 WHERE id = 1;",
+            vec!["id", "price"],
+        ),
+        ("INSERT INTO items (price) VALUES ($100);", vec!["price"]),
         (
             "SELECT name FROM items WHERE price > $1.50 AND cost < -$2;",
             vec!["name", "price", "cost"],

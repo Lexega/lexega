@@ -1431,7 +1431,7 @@ impl SubjectObject {
     fn read(table: &TableRef) -> Option<Self> {
         use crate::context::node_metadata::UnknownName;
         Some(match table.unknown {
-            Some(UnknownName::StatementResult { .. }) => return None,
+            Some(UnknownName::StatementResult { .. } | UnknownName::RemoteQuery) => return None,
             Some(UnknownName::Stage | UnknownName::TableStage) => {
                 let object = Self::of(ObjectKind::Stage, table);
                 Self {

@@ -3355,6 +3355,13 @@ pub enum ViewCheckOption {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct ViewFacts {
+    /// Each column the view's column list names, in order: `CREATE
+    /// [MATERIALIZED] VIEW v (a, b) AS …` or `ALTER VIEW v (a, b) AS …`.
+    /// Each has the name the view gives the query's column at its
+    /// position, and the type, `NOT NULL`, comment and masking policy the
+    /// list writes for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<TableColumnFacts>,
     /// The `DEFINER =` account, when present (absent / `CURRENT_USER` → `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definer: Option<DefinerFacts>,
@@ -3401,6 +3408,42 @@ pub struct ViewFacts {
     /// declares, in order, as a table's are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expectations: Vec<ExpectationFacts>,
+    /// The constraints a materialized view's column list declares, in
+    /// order, as a table's are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<TableConstraintFacts>,
+    /// The row access policy, or Databricks row filter, the statement
+    /// creates the object with, and the columns it is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_access_policy: Option<PolicyUseFacts>,
+    /// The aggregation policy it is created with, and its `ENTITY KEY`
+    /// columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregation_policy: Option<PolicyUseFacts>,
+    /// The join policy it is created with, and its `ALLOWED JOIN KEYS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_policy: Option<PolicyUseFacts>,
+    /// The tags it is created with, each with its value: Snowflake `WITH
+    /// TAG (t = 'v')`, BigQuery `OPTIONS(tags = [('k', 'v')])`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<TagValueFacts>,
+    /// Snowflake `WITH CONTACT (purpose = contact, …)`, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<ContactFacts>,
+    /// Snowflake `WITH DATA METRIC FUNCTION (f ON (col, …), …)`, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_metric_functions: Vec<MetricFunctionFacts>,
+    /// T-SQL `WITH ENCRYPTION`: the view's definition is hidden in the
+    /// catalog.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub encrypted: bool,
+    /// How the view depends on what it reads: T-SQL `WITH SCHEMABINDING`,
+    /// Redshift `WITH NO SCHEMA BINDING`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_binding: Option<SchemaBinding>,
+    /// BigQuery `OPTIONS(privacy_policy = '…')`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_policy: Option<PrivacyPolicyFacts>,
     /// The view properties the statement sets or removes, in order, as a
     /// table's are: the entries of `TBLPROPERTIES (…)` on `CREATE
     /// [MATERIALIZED] VIEW`, then its options written `KEY = value`
@@ -4572,6 +4615,34 @@ pub struct TableFacts {
     /// The pipeline expectations a `CREATE TABLE` declares, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expectations: Vec<ExpectationFacts>,
+    /// The constraints a `CREATE TABLE` declares, or an `ALTER TABLE` adds,
+    /// in the order written; a column's own constraint lists its column.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<TableConstraintFacts>,
+    /// The row access policy, or Databricks row filter, the statement
+    /// creates the object with, and the columns it is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_access_policy: Option<PolicyUseFacts>,
+    /// The aggregation policy it is created with, and its `ENTITY KEY`
+    /// columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregation_policy: Option<PolicyUseFacts>,
+    /// The join policy it is created with, and its `ALLOWED JOIN KEYS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_policy: Option<PolicyUseFacts>,
+    /// The tags it is created with, each with its value: Snowflake `WITH
+    /// TAG (t = 'v')`, BigQuery `OPTIONS(tags = [('k', 'v')])`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<TagValueFacts>,
+    /// Snowflake `WITH CONTACT (purpose = contact, …)`, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<ContactFacts>,
+    /// BigQuery `OPTIONS(labels = [('k', 'v')])`, each with its value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<TagValueFacts>,
+    /// The remote table a MySQL `FEDERATED` table's `CONNECTION` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<RemoteConnectionFacts>,
     /// PostgreSQL `UNLOGGED`: the table's writes skip the write-ahead log;
     /// its rows are not replicated and are emptied after a crash.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -4651,7 +4722,7 @@ pub enum OnCommitAction {
     Drop,
 }
 
-/// A column a `CREATE TABLE` declares.
+/// A column a `CREATE TABLE` declares, or one a view's column list names.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(rename = "TableColumn"))]
@@ -4681,6 +4752,171 @@ pub struct TableColumnFacts {
     /// The text of the column's `COMMENT '…'`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<super::identity::WrittenText>,
+    /// What the column's masking policy or Databricks mask is given besides
+    /// the column: Snowflake `USING (col, …)`, Databricks `USING COLUMNS
+    /// (col, 'constant', …)`, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mask_using: Vec<MaskArgumentFacts>,
+    /// The projection policy the column names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_policy: Option<TableRef>,
+    /// The tags set on the column, each with its value: Snowflake `WITH TAG
+    /// (t = 'v')`, BigQuery `OPTIONS(data_governance_tags = [('k', 'v')])`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<TagValueFacts>,
+    /// BigQuery `OPTIONS(data_policies = […])`: each data policy, as written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_policies: Vec<WrittenText>,
+    /// SQL Server dynamic data masking: the function of `MASKED WITH
+    /// (FUNCTION = '…')`, as written (`email()`, `partial(1, "x", 2)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masked_with: Option<WrittenText>,
+    /// SQL Server Always Encrypted: `ENCRYPTED WITH (…)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<ColumnEncryptionFacts>,
+    /// T-SQL `HIDDEN`, MySQL `INVISIBLE`: `SELECT *` leaves the column out.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+}
+
+/// A policy an object is created with, and the columns it is given.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "PolicyUse"))]
+#[serde(rename_all = "snake_case")]
+pub struct PolicyUseFacts {
+    pub policy: TableRef,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<IdentName>,
+}
+
+/// A tag, or a label, set with its value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "TagValue"))]
+#[serde(rename_all = "snake_case")]
+pub struct TagValueFacts {
+    /// The tag's name or key, as written (`analytics.governance.pii`,
+    /// `analytics-prj/domain`).
+    pub name: WrittenText,
+    /// The tag object a Snowflake tag names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<TableRef>,
+    /// The value, without a string's quotes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<WrittenText>,
+}
+
+/// A contact an object is created with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "Contact"))]
+#[serde(rename_all = "snake_case")]
+pub struct ContactFacts {
+    /// What the contact is for (`steward`, `support`).
+    pub purpose: IdentName,
+    pub contact: TableRef,
+}
+
+/// A data metric function an object is created with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "MetricFunction"))]
+#[serde(rename_all = "snake_case")]
+pub struct MetricFunctionFacts {
+    pub function: TableRef,
+    /// The columns it measures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<IdentName>,
+}
+
+/// What a masking policy or a mask is given besides the masked column: a
+/// column, or a constant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "MaskArgument"))]
+#[serde(rename_all = "snake_case")]
+pub struct MaskArgumentFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<IdentName>,
+    /// A string constant, without its quotes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constant: Option<WrittenText>,
+}
+
+/// SQL Server Always Encrypted on a column: the client encrypts its values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "ColumnEncryption"))]
+#[serde(rename_all = "snake_case")]
+pub struct ColumnEncryptionFacts {
+    /// The column encryption key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<IdentName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ColumnEncryptionKind>,
+    /// The algorithm, as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<WrittenText>,
+}
+
+/// How Always Encrypted encrypts a column's values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnEncryptionKind {
+    /// A value always encrypts alike: equality comparisons, joins and
+    /// grouping work on it.
+    Deterministic,
+    /// A value encrypts differently each time: no comparison works on it.
+    Randomized,
+}
+
+/// How a view depends on the objects it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaBinding {
+    /// They cannot change in a way that affects the view.
+    Bound,
+    /// Late binding: they are checked only when the view is queried.
+    Unbound,
+}
+
+/// A BigQuery view's privacy policy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "PrivacyPolicy"))]
+#[serde(rename_all = "snake_case")]
+pub struct PrivacyPolicyFacts {
+    /// The policy's kind, as its key names it without `_policy`
+    /// (`aggregation_threshold`, `differential_privacy`, `join_restriction`).
+    pub kind: WrittenText,
+    /// An aggregation threshold policy's threshold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    /// The column that identifies a privacy unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_unit_column: Option<IdentName>,
+}
+
+/// The remote table a MySQL `FEDERATED` table reads and writes, from its
+/// `CONNECTION` string. The string's password is not kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "RemoteConnection"))]
+#[serde(rename_all = "snake_case")]
+pub struct RemoteConnectionFacts {
+    /// The host, or the server a `CREATE SERVER` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<WrittenText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<WrittenText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<WrittenText>,
+    /// The user the string signs in as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<WrittenText>,
 }
 
 /// A pipeline expectation a `CREATE TABLE` declares: `CONSTRAINT <name>
@@ -4702,6 +4938,204 @@ pub struct ExpectationFacts {
     pub condition: Option<super::expr::Expr>,
     /// The expectation, from `CONSTRAINT` to its last word.
     pub source_span: Option<crate::lexer::token::Span>,
+}
+
+/// A constraint of a table or of one of its columns: a key, a foreign key,
+/// a check, an exclusion, a named `NOT NULL` or `DEFAULT`, or an edge
+/// constraint. Its state is as written: absent where not written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "TableConstraint"))]
+#[serde(rename_all = "snake_case")]
+pub struct TableConstraintFacts {
+    /// The name `CONSTRAINT <name>` gives, or the index name a MySQL
+    /// `UNIQUE KEY <name>` gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<IdentName>,
+    pub kind: ConstraintKind,
+    /// The columns it constrains: a key's, a foreign key's own; the column
+    /// a column's own constraint is declared on, or a `NOT NULL` or
+    /// `DEFAULT … FOR` table constraint names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<IdentName>,
+    /// What a foreign key references, and what it does when that changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references: Option<ForeignKeyFacts>,
+    /// A `CHECK`'s condition, or the `WHERE` an `EXCLUDE` applies to.
+    /// Absent where it is not one expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<super::expr::Expr>,
+    /// A `DEFAULT` constraint's value. Absent where it is not one
+    /// expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<super::expr::Expr>,
+    /// An `EXCLUDE`'s elements, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclusions: Vec<ExclusionFacts>,
+    /// An edge constraint's pairs and its `ON DELETE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<EdgeConstraintFacts>,
+    /// The index method a key or an `EXCLUDE` names (`USING BTREE`, `USING
+    /// gist`, `NONCLUSTERED HASH`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_method: Option<IdentName>,
+    /// T-SQL `CLUSTERED` (`true`) or `NONCLUSTERED` (`false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clustered: Option<bool>,
+    /// PostgreSQL `NULLS DISTINCT` (`true`) or `NULLS NOT DISTINCT`
+    /// (`false`, one NULL allowed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nulls_distinct: Option<bool>,
+    /// Databricks: the key column written `TIMESERIES`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeseries: Option<IdentName>,
+    /// `ENFORCED` (`true`) or `NOT ENFORCED` (`false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforced: Option<bool>,
+    /// `DEFERRABLE` (`true`) or `NOT DEFERRABLE` (`false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferrable: Option<bool>,
+    /// `INITIALLY DEFERRED` (`true`) or `INITIALLY IMMEDIATE` (`false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initially_deferred: Option<bool>,
+    /// `RELY` (`true`) or `NORELY` (`false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rely: Option<bool>,
+    /// `ENABLE` (`true`) or `DISABLE` (`false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// `VALIDATE` (`true`), or `NOVALIDATE` / PostgreSQL `NOT VALID`
+    /// (`false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validated: Option<bool>,
+    /// T-SQL `NOT FOR REPLICATION`: replication agents' writes skip it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub not_for_replication: bool,
+    /// PostgreSQL `NO INHERIT`: tables that inherit from this one do not
+    /// have it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_inherit: bool,
+    /// The text of the constraint's `COMMENT '…'`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<WrittenText>,
+    /// The constraint, from its `CONSTRAINT` or first word to its last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_span: Option<crate::lexer::token::Span>,
+}
+
+/// What kind of constraint a table constraint is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ConstraintKind {
+    PrimaryKey,
+    Unique,
+    ForeignKey,
+    Check,
+    Exclude,
+    /// A named `NOT NULL`, or the table constraint `NOT NULL column`.
+    NotNull,
+    /// A named `DEFAULT`, or T-SQL's `DEFAULT value FOR column`.
+    Default,
+    /// T-SQL's edge constraint `CONNECTION (…)`.
+    Connection,
+}
+
+/// What a foreign key references, and what its referential actions do to
+/// this table's rows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "ForeignKey"))]
+#[serde(rename_all = "snake_case")]
+pub struct ForeignKeyFacts {
+    /// The table referenced.
+    pub table: TableRef,
+    /// Its columns referenced; empty where none is written (its primary
+    /// key).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<IdentName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_kind: Option<ForeignKeyMatch>,
+    /// What deleting a referenced row does: `cascade` deletes this table's
+    /// rows that reference it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_delete: Option<ReferentialAction>,
+    /// The columns PostgreSQL's `ON DELETE SET NULL (…)` or `SET DEFAULT
+    /// (…)` sets; empty where it sets every referencing column.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_delete_set_columns: Vec<IdentName>,
+    /// What updating a referenced key does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_update: Option<ReferentialAction>,
+}
+
+/// How a foreign key over several columns treats a row with a NULL in
+/// some of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ForeignKeyMatch {
+    /// `MATCH FULL`: every column NULL, or none.
+    Full,
+    /// `MATCH PARTIAL`.
+    Partial,
+    /// `MATCH SIMPLE`: any NULL column passes.
+    Simple,
+}
+
+/// What a foreign key does to this table's rows when the row they
+/// reference is deleted or its key updated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReferentialAction {
+    /// The rows are deleted, or their keys updated, too.
+    Cascade,
+    /// Their referencing columns are set to NULL.
+    SetNull,
+    /// Their referencing columns are set to their defaults.
+    SetDefault,
+    /// The change is refused at once.
+    Restrict,
+    /// The change is refused, at the end of the statement or transaction.
+    NoAction,
+}
+
+/// An element of an `EXCLUDE`: no two rows may have values of `expr` that
+/// `operator` holds of, for every element.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "Exclusion"))]
+#[serde(rename_all = "snake_case")]
+pub struct ExclusionFacts {
+    /// The expression compared. Absent where it is not one expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<super::expr::Expr>,
+    /// The operator after `WITH`, as written (`=`, `&&`).
+    pub operator: WrittenText,
+}
+
+/// An edge constraint: the node tables an edge may connect.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "EdgeConstraint"))]
+#[serde(rename_all = "snake_case")]
+pub struct EdgeConstraintFacts {
+    /// Each pair, an edge from `from` to `to`.
+    pub edges: Vec<EdgeConnectionFacts>,
+    /// What deleting a node does to its edges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_delete: Option<ReferentialAction>,
+}
+
+/// A pair of node tables an edge constraint allows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "EdgeConnection"))]
+#[serde(rename_all = "snake_case")]
+pub struct EdgeConnectionFacts {
+    pub from: TableRef,
+    pub to: TableRef,
 }
 
 /// What a pipeline does with a row that fails an expectation.
@@ -5661,6 +6095,11 @@ pub struct DdlOptions {
     /// materialized view, dynamic table, stream or external table: the
     /// replaced object's grants are kept.
     pub copy_grants: bool,
+    /// Snowflake `COPY TAGS`, `COPY = (… TAGS …)`: the tags of the object
+    /// replaced, or of the object a `LIKE` or `CLONE` copies, are kept.
+    pub copy_tags: bool,
+    /// Snowflake `COPY = (… COMMENTS …)`: its comments are kept.
+    pub copy_comments: bool,
     /// Snowflake `CREATE VOLATILE TABLE`.
     pub volatile: bool,
     /// Databricks `CREATE [OR REFRESH] PRIVATE MATERIALIZED VIEW` or
@@ -5783,15 +6222,4 @@ pub struct ColumnReference {
     pub target_columns: Vec<IdentName>,
     pub on_delete: Option<ReferentialAction>,
     pub on_update: Option<ReferentialAction>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum ReferentialAction {
-    NoAction,
-    Restrict,
-    Cascade,
-    SetNull,
-    SetDefault,
 }

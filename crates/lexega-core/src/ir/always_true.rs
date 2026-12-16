@@ -534,6 +534,7 @@ fn constant_truth(
                 .eq_ignore_ascii_case("FALSE")
                 .then_some(false),
             Lit::Null
+            | Lit::Default
             | Lit::Integer(_)
             | Lit::Float(_)
             | Lit::Str(_)
@@ -845,7 +846,11 @@ fn fold(expr: &ScalarExpr, source: &str) -> Option<Const> {
                     whole: false,
                 }),
             Lit::Str(raw) => string_text(raw).map(Const::Str),
-            Lit::Bytes { .. } | Lit::Typed { .. } | Lit::Variant(_) | Lit::Variable { .. } => None,
+            Lit::Default
+            | Lit::Bytes { .. }
+            | Lit::Typed { .. }
+            | Lit::Variant(_)
+            | Lit::Variable { .. } => None,
         },
 
         ScalarExpr::UnaryOp { op, arg, .. } => {
@@ -1408,6 +1413,7 @@ fn literals_equal(l: &Lit, l_span: Span, r: &Lit, r_span: Span, source: &str) ->
         Lit::Float(_) => matches!(r, Lit::Float(_)) && same_text(),
         Lit::Str(_) => matches!(r, Lit::Str(_)) && same_text(),
         Lit::Null
+        | Lit::Default
         | Lit::Bytes { .. }
         | Lit::Typed { .. }
         | Lit::Variant(_)
@@ -1584,6 +1590,7 @@ fn numeric_lit_f64(v: &Lit, span: Span, source: &str) -> Option<f64> {
     match v {
         Lit::Integer(_) | Lit::Float(_) => literal_text(source, span).trim().parse::<f64>().ok(),
         Lit::Null
+        | Lit::Default
         | Lit::Bool(_)
         | Lit::Str(_)
         | Lit::Bytes { .. }

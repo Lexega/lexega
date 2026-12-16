@@ -344,13 +344,14 @@ pub struct QueryFacts {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references_column: Vec<ColumnReferenceEvent>,
 
-    /// Each column an `INSERT` (its column list, or every column where it
-    /// lists none, a multi-table `INTO` too), an `UPDATE … SET` assignment,
-    /// a `MERGE` branch or the update action of an upsert (`ON CONFLICT …
-    /// DO UPDATE`, `ON DUPLICATE KEY UPDATE`) writes to a table the
-    /// attached catalog knows, with the classification tags the column carries and those
-    /// of the value written. A column the catalog lists the table without
-    /// is not listed. Empty when no catalog is attached.
+    /// Each column an `INSERT` (its column list, a multi-table `INTO` too),
+    /// an `UPDATE … SET` assignment, a `MERGE` branch or the update action
+    /// of an upsert (`ON CONFLICT … DO UPDATE`, `ON DUPLICATE KEY UPDATE`)
+    /// writes, catalog or not. An `INSERT` that lists no columns writes
+    /// every column of its table: those the attached catalog gives the
+    /// table, else those the statement names (an upsert's `EXCLUDED.c`).
+    /// Where a catalog is attached, each carries the classification tags
+    /// of the column and those of the value written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub written_columns: Vec<WrittenColumnEvent>,
 
@@ -388,6 +389,11 @@ pub struct QueryFacts {
     /// insert and any other statement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub insert_columns: Option<InsertColumnsFacts>,
+
+    /// PostgreSQL `INSERT … OVERRIDING { SYSTEM | USER } VALUE`: whether
+    /// the values written replace an identity column's generated ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overriding: Option<OverridingValueFacts>,
 
     /// Whether an insert may add the columns its source returns that its
     /// target lacks: Databricks `INSERT WITH SCHEMA EVOLUTION INTO t …`, or
@@ -566,6 +572,7 @@ impl QueryFacts {
             target_rows,
             overwrite,
             insert_columns,
+            overriding,
             insert_schema_evolution,
             table_hints,
             index_hints,
@@ -617,6 +624,7 @@ impl QueryFacts {
             && target_rows.is_none()
             && overwrite.is_none()
             && insert_columns.is_none()
+            && overriding.is_none()
             && !insert_schema_evolution
             && table_hints.is_empty()
             && index_hints.is_empty()
@@ -1037,10 +1045,71 @@ pub struct TargetRowsFacts {
     /// … SET b.x = …`, `DELETE a, b FROM …`).
     pub written: Vec<WrittenRowsFacts>,
     /// The cap the statement puts on the rows it writes: T-SQL `UPDATE TOP
-    /// (n) [PERCENT]` / `DELETE TOP (n) [PERCENT]`, MySQL `UPDATE … LIMIT
-    /// n` / `DELETE … LIMIT n`.
+    /// (n) [PERCENT]` / `DELETE TOP (n) [PERCENT]` / `INSERT TOP (n)` /
+    /// `MERGE TOP (n)`, MySQL `UPDATE … LIMIT n` / `DELETE … LIMIT n`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap: Option<RowCapFacts>,
+    /// MySQL `UPDATE / DELETE … ORDER BY k LIMIT n`: the order that decides
+    /// which rows the cap keeps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order_by: Vec<OrderByEvent>,
+    /// `WHERE CURRENT OF [GLOBAL] c`: the statement writes only the row
+    /// the cursor is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_of: Option<CurrentOfFacts>,
+}
+
+/// The cursor a positioned `UPDATE` or `DELETE` writes the current row of.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct CurrentOfFacts {
+    /// The cursor's name (a T-SQL cursor variable included).
+    pub cursor: IdentName,
+    /// T-SQL `GLOBAL`: the connection's cursor, not the batch's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub global: bool,
+}
+
+/// A partition column of Databricks' `INSERT … PARTITION (k = v, …)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct PartitionValueFact {
+    pub column: IdentName,
+    /// The value the inserted rows take in the column; absent for a column
+    /// whose value each row gives (a dynamic partition).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Expr>,
+}
+
+/// PostgreSQL `OVERRIDING { SYSTEM | USER } VALUE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum OverridingValueFacts {
+    /// The values written replace the identity column's generated ones.
+    System,
+    /// The values written for an identity column are discarded for
+    /// generated ones.
+    User,
+}
+
+/// Which target columns a `MERGE` branch's `UPDATE` or `INSERT` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MergeBranchColumns {
+    /// Those it lists: `UPDATE SET a = …`, `INSERT (a, b) VALUES (…)`.
+    Listed,
+    /// Every column, from the source's column of its name: `UPDATE SET *`,
+    /// `INSERT *`, `UPDATE ALL BY NAME`, `INSERT ALL BY NAME`.
+    AllByName,
+    /// Every column, from the source value at its position: BigQuery
+    /// `INSERT ROW`, `INSERT VALUES (…)` with no column list.
+    AllByPosition,
+    /// Every column takes its default: PostgreSQL `INSERT DEFAULT VALUES`.
+    AllDefaults,
 }
 
 /// How an insert matches its source's columns to its target's
@@ -1199,10 +1268,32 @@ pub struct WrittenColumnEvent {
     /// The assignment, the `INSERT` column or the `MERGE` action that
     /// writes the column.
     pub source_span: Option<Span>,
+    /// The field or property path the write sets inside the column
+    /// (`SET shipping.city = …`, T-SQL `SET Location.STSrid = …`). Empty
+    /// where it sets the whole column.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<IdentName>,
+    /// T-SQL `SET col .WRITE (expr, @offset, @length)`: only part of the
+    /// column's value is replaced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slice: bool,
+    /// T-SQL `SET col.Method(…)`: the method of the column's user-defined
+    /// type that changes its value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<IdentName>,
+    /// The column takes its default: `DEFAULT` in `VALUES`, `SET c =
+    /// DEFAULT`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
+    /// The expression written, where the statement writes one: an
+    /// assignment's value, a `VALUES` item. Absent for a column written
+    /// from a query's position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Expr>,
 }
 
 /// One `WHEN …` branch of a `MERGE` statement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", schemars(rename = "MergeStatementBranch"))]
@@ -1216,6 +1307,17 @@ pub struct MergeBranchFacts {
     /// match state.
     #[serde(default)]
     pub guarded: bool,
+    /// Which target columns an `UPDATE` or `INSERT` branch writes. Absent
+    /// on a `DELETE` or `DO NOTHING` branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<MergeBranchColumns>,
+    /// Databricks `SET * EXCEPT (a, b)`, `INSERT * EXCEPT (a)`: the columns
+    /// left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub except: Vec<IdentName>,
+    /// PostgreSQL `INSERT … OVERRIDING { SYSTEM | USER } VALUE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overriding: Option<OverridingValueFacts>,
 }
 
 /// The action a `MERGE` branch performs.
@@ -1671,12 +1773,19 @@ pub struct TableEvent {
     /// rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample: Option<SampleRead>,
-    /// PostgreSQL `ONLY`: the table's descendant tables are not read.
+    /// PostgreSQL `ONLY`: the table's descendant tables are not read, or,
+    /// on a table written (`UPDATE ONLY t`, `DELETE FROM ONLY t`, `MERGE
+    /// INTO ONLY t`), not written.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub only: bool,
-    /// MySQL `PARTITION ( … )`: the partitions read.
+    /// MySQL `PARTITION ( … )`: the partitions read, or written (`INSERT
+    /// INTO t PARTITION (p1)`, `UPDATE t PARTITION (p1) …`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partitions: Vec<IdentName>,
+    /// Databricks `INSERT … PARTITION (k = v, k2)`: each partition column,
+    /// with the value the inserted rows take there where one is written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partition_values: Vec<PartitionValueFact>,
     /// The options the read passes its data source (Databricks `WITH ( … )`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<ReadOptionFact>,

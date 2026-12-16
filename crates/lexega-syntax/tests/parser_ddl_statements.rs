@@ -4702,7 +4702,14 @@ fn a_definitions_expressions_are_read_as_expressions() {
     };
     assert_eq!(span(&a.default_expr), Some("'x'"));
     assert_eq!(span(&b.virtual_expr), Some("(c + 1)"));
-    assert_eq!(span(&c.check_expr), Some("(c > 0)"));
+    let check = c.constraints.iter().find_map(|own| {
+        if let lexega_syntax::ast::AstConstraintKind::Check { condition } = &own.kind {
+            condition.as_ref()
+        } else {
+            None
+        }
+    });
+    assert_eq!(check.map(|expr| written(sql, expr.span())), Some("c > 0"));
     let [check, exclude] = create.constraints.as_slice() else {
         panic!("{sql}: {} constraints", create.constraints.len());
     };

@@ -373,8 +373,11 @@ fn relplan_insert_span() {
     let s = span(21, 22);
     let plan = RelPlan::Insert {
         target: tref("t"),
+        target_call: None,
         target_node: nid(),
         target_read_columns: Vec::new(),
+        partitions: Vec::new(),
+        partition_values: Vec::new(),
         target_columns: vec![alloc.fresh_test()],
         unplaced_columns: Vec::new(),
         defaulted_columns: Vec::new(),
@@ -403,17 +406,22 @@ fn relplan_update_span() {
     let s = span(23, 24);
     let plan = RelPlan::Update {
         target: tref("t"),
+        target_call: None,
         target_node: nid(),
         target_read_columns: Vec::new(),
+        partitions: Vec::new(),
         only: None,
         assignments: vec![Assignment {
             written_node: nid(),
+            parts: vec![crate::ir::plan::WrittenPart::Whole; 1],
+            variables: Vec::new(),
             columns: vec![alloc.fresh_test()],
             value: AssignedValue::Row(vec![lit_int(1)]),
         }],
         from: None,
         target_row: None,
         predicate: None,
+        current_of: None,
         top: None,
         returning: None,
         output: None,
@@ -430,12 +438,16 @@ fn relplan_delete_span() {
     let s = span(25, 26);
     let plan = RelPlan::Delete {
         target: tref("t"),
+        target_call: None,
         target_node: nid(),
         target_read_columns: Vec::new(),
+        partitions: Vec::new(),
+        only: None,
         using: None,
         target_row: None,
         deleted_sources: Vec::new(),
         predicate: None,
+        current_of: None,
         top: None,
         returning: None,
         output: None,
@@ -456,6 +468,7 @@ fn relplan_merge_span() {
         target_node: nid(),
         target_read_columns: Vec::new(),
         only: None,
+        top: None,
         source: Box::new(scan(&mut alloc, 1, span(0, 0))),
         on: lit_int(1),
         branches: vec![MergeBranch {

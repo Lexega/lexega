@@ -2352,6 +2352,486 @@ fn project_expectation(
     }
 }
 
+/// The governance an object is created with, in public form.
+struct GovernanceFacts {
+    row_access_policy: Option<crate::facts::ddl::PolicyUseFacts>,
+    aggregation_policy: Option<crate::facts::ddl::PolicyUseFacts>,
+    join_policy: Option<crate::facts::ddl::PolicyUseFacts>,
+    tags: Vec<crate::facts::ddl::TagValueFacts>,
+    contacts: Vec<crate::facts::ddl::ContactFacts>,
+    labels: Vec<crate::facts::ddl::TagValueFacts>,
+}
+
+/// The public form of what `governance` declares.
+fn project_governance(
+    governance: &crate::ir::table_plan::GovernanceIr,
+    source: &str,
+) -> GovernanceFacts {
+    let policy = |declared: &Option<(crate::ast::AstObjectRef, Vec<Span>)>| {
+        declared
+            .as_ref()
+            .map(|(name, columns)| project_policy_use(name, columns, source))
+    };
+    let mut tags: Vec<crate::facts::ddl::TagValueFacts> = governance
+        .tags
+        .iter()
+        .map(|tag| project_tag(tag, source))
+        .collect();
+    tags.extend(
+        option_value(&governance.options, "tags", source)
+            .map(|value| option_pairs(value, source))
+            .unwrap_or_default(),
+    );
+    GovernanceFacts {
+        row_access_policy: policy(&governance.row_access),
+        aggregation_policy: policy(&governance.aggregation),
+        join_policy: policy(&governance.join),
+        tags,
+        contacts: governance
+            .contacts
+            .iter()
+            .map(|contact| crate::facts::ddl::ContactFacts {
+                purpose: span_to_ident_name(
+                    contact.purpose,
+                    source,
+                    crate::dialect::NameKind::Object,
+                ),
+                contact: table_target_to_ref(&crate::ir::table_plan::target_from_name(
+                    source,
+                    &contact.contact,
+                )),
+            })
+            .collect(),
+        labels: option_value(&governance.options, "labels", source)
+            .map(|value| option_pairs(value, source))
+            .unwrap_or_default(),
+    }
+}
+
+/// The public form of the policy `name` names, given `columns`.
+fn project_policy_use(
+    name: &crate::ast::AstObjectRef,
+    columns: &[Span],
+    source: &str,
+) -> crate::facts::ddl::PolicyUseFacts {
+    crate::facts::ddl::PolicyUseFacts {
+        policy: table_target_to_ref(&crate::ir::table_plan::target_from_name(source, name)),
+        columns: columns
+            .iter()
+            .map(|&column| span_to_ident_name(column, source, crate::dialect::NameKind::Column))
+            .collect(),
+    }
+}
+
+/// The public form of a Snowflake tag set with its value.
+fn project_tag(tag: &crate::ast::AstTagRef, source: &str) -> crate::facts::ddl::TagValueFacts {
+    crate::facts::ddl::TagValueFacts {
+        name: written_span(tag.name.span, source),
+        tag: Some(table_target_to_ref(
+            &crate::ir::table_plan::target_from_name(source, &tag.name),
+        )),
+        value: tag.value.and_then(|value| written_string(value, source)),
+    }
+}
+
+/// The expression the entry of `options` whose key is `key` sets.
+fn option_value<'o>(
+    options: &'o [crate::ast::AstTableProperty],
+    key: &str,
+    source: &str,
+) -> Option<&'o AstExpr> {
+    options
+        .iter()
+        .find(|entry| slice_span_text(source, entry.key_span).eq_ignore_ascii_case(key))
+        .and_then(|entry| entry.value.as_ref())
+}
+
+/// The text of the string literal `expr` is, without its quotes.
+fn string_value(expr: &AstExpr, source: &str) -> Option<super::identity::WrittenText> {
+    if let AstExpr::Literal {
+        literal: AstLiteral::String { span },
+        ..
+    } = expr
+    {
+        written_string(*span, source)
+    } else {
+        None
+    }
+}
+
+/// Each string of a BigQuery list `['…', …]`.
+fn option_strings(expr: &AstExpr, source: &str) -> Vec<super::identity::WrittenText> {
+    if let AstExpr::Array { elements, .. } = expr {
+        elements
+            .iter()
+            .filter_map(|element| string_value(element, source))
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Each pair of a BigQuery list `[('key', 'value'), …]`.
+fn option_pairs(expr: &AstExpr, source: &str) -> Vec<crate::facts::ddl::TagValueFacts> {
+    let AstExpr::Array { elements, .. } = expr else {
+        return Vec::new();
+    };
+    elements
+        .iter()
+        .filter_map(|element| {
+            let AstExpr::RowConstructor { elements: pair, .. } = element else {
+                return None;
+            };
+            let [key, value] = pair.as_slice() else {
+                return None;
+            };
+            Some(crate::facts::ddl::TagValueFacts {
+                name: string_value(key, source)?,
+                tag: None,
+                value: string_value(value, source),
+            })
+        })
+        .collect()
+}
+
+/// BigQuery's `privacy_policy = '{"<kind>_policy": {…}}'`, in public form.
+fn project_privacy_policy(
+    options: &[crate::ast::AstTableProperty],
+    source: &str,
+) -> Option<crate::facts::ddl::PrivacyPolicyFacts> {
+    let written = string_value(option_value(options, "privacy_policy", source)?, source)?;
+    let document: serde_json::Value = serde_json::from_str(&written.text).ok()?;
+    let (key, body) = document.as_object()?.iter().next()?;
+    let kind = key.strip_suffix("_policy").unwrap_or(key);
+    Some(crate::facts::ddl::PrivacyPolicyFacts {
+        kind: super::identity::WrittenText::plain(kind),
+        threshold: body.get("threshold").and_then(serde_json::Value::as_f64),
+        privacy_unit_column: body
+            .get("privacy_unit_column")
+            .and_then(serde_json::Value::as_str)
+            .map(|column| {
+                IdentName::plain_as(column.to_string(), crate::dialect::NameKind::Column)
+            }),
+    })
+}
+
+/// The remote table of a MySQL `CONNECTION = 'scheme://user[:password]@host
+/// [:port]/database/table'` or `'server/table'`. The password is not kept.
+fn project_connection(
+    options: &[crate::ast::AstTableProperty],
+    source: &str,
+) -> Option<crate::facts::ddl::RemoteConnectionFacts> {
+    let entry = options
+        .iter()
+        .find(|entry| slice_span_text(source, entry.key_span).eq_ignore_ascii_case("CONNECTION"))?;
+    let span = entry.value_span?;
+    let written = string_value(entry.value.as_ref()?, source)?;
+    let part = |text: &str| {
+        (!text.is_empty()).then(|| super::identity::WrittenText::at(text.to_string(), span))
+    };
+    let Some((_, address)) = written.text.split_once("://") else {
+        let (server, table) = written.text.split_once('/')?;
+        return Some(crate::facts::ddl::RemoteConnectionFacts {
+            server: part(server),
+            database: None,
+            table: part(table),
+            user: None,
+        });
+    };
+    let (authority, path) = address.split_once('/').unwrap_or((address, ""));
+    let (user, host) = match authority.rsplit_once('@') {
+        Some((credentials, host)) => (credentials.split(':').next().and_then(part), host),
+        None => (None, authority),
+    };
+    let mut path = path.split('/');
+    Some(crate::facts::ddl::RemoteConnectionFacts {
+        server: host.split(':').next().and_then(part),
+        database: path.next().and_then(part),
+        table: path.next().and_then(part),
+        user,
+    })
+}
+
+/// The governance a column is declared with, in public form.
+struct ColumnGovernanceFacts {
+    mask_using: Vec<crate::facts::ddl::MaskArgumentFacts>,
+    projection_policy: Option<TableRef>,
+    tags: Vec<crate::facts::ddl::TagValueFacts>,
+    data_policies: Vec<super::identity::WrittenText>,
+    masked_with: Option<super::identity::WrittenText>,
+    encryption: Option<crate::facts::ddl::ColumnEncryptionFacts>,
+    hidden: bool,
+}
+
+/// The public form of what a column's `governance` declares.
+fn project_column_governance(
+    governance: &crate::ir::table_plan::ColumnGovernanceIr,
+    source: &str,
+) -> ColumnGovernanceFacts {
+    let mut tags: Vec<crate::facts::ddl::TagValueFacts> = governance
+        .tags
+        .iter()
+        .map(|tag| project_tag(tag, source))
+        .collect();
+    tags.extend(
+        option_value(&governance.options, "data_governance_tags", source)
+            .map(|value| option_pairs(value, source))
+            .unwrap_or_default(),
+    );
+    ColumnGovernanceFacts {
+        mask_using: governance
+            .mask_using
+            .iter()
+            .map(|&argument| match written_string(argument, source) {
+                Some(constant) => crate::facts::ddl::MaskArgumentFacts {
+                    column: None,
+                    constant: Some(constant),
+                },
+                None => crate::facts::ddl::MaskArgumentFacts {
+                    column: Some(span_to_ident_name(
+                        argument,
+                        source,
+                        crate::dialect::NameKind::Column,
+                    )),
+                    constant: None,
+                },
+            })
+            .collect(),
+        projection_policy: governance.projection_policy.as_ref().map(|policy| {
+            table_target_to_ref(&crate::ir::table_plan::target_from_name(source, policy))
+        }),
+        tags,
+        data_policies: option_value(&governance.options, "data_policies", source)
+            .map(|value| option_strings(value, source))
+            .unwrap_or_default(),
+        masked_with: governance
+            .masked_with
+            .and_then(|function| written_string(function, source)),
+        encryption: project_column_encryption(&governance.encryption, source),
+        hidden: governance.hidden,
+    }
+}
+
+/// SQL Server's `ENCRYPTED WITH (COLUMN_ENCRYPTION_KEY = k, ENCRYPTION_TYPE =
+/// t, ALGORITHM = 'a')`, in public form; `None` where none is written.
+fn project_column_encryption(
+    entries: &[crate::ast::AstTableProperty],
+    source: &str,
+) -> Option<crate::facts::ddl::ColumnEncryptionFacts> {
+    if entries.is_empty() {
+        return None;
+    }
+    let value = |key: &str| {
+        entries
+            .iter()
+            .find(|entry| slice_span_text(source, entry.key_span).eq_ignore_ascii_case(key))
+            .and_then(|entry| entry.value_span)
+    };
+    Some(crate::facts::ddl::ColumnEncryptionFacts {
+        key: value("COLUMN_ENCRYPTION_KEY")
+            .map(|span| span_to_ident_name(span, source, crate::dialect::NameKind::Object)),
+        kind: value("ENCRYPTION_TYPE").and_then(|span| {
+            let written = slice_span_text(source, span);
+            if written.eq_ignore_ascii_case("DETERMINISTIC") {
+                Some(crate::facts::ddl::ColumnEncryptionKind::Deterministic)
+            } else if written.eq_ignore_ascii_case("RANDOMIZED") {
+                Some(crate::facts::ddl::ColumnEncryptionKind::Randomized)
+            } else {
+                None
+            }
+        }),
+        algorithm: value("ALGORITHM")
+            .map(|span| written_string(span, source).unwrap_or_else(|| written_span(span, source))),
+    })
+}
+
+/// The public form of a constraint a table, or a materialized view's column
+/// list, declares, in the statement `node_id` names.
+fn project_constraint(
+    constraint: &crate::ir::table_plan::IrConstraint,
+    source: &str,
+    node_id: crate::ast::NodeId,
+) -> crate::facts::ddl::TableConstraintFacts {
+    use crate::ast::AstConstraintKind as K;
+    use crate::facts::ddl::ConstraintKind;
+    let details = &constraint.details;
+    let column = |span: Span| span_to_ident_name(span, source, crate::dialect::NameKind::Column);
+    let object = |span: Span| span_to_ident_name(span, source, crate::dialect::NameKind::Object);
+    let expr =
+        |written: &AstExpr| project_policy_body_with_constant_fold(written, source, &[], node_id);
+    // A list it writes, else the column it is declared on.
+    let listed_or_own = |listed: &[Span]| -> Vec<IdentName> {
+        if listed.is_empty() {
+            constraint.column.into_iter().map(column).collect()
+        } else {
+            listed.iter().copied().map(column).collect()
+        }
+    };
+    let crate::ast::AstConstraintState {
+        enforced,
+        deferrable,
+        initially_deferred,
+        rely,
+        enabled,
+        validated,
+        not_for_replication,
+        no_inherit,
+        comment,
+    } = details.state;
+    let mut facts = crate::facts::ddl::TableConstraintFacts {
+        name: details.name.map(object),
+        kind: ConstraintKind::PrimaryKey,
+        columns: Vec::new(),
+        references: None,
+        condition: None,
+        value: None,
+        exclusions: Vec::new(),
+        connection: None,
+        index_method: None,
+        clustered: None,
+        nulls_distinct: None,
+        timeseries: None,
+        enforced,
+        deferrable,
+        initially_deferred,
+        rely,
+        enabled,
+        validated,
+        not_for_replication,
+        no_inherit,
+        comment: comment.and_then(|span| written_string(span, source)),
+        source_span: Some(details.span),
+    };
+    let key = |facts: &mut crate::facts::ddl::TableConstraintFacts,
+               kind,
+               columns: &[Span],
+               index: &crate::ast::AstKeyIndex| {
+        facts.kind = kind;
+        facts.columns = listed_or_own(columns);
+        facts.index_method = index.method.map(object);
+        facts.clustered = index.clustered;
+        facts.nulls_distinct = index.nulls_distinct;
+        facts.timeseries = index.timeseries.map(column);
+    };
+    match &details.kind {
+        K::PrimaryKey { columns, index } => {
+            key(&mut facts, ConstraintKind::PrimaryKey, columns, index)
+        }
+        K::Unique { columns, index } => key(&mut facts, ConstraintKind::Unique, columns, index),
+        K::ForeignKey {
+            columns,
+            references_table,
+            references_columns,
+            match_kind,
+            on_delete,
+            on_update,
+        } => {
+            facts.kind = ConstraintKind::ForeignKey;
+            facts.columns = listed_or_own(columns);
+            facts.references = Some(crate::facts::ddl::ForeignKeyFacts {
+                table: table_target_to_ref(&crate::ir::table_plan::target_from_name(
+                    source,
+                    references_table,
+                )),
+                columns: references_columns.iter().copied().map(column).collect(),
+                match_kind: match_kind.map(project_foreign_key_match),
+                on_delete: on_delete
+                    .as_ref()
+                    .map(|action| project_referential_action(action.kind)),
+                on_delete_set_columns: on_delete
+                    .iter()
+                    .flat_map(|action| action.columns.iter().copied().map(column))
+                    .collect(),
+                on_update: on_update
+                    .as_ref()
+                    .map(|action| project_referential_action(action.kind)),
+            });
+        }
+        K::Check { condition } => {
+            facts.kind = ConstraintKind::Check;
+            facts.columns = listed_or_own(&[]);
+            facts.condition = condition.as_deref().map(expr);
+        }
+        K::Exclude {
+            method,
+            elements,
+            predicate,
+        } => {
+            facts.kind = ConstraintKind::Exclude;
+            facts.index_method = method.map(object);
+            facts.exclusions = elements
+                .iter()
+                .map(|element| crate::facts::ddl::ExclusionFacts {
+                    expr: Some(expr(&element.expr)),
+                    operator: written_span(element.operator, source),
+                })
+                .collect();
+            facts.condition = predicate.as_deref().map(expr);
+        }
+        K::NotNull { column: named } => {
+            facts.kind = ConstraintKind::NotNull;
+            facts.columns = listed_or_own(named.as_slice());
+        }
+        K::Default {
+            value,
+            column: named,
+        } => {
+            facts.kind = ConstraintKind::Default;
+            facts.columns = listed_or_own(named.as_slice());
+            facts.value = value.as_deref().map(expr);
+        }
+        K::Connection { edges, on_delete } => {
+            facts.kind = ConstraintKind::Connection;
+            let node = |name: &crate::ast::AstObjectRef| {
+                table_target_to_ref(&crate::ir::table_plan::target_from_name(source, name))
+            };
+            facts.connection = Some(crate::facts::ddl::EdgeConstraintFacts {
+                edges: edges
+                    .iter()
+                    .map(|edge| crate::facts::ddl::EdgeConnectionFacts {
+                        from: node(&edge.from),
+                        to: node(&edge.to),
+                    })
+                    .collect(),
+                on_delete: on_delete
+                    .as_ref()
+                    .map(|action| project_referential_action(action.kind)),
+            });
+        }
+        // A pipeline expectation is published as one, and no constraint
+        // list holds it; it is a condition the rows must meet.
+        K::Expect { condition, .. } => {
+            facts.kind = ConstraintKind::Check;
+            facts.condition = condition.as_deref().map(expr);
+        }
+    }
+    facts
+}
+
+fn project_foreign_key_match(
+    kind: crate::ast::AstForeignKeyMatch,
+) -> crate::facts::ddl::ForeignKeyMatch {
+    match kind {
+        crate::ast::AstForeignKeyMatch::Full => crate::facts::ddl::ForeignKeyMatch::Full,
+        crate::ast::AstForeignKeyMatch::Partial => crate::facts::ddl::ForeignKeyMatch::Partial,
+        crate::ast::AstForeignKeyMatch::Simple => crate::facts::ddl::ForeignKeyMatch::Simple,
+    }
+}
+
+fn project_referential_action(
+    kind: crate::ast::AstReferentialActionKind,
+) -> crate::facts::ddl::ReferentialAction {
+    use crate::ast::AstReferentialActionKind as A;
+    use crate::facts::ddl::ReferentialAction as R;
+    match kind {
+        A::Cascade => R::Cascade,
+        A::SetNull => R::SetNull,
+        A::SetDefault => R::SetDefault,
+        A::Restrict => R::Restrict,
+        A::NoAction => R::NoAction,
+    }
+}
+
 /// The public form of a table property the plan holds.
 pub(crate) fn project_table_property(
     property: &crate::ir::table_plan::IrTableProperty,
@@ -2560,7 +3040,15 @@ fn project_table_statement(plan: &TablePlan, source: &str) -> StatementFacts {
         (TableAction::Rename, _) => StatementKind::RenameTable,
         (TableAction::DropAllRowAccessPolicies, _) => StatementKind::DropAllRowAccessPolicies,
     };
+    let governance = project_governance(&plan.attrs.governance, source);
     let table = TableFacts {
+        row_access_policy: governance.row_access_policy,
+        aggregation_policy: governance.aggregation_policy,
+        join_policy: governance.join_policy,
+        tags: governance.tags,
+        contacts: governance.contacts,
+        labels: governance.labels,
+        connection: project_connection(&plan.attrs.governance.options, source),
         temporary: plan.options.temporary || plan.target.as_ref().is_some_and(|t| t.temporary),
         unlogged: plan.options.unlogged,
         on_commit: plan.attrs.on_commit.map(|on_commit| match on_commit {
@@ -2636,23 +3124,33 @@ fn project_table_statement(plan: &TablePlan, source: &str) -> StatementFacts {
             .attrs
             .columns
             .iter()
-            .map(|column| crate::facts::ddl::TableColumnFacts {
-                name: span_to_ident_name(column.name, source, crate::dialect::NameKind::Column),
-                data_type: column
-                    .data_type_read
-                    .as_ref()
-                    .map(|read| data_type_of(read, source))
-                    .or_else(|| {
-                        column.data_type.map(|span| {
-                            classify_catalog_data_type(slice_span_text(source, span).trim())
-                        })
-                    }),
-                not_null: column.not_null,
-                has_default: column.default,
-                generated: column.generated,
-                identity: column.identity,
-                mask: column.mask.as_ref().map(table_target_to_ref),
-                comment: column.comment.and_then(|span| written_string(span, source)),
+            .map(|column| {
+                let governance = project_column_governance(&column.governance, source);
+                crate::facts::ddl::TableColumnFacts {
+                    name: span_to_ident_name(column.name, source, crate::dialect::NameKind::Column),
+                    data_type: column
+                        .data_type_read
+                        .as_ref()
+                        .map(|read| data_type_of(read, source))
+                        .or_else(|| {
+                            column.data_type.map(|span| {
+                                classify_catalog_data_type(slice_span_text(source, span).trim())
+                            })
+                        }),
+                    not_null: column.not_null,
+                    has_default: column.default,
+                    generated: column.generated,
+                    identity: column.identity,
+                    mask: column.mask.as_ref().map(table_target_to_ref),
+                    comment: column.comment.and_then(|span| written_string(span, source)),
+                    mask_using: governance.mask_using,
+                    projection_policy: governance.projection_policy,
+                    tags: governance.tags,
+                    data_policies: governance.data_policies,
+                    masked_with: governance.masked_with,
+                    encryption: governance.encryption,
+                    hidden: governance.hidden,
+                }
             })
             .collect(),
         renamed: plan.alter_flags.renamed,
@@ -2687,6 +3185,12 @@ fn project_table_statement(plan: &TablePlan, source: &str) -> StatementFacts {
             .expectations
             .iter()
             .map(|expectation| project_expectation(expectation, source, plan.node_id))
+            .collect(),
+        constraints: plan
+            .attrs
+            .constraints
+            .iter()
+            .map(|constraint| project_constraint(constraint, source, plan.node_id))
             .collect(),
         renames: plan
             .renames
@@ -2725,6 +3229,8 @@ fn project_table_statement(plan: &TablePlan, source: &str) -> StatementFacts {
             cascade: plan.options.cascade,
             restrict: plan.options.restrict,
             copy_grants: plan.options.copy_grants,
+            copy_tags: plan.options.copy_tags,
+            copy_comments: plan.options.copy_comments,
             private: plan.options.private,
             ..DdlOptions::from_disposition(plan.options.disposition)
         },
@@ -9944,6 +10450,7 @@ fn flow_query(plan: &FlowPlan) -> Option<crate::facts::query::QueryFacts> {
         sample: None,
         only: false,
         partitions: Vec::new(),
+        partition_values: Vec::new(),
         options: Vec::new(),
         streaming: false,
         stage: None,
@@ -15704,6 +16211,7 @@ pub fn derive_facts_from_bq_ddl_plan(
                     sample: None,
                     only: false,
                     partitions: Vec::new(),
+                    partition_values: Vec::new(),
                     options: Vec::new(),
                     streaming: false,
                     stage: None,
@@ -15742,6 +16250,8 @@ pub fn derive_facts_from_bq_ddl_plan(
         options: DdlOptions {
             if_exists: plan.options.if_exists,
             copy_grants: plan.options.copy_grants,
+            copy_tags: plan.options.copy_tags,
+            copy_comments: plan.options.copy_comments,
             private: plan.options.private,
             ..DdlOptions::from_disposition(plan.options.disposition)
         },
@@ -15873,18 +16383,20 @@ pub fn derive_facts_from_bq_ddl_plan(
 // the resulting `kind` / `ddl.options.or_replace` / `ddl.options.cascade`.
 // ---------------------------------------------------------------------------
 
-/// Project the `CREATE VIEW` security-context clauses into the public
-/// [`ViewFacts`] carrier: the MySQL prelude (`DEFINER` + `SQL SECURITY`),
-/// the PostgreSQL `WITH (...)` option list (`security_invoker`,
-/// `security_barrier`, `check_option`) and Snowflake's `SECURE`. Returns
-/// `None` when no such clause is
-/// present, so `ddl.view` stays absent. The view lifecycle otherwise lowers
+/// Project the `CREATE VIEW` clauses into the public [`ViewFacts`]
+/// carrier: the column list, the MySQL prelude (`DEFINER` + `SQL
+/// SECURITY`), the PostgreSQL `WITH (...)` option list
+/// (`security_invoker`, `security_barrier`, `check_option`), Snowflake's
+/// `SECURE`, a data source, expectations, properties and policies.
+/// Returns `None` when no such clause is present, so `ddl.view` stays
+/// absent. The view lifecycle otherwise lowers
 /// through the generic `DdlPlan`, so this is projected directly from the AST
 /// at the dispatch site.
 pub fn project_view_prelude_facts(
     view: &crate::ast::AstCreateView,
     source: &str,
 ) -> Option<ViewFacts> {
+    let columns = project_view_columns(&view.columns, source);
     let definer = view
         .definer
         .as_ref()
@@ -15940,13 +16452,51 @@ pub fn project_view_prelude_facts(
             ))
         })
         .collect();
-    // A materialized view's pipeline expectations, read as a table's are.
+    // A materialized view's pipeline expectations and constraints, read as
+    // a table's are.
     let expectations: Vec<crate::facts::ddl::ExpectationFacts> = view
         .constraints
         .iter()
         .filter_map(|constraint| crate::ir::table_plan::expectation_of(constraint, source))
         .map(|expectation| project_expectation(&expectation, source, view.node_id))
         .collect();
+    let constraints: Vec<crate::facts::ddl::TableConstraintFacts> =
+        crate::ir::table_plan::declared_constraints(&[], &view.constraints)
+            .iter()
+            .map(|constraint| project_constraint(constraint, source, view.node_id))
+            .collect();
+    // The policies, tags, contacts and metric functions it is created with.
+    let governance =
+        project_governance(&crate::ir::table_plan::GovernanceIr::of_view(view), source);
+    let data_metric_functions: Vec<crate::facts::ddl::MetricFunctionFacts> = view
+        .data_metric_functions
+        .iter()
+        .map(|metric| crate::facts::ddl::MetricFunctionFacts {
+            function: table_target_to_ref(&crate::ir::table_plan::target_from_name(
+                source,
+                &metric.function,
+            )),
+            columns: metric
+                .columns
+                .iter()
+                .map(|&column| span_to_ident_name(column, source, crate::dialect::NameKind::Column))
+                .collect(),
+        })
+        .collect();
+    let encrypted = view
+        .attributes
+        .contains(&crate::ast::AstViewAttribute::Encryption);
+    let schema_binding = if view
+        .attributes
+        .contains(&crate::ast::AstViewAttribute::SchemaBinding)
+    {
+        Some(crate::facts::ddl::SchemaBinding::Bound)
+    } else if view.with_no_schema_binding_span.is_some() {
+        Some(crate::facts::ddl::SchemaBinding::Unbound)
+    } else {
+        None
+    };
+    let privacy_policy = project_privacy_policy(&view.properties, source);
     // A policy declared with the view is attached as an ALTER attaches one.
     let row_access_policy_added = view.row_access_policy.is_some();
     let masking_policy_added = view
@@ -15967,7 +16517,8 @@ pub fn project_view_prelude_facts(
             ))
         })
         .collect();
-    if definer.is_none()
+    if columns.is_empty()
+        && definer.is_none()
         && sql_security.is_none()
         && security_invoker.is_none()
         && security_barrier.is_none()
@@ -15976,6 +16527,16 @@ pub fn project_view_prelude_facts(
         && !interactive
         && data_source.is_none()
         && expectations.is_empty()
+        && constraints.is_empty()
+        && governance.row_access_policy.is_none()
+        && governance.aggregation_policy.is_none()
+        && governance.join_policy.is_none()
+        && governance.tags.is_empty()
+        && governance.contacts.is_empty()
+        && data_metric_functions.is_empty()
+        && !encrypted
+        && schema_binding.is_none()
+        && privacy_policy.is_none()
         && properties.is_empty()
         && !row_access_policy_added
         && !masking_policy_added
@@ -15984,6 +16545,7 @@ pub fn project_view_prelude_facts(
         return None;
     }
     Some(ViewFacts {
+        columns,
         definer,
         sql_security,
         security_invoker,
@@ -15994,12 +16556,79 @@ pub fn project_view_prelude_facts(
         data_source,
         source_options,
         expectations,
+        constraints,
+        row_access_policy: governance.row_access_policy,
+        aggregation_policy: governance.aggregation_policy,
+        join_policy: governance.join_policy,
+        tags: governance.tags,
+        contacts: governance.contacts,
+        data_metric_functions,
+        encrypted,
+        schema_binding,
+        privacy_policy,
         properties,
         row_access_policy_added,
         masking_policy_added,
         with_no_data: view.with_no_data,
         ..ViewFacts::default()
     })
+}
+
+/// The columns a view's column list names, as facts give a table's: the
+/// name, and the type, `NOT NULL`, comment and masking policy (Snowflake's
+/// `MASKING POLICY`, Databricks' `MASK`) the list writes for each.
+fn project_view_columns(
+    columns: &[crate::ast::AstCreateViewColumn],
+    source: &str,
+) -> Vec<crate::facts::ddl::TableColumnFacts> {
+    columns
+        .iter()
+        .map(|column| {
+            let governance = project_column_governance(
+                &crate::ir::table_plan::ColumnGovernanceIr {
+                    mask_using: column.masking_policy_using.clone(),
+                    projection_policy: column.projection_policy.clone(),
+                    tags: column.tags.clone(),
+                    options: column.options.clone(),
+                    masked_with: None,
+                    encryption: Vec::new(),
+                    hidden: false,
+                },
+                source,
+            );
+            crate::facts::ddl::TableColumnFacts {
+                name: span_to_ident_name(
+                    column.name_span,
+                    source,
+                    crate::dialect::NameKind::Column,
+                ),
+                data_type: column
+                    .data_type_read
+                    .as_ref()
+                    .map(|read| data_type_of(read, source))
+                    .or_else(|| {
+                        column.data_type.map(|span| {
+                            classify_catalog_data_type(slice_span_text(source, span).trim())
+                        })
+                    }),
+                not_null: column.not_null.is_some(),
+                has_default: false,
+                generated: false,
+                identity: false,
+                mask: column.masking_policy.as_ref().map(|policy| {
+                    table_target_to_ref(&crate::ir::table_plan::target_from_name(source, policy))
+                }),
+                comment: column.comment.and_then(|span| written_string(span, source)),
+                mask_using: governance.mask_using,
+                projection_policy: governance.projection_policy,
+                tags: governance.tags,
+                data_policies: governance.data_policies,
+                masked_with: governance.masked_with,
+                encryption: governance.encryption,
+                hidden: governance.hidden,
+            }
+        })
+        .collect()
 }
 
 /// What PostgreSQL's view options set: `security_invoker`,
@@ -16128,7 +16757,10 @@ pub(crate) fn project_alter_view_facts(
         K::SetJoinPolicy { .. } => A::SetJoinPolicy,
         K::AddColumn { .. } => A::AddColumn,
         K::DataMetricFunction { .. } => A::DataMetricFunction,
-        K::Definition(_) => A::Definition,
+        K::Definition(definition) => {
+            facts.columns = project_view_columns(&definition.columns, source);
+            A::Definition
+        }
         K::SetTblProperties { properties, .. } => {
             facts.properties = view_properties(properties, source);
             A::SetTblProperties
@@ -16331,6 +16963,8 @@ pub fn derive_facts_from_view_ddl_plan(
             cascade: plan.options.cascade,
             restrict: plan.options.restrict,
             copy_grants: plan.options.copy_grants,
+            copy_tags: plan.options.copy_tags,
+            copy_comments: plan.options.copy_comments,
             private: plan.options.private,
             ..DdlOptions::from_disposition(plan.options.disposition)
         },
@@ -17994,6 +18628,25 @@ struct QueryWalker<'a, 'r> {
 /// of (0 outside one).
 type SelectList = (ScopeIdentity, u32);
 
+/// What a write says of a column it writes beyond what the value reads:
+/// the part of the column it sets, the expression it writes, and whether
+/// the column takes its default.
+#[derive(Debug, Clone, Copy, Default)]
+struct WrittenShape<'p> {
+    part: Option<&'p crate::ir::plan::WrittenPart>,
+    value: Option<&'p ScalarExpr>,
+    default: bool,
+}
+
+/// What a write's target says beyond its name: PostgreSQL `ONLY`, MySQL's
+/// partitions, Databricks' partition values.
+#[derive(Debug, Clone, Copy, Default)]
+struct TargetClauses<'p> {
+    only: bool,
+    partitions: &'p [Span],
+    partition_values: &'p [crate::ir::plan::PartitionValue],
+}
+
 /// Whether the source of everything a written value reads is known.
 #[derive(Debug, Clone, Copy)]
 enum ValueSource {
@@ -18539,12 +19192,19 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                 unplaced_columns,
                 source,
                 on_conflict,
+                partitions,
+                partition_values,
                 span,
                 ..
             } => self.walk_insert(
                 current,
                 context,
                 target,
+                TargetClauses {
+                    only: false,
+                    partitions,
+                    partition_values,
+                },
                 target_columns,
                 unplaced_columns,
                 source,
@@ -18554,29 +19214,72 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
 
             RelPlan::Update {
                 target,
+                only,
+                partitions,
                 assignments,
                 from,
                 predicate,
                 span,
                 ..
-            } => self.walk_update(current, context, target, assignments, from, predicate, span),
+            } => self.walk_update(
+                current,
+                context,
+                target,
+                TargetClauses {
+                    only: only.is_some(),
+                    partitions,
+                    partition_values: &[],
+                },
+                assignments,
+                from,
+                predicate,
+                span,
+            ),
 
             RelPlan::Delete {
                 target,
+                only,
+                partitions,
                 using,
                 predicate,
                 span,
                 ..
-            } => self.walk_delete(current, context, target, using, predicate, span),
+            } => self.walk_delete(
+                current,
+                context,
+                target,
+                TargetClauses {
+                    only: only.is_some(),
+                    partitions,
+                    partition_values: &[],
+                },
+                using,
+                predicate,
+                span,
+            ),
 
             RelPlan::Merge {
                 target,
+                only,
                 source,
                 on,
                 branches,
                 span,
                 ..
-            } => self.walk_merge(current, context, target, source, on, branches, span),
+            } => self.walk_merge(
+                current,
+                context,
+                target,
+                TargetClauses {
+                    only: only.is_some(),
+                    partitions: &[],
+                    partition_values: &[],
+                },
+                source,
+                on,
+                branches,
+                span,
+            ),
 
             RelPlan::MultiInsert {
                 source,
@@ -18605,7 +19308,13 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                                         (Vec::new(), ValueSource::Known)
                                     }
                                 };
-                                self.publish_written_column(&into.target, *written, read, value);
+                                self.publish_written_column(
+                                    &into.target,
+                                    *written,
+                                    read,
+                                    value,
+                                    WrittenShape::default(),
+                                );
                             }
                         }
                         rows => {
@@ -18617,6 +19326,11 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                                         *written,
                                         read,
                                         ValueSource::Known,
+                                        WrittenShape {
+                                            part: None,
+                                            value: Some(value),
+                                            default: false,
+                                        },
                                     );
                                 }
                             }
@@ -18731,6 +19445,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                     PublicIdentName::written_as(text, *at, crate::dialect::NameKind::Object)
                 })
                 .collect(),
+            partition_values: Vec::new(),
             options: modifier
                 .options
                 .iter()
@@ -19729,6 +20444,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
         current: ScopeIdentity,
         context: ReadSite<'a>,
         target: &'a crate::context::node_metadata::TableRef,
+        clauses: TargetClauses<'a>,
         target_columns: &'a [ColumnId],
         unplaced_columns: &'a [ColumnId],
         source: &'a crate::ir::plan::InsertSource,
@@ -19750,26 +20466,66 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             Some(plan) => {
                 use crate::ir::schema::Position;
                 let positions = plan.positional_columns();
+                // One `VALUES` row writes each column its item.
+                let row = if let RelPlan::Values { rows, .. } = plan {
+                    match rows.as_slice() {
+                        [row] => Some(row),
+                        [] | [_, _, ..] => None,
+                    }
+                } else {
+                    None
+                };
                 for (slot, written) in target_columns.iter().enumerate() {
                     let (read, value) = match positions.at(slot) {
                         Position::Column(column) => (vec![column], ValueSource::Known),
                         Position::Unknown => (Vec::new(), ValueSource::PartlyUnknown),
                         Position::Absent | Position::Null => (Vec::new(), ValueSource::Known),
                     };
-                    self.publish_written_column(target, *written, read, value);
+                    let shape = WrittenShape {
+                        part: None,
+                        value: row.and_then(|row| row.get(slot)),
+                        default: false,
+                    };
+                    self.publish_written_column(target, *written, read, value, shape);
                 }
             }
-            None => self
-                .written_columns
-                .extend(target_columns.iter().map(|written| (target, *written))),
+            // `DEFAULT VALUES`, each column its default, or rows a
+            // bulk-load client sends: no part of the statement gives the
+            // value.
+            None => {
+                let shape = WrittenShape {
+                    part: None,
+                    value: None,
+                    default: matches!(source, crate::ir::plan::InsertSource::DefaultValues),
+                };
+                for written in target_columns {
+                    self.publish_written_column(
+                        target,
+                        *written,
+                        Vec::new(),
+                        ValueSource::PartlyUnknown,
+                        shape,
+                    );
+                }
+            }
         }
-        self.written_columns
-            .extend(unplaced_columns.iter().map(|written| (target, *written)));
+        // Read by name, at no position of the source.
+        for written in unplaced_columns {
+            self.publish_written_column(
+                target,
+                *written,
+                Vec::new(),
+                ValueSource::PartlyUnknown,
+                WrittenShape::default(),
+            );
+        }
         for assignment in updated {
             self.publish_assignment(target, assignment, unplaced_columns);
         }
         let (catalog_tags, row_count, column_count, table_kind, in_catalog, searched_as) =
             target_catalog_metadata(target, self.ctx.catalog);
+        let target_partitions = self.target_partitions(clauses);
+        let target_partition_values = self.target_partition_values(clauses);
         self.scope_mut(current).tables.push(TableEvent {
             alias: None,
             table: project_metadata_table_ref(target, Some(*span)),
@@ -19788,8 +20544,9 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             changes: None,
             semantic: None,
             sample: None,
-            only: false,
-            partitions: Vec::new(),
+            only: clauses.only,
+            partitions: target_partitions,
+            partition_values: target_partition_values,
             options: Vec::new(),
             streaming: false,
             stage: None,
@@ -19825,6 +20582,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
         current: ScopeIdentity,
         context: ReadSite<'a>,
         target: &'a crate::context::node_metadata::TableRef,
+        clauses: TargetClauses<'a>,
         assignments: &'a [crate::ir::plan::Assignment],
         from: &'a Option<Box<RelPlan>>,
         predicate: &'a Option<ScalarExpr>,
@@ -19844,8 +20602,17 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             }
         }
         for table in updated {
+            // The scan index gives the target as its own reference.
+            let is_target = table == target;
             let (catalog_tags, row_count, column_count, table_kind, in_catalog, searched_as) =
                 target_catalog_metadata(table, self.ctx.catalog);
+            let (target_partitions, target_partition_values) = match is_target {
+                true => (
+                    self.target_partitions(clauses),
+                    self.target_partition_values(clauses),
+                ),
+                false => (Vec::new(), Vec::new()),
+            };
             self.scope_mut(current).tables.push(TableEvent {
                 alias: None,
                 table: project_metadata_table_ref(table, Some(*span)),
@@ -19864,8 +20631,9 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                 changes: None,
                 semantic: None,
                 sample: None,
-                only: false,
-                partitions: Vec::new(),
+                only: is_target && clauses.only,
+                partitions: target_partitions,
+                partition_values: target_partition_values,
                 options: Vec::new(),
                 streaming: false,
                 stage: None,
@@ -19905,12 +20673,15 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
         current: ScopeIdentity,
         context: ReadSite<'a>,
         target: &'a crate::context::node_metadata::TableRef,
+        clauses: TargetClauses<'a>,
         using: &'a Option<Box<RelPlan>>,
         predicate: &'a Option<ScalarExpr>,
         span: &'a Span,
     ) {
         let (catalog_tags, row_count, column_count, table_kind, in_catalog, searched_as) =
             target_catalog_metadata(target, self.ctx.catalog);
+        let target_partitions = self.target_partitions(clauses);
+        let target_partition_values = self.target_partition_values(clauses);
         self.scope_mut(current).tables.push(TableEvent {
             alias: None,
             table: project_metadata_table_ref(target, Some(*span)),
@@ -19929,8 +20700,9 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             changes: None,
             semantic: None,
             sample: None,
-            only: false,
-            partitions: Vec::new(),
+            only: clauses.only,
+            partitions: target_partitions,
+            partition_values: target_partition_values,
             options: Vec::new(),
             streaming: false,
             stage: None,
@@ -19970,6 +20742,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
         current: ScopeIdentity,
         context: ReadSite<'a>,
         target: &'a crate::context::node_metadata::TableRef,
+        clauses: TargetClauses<'a>,
         source: &'a RelPlan,
         on: &'a ScalarExpr,
         branches: &'a [crate::ir::plan::MergeBranch],
@@ -19981,13 +20754,25 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                 MergeAction::Insert {
                     target_columns,
                     values,
+                    ..
                 } => {
                     for (position, written) in target_columns.iter().enumerate() {
-                        let read = values
-                            .get(position)
+                        let value = values.get(position);
+                        let read = value
                             .map(|value| self.referenced_columns(value))
                             .unwrap_or_default();
-                        self.publish_written_column(target, *written, read, ValueSource::Known);
+                        let shape = WrittenShape {
+                            part: None,
+                            value,
+                            default: false,
+                        };
+                        self.publish_written_column(
+                            target,
+                            *written,
+                            read,
+                            ValueSource::Known,
+                            shape,
+                        );
                     }
                 }
                 MergeAction::Update { assignments } => {
@@ -19995,9 +20780,9 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                         self.publish_assignment(target, assignment, &[]);
                     }
                 }
-                MergeAction::InsertStar { columns }
+                MergeAction::InsertStar { columns, .. }
                 | MergeAction::InsertAllByName { columns }
-                | MergeAction::UpdateSetStar { columns }
+                | MergeAction::UpdateSetStar { columns, .. }
                 | MergeAction::UpdateAllByName { columns } => {
                     for column in columns {
                         self.publish_written_column(
@@ -20005,6 +20790,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                             column.written,
                             column.source,
                             ValueSource::Known,
+                            WrittenShape::default(),
                         );
                     }
                 }
@@ -20013,6 +20799,8 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
         }
         let (catalog_tags, row_count, column_count, table_kind, in_catalog, searched_as) =
             target_catalog_metadata(target, self.ctx.catalog);
+        let target_partitions = self.target_partitions(clauses);
+        let target_partition_values = self.target_partition_values(clauses);
         self.scope_mut(current).tables.push(TableEvent {
             alias: None,
             table: project_metadata_table_ref(target, Some(*span)),
@@ -20031,8 +20819,9 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             changes: None,
             semantic: None,
             sample: None,
-            only: false,
-            partitions: Vec::new(),
+            only: clauses.only,
+            partitions: target_partitions,
+            partition_values: target_partition_values,
             options: Vec::new(),
             streaming: false,
             stage: None,
@@ -20105,6 +20894,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             sample: None,
             only: false,
             partitions: Vec::new(),
+            partition_values: Vec::new(),
             options: Vec::new(),
             streaming: false,
             stage: None,
@@ -20161,6 +20951,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                 sample: None,
                 only: false,
                 partitions: Vec::new(),
+                partition_values: Vec::new(),
                 options: Vec::new(),
                 streaming: false,
                 stage: None,
@@ -21872,6 +22663,46 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
         self.reasoning.output_value_exposure(output)
     }
 
+    /// The partitions a write's target names (MySQL `PARTITION (p1, …)`).
+    fn target_partitions(&self, clauses: TargetClauses<'_>) -> Vec<PublicIdentName> {
+        clauses
+            .partitions
+            .iter()
+            // A partition is an object of its table: MySQL compares its
+            // name as it does an index's.
+            .map(|at| {
+                PublicIdentName::written_as(
+                    slice_span_text(self.ctx.source, *at),
+                    *at,
+                    crate::dialect::NameKind::Object,
+                )
+            })
+            .collect()
+    }
+
+    /// The partition columns a write's target gives values (Databricks
+    /// `PARTITION (k = v, …)`).
+    fn target_partition_values(
+        &mut self,
+        clauses: TargetClauses<'_>,
+    ) -> Vec<crate::facts::query::PartitionValueFact> {
+        clauses
+            .partition_values
+            .iter()
+            .map(|partition| crate::facts::query::PartitionValueFact {
+                column: PublicIdentName::written_as(
+                    slice_span_text(self.ctx.source, partition.column),
+                    partition.column,
+                    crate::dialect::NameKind::Column,
+                ),
+                value: partition
+                    .value
+                    .as_ref()
+                    .map(|value| self.project_scalar_expr(value)),
+            })
+            .collect()
+    }
+
     /// Record and publish each column `assignment` writes of `table`,
     /// column `i` taking position `i` of its value
     /// ([`Self::publish_written_column`]). What a query's position reads,
@@ -21888,19 +22719,31 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
     ) {
         use crate::ir::plan::AssignedValue;
         for (position, written) in assignment.columns.iter().enumerate() {
-            let read = match &assignment.value {
-                AssignedValue::Row(values) => values
-                    .get(position)
-                    .map(|value| self.referenced_columns(value))
-                    .unwrap_or_default(),
-                AssignedValue::Query { .. } => Vec::new(),
+            let value = match &assignment.value {
+                AssignedValue::Row(values) => values.get(position),
+                AssignedValue::Query { .. } => None,
             };
+            let read = value
+                .map(|value| self.referenced_columns(value))
+                .unwrap_or_default();
             let source = if read.iter().any(|column| unplaced.contains(column)) {
                 ValueSource::PartlyUnknown
             } else {
                 ValueSource::Known
             };
-            self.publish_written_column(table, *written, read, source);
+            let shape = WrittenShape {
+                part: assignment.parts.get(position),
+                value,
+                default: false,
+            };
+            self.publish_written_column(table, *written, read, source, shape);
+        }
+        for variable in &assignment.variables {
+            self.assigns_variables.push(IdentName::written_as(
+                slice_span_text(self.ctx.source, *variable),
+                *variable,
+                crate::dialect::NameKind::Column,
+            ));
         }
     }
 
@@ -21911,13 +22754,12 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
         read
     }
 
-    /// Record `written`, a column of `table` an `INSERT`'s source, an
-    /// `UPDATE` assignment, a `MERGE` branch or an upsert's update action
-    /// writes from a value
-    /// that reads the columns `read`, and publish it where the catalog
-    /// resolves the column: the tags the catalog attaches to it, the tags
-    /// of the columns its value is drawn from, and how much of them the
-    /// value exposes. A column the value reads is drawn from itself, the
+    /// Record and publish `written`, a column of `table` an `INSERT`'s
+    /// source, an `UPDATE` assignment, a `MERGE` branch or an upsert's
+    /// update action writes from a value that reads the columns `read`.
+    /// Where a catalog is attached, the column carries the tags the catalog
+    /// attaches to it and those of the columns its value is drawn from, and
+    /// says how much of them the value exposes. A column the value reads is drawn from itself, the
     /// columns a join merges into it, or the table column the plan pairs a
     /// reference's column with; where its `source` is known, reasoning
     /// adds the tags it finds on the written column's value and says the
@@ -21928,17 +22770,12 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
         written: ColumnId,
         read: impl IntoIterator<Item = ColumnId>,
         source: ValueSource,
+        shape: WrittenShape<'_>,
     ) {
         use crate::facts::catalog::ValueExposure;
         use crate::facts::query::WrittenColumnEvent;
         use crate::ir::{CatalogContext, ColumnOrigin};
         self.written_columns.push((table, written));
-        let Some(catalog) = self.ctx.catalog else {
-            return;
-        };
-        let Some(tags) = catalog.written_column_tags(written) else {
-            return;
-        };
         let Some(binding) = self.bindings.get(written) else {
             return;
         };
@@ -21952,20 +22789,24 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             | ColumnOrigin::Unattributed { .. } => None,
         };
         let mut column_taint_labels = Vec::new();
-        extend_absent(&mut column_taint_labels, project_taint_labels(tags));
-        let mut drawn = Vec::new();
-        for column in read {
-            self.collect_value_columns(column, &mut drawn);
-        }
         let mut value_taint_labels = Vec::new();
-        for column in drawn {
-            let source = self
-                .ctx
-                .scan_index
-                .and_then(|index| index.source_column(column, self.bindings))
-                .unwrap_or(column);
-            if let Some(meta) = catalog.column_metadata(source) {
-                extend_absent(&mut value_taint_labels, project_taint_labels(&meta.tags));
+        if let Some(catalog) = self.ctx.catalog {
+            if let Some(tags) = catalog.written_column_tags(written) {
+                extend_absent(&mut column_taint_labels, project_taint_labels(tags));
+            }
+            let mut drawn = Vec::new();
+            for column in read {
+                self.collect_value_columns(column, &mut drawn);
+            }
+            for column in drawn {
+                let source = self
+                    .ctx
+                    .scan_index
+                    .and_then(|index| index.source_column(column, self.bindings))
+                    .unwrap_or(column);
+                if let Some(meta) = catalog.column_metadata(source) {
+                    extend_absent(&mut value_taint_labels, project_taint_labels(&meta.tags));
+                }
             }
         }
         let value_exposure = match source {
@@ -21995,6 +22836,28 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             .spelled(written, self.bindings, self.ctx.source)
             .spelling(self.ctx.source, binding.display_name.as_str())
             .into_owned();
+        use crate::ir::plan::WrittenPart;
+        let named = |text: &str| IdentName::plain_as(text, crate::dialect::NameKind::Column);
+        let (fields, slice, method) = match shape.part {
+            Some(WrittenPart::Field(path)) => {
+                (path.iter().map(|field| named(field)).collect(), false, None)
+            }
+            Some(WrittenPart::Slice) => (Vec::new(), true, None),
+            Some(WrittenPart::Method(method)) => (Vec::new(), false, Some(named(method))),
+            Some(WrittenPart::Whole) | None => (Vec::new(), false, None),
+        };
+        let default = shape.default
+            || matches!(
+                shape.value,
+                Some(ScalarExpr::Lit {
+                    value: Lit::Default,
+                    ..
+                })
+            );
+        let value = match default {
+            true => None,
+            false => shape.value.map(|value| self.project_scalar_expr(value)),
+        };
         self.written_tags.push(WrittenColumnEvent {
             table: project_metadata_table_ref(table, None),
             column,
@@ -22002,6 +22865,11 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             value_taint_labels,
             value_exposure,
             source_span,
+            fields,
+            slice,
+            method,
+            default,
+            value,
         });
     }
 
@@ -22514,6 +23382,7 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                     sample: scan.and_then(|scan| scan.sample.clone()),
                     only: scan.is_some_and(|scan| scan.only),
                     partitions: scan.map(|scan| scan.partitions.clone()).unwrap_or_default(),
+                    partition_values: Vec::new(),
                     options: scan.map(|scan| scan.options.clone()).unwrap_or_default(),
                     streaming: scan.is_some_and(|scan| scan.streaming),
                     stage: scan.and_then(|scan| scan.stage.clone()),
@@ -22556,8 +23425,9 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             table
         });
         // The kind of write the walk saw each table take: a write nested in
-        // the statement (T-SQL's composable DML) is of its own kind.
-        let walked: Vec<(String, TableAccessKind)> = self
+        // the statement (T-SQL's composable DML) is of its own kind. What
+        // the target's clauses say of it (`ONLY`, partitions) comes along.
+        let walked: Vec<(String, &TableEvent)> = self
             .scopes
             .iter()
             .flat_map(|scope| scope.tables.iter())
@@ -22570,26 +23440,35 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                         | TableAccessKind::ReadAndWritten
                 )
             })
-            .map(|event| (event.table.canonical.to_string(), event.access_kind))
+            .map(|event| (event.table.canonical.to_string(), event))
             .collect();
         let writes_table: Vec<TableEvent> = derived_facts
             .tables_written
             .iter()
             .map(|t| {
                 let canonical = project_metadata_table_ref(t, t.span).canonical.to_string();
-                let walked_kind = walked
+                let walked = walked
                     .iter()
                     .find(|(name, _)| *name == canonical)
-                    .map(|(_, kind)| *kind);
-                (t, created_kind.or(walked_kind).unwrap_or(write_kind))
+                    .map(|(_, event)| *event);
+                let walked_kind = walked.map(|event| event.access_kind);
+                (
+                    t,
+                    created_kind.or(walked_kind).unwrap_or(write_kind),
+                    walked,
+                )
             })
-            .chain(created_table.iter().map(|t| (t, TableAccessKind::Created)))
+            .chain(
+                created_table
+                    .iter()
+                    .map(|t| (t, TableAccessKind::Created, None)),
+            )
             .chain(
                 output_into
                     .iter()
-                    .map(|t| (t, TableAccessKind::InsertedInto)),
+                    .map(|t| (t, TableAccessKind::InsertedInto, None)),
             )
-            .map(|(t, access_kind)| {
+            .map(|(t, access_kind, walked)| {
                 let (catalog_tags, row_count, column_count, table_kind, in_catalog, searched_as) =
                     target_catalog_metadata(t, self.ctx.catalog);
                 TableEvent {
@@ -22610,8 +23489,13 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
                     changes: None,
                     semantic: None,
                     sample: None,
-                    only: false,
-                    partitions: Vec::new(),
+                    only: walked.is_some_and(|event| event.only),
+                    partitions: walked
+                        .map(|event| event.partitions.clone())
+                        .unwrap_or_default(),
+                    partition_values: walked
+                        .map(|event| event.partition_values.clone())
+                        .unwrap_or_default(),
                     options: Vec::new(),
                     streaming: false,
                     stage: None,
@@ -22658,12 +23542,22 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             } => Some(crate::facts::query::MergeFacts {
                 with_schema_evolution: *with_schema_evolution,
                 remove_duplicates: *remove_duplicates,
-                branches: branches.iter().map(project_merge_branch).collect(),
+                branches: branches
+                    .iter()
+                    .map(|branch| project_merge_branch(branch, self.ctx.source))
+                    .collect(),
             }),
             _ => None,
         };
 
         let table_hints = project_table_hints(plan, self.ctx.source);
+        let mut target_rows = project_target_rows(plan, self.ctx.source, self.bindings);
+        if let Some(rows) = target_rows.as_mut() {
+            rows.order_by = write_cap_order(plan)
+                .iter()
+                .map(|key| self.project_order_by_event(key))
+                .collect();
+        }
 
         let references_column = project_column_references(
             self.bindings,
@@ -22759,12 +23653,13 @@ impl<'a, 'r> QueryWalker<'a, 'r> {
             stale_table_refs: Vec::new(),
             stale_column_refs: Vec::new(),
             merge,
-            target_rows: project_target_rows(plan, self.ctx.source, self.bindings),
+            target_rows,
             overwrite: project_overwrite(
                 plan,
                 crate::ir::always_true::replaces_every_row(plan, self.ctx.source, self.bindings),
             ),
             insert_columns: project_insert_columns(plan),
+            overriding: project_insert_overriding(plan),
             insert_schema_evolution: project_insert_schema_evolution(plan),
             table_hints,
             index_hints: project_index_hints(plan),
@@ -23018,10 +23913,58 @@ fn empty_scope_facts(
 /// projection (shared with per-branch predicate facts); every
 /// `INSERT` / `UPDATE` spelling folds to one action; `guarded`
 /// records whether the branch carries an additional `AND <condition>`.
-fn project_merge_branch(b: &crate::ir::plan::MergeBranch) -> crate::facts::query::MergeBranchFacts {
-    use crate::facts::query::MergeActionFacts;
-    use crate::ir::plan::MergeAction;
+fn project_merge_branch(
+    b: &crate::ir::plan::MergeBranch,
+    source: &str,
+) -> crate::facts::query::MergeBranchFacts {
+    use crate::facts::query::{MergeActionFacts, MergeBranchColumns};
+    use crate::ir::plan::{MergeAction, MergeInsertFrom};
+    let names = |spans: &[Span]| {
+        spans
+            .iter()
+            .map(|at| {
+                PublicIdentName::written_as(
+                    slice_span_text(source, *at),
+                    *at,
+                    crate::dialect::NameKind::Column,
+                )
+            })
+            .collect()
+    };
+    let (columns, except, overriding) = match &b.action {
+        MergeAction::Insert {
+            target_columns,
+            from,
+            overriding,
+            ..
+        } => {
+            let columns = match (from, target_columns.is_empty()) {
+                (MergeInsertFrom::Values | MergeInsertFrom::Defaults, false) => {
+                    MergeBranchColumns::Listed
+                }
+                (MergeInsertFrom::Values | MergeInsertFrom::SourceRow, true)
+                | (MergeInsertFrom::SourceRow, false) => MergeBranchColumns::AllByPosition,
+                (MergeInsertFrom::Defaults, true) => MergeBranchColumns::AllDefaults,
+            };
+            (
+                Some(columns),
+                Vec::new(),
+                overriding.map(project_overriding),
+            )
+        }
+        MergeAction::Update { .. } => (Some(MergeBranchColumns::Listed), Vec::new(), None),
+        MergeAction::InsertStar { except, .. } | MergeAction::UpdateSetStar { except, .. } => {
+            (Some(MergeBranchColumns::AllByName), names(except), None)
+        }
+        MergeAction::InsertAllByName { .. } | MergeAction::UpdateAllByName { .. } => {
+            (Some(MergeBranchColumns::AllByName), Vec::new(), None)
+        }
+        MergeAction::Delete | MergeAction::DoNothing => (None, Vec::new(), None),
+    };
     crate::facts::query::MergeBranchFacts {
+        columns,
+        except,
+        overriding,
         kind: project_merge_branch_kind(b.kind),
         action: match b.action {
             MergeAction::Insert { .. }
@@ -23843,32 +24786,36 @@ pub(crate) fn project_column_references(
         Option<&str>,
         crate::ir::column::ColumnKey,
     )> = std::collections::HashSet::new();
-    // The written columns the catalog declares for their target, and
-    // those an assignment writes by a name of the target's own that the
-    // target lacks, with whether the catalog has them.
+    // The written columns, each with whether the catalog has it: where the
+    // catalog knows the target, those it declares and those an assignment
+    // writes by a name of the target's own that the target lacks; where no
+    // catalog knows the target, every one, its presence not known.
     let declared_written: Vec<(
         &legacy_meta::TableRef,
         ColumnId,
         legacy_meta::IdentKey,
-        bool,
-    )> = match catalog {
-        Some(cat) => written
-            .iter()
-            .filter_map(|&(target, cid)| {
-                let name = legacy_meta::IdentKey::new_as(
-                    &bindings.get(cid)?.display_name,
-                    NameKind::Column,
-                );
-                if cat.column_in_catalog(cid) == Some(false) {
-                    return Some((target, cid, name, false));
+        Option<bool>,
+    )> = written
+        .iter()
+        .filter_map(|&(target, cid)| {
+            let name =
+                legacy_meta::IdentKey::new_as(&bindings.get(cid)?.display_name, NameKind::Column);
+            let Some(cat) = catalog else {
+                return Some((target, cid, name, None));
+            };
+            if cat.column_in_catalog(cid) == Some(false) {
+                return Some((target, cid, name, Some(false)));
+            }
+            match cat.target_declared_columns(target) {
+                Some(declared) => {
+                    declared
+                        .contains(&name)
+                        .then_some((target, cid, name, Some(true)))
                 }
-                cat.target_declared_columns(target)?
-                    .contains(&name)
-                    .then_some((target, cid, name, true))
-            })
-            .collect(),
-        None => Vec::new(),
-    };
+                None => Some((target, cid, name, None)),
+            }
+        })
+        .collect();
     // (table, column) of every event given, kept only where a written
     // column could repeat one.
     let mut referenced: std::collections::HashSet<(legacy_meta::TableRef, legacy_meta::IdentKey)> =
@@ -24001,7 +24948,7 @@ pub(crate) fn project_column_references(
         );
         out.push(crate::facts::query::ColumnReferenceEvent {
             column,
-            in_catalog: Some(in_catalog),
+            in_catalog,
             is_ambiguous: false,
             source_span: Some(*expr_span),
         });
@@ -24078,7 +25025,8 @@ pub fn project_metadata_table_ref(t: &legacy_meta::TableRef, span: Option<Span>)
             | legacy_meta::UnknownName::Stage
             | legacy_meta::UnknownName::TableStage
             | legacy_meta::UnknownName::UserStage
-            | legacy_meta::UnknownName::StatementResult { .. },
+            | legacy_meta::UnknownName::StatementResult { .. }
+            | legacy_meta::UnknownName::RemoteQuery,
         )
         | None => crate::facts::identity::TextOrigin::Name,
     };
@@ -24097,7 +25045,8 @@ pub fn project_metadata_table_ref(t: &legacy_meta::TableRef, span: Option<Span>)
             | legacy_meta::UnknownName::TableStage
             | legacy_meta::UnknownName::UserStage
             | legacy_meta::UnknownName::Location
-            | legacy_meta::UnknownName::StatementResult { .. },
+            | legacy_meta::UnknownName::StatementResult { .. }
+            | legacy_meta::UnknownName::RemoteQuery,
         )
         | None => {
             let mut table = PublicTableRef::new(
@@ -24718,6 +25667,7 @@ fn insert_source_plan(source: &crate::ir::plan::InsertSource) -> Option<&RelPlan
 fn project_lit(lit: &Lit) -> LiteralValue {
     match lit {
         Lit::Null => LiteralValue::Null,
+        Lit::Default => LiteralValue::Default,
         Lit::Bool(b) => LiteralValue::Bool { value: *b },
         Lit::Integer(s) => match s.parse::<i64>() {
             Ok(n) => LiteralValue::Integer { value: n },
@@ -28208,6 +29158,31 @@ fn project_insert_schema_evolution(plan: &RelPlan) -> bool {
     )
 }
 
+/// PostgreSQL `INSERT … OVERRIDING { SYSTEM | USER } VALUE` of the
+/// `INSERT` `plan`; `None` for any other statement.
+fn project_insert_overriding(plan: &RelPlan) -> Option<crate::facts::query::OverridingValueFacts> {
+    let mut statement = plan;
+    while let RelPlan::WithScope { body, .. } = statement {
+        statement = body;
+    }
+    let RelPlan::Insert { overriding, .. } = statement else {
+        return None;
+    };
+    overriding.map(project_overriding)
+}
+
+/// The public form of `OVERRIDING { SYSTEM | USER } VALUE`.
+fn project_overriding(
+    overriding: crate::ir::plan::OverridingValue,
+) -> crate::facts::query::OverridingValueFacts {
+    use crate::facts::query::OverridingValueFacts as Pub;
+    use crate::ir::plan::OverridingValue as Ir;
+    match overriding {
+        Ir::System => Pub::System,
+        Ir::User => Pub::User,
+    }
+}
+
 fn project_insert_columns(plan: &RelPlan) -> Option<crate::facts::query::InsertColumnsFacts> {
     use crate::facts::query::InsertColumnsFacts;
     use crate::ir::plan::InsertSource;
@@ -28259,11 +29234,12 @@ fn project_target_rows(
     // The source of each table written: the target's row (`None` where the
     // target stands beside the list), and each other source written.
     let mut written: Vec<Option<crate::ast::NodeId>> = Vec::new();
-    let (sources, top) = if let RelPlan::Update {
+    let (sources, top, positioned) = if let RelPlan::Update {
         from,
         target_node,
         target_row,
         assignments,
+        current_of,
         top,
         ..
     } = statement
@@ -28277,18 +29253,29 @@ fn project_target_rows(
                 written.push(row);
             }
         }
-        (from.as_deref(), top.as_ref())
+        (from.as_deref(), top.as_ref(), *current_of)
     } else if let RelPlan::Delete {
         using,
         target_row,
         deleted_sources,
+        current_of,
         top,
         ..
     } = statement
     {
         written.push(*target_row);
         written.extend(deleted_sources.iter().map(|node| Some(*node)));
-        (using.as_deref(), top.as_ref())
+        (using.as_deref(), top.as_ref(), *current_of)
+    } else if let RelPlan::Insert { top: Some(top), .. } | RelPlan::Merge { top: Some(top), .. } =
+        statement
+    {
+        // Its rows come from its source: no list joins the table it writes.
+        return Some(TargetRowsFacts {
+            written: Vec::new(),
+            cap: Some(write_cap(top)),
+            order_by: Vec::new(),
+            current_of: None,
+        });
     } else {
         return None;
     };
@@ -28311,12 +29298,44 @@ fn project_target_rows(
             }
         })
         .collect();
-    let cap = top.map(|top| crate::facts::query::RowCapFacts {
+    let current_of = positioned.map(|at| crate::facts::query::CurrentOfFacts {
+        cursor: IdentName::written_as(
+            slice_span_text(source, at.cursor),
+            at.cursor,
+            crate::dialect::NameKind::Object,
+        ),
+        global: at.global,
+    });
+    Some(TargetRowsFacts {
+        written,
+        cap: top.map(write_cap),
+        order_by: Vec::new(),
+        current_of,
+    })
+}
+
+/// The public form of a write's cap on the rows it writes.
+fn write_cap(top: &crate::ir::plan::DmlTop) -> crate::facts::query::RowCapFacts {
+    crate::facts::query::RowCapFacts {
         percent: top.percent,
         count: written_count(&top.count),
         offset_only: false,
-    });
-    Some(TargetRowsFacts { written, cap })
+    }
+}
+
+/// The keys of the `ORDER BY` that decides which rows the `UPDATE` or
+/// `DELETE` `plan`'s cap keeps (MySQL `… ORDER BY k LIMIT n`).
+fn write_cap_order(plan: &RelPlan) -> &[SortKey] {
+    let mut statement = plan;
+    while let RelPlan::WithScope { body, .. } = statement {
+        statement = body;
+    }
+    let (RelPlan::Update { top: Some(top), .. } | RelPlan::Delete { top: Some(top), .. }) =
+        statement
+    else {
+        return &[];
+    };
+    &top.order_by
 }
 
 /// The number `count` writes, where it is a numeric literal.

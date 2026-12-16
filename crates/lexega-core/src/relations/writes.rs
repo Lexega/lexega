@@ -356,7 +356,7 @@ pub(super) fn merge_written(
                     .flat_map(|assignment| &assignment.columns)
                     .filter_map(name),
             ),
-            ir::MergeAction::UpdateSetStar { columns }
+            ir::MergeAction::UpdateSetStar { columns, .. }
             | ir::MergeAction::UpdateAllByName { columns } => {
                 if columns.is_empty() {
                     return catalog::WrittenRows::Unknown;

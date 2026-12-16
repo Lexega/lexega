@@ -59,6 +59,93 @@ pub(crate) fn is_generated_storage_lexeme(lexeme: &str) -> bool {
         || lexeme.eq_ignore_ascii_case("PERSISTED")
 }
 
+/// The column options of one or more words that are no constraint.
+const PLAIN_COLUMN_WORDS: &[&[&str]] = &[
+    &["NOT", "NULL", "NO", "INHERIT"],
+    &["NOT", "NULL"],
+    &["NULL"],
+    &["VISIBLE"],
+    &["AUTO_INCREMENT"],
+    &["SERIAL", "DEFAULT", "VALUE"],
+    &["UNSIGNED"],
+    &["SIGNED"],
+    &["ZEROFILL"],
+    &["BINARY"],
+    &["ASCII"],
+    &["UNICODE"],
+    &["SPARSE"],
+    &["FILESTREAM"],
+    &["ROWGUIDCOL"],
+    &["PERSISTED"],
+    &["VIRTUAL"],
+    &["STORED"],
+    &["COLUMN_SET", "FOR", "ALL_SPARSE_COLUMNS"],
+    &["DISTKEY"],
+    &["SORTKEY"],
+    &["ORDER"],
+    &["NOORDER"],
+    &["WITH", "OPTIONS"],
+    &["WITH", "VALUES"],
+];
+
+/// What a column option is ([`Parser::column_option_at`]).
+enum ColumnOption {
+    /// An option that is no constraint and the column keeps no part of.
+    Plain,
+    Constraint(crate::ast::AstConstraintDetails),
+    /// The state of the constraint before it.
+    State(crate::ast::AstConstraintState),
+    /// T-SQL `HIDDEN`, MySQL `INVISIBLE`.
+    Hidden(Span),
+    /// The entries of T-SQL's `ENCRYPTED WITH (…)`.
+    Encrypted(Vec<crate::ast::AstTableProperty>),
+}
+
+/// What a column's options say, as the walk over them reads it
+/// ([`Parser::table_item_at`]): its own constraints, and what else it keeps.
+#[derive(Default)]
+pub(crate) struct ColumnRead {
+    pub(crate) constraints: Vec<crate::ast::AstConstraintDetails>,
+    pub(crate) hidden: Option<Span>,
+    pub(crate) encryption: Vec<crate::ast::AstTableProperty>,
+}
+
+/// Adds to `state` what `later`, read after it, writes.
+fn add_constraint_state(
+    state: &mut crate::ast::AstConstraintState,
+    later: crate::ast::AstConstraintState,
+) {
+    let crate::ast::AstConstraintState {
+        enforced,
+        deferrable,
+        initially_deferred,
+        rely,
+        enabled,
+        validated,
+        not_for_replication,
+        no_inherit,
+        comment,
+    } = later;
+    state.enforced = enforced.or(state.enforced);
+    state.deferrable = deferrable.or(state.deferrable);
+    state.initially_deferred = initially_deferred.or(state.initially_deferred);
+    state.rely = rely.or(state.rely);
+    state.enabled = enabled.or(state.enabled);
+    state.validated = validated.or(state.validated);
+    state.not_for_replication |= not_for_replication;
+    state.no_inherit |= no_inherit;
+    state.comment = comment.or(state.comment);
+}
+
+/// The columns of a constraint's `(…)` list
+/// ([`Parser::constraint_columns_at`]).
+#[derive(Default)]
+pub(crate) struct ConstraintColumns {
+    pub(crate) columns: Vec<Span>,
+    /// The column written with Databricks' `TIMESERIES`.
+    pub(crate) timeseries: Option<Span>,
+}
+
 pub(crate) fn is_column_tail_clause_lexeme(lexeme: &str) -> bool {
     lexeme.eq_ignore_ascii_case("DEFAULT")
         || lexeme.eq_ignore_ascii_case("NOT")
@@ -93,6 +180,8 @@ pub(crate) enum ColumnValue {
 pub(crate) struct PolicyClause {
     /// The index past the clause.
     pub(crate) next: usize,
+    /// The index past the policy's name.
+    pub(crate) named: usize,
     pub(crate) policy: AstObjectRef,
     pub(crate) columns: Vec<Span>,
 }
@@ -201,6 +290,8 @@ struct TableOptionClauses {
     comment: Option<crate::ast::AstTableComment>,
     /// The `WITH <option>` clause no other field holds.
     with_contact_span: Option<Span>,
+    contacts: Vec<crate::ast::AstContact>,
+    copies: Vec<crate::ast::AstCopiedMetadata>,
     change_tracking_span: Option<Span>,
     /// `PARTITION BY …` and `PARTITION OF …`, joined where both are written.
     partition_by_span: Option<Span>,
@@ -277,6 +368,8 @@ impl TableOptionClauses {
                 .or(other.enable_schema_evolution_span),
             comment: self.comment.or(other.comment),
             with_contact_span: self.with_contact_span.or(other.with_contact_span),
+            contacts: first_listed(self.contacts, other.contacts),
+            copies: first_listed(self.copies, other.copies),
             change_tracking_span: self.change_tracking_span.or(other.change_tracking_span),
             partition_by_span: self.partition_by_span.or(other.partition_by_span),
             partition_keys: first_listed(self.partition_keys, other.partition_keys),
@@ -1338,11 +1431,13 @@ impl Parser<'_> {
         Some(match listed {
             Some((open, end)) => PolicyClause {
                 next: end,
+                named: next,
                 policy,
                 columns: self.column_spans_in_parens(open),
             },
             None => PolicyClause {
                 next,
+                named: next,
                 policy,
                 columns: Vec::new(),
             },
@@ -1351,16 +1446,32 @@ impl Parser<'_> {
 
     /// `[WITH] MASKING POLICY name [USING (col, …)]` at `i`.
     pub(crate) fn masking_policy_at(&self, i: usize) -> Option<PolicyClause> {
-        self.policy_clause_at(
+        self.policy_arguments_at(
             i,
             &[&["WITH", "MASKING", "POLICY"], &["MASKING", "POLICY"]],
-            Some(&["USING"]),
+            &["USING"],
         )
     }
 
     /// Databricks `MASK function [USING COLUMNS (col, …)]` at `i`.
     pub(crate) fn mask_function_at(&self, i: usize) -> Option<PolicyClause> {
-        self.policy_clause_at(i, &[&["MASK"]], Some(&["USING", "COLUMNS"]))
+        self.policy_arguments_at(i, &[&["MASK"]], &["USING", "COLUMNS"])
+    }
+
+    /// [`Self::policy_clause_at`] where the list after `arguments_after`
+    /// holds the policy's arguments, columns and constants: each element's
+    /// first token.
+    fn policy_arguments_at(
+        &self,
+        i: usize,
+        alternatives: &[&[&str]],
+        arguments_after: &[&str],
+    ) -> Option<PolicyClause> {
+        let mut clause = self.policy_clause_at(i, alternatives, Some(arguments_after))?;
+        if let Some(open) = self.words_end(clause.named, arguments_after) {
+            clause.columns = self.argument_spans_in_parens(open);
+        }
+        Some(clause)
     }
 
     /// SQL Server's `MASKED WITH (FUNCTION = '…')` at `i`, and the index
@@ -1423,7 +1534,7 @@ impl Parser<'_> {
         )
     }
 
-    /// `[WITH] AGGREGATION POLICY name` at `i`.
+    /// `[WITH] AGGREGATION POLICY name [ENTITY KEY (col, …)]` at `i`.
     pub(crate) fn aggregation_policy_at(&self, i: usize) -> Option<PolicyClause> {
         self.policy_clause_at(
             i,
@@ -1431,13 +1542,126 @@ impl Parser<'_> {
                 &["WITH", "AGGREGATION", "POLICY"],
                 &["AGGREGATION", "POLICY"],
             ],
-            None,
+            Some(&["ENTITY", "KEY"]),
         )
     }
 
-    /// `[WITH] JOIN POLICY name` at `i`.
+    /// `[WITH] JOIN POLICY name [ALLOWED JOIN KEYS (col, …)]` at `i`.
     pub(crate) fn join_policy_at(&self, i: usize) -> Option<PolicyClause> {
-        self.policy_clause_at(i, &[&["WITH", "JOIN", "POLICY"], &["JOIN", "POLICY"]], None)
+        self.policy_clause_at(
+            i,
+            &[&["WITH", "JOIN", "POLICY"], &["JOIN", "POLICY"]],
+            Some(&["ALLOWED", "JOIN", "KEYS"]),
+        )
+    }
+
+    /// Snowflake's contacts in the `(purpose = contact, …)` that opens at
+    /// `open`; `None` where the list is not written so.
+    pub(crate) fn contacts_in_parens(&self, open: usize) -> Option<Vec<crate::ast::AstContact>> {
+        self.items_in_parens(open, |k| {
+            let (purpose_end, purpose) =
+                self.name_span_at(k, crate::parser::core::NamePosition::Object)?;
+            if !self.eq_at(purpose_end) {
+                return None;
+            }
+            let (next, contact) = self.object_ref_at(purpose_end + 1, self.id_gen.next())?;
+            Some((next, crate::ast::AstContact { purpose, contact }))
+        })
+    }
+
+    /// The items of the `(item, …)` that opens at `open`, each read by
+    /// `item` from its first token: the index past it and what it is.
+    /// `None` where an item is not read or the list does not end at `)`.
+    fn items_in_parens<T>(
+        &self,
+        open: usize,
+        item: impl Fn(usize) -> Option<(usize, T)>,
+    ) -> Option<Vec<T>> {
+        let close = self.parens_end(open)? - 1;
+        let mut items = Vec::new();
+        let mut at = open + 1;
+        loop {
+            let (next, read) = item(at)?;
+            items.push(read);
+            if next == close {
+                return Some(items);
+            }
+            if !matches!(
+                self.tokens.get(next)?.kind,
+                TokenKind::Punctuation(crate::lexer::Punctuation::Comma)
+            ) {
+                return None;
+            }
+            at = next + 1;
+        }
+    }
+
+    /// Snowflake's data metric functions in the `(function ON (col, …), …)`
+    /// that opens at `open`; `None` where the list is not written so.
+    pub(crate) fn metric_functions_in_parens(
+        &self,
+        open: usize,
+    ) -> Option<Vec<crate::ast::AstMetricFunction>> {
+        self.items_in_parens(open, |k| {
+            let (named, function) = self.object_ref_at(k, self.id_gen.next())?;
+            let on = self.words_end(named, &["ON"])?;
+            let next = self.parens_end(on)?;
+            let columns = self.column_spans_in_parens(on);
+            Some((next, crate::ast::AstMetricFunction { function, columns }))
+        })
+    }
+
+    /// Snowflake's `COPY TAGS` or `COPY = (GRANTS | TAGS | COMMENTS, …)` at
+    /// `i`: what it passes on, and the index past it.
+    pub(crate) fn copied_metadata_at(
+        &self,
+        i: usize,
+    ) -> Option<(usize, Vec<crate::ast::AstCopiedMetadata>)> {
+        use crate::ast::AstCopiedMetadata as C;
+        if let Some(past) = self.words_end(i, &["COPY", "TAGS"]) {
+            return Some((past, vec![C::Tags]));
+        }
+        let at = self.words_end(i, &["COPY"]).filter(|&at| self.eq_at(at))?;
+        let past = self.parens_end(at + 1)?;
+        let copies = self.items_in_parens(at + 1, |k| {
+            [
+                ("GRANTS", C::Grants),
+                ("TAGS", C::Tags),
+                ("COMMENTS", C::Comments),
+            ]
+            .into_iter()
+            .find_map(|(word, copied)| Some((self.words_end(k, &[word])?, copied)))
+        })?;
+        Some((past, copies))
+    }
+
+    /// The first token of each element of the `(…)` that opens at `open`: a
+    /// column's name or a constant a policy is given.
+    pub(crate) fn argument_spans_in_parens(&self, open: usize) -> Vec<Span> {
+        let Some(past) = self.parens_end(open) else {
+            return Vec::new();
+        };
+        let mut spans = Vec::new();
+        let mut depth = 0usize;
+        let mut first = true;
+        for token in &self.tokens[open + 1..past - 1] {
+            match token.kind {
+                TokenKind::Punctuation(crate::lexer::Punctuation::Comma) if depth == 0 => {
+                    first = true;
+                    continue;
+                }
+                TokenKind::Punctuation(crate::lexer::Punctuation::LParen) => depth += 1,
+                TokenKind::Punctuation(crate::lexer::Punctuation::RParen) => {
+                    depth = depth.saturating_sub(1)
+                }
+                _ => {}
+            }
+            if first {
+                spans.push(token.span);
+                first = false;
+            }
+        }
+        spans
     }
 
     /// Snowflake `[WITH] STORAGE LIFECYCLE POLICY name ON (col, …)` at `i`.
@@ -1455,7 +1679,7 @@ impl Parser<'_> {
     /// The single-token names of the `(col, …)` that opens at `open`.
     pub(crate) fn column_spans_in_parens(&self, open: usize) -> Vec<Span> {
         self.parens_end(open)
-            .and_then(|end| self.parse_constraint_column_list(open, end))
+            .map(|end| self.constraint_columns_at(open, end).columns)
             .unwrap_or_default()
     }
 
@@ -1950,6 +2174,9 @@ impl Parser<'_> {
             clauses.partition_by_span = Some(joined(clauses.partition_by_span, opt_span));
         } else if lexeme.eq_ignore_ascii_case("COPY") {
             // COPY TAGS, COPY GRANTS, or BigQuery's COPY table
+            if let Some((_, copies)) = self.copied_metadata_at(start_idx) {
+                clauses.copies = copies;
+            }
             if next_word("TAGS") {
                 clauses.copy_tags_span = Some(opt_span);
             } else if next_word("GRANTS") {
@@ -2031,6 +2258,9 @@ impl Parser<'_> {
                 }
             } else if start_idx + 1 < options_end_idx && !location_credential {
                 clauses.with_contact_span = Some(opt_span);
+                if let Some(open) = self.words_end(start_idx, &["WITH", "CONTACT"]) {
+                    clauses.contacts = self.contacts_in_parens(open).unwrap_or_default();
+                }
             }
         } else if lexeme.eq_ignore_ascii_case("CHANGE_TRACKING") {
             clauses.change_tracking_span = Some(opt_span);
@@ -2781,6 +3011,8 @@ impl Parser<'_> {
             enable_schema_evolution_span,
             mut comment,
             with_contact_span,
+            contacts,
+            copies,
             change_tracking_span,
             partition_by_span,
             partition_keys,
@@ -2845,8 +3077,9 @@ impl Parser<'_> {
         };
         let (row_access_policy, row_access_policy_columns) =
             PolicyClause::parts(policies.row_access);
-        let (aggregation_policy, _) = PolicyClause::parts(policies.aggregation);
-        let (join_policy, _) = PolicyClause::parts(policies.join);
+        let (aggregation_policy, aggregation_entity_key) =
+            PolicyClause::parts(policies.aggregation);
+        let (join_policy, join_allowed_keys) = PolicyClause::parts(policies.join);
         let (storage_lifecycle_policy, storage_lifecycle_columns) =
             PolicyClause::parts(policies.storage_lifecycle);
         let (row_filter_function, row_filter_columns) = PolicyClause::parts(policies.row_filter);
@@ -2952,6 +3185,10 @@ impl Parser<'_> {
             enable_schema_evolution_span,
             with_row_access_policy_span,
             with_contact_span,
+            aggregation_entity_key,
+            join_allowed_keys,
+            contacts,
+            copies,
             using_template_span,
             from_archive_span,
             from_snapshot_set_span,
@@ -3009,6 +3246,11 @@ impl Parser<'_> {
     /// its type, where one is written, and its options in any order, each
     /// read whole.
     pub(crate) fn column_definition_end(&mut self, i: usize, value: ColumnValue) -> usize {
+        self.column_definition_at(i, value).0
+    }
+
+    /// [`Self::column_definition_end`], and the column's own constraints.
+    fn column_definition_at(&mut self, i: usize, value: ColumnValue) -> (usize, ColumnRead) {
         // A column may have no type: `total AS price * quantity`. A one-word
         // option written before `(` is a type and its length: MySQL's
         // `BINARY(16)`, where the `BINARY` attribute takes none.
@@ -3023,21 +3265,68 @@ impl Parser<'_> {
             Some(_) => i,
             None => self.column_type_end(i).unwrap_or(i),
         };
-        self.column_options_end(end, value)
+        self.column_options_at(end, value)
     }
 
     /// The index past the column options from `i` on, and the words and
     /// blocks of a template among them.
     fn column_options_end(&mut self, i: usize, value: ColumnValue) -> usize {
+        self.column_options_at(i, value).0
+    }
+
+    /// [`Self::column_options_end`], and the constraints among the options,
+    /// each with the state written after it. A constraint in a template's
+    /// block is not read: the block may not be rendered.
+    fn column_options_at(&mut self, i: usize, value: ColumnValue) -> (usize, ColumnRead) {
         let option = |p: &mut Self, at: usize| {
             p.column_option_end(at, value)
                 .or_else(|| p.templated_option_end(at))
         };
+        let mut read_options = ColumnRead::default();
+        // Whether the option read last is a constraint.
+        let mut after_constraint = false;
         let mut end = i;
-        while let Some(next) = option(self, end).or_else(|| self.option_block_end(end, option)) {
-            end = next;
+        loop {
+            if let Some((next, read)) = self.column_option_at(end, value) {
+                match read {
+                    ColumnOption::Plain => after_constraint = false,
+                    ColumnOption::Hidden(span) => {
+                        read_options.hidden = Some(span);
+                        after_constraint = false;
+                    }
+                    ColumnOption::Encrypted(entries) => {
+                        read_options.encryption = entries;
+                        after_constraint = false;
+                    }
+                    ColumnOption::Constraint(constraint) => {
+                        read_options.constraints.push(constraint);
+                        after_constraint = true;
+                    }
+                    ColumnOption::State(state) => {
+                        if let Some(last) = read_options
+                            .constraints
+                            .last_mut()
+                            .filter(|_| after_constraint)
+                        {
+                            add_constraint_state(&mut last.state, state);
+                            if let Some(read) = self.tokens_span(end, next) {
+                                last.span.end = read.end;
+                            }
+                        }
+                    }
+                }
+                end = next;
+                continue;
+            }
+            after_constraint = false;
+            match self
+                .templated_option_end(end)
+                .or_else(|| self.option_block_end(end, option))
+            {
+                Some(next) => end = next,
+                None => return (end, read_options),
+            }
         }
-        end
     }
 
     /// [`Self::column_definition_end`] in an `ALTER TABLE`, which may also
@@ -3060,9 +3349,14 @@ impl Parser<'_> {
     /// The index past the column whose name, a struct's field
     /// (`address.city`) included, starts at `first`.
     pub(crate) fn named_column_end(&mut self, first: usize) -> usize {
+        self.named_column_at(first).0
+    }
+
+    /// [`Self::named_column_end`], and the column's own constraints.
+    fn named_column_at(&mut self, first: usize) -> (usize, ColumnRead) {
         // A word the dialect reserves may name a column and no object.
         let named = self.object_name_end(first).unwrap_or(first + 1);
-        self.column_definition_end(named, ColumnValue::Expression)
+        self.column_definition_at(named, ColumnValue::Expression)
     }
 
     /// The index past the item of a table's definition at `first`, which
@@ -3070,18 +3364,33 @@ impl Parser<'_> {
     /// `first` where it starts as a constraint or an index and is not
     /// written as one.
     pub(crate) fn table_item_end(&mut self, first: usize, end: usize) -> usize {
+        self.table_item_at(first, end).0
+    }
+
+    /// [`Self::table_item_end`], and what the item declares: a column's own
+    /// constraints and options, or the table constraint it is.
+    pub(crate) fn table_item_at(&mut self, first: usize, end: usize) -> (usize, ColumnRead) {
         if let Some(k) = self.words_end(first, &["PERIOD", "FOR", "SYSTEM_TIME"]) {
-            return self.parens_end(k).unwrap_or(k);
+            return (self.parens_end(k).unwrap_or(k), ColumnRead::default());
         }
         if !self.table_constraint_at(first, end) {
-            return self.named_column_end(first);
+            return self.named_column_at(first);
         }
         let index = self.any_words_end(first, &[&["KEY"], &["INDEX"], &["FULLTEXT"], &["SPATIAL"]]);
-        match index {
-            Some(k) => self.table_index_end(k, end),
-            None => self.table_constraint_end(first),
-        }
-        .unwrap_or(first)
+        let (past, constraints) = match index {
+            Some(k) => (self.table_index_end(k, end).unwrap_or(first), Vec::new()),
+            None => match self.read_table_constraint(first) {
+                Some((past, constraint)) => (past, vec![constraint]),
+                None => (first, Vec::new()),
+            },
+        };
+        (
+            past,
+            ColumnRead {
+                constraints,
+                ..ColumnRead::default()
+            },
+        )
     }
 
     /// The index past what follows the word an index in a table's
@@ -3153,64 +3462,149 @@ impl Parser<'_> {
     /// The index past the column option at `i`, one that says more of its
     /// type (`UNSIGNED`) included.
     fn column_option_end(&mut self, i: usize, value: ColumnValue) -> Option<usize> {
-        const WORDS: &[&[&str]] = &[
-            &["NOT", "NULL", "NO", "INHERIT"],
-            &["NOT", "NULL"],
-            &["NULL"],
-            &["NOT", "FOR", "REPLICATION"],
-            &["VISIBLE"],
-            &["INVISIBLE"],
-            &["AUTO_INCREMENT"],
-            &["SERIAL", "DEFAULT", "VALUE"],
-            &["UNSIGNED"],
-            &["SIGNED"],
-            &["ZEROFILL"],
-            &["BINARY"],
-            &["ASCII"],
-            &["UNICODE"],
-            &["SPARSE"],
-            &["FILESTREAM"],
-            &["ROWGUIDCOL"],
-            &["HIDDEN"],
-            &["PERSISTED"],
-            &["VIRTUAL"],
-            &["STORED"],
-            &["COLUMN_SET", "FOR", "ALL_SPARSE_COLUMNS"],
-            &["DISTKEY"],
-            &["SORTKEY"],
-            &["ORDER"],
-            &["NOORDER"],
-            &["WITH", "OPTIONS"],
-            &["WITH", "VALUES"],
-            &["KEY"],
-        ];
-        const PERIODS: &[&str] = &["ROW", "TRANSACTION_ID", "SEQUENCE_NUMBER"];
-        if let Some(end) = self.any_words_end(i, WORDS) {
-            return Some(end);
+        self.column_option_at(i, value).map(|(end, _)| end)
+    }
+
+    /// [`Self::column_option_end`], and what the option is: a constraint,
+    /// the state of the constraint before it, or neither.
+    fn column_option_at(&mut self, i: usize, value: ColumnValue) -> Option<(usize, ColumnOption)> {
+        use crate::ast::AstConstraintKind as K;
+        let constraint = |p: &Self, end: usize, kind, state| {
+            Some((
+                end,
+                ColumnOption::Constraint(crate::ast::AstConstraintDetails {
+                    node_id: p.id_gen.next(),
+                    name: None,
+                    kind,
+                    state,
+                    span: p.tokens_span(i, end)?,
+                }),
+            ))
+        };
+        if let Some(end) = self.words_end(i, &["NOT", "FOR", "REPLICATION"]) {
+            let state = crate::ast::AstConstraintState {
+                not_for_replication: true,
+                ..crate::ast::AstConstraintState::default()
+            };
+            return Some((end, ColumnOption::State(state)));
         }
-        let options = self.constraint_options_end(i);
+        // MySQL's `KEY` in a column's definition is its primary key.
+        if let Some(end) = self.words_end(i, &["KEY"]) {
+            let kind = K::PrimaryKey {
+                columns: Vec::new(),
+                index: crate::ast::AstKeyIndex::default(),
+            };
+            return constraint(self, end, kind, crate::ast::AstConstraintState::default());
+        }
+        if let Some(end) = self.any_words_end(i, &[&["HIDDEN"], &["INVISIBLE"]]) {
+            return Some((end, ColumnOption::Hidden(self.tokens[i].span)));
+        }
+        if let Some(open) = self.words_end(i, &["ENCRYPTED", "WITH"]) {
+            let end = self.parens_end(open)?;
+            return Some((
+                end,
+                ColumnOption::Encrypted(self.property_list_entries(open)),
+            ));
+        }
+        if let Some(end) = self.any_words_end(i, PLAIN_COLUMN_WORDS) {
+            return Some((end, ColumnOption::Plain));
+        }
+        let mut state = crate::ast::AstConstraintState::default();
+        let options = self.read_constraint_state(i, &mut state);
         if options > i {
-            return Some(options);
+            return Some((options, ColumnOption::State(state)));
         }
         if let Some(k) = self.words_end(i, &["CONSTRAINT"]) {
             let body = self.object_name_end(k)?;
-            return self.column_option_end(body, value);
+            let name = self.tokens_span(k, body);
+            let read = if let Some(at) = self.words_end(body, &["DEFAULT"]) {
+                let end = self.column_value_end(at, value)?;
+                let kind = K::Default {
+                    value: self.expr_of_tokens(at, end).map(Box::new),
+                    column: None,
+                };
+                constraint(self, end, kind, crate::ast::AstConstraintState::default())
+            } else if let Some(at) = self.words_end(body, &["NOT", "NULL"]) {
+                let state = crate::ast::AstConstraintState {
+                    no_inherit: self.words_end(at, &["NO", "INHERIT"]).is_some(),
+                    ..crate::ast::AstConstraintState::default()
+                };
+                let end = self.words_end(at, &["NO", "INHERIT"]).unwrap_or(at);
+                constraint(self, end, K::NotNull { column: None }, state)
+            } else {
+                self.column_option_at(body, value)
+            };
+            return read.map(|(end, read)| match read {
+                ColumnOption::Constraint(mut named) => {
+                    named.name = name;
+                    if let Some(written) = self.tokens.get(i) {
+                        named.span.start = written.span.start;
+                    }
+                    (end, ColumnOption::Constraint(named))
+                }
+                ColumnOption::Plain
+                | ColumnOption::State(_)
+                | ColumnOption::Hidden(_)
+                | ColumnOption::Encrypted(_) => (end, read),
+            });
         }
-        if let Some(k) = self.any_words_end(i, &[&["PRIMARY", "KEY"], &["UNIQUE"]]) {
-            return Some(self.column_key_end(k));
+        if let Some(k) = self.words_end(i, &["PRIMARY", "KEY"]) {
+            let (end, _, index) = self.column_key_read(k);
+            let kind = K::PrimaryKey {
+                columns: Vec::new(),
+                index,
+            };
+            return constraint(self, end, kind, crate::ast::AstConstraintState::default());
+        }
+        if let Some(k) = self.words_end(i, &["UNIQUE"]) {
+            let (end, _, index) = self.column_key_read(k);
+            let kind = K::Unique {
+                columns: Vec::new(),
+                index,
+            };
+            return constraint(self, end, kind, crate::ast::AstConstraintState::default());
         }
         if let Some(k) = self.words_end(i, &["CHECK"]) {
-            let k = self
-                .words_end(k, &["NOT", "FOR", "REPLICATION"])
-                .unwrap_or(k);
-            return self.condition_end(k);
+            let mut state = crate::ast::AstConstraintState::default();
+            let k = match self.words_end(k, &["NOT", "FOR", "REPLICATION"]) {
+                Some(past) => {
+                    state.not_for_replication = true;
+                    past
+                }
+                None => k,
+            };
+            let (end, condition) = self.condition_at(k)?;
+            let kind = K::Check {
+                condition: Some(Box::new(condition)),
+            };
+            return constraint(self, end, kind, state);
         }
-        if self.word_at(i, "REFERENCES") {
-            return self.foreign_key_end(i);
+        let references = if self.word_at(i, "REFERENCES") {
+            Some(i)
+        } else {
+            self.words_end(i, &["FOREIGN", "KEY"])
+        };
+        if let Some(at) = references {
+            let tail = self.read_foreign_key_tail(at)?;
+            let (_, references_table) = self.object_ref_at(tail.table_at, self.id_gen.next())?;
+            let kind = K::ForeignKey {
+                columns: Vec::new(),
+                references_table,
+                references_columns: tail.columns,
+                match_kind: tail.match_kind,
+                on_delete: tail.on_delete,
+                on_update: tail.on_update,
+            };
+            return constraint(self, tail.end, kind, tail.state);
         }
-        if let Some(k) = self.words_end(i, &["FOREIGN", "KEY"]) {
-            return self.foreign_key_end(k);
-        }
+        self.plain_column_option_end(i, value)
+            .map(|end| (end, ColumnOption::Plain))
+    }
+
+    /// The index past the column option at `i` that is no constraint and
+    /// no constraint's state ([`Self::column_option_at`]).
+    fn plain_column_option_end(&mut self, i: usize, value: ColumnValue) -> Option<usize> {
+        const PERIODS: &[&str] = &["ROW", "TRANSACTION_ID", "SEQUENCE_NUMBER"];
         // MySQL's `ON UPDATE CURRENT_TIMESTAMP [(n)]`.
         if let Some(k) = self.words_end(i, &["ON", "UPDATE"]) {
             let k = self.any_words_end(
@@ -3302,7 +3696,6 @@ impl Parser<'_> {
             i,
             &[
                 &["OPTIONS"],
-                &["ENCRYPTED", "WITH"],
                 &["WITH", "CONTACT"],
                 &["WITH", "TAG"],
                 &["TAG"],
@@ -3335,34 +3728,29 @@ impl Parser<'_> {
     }
 
     /// The index past what follows a column's own `PRIMARY KEY` or `UNIQUE`
-    /// at `i`. MySQL's `ON UPDATE` there is the column's.
-    fn column_key_end(&self, i: usize) -> usize {
-        self.column_key_at(i).0
+    /// at `i`, and the `(` of the key's index options (`WITH (…)`) where
+    /// they are written. MySQL's `ON UPDATE` there is the column's.
+    fn column_key_at(&self, i: usize) -> (usize, Option<usize>) {
+        let (end, options, _) = self.column_key_read(i);
+        (end, options)
     }
 
-    /// [`Self::column_key_end`], and the `(` of the key's index options
-    /// (`WITH (…)`) where they are written.
-    fn column_key_at(&self, i: usize) -> (usize, Option<usize>) {
+    /// [`Self::column_key_at`], and the index the key's words say holds it.
+    fn column_key_read(&self, i: usize) -> (usize, Option<usize>, crate::ast::AstKeyIndex) {
+        let mut index = crate::ast::AstKeyIndex::default();
         let mut k = i;
-        while let Some(next) = self.any_words_end(
-            k,
-            &[
-                &["KEY"],
-                &["NULLS", "NOT", "DISTINCT"],
-                &["NULLS", "DISTINCT"],
-                &["CLUSTERED"],
-                &["NONCLUSTERED", "HASH"],
-                &["NONCLUSTERED"],
-            ],
-        ) {
+        while let Some(next) = (!self.word_at(k, "INDEX"))
+            .then(|| self.read_key_index_word(k, &mut index))
+            .flatten()
+        {
             k = next;
         }
         let k = self.parens_end(k).unwrap_or(k);
         let (k, options) = self.index_parameters_at(k);
         if self.words_end(k, &["ON", "UPDATE"]).is_some() {
-            return (k, options);
+            return (k, options, index);
         }
-        (self.filegroup_end(k).unwrap_or(k), options)
+        (self.filegroup_end(k).unwrap_or(k), options, index)
     }
 
     /// What is left of the item of a table's definition over the tokens
@@ -3427,10 +3815,9 @@ impl Parser<'_> {
                 continue;
             }
             if self.table_constraint_at(j, end_idx) {
-                // Try to parse constraint details with smart fallback
-                let details = self.parse_constraint_details(start_idx, end_idx);
+                let (read, mut item) = self.table_item_at(j, end_idx);
+                let details = item.constraints.pop();
                 let expressions = self.constraint_expressions(start_idx, end_idx);
-                let read = self.table_item_end(j, end_idx);
                 let key_options = self.table_key_options(j);
                 constraints.push(AstCreateTableConstraint {
                     node_id: self.id_gen.next(),
@@ -3458,8 +3845,6 @@ impl Parser<'_> {
                 let mut storage_keyword_span: Option<Span> = None;
                 let mut inline_constraint_id: Option<crate::syntax::SyntaxInlineConstraintId> =
                     None;
-                let mut foreign_key: Option<crate::ast::AstConstraintDetails> = None;
-                let mut key: Option<crate::ast::AstColumnKey> = None;
                 let mut key_options: Vec<crate::ast::AstTableProperty> = Vec::new();
                 let mut not_null_after_constraint = false;
                 let mut masking_policy_span: Option<Span> = None;
@@ -3471,8 +3856,6 @@ impl Parser<'_> {
                 let mut tags: Vec<crate::ast::AstTagRef> = Vec::new();
                 let mut comment_span: Option<Span> = None;
                 let mut comment: Option<Span> = None;
-                // The parenthesized condition of the column's own `CHECK`.
-                let mut inline_check_span: Option<Span> = None;
 
                 // Simple heuristic pass over the item tokens.
                 let mut i = start_idx;
@@ -4198,15 +4581,6 @@ impl Parser<'_> {
                             }
                         }
 
-                        if let Some(crate::cst::TokenId(references)) = references_keyword {
-                            foreign_key = self.foreign_key_at(
-                                references as usize + 1,
-                                end_idx,
-                                name_span.into_iter().collect(),
-                                constraint_name.map(|id| self.tokens[id.0 as usize].span),
-                            );
-                        }
-
                         // A `PRIMARY KEY` or `UNIQUE` is a key of this column,
                         // with the options of its index.
                         let options_open = constraint_type_keyword
@@ -4220,18 +4594,7 @@ impl Parser<'_> {
                         if let Some(open) = options_open {
                             key_options = self.property_list_entries(open);
                         }
-                        key = constraint_type_keyword.and_then(|type_kw| {
-                            let word = self.tokens[type_kw.0 as usize].lexeme(self.source);
-                            if word.eq_ignore_ascii_case("PRIMARY") {
-                                Some(crate::ast::AstColumnKey::PrimaryKey)
-                            } else if word.eq_ignore_ascii_case("UNIQUE") {
-                                Some(crate::ast::AstColumnKey::Unique)
-                            } else {
-                                None
-                            }
-                        });
 
-                        inline_check_span = check_expr_span;
                         // Create syntax node only if we have a valid constraint type
                         if let Some(type_kw) = constraint_type_keyword {
                             let constraint_node = crate::syntax::SyntaxInlineConstraint {
@@ -4272,9 +4635,6 @@ impl Parser<'_> {
                 let virtual_expr = virtual_expr_span
                     .and_then(|span| self.expr_after_keyword(span))
                     .map(Box::new);
-                let check_expr = inline_check_span
-                    .and_then(|span| self.expr_written_at(span))
-                    .map(Box::new);
                 // The values written into the column: its default, the
                 // expression it is generated from, its identity's seed.
                 if let Some(name) = name_span {
@@ -4288,7 +4648,7 @@ impl Parser<'_> {
                         self.record_assigned_seed(name, identity);
                     }
                 }
-                let read = self.table_item_end(after_name.saturating_sub(1), end_idx);
+                let (read, item) = self.table_item_at(after_name.saturating_sub(1), end_idx);
                 let unread = self.unread_item_rest(start_idx, read, end_idx);
                 // BigQuery's column `OPTIONS (description = '…')` is its comment.
                 let comment = comment.or_else(|| {
@@ -4330,9 +4690,10 @@ impl Parser<'_> {
                     virtual_expr_span,
                     storage_keyword_span,
                     inline_constraint_id,
-                    foreign_key,
-                    key,
+                    constraints: item.constraints,
                     key_options,
+                    hidden: item.hidden,
+                    encryption: item.encryption,
                     not_null: not_null_span.is_some() || not_null_after_constraint,
                     masking_policy_span,
                     masking_policy,
@@ -4345,8 +4706,6 @@ impl Parser<'_> {
                     comment,
                     default_expr,
                     virtual_expr,
-                    check_expr,
-                    check_span: inline_check_span,
                 });
             }
             break;
@@ -4523,271 +4882,33 @@ impl Parser<'_> {
         }
     }
 
-    /// Parse constraint details for PRIMARY KEY, UNIQUE, or FOREIGN KEY.
-    /// Returns None if the constraint cannot be parsed (e.g., CHECK constraints,
-    /// or complex property clauses that we don't handle yet).
-    ///
-    /// This method uses safe token access through bounds checking since it operates
-    /// on a pre-determined token range from build_create_table_item. The range
-    /// represents a single table constraint item isolated by comma separation.
-    /// The pipeline expectation the tokens `start..end` write:
-    /// `CONSTRAINT <name> EXPECT (<condition>) [ON VIOLATION {FAIL UPDATE |
-    /// DROP ROW}]`.
-    fn expectation_in(
-        &mut self,
-        start: usize,
-        end: usize,
-    ) -> Option<crate::ast::AstConstraintDetails> {
-        use crate::ast::AstExpectationAction;
-        let name_at = self.words_end(start, &["CONSTRAINT"])?;
-        if !(self.is_word_at(name_at) && self.word_at(name_at + 1, "EXPECT")) {
-            return None;
-        }
-        let open = name_at + 2;
-        let past = self.parens_end(open).filter(|past| *past <= end)?;
-        let condition = self.expr_of_tokens(open + 1, past - 1).map(Box::new);
-        let on_violation = match self.words_end(past, &["ON", "VIOLATION"]) {
-            Some(at) if self.words_end(at, &["DROP", "ROW"]).is_some() => {
-                AstExpectationAction::DropRow
-            }
-            Some(at) if self.words_end(at, &["FAIL", "UPDATE"]).is_some() => {
-                AstExpectationAction::FailUpdate
-            }
-            Some(_) | None => AstExpectationAction::Warn,
-        };
-        Some(crate::ast::AstConstraintDetails {
-            node_id: self.id_gen.next(),
-            name: Some(self.tokens[name_at].span),
-            kind: crate::ast::AstConstraintKind::Expect {
-                condition,
-                on_violation,
-            },
-        })
-    }
-
-    pub(crate) fn parse_constraint_details(
-        &mut self,
+    /// The columns of the parenthesized list `(col1, col2, ...)` that opens
+    /// at or after `start_idx`, within `tokens[..end_idx]`: the span of each
+    /// element's column name, its first identifier. What follows it (`ASC`,
+    /// `DESC`, an operator class) is not a column; Databricks' `TIMESERIES`
+    /// marks it.
+    pub(crate) fn constraint_columns_at(
+        &self,
         start_idx: usize,
         end_idx: usize,
-    ) -> Option<crate::ast::AstConstraintDetails> {
-        if end_idx <= start_idx {
-            return None;
-        }
-        if let Some(expectation) = self.expectation_in(start_idx, end_idx) {
-            return Some(expectation);
-        }
-
-        let mut idx = start_idx;
-        let mut constraint_name: Option<Span> = None;
-
-        // Helper to safely get token at index
-        let get_token = |i: usize| -> Option<&crate::lexer::Token> {
-            if i < end_idx && i < self.tokens.len() {
-                Some(&self.tokens[i])
-            } else {
-                None
-            }
-        };
-
-        // Skip to first non-EOF token
-        while idx < end_idx {
-            if let Some(tok) = get_token(idx) {
-                if !matches!(tok.kind, TokenKind::Eof) {
-                    break;
-                }
-            }
-            idx += 1;
-        }
-
-        if idx >= end_idx {
-            return None;
-        }
-
-        // Check for optional CONSTRAINT <name>
-        let first_tok = get_token(idx)?;
-
-        if first_tok
-            .lexeme(self.source)
-            .eq_ignore_ascii_case("CONSTRAINT")
-        {
-            idx += 1;
-            // Next token should be the constraint name
-            if let Some(name_tok) = get_token(idx) {
-                if self.can_be_identifier_token(name_tok) {
-                    constraint_name = Some(name_tok.span);
-                    idx += 1;
-                }
-            }
-        }
-
-        // Find the constraint type keyword
-        while idx < end_idx {
-            if let Some(tok) = get_token(idx) {
-                if !matches!(tok.kind, TokenKind::Eof) {
-                    break;
-                }
-            }
-            idx += 1;
-        }
-
-        if idx >= end_idx {
-            return None;
-        }
-
-        let constraint_type_tok = get_token(idx)?;
-
-        if constraint_type_tok
-            .lexeme(self.source)
-            .eq_ignore_ascii_case("PRIMARY")
-        {
-            // Expect: PRIMARY KEY (col1, col2, ...)
-            idx += 1;
-            let key_tok = get_token(idx)?;
-            if !key_tok.lexeme(self.source).eq_ignore_ascii_case("KEY") {
-                return None;
-            }
-            idx += 1;
-
-            // Parse column list
-            let columns = self.parse_constraint_column_list(idx, end_idx)?;
-
-            Some(crate::ast::AstConstraintDetails {
-                node_id: self.id_gen.next(),
-                name: constraint_name,
-                kind: crate::ast::AstConstraintKind::PrimaryKey { columns },
-            })
-        } else if constraint_type_tok
-            .lexeme(self.source)
-            .eq_ignore_ascii_case("UNIQUE")
-        {
-            // Expect: UNIQUE [KEY | INDEX | CLUSTERED | NONCLUSTERED]
-            // [index_name] [USING …] (col1, col2, ...); the index's name,
-            // where written, is the key's (MySQL).
-            idx += 1;
-            let word = |i: usize, words: &[&str]| {
-                get_token(i).is_some_and(|tok| {
-                    words
-                        .iter()
-                        .any(|word| tok.lexeme(self.source).eq_ignore_ascii_case(word))
-                })
-            };
-            if word(idx, &["KEY", "INDEX", "CLUSTERED", "NONCLUSTERED"]) {
-                idx += 1;
-            }
-            let opens = get_token(idx + 1).is_some_and(|tok| {
-                matches!(
-                    tok.kind,
-                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                )
-            });
-            let index_name = get_token(idx)
-                .filter(|tok| {
-                    self.can_be_identifier_token(tok)
-                        && !word(idx, &["USING"])
-                        && (opens || word(idx + 1, &["USING"]))
-                })
-                .map(|tok| tok.span);
-            let constraint_name = index_name.or(constraint_name);
-
-            // Parse column list
-            let columns = self.parse_constraint_column_list(idx, end_idx)?;
-
-            Some(crate::ast::AstConstraintDetails {
-                node_id: self.id_gen.next(),
-                name: constraint_name,
-                kind: crate::ast::AstConstraintKind::Unique { columns },
-            })
-        } else if constraint_type_tok
-            .lexeme(self.source)
-            .eq_ignore_ascii_case("FOREIGN")
-        {
-            // Expect: FOREIGN KEY (col1, ...) REFERENCES table (ref_col1, ...)
-            idx += 1;
-            let key_tok = get_token(idx)?;
-            if !key_tok.lexeme(self.source).eq_ignore_ascii_case("KEY") {
-                return None;
-            }
-            idx += 1;
-
-            // Parse column list
-            let columns = self.parse_constraint_column_list(idx, end_idx)?;
-
-            // Find REFERENCES keyword
-            let mut ref_idx = idx;
-            while ref_idx < end_idx {
-                if let Some(tok) = get_token(ref_idx) {
-                    if tok.lexeme(self.source).eq_ignore_ascii_case("REFERENCES") {
-                        break;
-                    }
-                }
-                ref_idx += 1;
-            }
-
-            if ref_idx >= end_idx {
-                return None; // No REFERENCES found
-            }
-
-            ref_idx += 1; // Skip REFERENCES keyword
-
-            self.foreign_key_at(ref_idx, end_idx, columns, constraint_name)
-        } else if constraint_type_tok
-            .lexeme(self.source)
-            .eq_ignore_ascii_case("CHECK")
-        {
-            // We don't parse CHECK constraints yet - fall back to span
-            None
-        } else {
-            None
+    ) -> ConstraintColumns {
+        let mut timeseries = None;
+        let columns = self
+            .constraint_column_list(start_idx, end_idx, &mut timeseries)
+            .unwrap_or_default();
+        ConstraintColumns {
+            columns,
+            timeseries,
         }
     }
 
-    /// The foreign key `name [(ref_col, …)]` of `columns` whose referenced
-    /// table's name starts at token `target` (just past `REFERENCES`), read
-    /// within `tokens[..end_idx]`. `None` where no name starts there or a
-    /// column list opened after it cannot be read.
-    pub(crate) fn foreign_key_at(
-        &mut self,
-        target: usize,
+    /// [`Self::constraint_columns_at`]'s columns, `None` where none is read.
+    fn constraint_column_list(
+        &self,
+        start_idx: usize,
         end_idx: usize,
-        columns: Vec<Span>,
-        name: Option<Span>,
-    ) -> Option<crate::ast::AstConstraintDetails> {
-        if target >= end_idx {
-            return None;
-        }
-        let table_id = self.id_gen.next();
-        let (name_end, references_table) = self
-            .object_ref_at(target, table_id)
-            .filter(|(name_end, _)| *name_end <= end_idx)?;
-        let list_opens = name_end < end_idx
-            && matches!(
-                self.tokens[name_end].kind,
-                TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-            );
-        let references_columns = if list_opens {
-            self.parse_constraint_column_list(name_end, end_idx)?
-        } else {
-            Vec::new()
-        };
-        Some(crate::ast::AstConstraintDetails {
-            node_id: self.id_gen.next(),
-            name,
-            kind: crate::ast::AstConstraintKind::ForeignKey {
-                columns,
-                references_table,
-                references_columns,
-            },
-        })
-    }
-
-    /// Helper to parse a parenthesized column list: (col1, col2, ...)
-    /// Returns the span of each element's column name, its first
-    /// identifier: what follows it (`ASC`, `DESC`, an operator class) is
-    /// not a column.
-    ///
-    /// This method uses safe token access through bounds checking since it operates
-    /// on a pre-determined token range.
-    fn parse_constraint_column_list(&self, start_idx: usize, end_idx: usize) -> Option<Vec<Span>> {
+        timeseries: &mut Option<Span>,
+    ) -> Option<Vec<Span>> {
         let mut idx = start_idx;
 
         // Helper to safely get token at index
@@ -4841,6 +4962,8 @@ impl Parser<'_> {
                         if unnamed {
                             columns.push(tok.span);
                             unnamed = false;
+                        } else if tok.lexeme(self.source).eq_ignore_ascii_case("TIMESERIES") {
+                            *timeseries = columns.last().copied();
                         }
                         idx += 1;
                     }

@@ -32,7 +32,10 @@ struct InsertTargetParsed {
     target_table: Option<AstObjectRef>,
     target_node_id: NodeId,
     target_alias_span: Option<Span>,
+    /// The call, where the target is a rowset function.
+    target_call: Option<Box<AstExpr>>,
     partition_span: Option<Span>,
+    partition: Option<crate::ast::AstInsertPartition>,
     columns_span: Option<Span>,
     columns: Vec<AstExpr>,
     column_count: Option<usize>,
@@ -274,7 +277,7 @@ impl<'a> Parser<'a> {
                             Some(t) => t,
                             None => return Ok(None),
                         };
-                        // Represent DEFAULT as a special identifier
+                        // `DEFAULT` where a value goes: the column's default.
                         AstExpr::Ident {
                             node_id: self.id_gen.next(),
                             column_ref: crate::ast::AstColumnRef {
@@ -283,7 +286,7 @@ impl<'a> Parser<'a> {
                                 name: AstIdentifier {
                                     node_id: self.id_gen.next(),
                                     span: default_tok.span,
-                                    kind: crate::ast::AstIdentifierKind::Name,
+                                    kind: crate::ast::AstIdentifierKind::Default,
                                     templated: None,
                                 },
                                 outer_join_marker: None,
@@ -626,6 +629,7 @@ impl<'a> Parser<'a> {
         let target_node_id = self.id_gen.next();
         let mut target_alias_span: Option<Span> = None;
         let mut partition_span: Option<Span> = None;
+        let mut target_call: Option<Box<AstExpr>> = None;
         let mut columns_span: Option<Span> = None;
         let mut column_count: Option<usize> = None;
         let mut updated_end = span_end;
@@ -803,6 +807,14 @@ impl<'a> Parser<'a> {
                 // target: its call, and the names after it, are the target.
                 if end_idx == start_idx + 1 && self.rowset_function_at(start_idx) {
                     if let Some(past) = self.parens_end(self.idx) {
+                        // The call alone: `OPENQUERY(srv, 'q')`, `OPENROWSET(…)`.
+                        let resume = self.idx;
+                        self.idx = start_idx;
+                        target_call = match self.parse_expr() {
+                            Ok(call) if self.idx == past => Some(Box::new(call)),
+                            Ok(_) | Err(_) => None,
+                        };
+                        self.idx = resume;
                         // `OPENDATASOURCE(…).db.schema.table`: the name
                         // after the call's `.`, read by the shared reader.
                         let member = self.tokens.get(past).is_some_and(|t| {
@@ -833,45 +845,18 @@ impl<'a> Parser<'a> {
             updated_end = clause.span().end;
         }
 
-        // MySQL: PARTITION (p, ...) selection between target and column list.
-        if self.dialect.supports_insert_partition_clause() {
-            if let Some(tok) = self.peek() {
-                if matches!(tok.kind, TokenKind::Keyword(Keyword::Partition)) {
-                    let p_tok = self
-                        .advance()
-                        .expect_invariant("PARTITION keyword confirmed by peek");
-                    let p_start = p_tok.span.start;
-                    let mut p_end = p_tok.span.end;
-                    if let Some(lp) = self.peek() {
-                        if matches!(
-                            lp.kind,
-                            TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
-                        ) {
-                            let mut depth: usize = 0;
-                            while let Some(t) = self.advance() {
-                                match t.kind {
-                                    TokenKind::Punctuation(crate::lexer::Punctuation::LParen) => {
-                                        depth += 1
-                                    }
-                                    TokenKind::Punctuation(crate::lexer::Punctuation::RParen) => {
-                                        depth -= 1;
-                                        if depth == 0 {
-                                            p_end = t.span.end;
-                                            break;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    partition_span = Some(Span {
-                        start: p_start,
-                        end: p_end,
-                    });
-                    updated_end = p_end;
-                }
-            }
+        // MySQL `PARTITION (p, …)`, Databricks `PARTITION (k [= v], …)`,
+        // between the target and the column list.
+        let mut partition = None;
+        if self.dialect.supports_insert_partition_clause()
+            && self
+                .peek()
+                .is_some_and(|tok| matches!(tok.kind, TokenKind::Keyword(Keyword::Partition)))
+        {
+            let clause = self.parse_insert_partition()?;
+            partition_span = Some(clause.span);
+            updated_end = clause.span.end;
+            partition = Some(clause);
         }
 
         // MSSQL: Parse optional table hints, e.g. INSERT INTO t WITH (TABLOCK) (col1, col2)
@@ -963,7 +948,9 @@ impl<'a> Parser<'a> {
             target_table,
             target_node_id,
             target_alias_span,
+            target_call,
             partition_span,
+            partition,
             columns_span,
             columns,
             column_count,
@@ -1597,7 +1584,9 @@ impl<'a> Parser<'a> {
             target_table,
             target_node_id,
             target_alias_span,
+            target_call,
             partition_span,
+            partition,
             columns_span,
             columns,
             column_count: _column_count,
@@ -1825,6 +1814,8 @@ impl<'a> Parser<'a> {
         stmt.ignore_span = ignore_span;
         stmt.top = top;
         stmt.partition_span = partition_span;
+        stmt.partition = partition;
+        stmt.target_call = target_call;
         stmt.row_alias_span = row_alias_span;
         stmt.row_alias = row_alias;
         stmt.set_clause_span = body.set_clause_span;
@@ -2010,7 +2001,9 @@ impl<'a> Parser<'a> {
             target_table,
             target_node_id,
             target_alias_span,
+            target_call: _,
             partition_span,
+            partition,
             columns_span,
             columns,
             column_count: _column_count,
@@ -2069,6 +2062,7 @@ impl<'a> Parser<'a> {
             target_node_id,
             target_alias_span,
             partition_span,
+            partition,
             columns_span,
             columns,
             body_span: body.body_span,
@@ -2084,6 +2078,72 @@ impl<'a> Parser<'a> {
             set_clause_span: body.set_clause_span,
             set_assignments: body.set_assignments,
         })))
+    }
+
+    /// `PARTITION ( item, … )` after an `INSERT`'s or a `REPLACE`'s target:
+    /// each item a name, with `= value` where one is written.
+    pub(crate) fn parse_insert_partition(
+        &mut self,
+    ) -> crate::error::ParseResult<crate::ast::AstInsertPartition> {
+        use crate::lexer::{Operator, Punctuation};
+        let keyword = self
+            .advance()
+            .expect_invariant("PARTITION keyword confirmed by the caller");
+        let start = keyword.span.start;
+        let expected = |p: &Self, what: &str| {
+            ParseError::new(
+                p.current_span(),
+                crate::error::ParseErrorKind::InvalidSyntax {
+                    message: format!("PARTITION ( … ) expects {what}"),
+                },
+            )
+        };
+        if !self
+            .peek()
+            .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::LParen)))
+        {
+            return Err(expected(self, "`(`"));
+        }
+        self.advance();
+        let mut items = Vec::new();
+        loop {
+            if !self.is_word_at(self.idx) {
+                return Err(expected(self, "a name"));
+            }
+            let name = self.advance().expect_invariant("a word checked above").span;
+            let value = match self
+                .peek()
+                .is_some_and(|t| matches!(t.kind, TokenKind::Operator(Operator::Eq)))
+            {
+                true => {
+                    self.advance();
+                    Some(self.parse_expr()?)
+                }
+                false => None,
+            };
+            items.push(crate::ast::AstInsertPartitionItem { name, value });
+            if self
+                .peek()
+                .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::Comma)))
+            {
+                self.advance();
+                continue;
+            }
+            if self
+                .peek()
+                .is_some_and(|t| matches!(t.kind, TokenKind::Punctuation(Punctuation::RParen)))
+            {
+                let close = self.advance().expect_invariant("`)` peeked above");
+                return Ok(crate::ast::AstInsertPartition {
+                    span: Span {
+                        start,
+                        end: close.span.end,
+                    },
+                    items,
+                });
+            }
+            return Err(expected(self, "`,` or `)`"));
+        }
     }
 
     /// Helper to parse a WHEN clause in multi-insert.

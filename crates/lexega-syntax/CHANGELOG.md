@@ -4,6 +4,22 @@
 describe behaviour visible to users of the crate: what parses, what the AST
 carries, and how formatting changes.
 
+## 3.4.0
+
+### Breaking
+
+Code that builds one of these structs as a literal sets its new fields.
+
+- `AstCreateViewColumn` has `comment`, the string literal of a view column's `COMMENT` clause, and `data_type_read`, the type a view column declares, as the parser reads it.
+- `AstMerge` has `top`: T-SQL `MERGE TOP (n) [PERCENT]`, which was read as the target's name.
+- `AstInsert` has `partition` (`AstInsertPartition`, `AstInsertPartitionItem`), the items of `PARTITION ( … )`, which the parser skipped. It also has `target_call`, a call to a rowset function written as the target. `AstReplaceInto` has `partition`.
+- `AstIdentifierKind::Default`: the unquoted keyword `DEFAULT` read as a name.
+- `Dialect::insert_partition_names_columns`, with a default: whether an item of `INSERT … PARTITION ( … )` names a partition column (Databricks) or a partition (MySQL).
+- `AstCreateTableColumn` has `constraints`, each of the column's own constraints with its name and state, in place of `key`, `foreign_key`, `check_expr` and `check_span`. `AstColumnKey` is gone. A column's own constraint lists no columns, and its `CHECK` condition is read without its parentheses, as a table's is. `AstAlterTableColumnDef` loses `foreign_key`: its `definition` holds the column's constraints.
+- `AstConstraintDetails` has `state` (`AstConstraintState`) and `span`. `AstConstraintKind` has `Check`, `Exclude`, `NotNull`, `Default` and `Connection`; `PrimaryKey` and `Unique` have `index` (`AstKeyIndex`); `ForeignKey` has `match_kind`, `on_delete` and `on_update` (`AstReferentialAction`). Every table constraint the parser reads has its `details`; a `CHECK` had none.
+- `AstCreateTable` and `AstCreateView` have `aggregation_entity_key`, `join_allowed_keys`, `contacts` (`AstContact`) and `copies` (`AstCopiedMetadata`). `AstCreateView` also has `data_metric_functions` (`AstMetricFunction`) and `attributes` (`AstViewAttribute`, T-SQL's `WITH ENCRYPTION | SCHEMABINDING | VIEW_METADATA`). `AstCreateTableColumn` has `hidden` and `encryption`.
+- `masking_policy_using` holds the first token of each element of a masking policy's `USING (…)` or a Databricks mask's `USING COLUMNS (…)`, constants included.
+
 ## 3.3.0
 
 ### Breaking

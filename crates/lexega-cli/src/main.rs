@@ -3,6 +3,11 @@
 
 //! `lexega` — format, analyze and review SQL before it runs.
 
+// musl's own allocator is slow for allocation-heavy work.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     lexega_cli::run(
         std::env::args().collect(),

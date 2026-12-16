@@ -407,25 +407,11 @@ pub(super) fn declared_keys(
     table: &ast::AstCreateTable,
     sql: &str,
 ) -> Vec<catalog::CatalogConstraint> {
-    let mut keys = Vec::new();
-    for column in &table.columns {
-        keys.extend(column_reference(
-            column.foreign_key.as_ref(),
-            column.name_span,
-            sql,
-        ));
-        let (Some(kind), Some(name)) = (column.key, column.name_span) else {
-            continue;
-        };
-        let Some(name) = ir::utils::slice_span(sql, name) else {
-            continue;
-        };
-        let kind = match kind {
-            ast::AstColumnKey::PrimaryKey => catalog::CatalogConstraintKind::PrimaryKey,
-            ast::AstColumnKey::Unique => catalog::CatalogConstraintKind::Unique,
-        };
-        keys.push(catalog_key(kind, None, vec![name.to_string()]));
-    }
+    let mut keys: Vec<catalog::CatalogConstraint> = table
+        .columns
+        .iter()
+        .flat_map(|column| column_keys(column, sql))
+        .collect();
     keys.extend(
         table
             .constraints
@@ -450,9 +436,8 @@ pub(super) fn added_keys(alter: &ast::AstAlterTable, sql: &str) -> Vec<catalog::
             } => constraint_key(details, sql).into_iter().collect(),
             ast::AstAlterTableActionKind::AddColumn { columns, .. } => columns
                 .iter()
-                .filter_map(|column| {
-                    column_reference(column.foreign_key.as_ref(), column.name_span, sql)
-                })
+                .filter_map(|column| column.definition.as_deref())
+                .flat_map(|column| column_keys(column, sql))
                 .collect(),
             ast::AstAlterTableActionKind::AddConstraint { details: None, .. }
             | ast::AstAlterTableActionKind::RenameTo { .. }
@@ -540,19 +525,26 @@ fn catalog_key(
     }
 }
 
-/// The foreign key a column's own `REFERENCES`, `foreign_key`, declares of
-/// it, the column named at `name` as written.
-fn column_reference(
-    foreign_key: Option<&ast::AstConstraintDetails>,
-    name: Option<lexer::token::Span>,
-    sql: &str,
-) -> Option<catalog::CatalogConstraint> {
-    let mut key = constraint_key(foreign_key?, sql)?;
-    if key.columns.is_empty() {
-        let name = ir::utils::slice_span(sql, name?)?;
-        key.columns = vec![catalog::CatalogIdent::from_name(name.to_string())];
-    }
-    Some(key)
+/// The keys `column`'s own `PRIMARY KEY`, `UNIQUE` and `REFERENCES`
+/// declare of it, the column named as written.
+fn column_keys(column: &ast::AstCreateTableColumn, sql: &str) -> Vec<catalog::CatalogConstraint> {
+    let Some(name) = column
+        .name_span
+        .and_then(|name| ir::utils::slice_span(sql, name))
+    else {
+        return Vec::new();
+    };
+    column
+        .constraints
+        .iter()
+        .filter_map(|details| constraint_key(details, sql))
+        .map(|mut key| {
+            if key.columns.is_empty() {
+                key.columns = vec![catalog::CatalogIdent::from_name(name.to_string())];
+            }
+            key
+        })
+        .collect()
 }
 
 /// The key a table constraint declares, its columns as written; `None`
@@ -562,10 +554,10 @@ fn constraint_key(
     sql: &str,
 ) -> Option<catalog::CatalogConstraint> {
     let (kind, columns, references) = match &details.kind {
-        ast::AstConstraintKind::PrimaryKey { columns } => {
+        ast::AstConstraintKind::PrimaryKey { columns, .. } => {
             (catalog::CatalogConstraintKind::PrimaryKey, columns, None)
         }
-        ast::AstConstraintKind::Unique { columns } => {
+        ast::AstConstraintKind::Unique { columns, .. } => {
             (catalog::CatalogConstraintKind::Unique, columns, None)
         }
         // Kept by its name, which a drop meets, with the table it
@@ -579,8 +571,13 @@ fn constraint_key(
             columns,
             ir::lower_ddl::target_from_name(references_table, sql),
         ),
-        // An expectation declares no key.
-        ast::AstConstraintKind::Expect { .. } => return None,
+        // These declare no key.
+        ast::AstConstraintKind::Expect { .. }
+        | ast::AstConstraintKind::Check { .. }
+        | ast::AstConstraintKind::Exclude { .. }
+        | ast::AstConstraintKind::NotNull { .. }
+        | ast::AstConstraintKind::Default { .. }
+        | ast::AstConstraintKind::Connection { .. } => return None,
     };
     let named: Vec<String> = columns
         .iter()
@@ -843,7 +840,10 @@ pub(super) fn declared_columns(
         let primary = declared_primary_key(table, sql);
         let columns = table.columns.iter().map(|column| {
             let not_null = column.not_null
-                || matches!(column.key, Some(ast::AstColumnKey::PrimaryKey))
+                || column
+                    .constraints
+                    .iter()
+                    .any(|own| matches!(own.kind, ast::AstConstraintKind::PrimaryKey { .. }))
                 || column.name_span.is_some_and(|name| {
                     ir::utils::slice_span(sql, name).is_some_and(|name| {
                         primary.contains(&IdentKey::new_as(name, ir::normalize::NameKind::Column))

@@ -4176,11 +4176,14 @@ fn walk(
         }
         RelPlan::Insert {
             target,
+            target_call: _,
             target_node: _,
             target_columns: _,
             unplaced_columns: _,
             defaulted_columns: _,
             target_read_columns: _,
+            partitions: _,
+            partition_values: _,
             source,
             on_conflict,
             overwrite,
@@ -4205,6 +4208,9 @@ fn walk(
             }
             if let Some(t) = top {
                 walk_scalar(&t.count, tables, tables_written, cte_refs, ctx);
+                for key in &t.order_by {
+                    walk_scalar(&key.expr, tables, tables_written, cte_refs, ctx);
+                }
             }
             // INSERT is a DML root whose source is a sub-source
             // scope. Outer-only flat fields (`immediate_join_count`,
@@ -4259,13 +4265,16 @@ fn walk(
         }
         RelPlan::Update {
             target,
+            target_call: _,
             target_node: _,
             target_read_columns: _,
+            partitions: _,
             only: _,
             assignments,
             from,
             target_row: _,
             predicate,
+            current_of: _,
             top,
             returning,
             output,
@@ -4320,6 +4329,9 @@ fn walk(
             }
             if let Some(t) = top {
                 walk_scalar(&t.count, tables, tables_written, cte_refs, ctx);
+                for key in &t.order_by {
+                    walk_scalar(&key.expr, tables, tables_written, cte_refs, ctx);
+                }
             }
             if let Some(r) = returning {
                 walk_returning_items(&r.items, tables, tables_written, cte_refs, ctx);
@@ -4330,12 +4342,16 @@ fn walk(
         }
         RelPlan::Delete {
             target,
+            target_call: _,
             target_node: _,
             target_read_columns: _,
+            partitions: _,
+            only: _,
             using,
             target_row: _,
             deleted_sources,
             predicate,
+            current_of: _,
             top,
             returning,
             output,
@@ -4382,6 +4398,9 @@ fn walk(
             }
             if let Some(t) = top {
                 walk_scalar(&t.count, tables, tables_written, cte_refs, ctx);
+                for key in &t.order_by {
+                    walk_scalar(&key.expr, tables, tables_written, cte_refs, ctx);
+                }
             }
             if let Some(r) = returning {
                 walk_returning_items(&r.items, tables, tables_written, cte_refs, ctx);
@@ -4395,6 +4414,7 @@ fn walk(
             target_node: _,
             target_read_columns: _,
             only: _,
+            top,
             source,
             on,
             branches,
@@ -4414,6 +4434,9 @@ fn walk(
             // bounded by definition.
             facts.has_where = true;
             walk_scalar(on, tables, tables_written, cte_refs, ctx);
+            if let Some(t) = top {
+                walk_scalar(&t.count, tables, tables_written, cte_refs, ctx);
+            }
             for branch in branches {
                 if let Some(pred) = &branch.predicate {
                     walk_scalar(pred, tables, tables_written, cte_refs, ctx);

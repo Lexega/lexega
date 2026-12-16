@@ -400,7 +400,7 @@ pub fn swap_comparison_operator(
 /// a variable, whose value the statement does not know.
 pub fn lit_to_value(lit: &Lit) -> Option<String> {
     match lit {
-        Lit::Null => None,
+        Lit::Null | Lit::Default => None,
         Lit::Bool(b) => Some(b.to_string()),
         Lit::Integer(s) | Lit::Float(s) | Lit::Str(s) => Some(s.clone()),
         Lit::Bytes { value, .. } | Lit::Typed { value, .. } => Some(value.clone()),

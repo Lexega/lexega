@@ -1289,6 +1289,7 @@ impl<'p> Gathered<'p> {
                         MergeAction::Insert {
                             target_columns,
                             values,
+                            ..
                         } => {
                             self.written_into(target_columns, target);
                             self.write_values(target_columns, values);
@@ -1796,6 +1797,7 @@ impl<'e> ScalarExprVisitor<'e> for ReadsOf<'_, '_> {
                     // (`$v`, `:v`), by its name as written.
                     Lit::Variant(name) => is_secret_name(name),
                     Lit::Null
+                    | Lit::Default
                     | Lit::Bool(_)
                     | Lit::Integer(_)
                     | Lit::Float(_)
@@ -1921,6 +1923,7 @@ fn string_literal_span(expr: &ScalarExpr) -> Option<Span> {
     match value {
         Lit::Str(_) | Lit::Bytes { .. } => Some(*span),
         Lit::Null
+        | Lit::Default
         | Lit::Bool(_)
         | Lit::Integer(_)
         | Lit::Float(_)
@@ -2578,7 +2581,7 @@ impl<'e> RelPlanVisitor<'e> for Literals<'_, '_> {
                 }
                 // A truth value or NULL holds no secret; a string is masked
                 // by its content.
-                Lit::Null | Lit::Bool(_) | Lit::Str(_) => None,
+                Lit::Null | Lit::Default | Lit::Bool(_) | Lit::Str(_) => None,
             };
             if let Some(masked) = masked {
                 self.secrets.insert((masked.start, masked.end));

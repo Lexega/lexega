@@ -4803,6 +4803,15 @@ pub struct AstCreateTable {
     pub join_policy_span: Option<Span>,
     /// The policy `JOIN POLICY name` names.
     pub join_policy: Option<AstObjectRef>,
+    /// The columns of the aggregation policy's `ENTITY KEY (…)`.
+    pub aggregation_entity_key: Vec<Span>,
+    /// The columns of the join policy's `ALLOWED JOIN KEYS (…)`.
+    pub join_allowed_keys: Vec<Span>,
+    /// Snowflake `WITH CONTACT (purpose = contact, …)`, in order.
+    pub contacts: Vec<AstContact>,
+    /// What `COPY TAGS` or `COPY = (…)` passes on from the object replaced
+    /// or copied, in order.
+    pub copies: Vec<AstCopiedMetadata>,
     /// Databricks `[WITH] ROW FILTER function ON (…)`: the function.
     pub row_filter_function: Option<AstObjectRef>,
     /// The columns of the row filter's `ON (…)`.
@@ -4874,16 +4883,17 @@ pub struct AstCreateTableColumn {
     /// Storage keyword after the expression: `VIRTUAL` | `STORED` | `PERSISTED`.
     pub storage_keyword_span: Option<Span>,
     pub inline_constraint_id: Option<crate::syntax::SyntaxInlineConstraintId>,
-    /// The column's `[CONSTRAINT name] [FOREIGN KEY] REFERENCES t [(c)]`, as a
-    /// foreign key of this column; `references_columns` is empty where no
-    /// column list is written.
-    pub foreign_key: Option<AstConstraintDetails>,
+    /// The column's own constraints, in order, each of this column alone: a
+    /// key's and a check's `columns` are empty, a foreign key's `columns`
+    /// are empty and `references_columns` empty where no list is written.
+    pub constraints: Vec<AstConstraintDetails>,
     /// The entries of the index options of the column's key (`PRIMARY KEY
     /// WITH (…)`).
     pub key_options: Vec<AstTableProperty>,
-    /// The key the column's `[CONSTRAINT name] PRIMARY KEY` or `UNIQUE`
-    /// makes of it alone.
-    pub key: Option<AstColumnKey>,
+    /// T-SQL `HIDDEN` or MySQL `INVISIBLE`: `SELECT *` leaves the column out.
+    pub hidden: Option<Span>,
+    /// The entries of T-SQL's `ENCRYPTED WITH (…)` (Always Encrypted).
+    pub encryption: Vec<AstTableProperty>,
     /// Whether the column is declared `NOT NULL`, before or after its
     /// constraint.
     pub not_null: bool,
@@ -4907,11 +4917,6 @@ pub struct AstCreateTableColumn {
     pub default_expr: Option<Box<AstExpr>>,
     /// The generated column's expression after `AS`, where its text is one.
     pub virtual_expr: Option<Box<AstExpr>>,
-    /// The column's own `CHECK (…)` condition, parentheses included, where
-    /// its text is one expression.
-    pub check_expr: Option<Box<AstExpr>>,
-    /// The span of that `CHECK`'s parenthesized condition, where written.
-    pub check_span: Option<Span>,
     /// The text after the column's type and options, up to the end of the
     /// column.
     pub unread: Option<UnreadText>,
@@ -4955,33 +4960,78 @@ pub struct AstCreateTableConstraint {
     pub unread: Option<UnreadText>,
 }
 
-/// A key a column's own constraint makes of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AstColumnKey {
-    PrimaryKey,
-    Unique,
-}
-
+/// A constraint of a table, or of one of its columns, as written.
 #[derive(Debug, Clone)]
 pub struct AstConstraintDetails {
     pub node_id: crate::ast::NodeId,
-    /// Optional constraint name (after CONSTRAINT keyword)
+    /// The name after `CONSTRAINT`, or the index name a MySQL key gives.
     pub name: Option<Span>,
     /// The type and specifics of the constraint
     pub kind: AstConstraintKind,
+    /// The constraint's state and options, as written.
+    pub state: AstConstraintState,
+    /// From its `CONSTRAINT`, else its first word, to its last word.
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub enum AstConstraintKind {
-    /// PRIMARY KEY (col1, col2, ...)
-    PrimaryKey { columns: Vec<Span> },
-    /// UNIQUE (col1, col2, ...)
-    Unique { columns: Vec<Span> },
-    /// FOREIGN KEY (col1, ...) REFERENCES ref_table (ref_col1, ...)
+    /// `PRIMARY KEY [(col1, col2, ...)]`
+    PrimaryKey {
+        columns: Vec<Span>,
+        index: AstKeyIndex,
+    },
+    /// `UNIQUE [KEY | INDEX] [(col1, col2, ...)]`
+    Unique {
+        columns: Vec<Span>,
+        index: AstKeyIndex,
+    },
+    /// `[FOREIGN KEY (col1, ...)] REFERENCES ref_table [(ref_col1, ...)]`
     ForeignKey {
         columns: Vec<Span>,
         references_table: AstObjectRef,
         references_columns: Vec<Span>,
+        /// `MATCH { FULL | PARTIAL | SIMPLE }`.
+        match_kind: Option<AstForeignKeyMatch>,
+        /// `ON DELETE action`.
+        on_delete: Option<AstReferentialAction>,
+        /// `ON UPDATE action`.
+        on_update: Option<AstReferentialAction>,
+    },
+    /// `CHECK [NOT FOR REPLICATION] (condition)`
+    Check {
+        /// The condition, where the text in its parentheses is one
+        /// expression.
+        condition: Option<Box<AstExpr>>,
+    },
+    /// PostgreSQL `EXCLUDE [USING method] (element WITH operator, …)
+    /// [WHERE (predicate)]`
+    Exclude {
+        /// The index method `USING` names.
+        method: Option<Span>,
+        elements: Vec<AstExclusionElement>,
+        /// The predicate of its `WHERE`, where one is written.
+        predicate: Option<Box<AstExpr>>,
+    },
+    /// A named column's `NOT NULL`, or the table constraint `NOT NULL
+    /// column`.
+    NotNull {
+        /// The column the table constraint names.
+        column: Option<Span>,
+    },
+    /// A named column `DEFAULT value`, or T-SQL's table constraint
+    /// `DEFAULT value FOR column`.
+    Default {
+        /// The value, where its text is one expression.
+        value: Option<Box<AstExpr>>,
+        /// The column the table constraint names.
+        column: Option<Span>,
+    },
+    /// T-SQL's edge constraint `CONNECTION (node TO node, …) [ON DELETE
+    /// …]`.
+    Connection {
+        edges: Vec<AstConnectionEdge>,
+        on_delete: Option<AstReferentialAction>,
     },
     /// Databricks `EXPECT (<condition>) [ON VIOLATION {FAIL UPDATE | DROP
     /// ROW}]`: a pipeline expectation on the rows written.
@@ -4991,6 +5041,88 @@ pub enum AstConstraintKind {
         condition: Option<Box<AstExpr>>,
         on_violation: AstExpectationAction,
     },
+}
+
+/// The index a key is held by, as its constraint writes it.
+#[derive(Debug, Clone, Default)]
+pub struct AstKeyIndex {
+    /// T-SQL `CLUSTERED` (`true`) or `NONCLUSTERED` (`false`).
+    pub clustered: Option<bool>,
+    /// The index method: MySQL `USING BTREE | HASH`, T-SQL `NONCLUSTERED
+    /// HASH`.
+    pub method: Option<Span>,
+    /// PostgreSQL `NULLS DISTINCT` (`true`) or `NULLS NOT DISTINCT`
+    /// (`false`).
+    pub nulls_distinct: Option<bool>,
+    /// Databricks: the key column written with `TIMESERIES`.
+    pub timeseries: Option<Span>,
+}
+
+/// How a foreign key matches a row with a NULL column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstForeignKeyMatch {
+    Full,
+    Partial,
+    Simple,
+}
+
+/// What a foreign key does to this table's rows when the row it references
+/// is deleted or its key updated.
+#[derive(Debug, Clone)]
+pub struct AstReferentialAction {
+    pub kind: AstReferentialActionKind,
+    /// PostgreSQL `SET NULL (col, …)` / `SET DEFAULT (col, …)`: the columns
+    /// set.
+    pub columns: Vec<Span>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstReferentialActionKind {
+    Cascade,
+    SetNull,
+    SetDefault,
+    Restrict,
+    NoAction,
+}
+
+/// An element of an `EXCLUDE`: no two rows may have values of `expr` that
+/// `operator` holds of, for every element.
+#[derive(Debug, Clone)]
+pub struct AstExclusionElement {
+    pub expr: AstExpr,
+    /// The operator after `WITH`, as written.
+    pub operator: Span,
+}
+
+/// A pair an edge constraint allows: an edge from `from` to `to`.
+#[derive(Debug, Clone)]
+pub struct AstConnectionEdge {
+    pub from: AstObjectRef,
+    pub to: AstObjectRef,
+}
+
+/// The state and options a constraint writes after it, each as written:
+/// `None` (or `false`) where it is not written.
+#[derive(Debug, Clone, Default)]
+pub struct AstConstraintState {
+    /// `ENFORCED` / `NOT ENFORCED`.
+    pub enforced: Option<bool>,
+    /// `DEFERRABLE` / `NOT DEFERRABLE`.
+    pub deferrable: Option<bool>,
+    /// `INITIALLY DEFERRED` (`true`) / `INITIALLY IMMEDIATE` (`false`).
+    pub initially_deferred: Option<bool>,
+    /// `RELY` / `NORELY`.
+    pub rely: Option<bool>,
+    /// `ENABLE` / `DISABLE`.
+    pub enabled: Option<bool>,
+    /// `VALIDATE` / `NOVALIDATE`, PostgreSQL `NOT VALID`.
+    pub validated: Option<bool>,
+    /// T-SQL `NOT FOR REPLICATION`.
+    pub not_for_replication: bool,
+    /// PostgreSQL `NO INHERIT`.
+    pub no_inherit: bool,
+    /// The string of the constraint's `COMMENT`.
+    pub comment: Option<Span>,
 }
 
 /// What a pipeline does with a row that fails an expectation.
@@ -5189,6 +5321,20 @@ pub struct AstCreateView {
     pub join_policy_span: Option<Span>,
     /// The policy `JOIN POLICY name` names.
     pub join_policy: Option<AstObjectRef>,
+    /// The columns of the aggregation policy's `ENTITY KEY (…)`.
+    pub aggregation_entity_key: Vec<Span>,
+    /// The columns of the join policy's `ALLOWED JOIN KEYS (…)`.
+    pub join_allowed_keys: Vec<Span>,
+    /// Snowflake `WITH CONTACT (purpose = contact, …)`, in order.
+    pub contacts: Vec<AstContact>,
+    /// What `COPY TAGS` or `COPY = (…)` passes on from the object replaced
+    /// or copied, in order.
+    pub copies: Vec<AstCopiedMetadata>,
+    /// Snowflake `WITH DATA METRIC FUNCTION (function ON (col, …), …)`, in
+    /// order.
+    pub data_metric_functions: Vec<AstMetricFunction>,
+    /// T-SQL `WITH {ENCRYPTION | SCHEMABINDING | VIEW_METADATA}`, in order.
+    pub attributes: Vec<AstViewAttribute>,
     /// Optional span covering WITH TAG clause
     pub tag_span: Option<Span>,
     /// The tags of the WITH TAG clause, each name read as an object name.
@@ -5384,10 +5530,14 @@ pub struct AstCreateViewColumn {
     /// The data type a data source view declares: `CREATE TEMPORARY VIEW
     /// v (a INT) USING parquet`.
     pub data_type: Option<Span>,
+    /// That type, as the parser reads it.
+    pub data_type_read: Option<AstDataType>,
     /// `NOT NULL` after the data type.
     pub not_null: Option<Span>,
     /// Optional span covering COMMENT clause for this column
     pub comment_span: Option<Span>,
+    /// The string literal of that `COMMENT` clause.
+    pub comment: Option<Span>,
     /// Optional span covering MASKING POLICY clause
     pub masking_policy_span: Option<Span>,
     /// The policy that clause names.
@@ -7514,8 +7664,6 @@ pub struct AstAlterTableColumnDef {
     pub virtual_expr_span: Option<Span>,
     /// Storage keyword after the expression: `VIRTUAL` | `STORED` | `PERSISTED`.
     pub storage_keyword_span: Option<Span>,
-    /// The column's `REFERENCES t [(c)]`, as a foreign key of this column.
-    pub foreign_key: Option<AstConstraintDetails>,
     /// The policy a `[WITH] MASKING POLICY name` clause names.
     pub masking_policy: Option<AstObjectRef>,
     /// The columns of the masking policy's `USING (…)`.
@@ -9661,6 +9809,10 @@ pub struct AstInsert {
     /// tokens before the column list are not `name [AS alias]`, a
     /// reference with no parts whose span covers them all.
     pub target_table: Option<AstObjectRef>,
+    /// The call, where the target is a rowset function the dialect defines
+    /// (T-SQL `INSERT INTO OPENQUERY(srv, 'q') …`): `target_table` covers
+    /// it as written.
+    pub target_call: Option<Box<AstExpr>>,
     /// Node id of the target table, distinct from the statement's.
     pub target_node_id: crate::ast::NodeId,
     /// Span of the alias when the target is `name AS alias`; `None`
@@ -9743,6 +9895,10 @@ pub struct AstInsert {
     pub ignore_span: Option<Span>,
     /// Optional span covering PARTITION (p, ...) selection, parens included.
     pub partition_span: Option<Span>,
+    /// That `PARTITION ( … )` clause's items: MySQL's partition names, or
+    /// Databricks' partition columns, each with the value its rows take
+    /// where `= value` is written.
+    pub partition: Option<AstInsertPartition>,
     /// Optional span covering the 8.0.19 row alias: AS alias [(col, ...)].
     pub row_alias_span: Option<Span>,
     /// The row alias `row_alias_span` covers: its alias and column names.
@@ -9763,6 +9919,24 @@ pub struct AstInsert {
     pub source_alias_span: Option<Span>,
     /// The alias `source_alias_span` covers, without its `AS`.
     pub source_alias_name_span: Option<Span>,
+}
+
+/// The `PARTITION ( item, … )` clause of an `INSERT` or a `REPLACE`.
+#[derive(Debug, Clone)]
+pub struct AstInsertPartition {
+    /// `PARTITION` through `)`.
+    pub span: Span,
+    pub items: Vec<AstInsertPartitionItem>,
+}
+
+/// One item of an `INSERT`'s `PARTITION ( … )`.
+#[derive(Debug, Clone)]
+pub struct AstInsertPartitionItem {
+    /// The name as written: a partition's (MySQL), or a partition column's
+    /// (Databricks).
+    pub name: Span,
+    /// `= value`: the value the inserted rows take in that column.
+    pub value: Option<AstExpr>,
 }
 
 /// Databricks `REPLACE …` clause of an `INSERT INTO`: the rows of the
@@ -9885,6 +10059,8 @@ pub struct AstReplaceInto {
     pub target_alias_span: Option<Span>,
     /// Optional span covering PARTITION (p, ...) selection, parens included.
     pub partition_span: Option<Span>,
+    /// That `PARTITION ( … )` clause's partition names.
+    pub partition: Option<AstInsertPartition>,
     /// Optional span covering the column list, parens included.
     pub columns_span: Option<Span>,
     /// The entries of the column list, each read as an expression: a
@@ -10251,6 +10427,9 @@ pub struct AstMerge {
     pub with_clause: Option<AstWithClause>,
     /// Span covering `WITH SCHEMA EVOLUTION` in Databricks Delta MERGE.
     pub with_schema_evolution_span: Option<Span>,
+    /// T-SQL `MERGE TOP (n) [PERCENT]`: the most joined rows the merge
+    /// acts on.
+    pub top: Option<AstTop>,
     /// Optional span covering the `INTO` keyword token between
     /// `MERGE` and the target table. Absent for BigQuery-style
     /// `MERGE target USING …`, present elsewhere.
@@ -13423,6 +13602,42 @@ pub struct AstTagRef {
     pub value: Option<Span>,
 }
 
+/// A contact an object is created with: `purpose = contact`.
+#[derive(Debug, Clone)]
+pub struct AstContact {
+    /// The purpose, as written (`steward`, `support`).
+    pub purpose: Span,
+    /// The contact object.
+    pub contact: AstObjectRef,
+}
+
+/// A data metric function an object is created with: `function ON (col,
+/// …)`.
+#[derive(Debug, Clone)]
+pub struct AstMetricFunction {
+    pub function: AstObjectRef,
+    /// The columns it measures.
+    pub columns: Vec<Span>,
+}
+
+/// What a `COPY TAGS` or `COPY = (…)` passes on from the object replaced or
+/// copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstCopiedMetadata {
+    Grants,
+    Tags,
+    Comments,
+}
+
+/// A T-SQL view attribute: `WITH ENCRYPTION`, `WITH SCHEMABINDING`, `WITH
+/// VIEW_METADATA`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstViewAttribute {
+    Encryption,
+    SchemaBinding,
+    ViewMetadata,
+}
+
 /// One part of an object name, as written. Closed enum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AstNamePart {
@@ -13609,6 +13824,10 @@ pub enum AstIdentifierKind {
     /// `@name` or `@@name`, where the dialect lexes `@` as the start of a
     /// name: a variable.
     Variable,
+    /// The keyword `DEFAULT`, unquoted: where a value goes (`VALUES (1,
+    /// DEFAULT)`, `SET c = DEFAULT`) the column's default; elsewhere a
+    /// name.
+    Default,
 }
 
 impl AstIdentifierKind {
@@ -13621,9 +13840,14 @@ impl AstIdentifierKind {
                 ..
             }
         );
-        match variable {
-            true => Self::Variable,
-            false => Self::Name,
+        let default = matches!(
+            kind,
+            crate::lexer::TokenKind::Keyword(crate::lexer::Keyword::Default)
+        );
+        match (variable, default) {
+            (true, _) => Self::Variable,
+            (false, true) => Self::Default,
+            (false, false) => Self::Name,
         }
     }
 }

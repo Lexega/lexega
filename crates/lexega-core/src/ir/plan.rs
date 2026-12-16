@@ -306,6 +306,10 @@ pub enum RelPlan {
     /// analysis).
     Insert {
         target: TableRef,
+        /// The call, where the target is a rowset function the dialect
+        /// defines (T-SQL `OPENQUERY(srv, 'q')`): the query it runs on that
+        /// server, whose rows are written.
+        target_call: Option<ScalarExpr>,
         /// Node id of the target, shared with no other source or target;
         /// the target's columns are allocated on it.
         target_node: NodeId,
@@ -327,6 +331,13 @@ pub enum RelPlan {
         /// What the insert replaces (`INSERT OVERWRITE`, `INSERT INTO …
         /// REPLACE WHERE`); `None` where it keeps every row.
         overwrite: Option<OverwriteScope>,
+        /// MySQL `INSERT INTO t PARTITION (p1, p2)`: the partitions the rows
+        /// go to, each name as written.
+        partitions: Vec<Span>,
+        /// Databricks `INSERT … PARTITION (k = v, k2)`: each partition
+        /// column, with the value the inserted rows take there where one is
+        /// written.
+        partition_values: Vec<PartitionValue>,
         /// Databricks `INSERT REPLACE INTO`.
         replace_into: bool,
         /// Databricks `BY NAME`, or a load that matches columns by name:
@@ -370,12 +381,19 @@ pub enum RelPlan {
 
     Update {
         target: TableRef,
+        /// The call, where the target is a rowset function the dialect
+        /// defines (T-SQL `OPENQUERY(srv, 'q')`): the query it runs on that
+        /// server, whose rows are written.
+        target_call: Option<ScalarExpr>,
         /// Node id of the target, shared with no other source or target;
         /// the target's columns are allocated on it.
         target_node: NodeId,
         /// The target's columns the statement reads, each allocated on
         /// `target_node`.
         target_read_columns: Vec<ColumnId>,
+        /// MySQL `UPDATE t PARTITION (p1, p2)`: the partitions it writes,
+        /// each name as written.
+        partitions: Vec<Span>,
         /// PostgreSQL `UPDATE ONLY parent`: the rows of the table alone,
         /// none of a table that inherits from it. Span covers `ONLY`.
         only: Option<Span>,
@@ -387,6 +405,8 @@ pub enum RelPlan {
         /// its own beside the FROM list, or there is none.
         target_row: Option<NodeId>,
         predicate: Option<ScalarExpr>,
+        /// `WHERE CURRENT OF cursor`: the row written is the cursor's.
+        current_of: Option<CurrentOf>,
         /// The cap on the rows it writes: T-SQL `UPDATE TOP (n) [PERCENT]`,
         /// MySQL `UPDATE … LIMIT n`.
         top: Option<DmlTop>,
@@ -406,12 +426,23 @@ pub enum RelPlan {
 
     Delete {
         target: TableRef,
+        /// The call, where the target is a rowset function the dialect
+        /// defines (T-SQL `OPENQUERY(srv, 'q')`): the query it runs on that
+        /// server, whose rows are written.
+        target_call: Option<ScalarExpr>,
         /// Node id of the target, shared with no other source or target;
         /// the target's columns are allocated on it.
         target_node: NodeId,
         /// The target's columns the statement reads, each allocated on
         /// `target_node`.
         target_read_columns: Vec<ColumnId>,
+        /// MySQL `DELETE t PARTITION (p1, p2)`: the partitions it writes,
+        /// each name as written.
+        partitions: Vec<Span>,
+        /// PostgreSQL `DELETE FROM ONLY parent`: the rows of the table
+        /// alone, none of a table that inherits from it. Span covers
+        /// `ONLY`.
+        only: Option<Span>,
         /// Optional `USING` clause.
         using: Option<Box<RelPlan>>,
         /// The `USING` / FROM source that is the target's row, where the
@@ -422,6 +453,8 @@ pub enum RelPlan {
         /// before `FROM` (`DELETE t1, t2 FROM …`), each the source it names.
         deleted_sources: Vec<NodeId>,
         predicate: Option<ScalarExpr>,
+        /// `WHERE CURRENT OF cursor`: the row deleted is the cursor's.
+        current_of: Option<CurrentOf>,
         /// The cap on the rows it deletes: T-SQL `DELETE TOP (n) [PERCENT]`,
         /// MySQL `DELETE … LIMIT n`.
         top: Option<DmlTop>,
@@ -452,6 +485,9 @@ pub enum RelPlan {
         /// alone, none of a table that inherits from it. Span covers
         /// `ONLY`.
         only: Option<Span>,
+        /// T-SQL `MERGE TOP (n) [PERCENT]`: the cap on the joined rows it
+        /// acts on.
+        top: Option<DmlTop>,
         source: Box<RelPlan>,
         on: ScalarExpr,
         branches: Vec<MergeBranch>,
@@ -2894,6 +2930,11 @@ pub enum MergeAction {
     Insert {
         target_columns: Vec<ColumnId>,
         values: Vec<ScalarExpr>,
+        /// What gives the inserted row: a `VALUES` list, the source row
+        /// (BigQuery `INSERT ROW`), or every column's default.
+        from: MergeInsertFrom,
+        /// PostgreSQL `OVERRIDING { SYSTEM | USER } VALUE`.
+        overriding: Option<OverridingValue>,
     },
     /// Databricks `INSERT *` — insert every column of the target from
     /// the source's column of the same name. No explicit column list or
@@ -2901,6 +2942,9 @@ pub enum MergeAction {
     /// for the target; empty where the catalog does not resolve it.
     InsertStar {
         columns: Vec<MergeStarColumn>,
+        /// Databricks `INSERT * EXCEPT (a, b)`: the columns left out, each
+        /// name as written.
+        except: Vec<Span>,
     },
     /// Snowflake `INSERT ALL BY NAME` — match source and target columns
     /// by name. `columns` is as for [`MergeAction::InsertStar`].
@@ -2916,6 +2960,9 @@ pub enum MergeAction {
     /// [`MergeAction::InsertStar`].
     UpdateSetStar {
         columns: Vec<MergeStarColumn>,
+        /// Databricks `UPDATE SET * EXCEPT (a, b)`: the columns left out,
+        /// each name as written.
+        except: Vec<Span>,
     },
     /// Snowflake `UPDATE ALL BY NAME` — match and update by name.
     /// `columns` is as for [`MergeAction::InsertStar`].
@@ -2925,6 +2972,17 @@ pub enum MergeAction {
     Delete,
     /// `DO NOTHING` / BigQuery `WHEN NOT MATCHED THEN DO NOTHING`.
     DoNothing,
+}
+
+/// What gives the row a `MERGE` branch's `INSERT` inserts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeInsertFrom {
+    /// `VALUES (…)`, with or without a column list.
+    Values,
+    /// BigQuery `INSERT ROW`: the source row, its columns in order.
+    SourceRow,
+    /// PostgreSQL `DEFAULT VALUES`: every column's default.
+    Defaults,
 }
 
 /// One target column a MERGE action over every target column writes.
@@ -2948,7 +3006,29 @@ pub struct Assignment {
     /// The columns written, in the order the assignment names them; each
     /// defined by the statement's node.
     pub columns: Vec<ColumnId>,
+    /// For each of `columns`, the part of it the assignment sets.
+    pub parts: Vec<WrittenPart>,
     pub value: AssignedValue,
+    /// T-SQL's `SET @v = …` and `SET @v = column = …`: each variable the
+    /// assignment sets, by its name as written.
+    pub variables: Vec<Span>,
+}
+
+/// The part of a column an assignment sets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WrittenPart {
+    /// The whole column.
+    Whole,
+    /// A field of a STRUCT column, or a property of a user-defined type
+    /// column (`SET s.city = …`, `SET Location.STSrid = …`): the path
+    /// below the column, each name as written.
+    Field(Vec<String>),
+    /// T-SQL `col .WRITE (expr, @offset, @length)`: a range of the
+    /// column's value.
+    Slice,
+    /// T-SQL `col.Method(…)`: a method of a user-defined type column that
+    /// changes its value, by the method's name as written.
+    Method(String),
 }
 
 /// What an assignment's columns take: column `i` takes position `i`.
@@ -3435,6 +3515,31 @@ pub struct DmlOutput {
 pub struct DmlTop {
     pub count: ScalarExpr,
     pub percent: bool,
+    pub span: Span,
+    /// MySQL's `ORDER BY` before an `UPDATE`'s or a `DELETE`'s `LIMIT`:
+    /// the order that decides which rows the cap keeps. Empty elsewhere.
+    pub order_by: Vec<SortKey>,
+}
+
+/// A partition column of Databricks' `INSERT … PARTITION (k = v, …)`.
+#[derive(Debug, Clone)]
+pub struct PartitionValue {
+    /// The column's name as written.
+    pub column: Span,
+    /// The value the inserted rows take in it; `None` for a column the rows
+    /// give the value of (a dynamic partition).
+    pub value: Option<ScalarExpr>,
+}
+
+/// `WHERE CURRENT OF [GLOBAL] cursor`: the statement writes the row the
+/// cursor is on.
+#[derive(Debug, Clone, Copy)]
+pub struct CurrentOf {
+    /// The cursor's name (a T-SQL cursor variable included).
+    pub cursor: Span,
+    /// T-SQL's `GLOBAL`: the cursor is the connection's, not the batch's.
+    pub global: bool,
+    /// `CURRENT` through the cursor's name.
     pub span: Span,
 }
 

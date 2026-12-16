@@ -151,7 +151,7 @@ use super::plan::{
     SampleSize, ScanModifier, ScanTableHint, ScanTableHintKind, SetColumn, SetColumnMode,
     SetOpKind, SetPairingKind, SlotColumn, SortKey, StarExclude, StarPathPart, StarQualifier,
     StarRename, StarReplace, TableSample, TimeTravel, UnpivotColumn, UsingColumn, WindowCall,
-    WindowFrame, WithOffset,
+    WindowFrame, WithOffset, WrittenPart,
 };
 use super::queries::RowStep;
 use super::scalar::{
@@ -2119,7 +2119,7 @@ impl KeyExprs {
             }
             ScalarExpr::Lit { value, .. } => match value {
                 // Two parameters, or a variable read twice, are two values.
-                Lit::Variant(_) | Lit::Variable { .. } => return None,
+                Lit::Variant(_) | Lit::Variable { .. } | Lit::Default => return None,
                 Lit::Null
                 | Lit::Bool(_)
                 | Lit::Integer(_)
@@ -11270,6 +11270,16 @@ impl<'src> LowerCtx<'src> {
             },
             |ctx| ctx.lower_insert_source(ins),
         )?;
+        // A rowset function as the target: the rows of the query it runs on
+        // another server.
+        let target_call = match ins.target_call.as_deref() {
+            Some(call) => Some(self.lower_expr(call, None)?),
+            None => None,
+        };
+        let target = target_call
+            .as_ref()
+            .and_then(|call| super::dynamic_sql::remote_query_table(call, self.source))
+            .unwrap_or(target);
         let declared: Vec<(IdentKey, ColumnId)> = declared
             .iter()
             .map(|name| IdentKey::new_as(name, NameKind::Column))
@@ -11354,8 +11364,10 @@ impl<'src> LowerCtx<'src> {
             self.target_written.remove(&ins.target_node_id);
         }
 
+        let (partitions, partition_values) = self.insert_partition(ins.partition.as_ref())?;
         Ok(RelPlan::Insert {
             target,
+            target_call,
             target_node: ins.target_node_id,
             target_columns,
             unplaced_columns,
@@ -11373,6 +11385,8 @@ impl<'src> LowerCtx<'src> {
                     },
                 ),
             },
+            partitions,
+            partition_values,
             replace_into,
             by_name: ins.by_name_span.is_some(),
             overriding,
@@ -11695,7 +11709,7 @@ impl<'src> LowerCtx<'src> {
                     for row in parts.values_rows {
                         let mut lowered_row = Vec::with_capacity(row.len());
                         for expr in row {
-                            lowered_row.push(self.lower_expr(expr, None)?);
+                            lowered_row.push(self.lower_written_value(expr)?);
                         }
                         rows.push(lowered_row);
                     }
@@ -11751,7 +11765,7 @@ impl<'src> LowerCtx<'src> {
                 self.push_no_window_frame();
                 let lowered = (|| -> Result<(), LowerError> {
                     for (name, expr) in parts.set_assignments {
-                        row.push(self.lower_expr(expr, None)?);
+                        row.push(self.lower_written_value(expr)?);
                         columns.push(self.alloc_tuple_col(
                             parts.values_node_id,
                             span,
@@ -11810,7 +11824,7 @@ impl<'src> LowerCtx<'src> {
         self.with_proposed_row(|ctx| -> Result<(), LowerError> {
             for (col_name, val_expr) in &odku.assignments {
                 let id = ctx.alloc_synthetic(val_expr.span(), col_name.clone());
-                let val = ctx.lower_expr_no_aggs(val_expr, None)?;
+                let val = ctx.lower_written_value(val_expr)?;
                 let name = IdentKey::new_as(col_name, NameKind::Column);
                 ctx.note_written_by_name(target_node, id, name.clone());
                 ctx.note_written_of_target(target_node, id, name.clone());
@@ -11818,7 +11832,9 @@ impl<'src> LowerCtx<'src> {
                 assignments.push(Assignment {
                     written_node: target_node,
                     columns: vec![id],
+                    parts: vec![WrittenPart::Whole],
                     value: AssignedValue::Row(vec![val]),
+                    variables: Vec::new(),
                 });
             }
             Ok(())
@@ -11877,8 +11893,10 @@ impl<'src> LowerCtx<'src> {
         );
         self.note_declared_of_target(&listed, &target_columns, rep.target_node_id);
 
+        let (partitions, partition_values) = self.insert_partition(rep.partition.as_ref())?;
         Ok(RelPlan::Insert {
             target,
+            target_call: None,
             target_node: rep.target_node_id,
             target_columns,
             unplaced_columns: Vec::new(),
@@ -11887,6 +11905,8 @@ impl<'src> LowerCtx<'src> {
             source,
             on_conflict: None,
             overwrite: None,
+            partitions,
+            partition_values,
             replace_into: true,
             by_name: false,
             overriding: None,
@@ -11967,7 +11987,12 @@ impl<'src> LowerCtx<'src> {
                             // Each column a row assignment names takes its
                             // position of the value.
                             let mut columns = Vec::new();
+                            let mut parts = Vec::new();
                             for reference in assignment_targets(&a.column) {
+                                if assigns_a_variable(reference) {
+                                    continue;
+                                }
+                                parts.push(ctx.written_part(a, reference));
                                 // A column reference is named by its name:
                                 // `t.c` writes `c`.
                                 let span = match assigned_reference(reference) {
@@ -11991,7 +12016,9 @@ impl<'src> LowerCtx<'src> {
                             assignments.push(Assignment {
                                 written_node: target_node,
                                 columns,
+                                parts,
                                 value: value?,
+                                variables: assignment_variables(a),
                             });
                         }
                         match w.as_deref() {
@@ -12367,6 +12394,13 @@ impl<'src> LowerCtx<'src> {
                     .map_or_else(String::new, |a| a.as_str().to_string()),
             )
         });
+        let target_call = self.dml_target_call(target_ref)?;
+        if let Some(remote) = target_call
+            .as_ref()
+            .and_then(|call| super::dynamic_sql::remote_query_table(call, self.source))
+        {
+            target = remote;
+        }
         if let Some(name) = read_name(target_ref) {
             if !names_a_catalog_object(name.name_kind) {
                 self.uncatalogued_sources.insert(target_node);
@@ -12436,11 +12470,16 @@ impl<'src> LowerCtx<'src> {
                 let target_row = several.then(|| ctx.target_row_source()).flatten();
                 for a in &upd.set_assignments {
                     let mut columns = Vec::new();
+                    let mut parts = Vec::new();
                     let mut written_node = None;
                     // The columns named, where several tables are listed:
                     // each is of the source the assignment writes.
                     let mut named = Vec::new();
                     for reference in assignment_targets(&a.column) {
+                        if assigns_a_variable(reference) {
+                            continue;
+                        }
+                        parts.push(ctx.written_part(a, reference));
                         let (name, id) = ctx.bind_assignment_column(reference, a.span)?;
                         if several {
                             let holder = ctx.written_source(reference, target_row)?;
@@ -12462,7 +12501,9 @@ impl<'src> LowerCtx<'src> {
                     assignments.push(Assignment {
                         written_node,
                         columns,
+                        parts,
                         value,
+                        variables: assignment_variables(a),
                     });
                 }
                 Ok(())
@@ -12491,6 +12532,7 @@ impl<'src> LowerCtx<'src> {
 
         let top = self.lower_write_cap(
             upd.top.as_ref(),
+            upd.order_by.as_deref(),
             upd.limit.as_deref(),
             upd.limit_keyword_span,
         )?;
@@ -12524,13 +12566,16 @@ impl<'src> LowerCtx<'src> {
 
         Ok(RelPlan::Update {
             target,
+            target_call,
             target_node,
             target_read_columns: Vec::new(),
+            partitions: target_partitions(target_tr),
             only: target_tr.only_span,
             assignments,
             from,
             target_row,
             predicate,
+            current_of: upd.current_of.map(current_of),
             top,
             returning,
             output,
@@ -12626,6 +12671,13 @@ impl<'src> LowerCtx<'src> {
                 }
             }
         };
+        let target_call = self.dml_target_call(target_ref)?;
+        if let Some(remote) = target_call
+            .as_ref()
+            .and_then(|call| super::dynamic_sql::remote_query_table(call, self.source))
+        {
+            target = remote;
+        }
         self.name_dml_target(
             &target,
             written_as_one_name(read_name(written_ref)),
@@ -12753,6 +12805,7 @@ impl<'src> LowerCtx<'src> {
         };
         let top = self.lower_write_cap(
             del.top.as_ref(),
+            del.order_by.as_deref(),
             del.limit.as_deref(),
             del.limit_keyword_span,
         )?;
@@ -12786,12 +12839,16 @@ impl<'src> LowerCtx<'src> {
 
         Ok(RelPlan::Delete {
             target,
+            target_call,
             target_node,
             target_read_columns: Vec::new(),
+            partitions: target_partitions(target_tr),
+            only: target_tr.only_span,
             using,
             target_row,
             deleted_sources,
             predicate,
+            current_of: del.current_of.map(current_of),
             top,
             returning,
             output,
@@ -13007,6 +13064,11 @@ impl<'src> LowerCtx<'src> {
             target_node: mrg.target_node_id,
             target_read_columns: Vec::new(),
             only: mrg.only_span,
+            top: mrg
+                .top
+                .as_ref()
+                .map(|top| self.lower_dml_top(top))
+                .transpose()?,
             source: Box::new(source_plan),
             on,
             branches,
@@ -13241,7 +13303,12 @@ impl<'src> LowerCtx<'src> {
                 let result = (|| -> Result<(), LowerError> {
                     for a in assignments {
                         let mut columns = Vec::new();
+                        let mut parts = Vec::new();
                         for reference in assignment_targets(&a.column) {
+                            if assigns_a_variable(reference) {
+                                continue;
+                            }
+                            parts.push(self.written_part(a, reference));
                             let (name, id) = self.bind_assignment_column(reference, a.span)?;
                             self.note_target_written(reference, id, name, target_node);
                             columns.push(id);
@@ -13250,7 +13317,9 @@ impl<'src> LowerCtx<'src> {
                         out.push(Assignment {
                             written_node: target_node,
                             columns,
+                            parts,
                             value,
+                            variables: assignment_variables(a),
                         });
                     }
                     Ok(())
@@ -13272,6 +13341,7 @@ impl<'src> LowerCtx<'src> {
                     *update_span,
                     except,
                 ),
+                except: except.clone(),
             }),
             AstMergeActionKind::UpdateAllByName { update_span, .. } => {
                 Ok(MergeAction::UpdateAllByName {
@@ -13297,17 +13367,22 @@ impl<'src> LowerCtx<'src> {
                     *insert_span,
                     except,
                 ),
+                except: except.clone(),
             }),
             // The source row, in order, into the target's columns in
             // order: no column list, and the row's values not enumerated.
             AstMergeActionKind::InsertRow { .. } => Ok(MergeAction::Insert {
                 target_columns: Vec::new(),
                 values: Vec::new(),
+                from: super::plan::MergeInsertFrom::SourceRow,
+                overriding: None,
             }),
             // Every column its default: no value of the source is written.
             AstMergeActionKind::InsertDefaultValues { .. } => Ok(MergeAction::Insert {
                 target_columns: Vec::new(),
                 values: Vec::new(),
+                from: super::plan::MergeInsertFrom::Defaults,
+                overriding: None,
             }),
             AstMergeActionKind::InsertAllByName { insert_span, .. } => {
                 Ok(MergeAction::InsertAllByName {
@@ -13322,7 +13397,10 @@ impl<'src> LowerCtx<'src> {
                 })
             }
             AstMergeActionKind::InsertValues {
-                columns, values, ..
+                columns,
+                values,
+                overriding_span,
+                ..
             } => {
                 let mut target_columns: Vec<ColumnId> = Vec::with_capacity(columns.len());
                 for col_expr in columns {
@@ -13340,7 +13418,7 @@ impl<'src> LowerCtx<'src> {
                 self.push_no_window_frame();
                 let result = (|| -> Result<(), LowerError> {
                     for v in values {
-                        vals.push(self.lower_expr(v, None)?);
+                        vals.push(self.lower_written_value(v)?);
                     }
                     Ok(())
                 })();
@@ -13350,6 +13428,10 @@ impl<'src> LowerCtx<'src> {
                 Ok(MergeAction::Insert {
                     target_columns,
                     values: vals,
+                    from: super::plan::MergeInsertFrom::Values,
+                    overriding: overriding_span
+                        .and_then(|span| slice_span(self.source, span))
+                        .and_then(parse_overriding_value),
                 })
             }
         }
@@ -13443,7 +13525,7 @@ impl<'src> LowerCtx<'src> {
             .iter()
             .map(|row| {
                 row.iter()
-                    .map(|value| self.lower_expr(value, None))
+                    .map(|value| self.lower_written_value(value))
                     .collect::<Result<Vec<_>, _>>()
             })
             .collect();
@@ -14225,6 +14307,7 @@ impl<'src> LowerCtx<'src> {
         }
         Ok(RelPlan::Insert {
             target,
+            target_call: None,
             target_node,
             target_columns,
             unplaced_columns: Vec::new(),
@@ -14233,6 +14316,8 @@ impl<'src> LowerCtx<'src> {
             source,
             on_conflict: None,
             overwrite: None,
+            partitions: Vec::new(),
+            partition_values: Vec::new(),
             replace_into: false,
             by_name,
             overriding: None,
@@ -14404,10 +14489,12 @@ impl<'src> LowerCtx<'src> {
     }
 
     /// The cap on the rows an `UPDATE` or a `DELETE` writes: T-SQL's `TOP
-    /// (n) [PERCENT]`, else MySQL's trailing `LIMIT n`.
+    /// (n) [PERCENT]`, else MySQL's trailing `LIMIT n` with the `ORDER BY`
+    /// before it, whose keys read the target's row.
     fn lower_write_cap(
         &mut self,
         top: Option<&crate::ast::AstTop>,
+        order_by: Option<&crate::ast::AstOrderBy>,
         limit: Option<&AstExpr>,
         limit_keyword: Option<Span>,
     ) -> Result<Option<DmlTop>, LowerError> {
@@ -14419,10 +14506,31 @@ impl<'src> LowerCtx<'src> {
         };
         let count = self.lower_row_count(limit)?;
         let span = limit_keyword.map_or(count.span(), |keyword| merge_spans(keyword, count.span()));
+        let order_by = match order_by {
+            Some(order_by) => {
+                self.push_no_agg_frame();
+                self.push_no_window_frame();
+                let keys = self.with_target_row(TargetRow::AfterSources, |ctx| {
+                    order_by
+                        .items
+                        .iter()
+                        .map(|item| {
+                            let expr = ctx.lower_expr(&item.expr, None)?;
+                            Ok(ctx.sort_key(item, expr))
+                        })
+                        .collect::<Result<Vec<SortKey>, LowerError>>()
+                });
+                self.pop_no_window_frame();
+                self.pop_no_agg_frame();
+                keys?
+            }
+            None => Vec::new(),
+        };
         Ok(Some(DmlTop {
             count,
             percent: false,
             span,
+            order_by,
         }))
     }
 
@@ -14432,6 +14540,7 @@ impl<'src> LowerCtx<'src> {
             count,
             percent: top.percent_span.is_some(),
             span: top.span,
+            order_by: Vec::new(),
         })
     }
 
@@ -14580,8 +14689,14 @@ impl<'src> LowerCtx<'src> {
         };
         match (&column_ref.name.kind, &column_ref.qualifier) {
             (crate::ast::AstIdentifierKind::Variable, _) => false,
-            (crate::ast::AstIdentifierKind::Name, None) => true,
-            (crate::ast::AstIdentifierKind::Name, Some(qualifier)) => {
+            (
+                crate::ast::AstIdentifierKind::Name | crate::ast::AstIdentifierKind::Default,
+                None,
+            ) => true,
+            (
+                crate::ast::AstIdentifierKind::Name | crate::ast::AstIdentifierKind::Default,
+                Some(qualifier),
+            ) => {
                 let read_under = self.qualifier_alias(qualifier.span);
                 match self.qualified_source(&read_under) {
                     Some((depth, node)) => {
@@ -14599,6 +14714,17 @@ impl<'src> LowerCtx<'src> {
     /// `alias.col.field…` where the first part names the target or the
     /// source that is its row.
     fn field_written_column(&self, column_ref: &crate::ast::AstColumnRef) -> Option<String> {
+        self.written_field_path(column_ref)
+            .map(|(column, _)| column)
+    }
+
+    /// The column a reference that writes a field of one names, and the
+    /// path below it (`o.shipping.city`: `shipping`, `[city]`); `None`
+    /// where the reference is no field of a column.
+    fn written_field_path(
+        &self,
+        column_ref: &crate::ast::AstColumnRef,
+    ) -> Option<(String, Vec<String>)> {
         let qualifier = column_ref.qualifier.as_ref()?;
         if self
             .qualified_source(&self.qualifier_alias(qualifier.span))
@@ -14616,10 +14742,46 @@ impl<'src> LowerCtx<'src> {
                             || Some(node) == self.target_row_source())
                 })
         };
+        let field = slice_span(self.source, column_ref.name.span)?.to_string();
+        let path = |below: &[String]| below.iter().cloned().chain([field.clone()]).collect();
         match parts.as_slice() {
-            [first, column, ..] if names_target(first) => Some(column.clone()),
-            [column, ..] if !column.is_empty() => Some(column.clone()),
+            [first, column, below @ ..] if names_target(first) => {
+                Some((column.clone(), path(below)))
+            }
+            [column, below @ ..] if !column.is_empty() => Some((column.clone(), path(below))),
             [..] => None,
+        }
+    }
+
+    /// The part of its column the assignment `a` sets through `reference`:
+    /// a T-SQL mutator's slice or method, a field path, else the whole.
+    fn written_part(&self, a: &crate::ast::AstSetAssignment, reference: &AstExpr) -> WrittenPart {
+        if a.equals_span.is_none() {
+            // `col.Method(…)`, or a call whose name is `col.Method`: the
+            // method is the name's last part.
+            let method = if let AstExpr::MethodCall {
+                method_name_span, ..
+            } = a.value.as_ref()
+            {
+                slice_span(self.source, *method_name_span).map(str::to_string)
+            } else if let AstExpr::FunctionCall { func_name, .. } = a.value.as_ref() {
+                slice_span(self.source, func_name.span)
+                    .and_then(|name| split_object_ref(name).pop())
+            } else {
+                None
+            };
+            if let Some(method) = method {
+                return match method.eq_ignore_ascii_case("WRITE") {
+                    true => WrittenPart::Slice,
+                    false => WrittenPart::Method(method),
+                };
+            }
+        }
+        match assigned_reference(reference) {
+            Some(AstExpr::Ident { column_ref, .. }) => self
+                .written_field_path(column_ref)
+                .map_or(WrittenPart::Whole, |(_, path)| WrittenPart::Field(path)),
+            Some(_) | None => WrittenPart::Whole,
         }
     }
 
@@ -14937,7 +15099,7 @@ impl<'src> LowerCtx<'src> {
             if let Some(elements) = value.row_elements(self.source) {
                 let mut row = Vec::with_capacity(elements.len());
                 for element in elements {
-                    row.push(self.lower_expr(element, None)?);
+                    row.push(self.lower_written_value(element)?);
                 }
                 return Ok(AssignedValue::Row(row));
             }
@@ -14952,7 +15114,63 @@ impl<'src> LowerCtx<'src> {
                 });
             }
         }
-        Ok(AssignedValue::Row(vec![self.lower_expr(value, None)?]))
+        Ok(AssignedValue::Row(vec![self.lower_written_value(value)?]))
+    }
+
+    /// The call of a DML target that is a table function (`UPDATE
+    /// OPENQUERY(srv, 'q') SET …`), lowered; `None` for any other target.
+    fn dml_target_call(&mut self, target: &AstTableRef) -> Result<Option<ScalarExpr>, LowerError> {
+        if let crate::ast::AstTableSource::TableFunction(function) = &target.source {
+            if let Some(call) = &function.call {
+                return self.lower_expr(call, None).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    /// An `INSERT`'s `PARTITION ( … )` items: partition names, or, where
+    /// the dialect reads them as partition columns, each with its value.
+    fn insert_partition(
+        &mut self,
+        clause: Option<&crate::ast::AstInsertPartition>,
+    ) -> Result<(Vec<Span>, Vec<super::plan::PartitionValue>), LowerError> {
+        let Some(clause) = clause else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        if !super::normalize::dialect_in_force().insert_partition_names_columns() {
+            return Ok((
+                clause.items.iter().map(|item| item.name).collect(),
+                Vec::new(),
+            ));
+        }
+        let mut values = Vec::with_capacity(clause.items.len());
+        for item in &clause.items {
+            let value = match &item.value {
+                Some(value) => Some(self.lower_expr(value, None)?),
+                None => None,
+            };
+            values.push(super::plan::PartitionValue {
+                column: item.name,
+                value,
+            });
+        }
+        Ok((Vec::new(), values))
+    }
+
+    /// `expr` where a value is written to a column: the keyword `DEFAULT`
+    /// is the column's default, anything else the expression.
+    fn lower_written_value(&mut self, expr: &AstExpr) -> Result<ScalarExpr, LowerError> {
+        if let AstExpr::Ident { column_ref, .. } = expr {
+            if column_ref.qualifier.is_none()
+                && matches!(column_ref.name.kind, crate::ast::AstIdentifierKind::Default)
+            {
+                return Ok(ScalarExpr::Lit {
+                    value: Lit::Default,
+                    span: column_ref.name.span,
+                });
+            }
+        }
+        self.lower_expr(expr, None)
     }
 
     // ── FROM items and joins ────────────────────────────────────────────
@@ -16620,12 +16838,16 @@ impl<'src> LowerCtx<'src> {
         });
         Ok(RelPlan::Delete {
             target,
+            target_call: None,
             target_node: receive.queue_written,
             target_read_columns: Vec::new(),
+            partitions: Vec::new(),
+            only: None,
             using: Some(Box::new(scan)),
             target_row: Some(queue.node_id),
             deleted_sources: Vec::new(),
             predicate,
+            current_of: None,
             top,
             returning: None,
             output,
@@ -23846,7 +24068,8 @@ impl<'src> LowerCtx<'src> {
         // variable.
         let marked = match cref.name.kind {
             crate::ast::AstIdentifierKind::Variable => cref.qualifier.is_none(),
-            crate::ast::AstIdentifierKind::Name => false,
+            // A column named `default`, where no value goes.
+            crate::ast::AstIdentifierKind::Name | crate::ast::AstIdentifierKind::Default => false,
         };
         if marked {
             return ScalarExpr::Lit {
@@ -26618,6 +26841,47 @@ fn assigned_reference(target: &AstExpr) -> Option<&AstExpr> {
     matches!(target, AstExpr::Ident { .. }).then_some(target)
 }
 
+/// The partitions a DML target's `PARTITION ( … )` names (MySQL).
+fn target_partitions(target: &AstTableRef) -> Vec<Span> {
+    target
+        .partition_selection
+        .as_ref()
+        .map(|selection| selection.partition_name_spans.clone())
+        .unwrap_or_default()
+}
+
+/// The variables the assignment `a` sets: `@v` of `SET @v = …` and of `SET
+/// @v = column = …`, by the names as written.
+fn assignment_variables(a: &crate::ast::AstSetAssignment) -> Vec<Span> {
+    let mut variables = super::dynamic_sql::set_assignment_variables(a);
+    if let Some(variable) = &a.variable {
+        if let Some(AstExpr::Ident { column_ref, .. }) = assigned_reference(&variable.target) {
+            variables.push(column_ref.name.span);
+        }
+    }
+    variables
+}
+
+/// The plan's form of `WHERE CURRENT OF [GLOBAL] cursor`.
+fn current_of(written: crate::ast::AstCurrentOf) -> super::plan::CurrentOf {
+    super::plan::CurrentOf {
+        cursor: written.cursor,
+        global: written.global.is_some(),
+        span: written.span,
+    }
+}
+
+/// Whether the assignment target `target` is a variable (T-SQL `SET @v =
+/// …` in an `UPDATE` or a `MERGE`): it writes no column of the target.
+fn assigns_a_variable(target: &AstExpr) -> bool {
+    matches!(
+        assigned_reference(target),
+        Some(AstExpr::Ident { column_ref, .. })
+            if column_ref.qualifier.is_none()
+                && matches!(column_ref.name.kind, crate::ast::AstIdentifierKind::Variable)
+    )
+}
+
 /// Whether the assignment target `target` names a column: a name, not a
 /// variable.
 fn assigns_a_column(target: &AstExpr) -> bool {
@@ -26701,7 +26965,8 @@ fn table_of_named_item(written: &TableRef, read: &TableRef) -> TableRef {
                 | crate::context::node_metadata::UnknownName::TableStage
                 | crate::context::node_metadata::UnknownName::UserStage
                 | crate::context::node_metadata::UnknownName::Location
-                | crate::context::node_metadata::UnknownName::StatementResult { .. },
+                | crate::context::node_metadata::UnknownName::StatementResult { .. }
+                | crate::context::node_metadata::UnknownName::RemoteQuery,
             ) => written.unknown.clone(),
             Some(crate::context::node_metadata::UnknownName::SessionParts(_)) | None => {
                 read.unknown.clone()
@@ -33454,8 +33719,8 @@ mod tests {
         };
         let [MergeBranch {
             action:
-                MergeAction::UpdateSetStar { columns }
-                | MergeAction::InsertStar { columns }
+                MergeAction::UpdateSetStar { columns, .. }
+                | MergeAction::InsertStar { columns, .. }
                 | MergeAction::UpdateAllByName { columns }
                 | MergeAction::InsertAllByName { columns },
             ..

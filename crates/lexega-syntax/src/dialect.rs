@@ -4552,6 +4552,13 @@ pub trait Dialect: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether an item of that `PARTITION ( … )` clause names a partition
+    /// column, with the value the inserted rows take there where `= value`
+    /// is written (Databricks), rather than a partition (MySQL).
+    fn insert_partition_names_columns(&self) -> bool {
+        false
+    }
+
     /// Whether `INSERT INTO` / `INSERT OVERWRITE` may write `TABLE` before
     /// the target, and `INSERT OVERWRITE` names its target without `INTO`
     /// (Databricks: `INSERT OVERWRITE [TABLE] t …`).
@@ -7744,6 +7751,9 @@ impl Dialect for DatabricksDialect {
     }
     fn supports_insert_partition_clause(&self) -> bool {
         true // INSERT { INTO | OVERWRITE } [TABLE] t PARTITION (k [= v], …)
+    }
+    fn insert_partition_names_columns(&self) -> bool {
+        true // PARTITION (region = 'emea', dt): partition columns
     }
     fn supports_insert_table_keyword(&self) -> bool {
         true // INSERT { INTO | OVERWRITE } [TABLE] t

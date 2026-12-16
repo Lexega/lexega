@@ -46,6 +46,57 @@ impl ActionText {
     }
 }
 
+/// A word of a constraint's state ([`Parser::read_constraint_state`]).
+#[derive(Clone, Copy)]
+enum StateWord {
+    Deferrable(bool),
+    InitiallyDeferred(bool),
+    Enforced(bool),
+    Validated(bool),
+    NoInherit,
+    Enabled(bool),
+    Rely(bool),
+}
+
+/// A key constraint as [`Parser::read_key_constraint`] reads it.
+#[derive(Default)]
+pub(crate) struct KeyRead {
+    /// The index past it.
+    pub(crate) end: usize,
+    /// The index's name (MySQL `UNIQUE KEY name (…)`).
+    pub(crate) name: Option<Span>,
+    pub(crate) columns: Vec<Span>,
+    pub(crate) index: crate::ast::AstKeyIndex,
+    /// The `(` of its `WITH (…)` index options.
+    pub(crate) options: Option<usize>,
+    pub(crate) state: crate::ast::AstConstraintState,
+}
+
+/// A foreign key's `REFERENCES …` and what follows it, as
+/// [`Parser::read_foreign_key_tail`] reads it.
+#[derive(Default)]
+pub(crate) struct ForeignKeyTail {
+    /// The index past it.
+    pub(crate) end: usize,
+    /// Where the referenced table's name starts.
+    pub(crate) table_at: usize,
+    pub(crate) columns: Vec<Span>,
+    pub(crate) match_kind: Option<crate::ast::AstForeignKeyMatch>,
+    pub(crate) on_delete: Option<crate::ast::AstReferentialAction>,
+    pub(crate) on_update: Option<crate::ast::AstReferentialAction>,
+    pub(crate) state: crate::ast::AstConstraintState,
+}
+
+/// A table constraint's body, past its name, as
+/// [`Parser::read_constraint_body`] reads it.
+struct ConstraintBody {
+    end: usize,
+    /// A name the body gives itself (MySQL's `UNIQUE KEY name`).
+    name: Option<Span>,
+    kind: crate::ast::AstConstraintKind,
+    state: crate::ast::AstConstraintState,
+}
+
 /// What the next item of a list of `ALTER TABLE` actions is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListItem {
@@ -825,7 +876,8 @@ impl<'a> Parser<'a> {
         if constraint_span.is_some() || add_span.is_none() {
             self.record_constraint_default_secrets(first, self.idx);
         }
-        let read_to = self.table_constraint_end(first);
+        let read = self.read_table_constraint(first);
+        let read_to = read.as_ref().map(|(past, _)| *past);
         let (end, unread) = match read_to {
             Some(past) => {
                 self.leave_at_action_end(past)?;
@@ -844,7 +896,7 @@ impl<'a> Parser<'a> {
                 }),
             ),
         };
-        let details = self.parse_constraint_details(first, self.idx);
+        let details = read.map(|(_, details)| details);
         let expressions = self.constraint_expressions(first, self.idx);
         let default_span = self.constraint_default(first, self.idx);
         Ok(AstAlterTableActionKind::AddConstraint {
@@ -2172,19 +2224,23 @@ impl<'a> Parser<'a> {
         end
     }
 
-    /// The index past the parenthesized condition at `i`; `None` where the
-    /// parentheses do not hold one expression.
-    pub(crate) fn condition_end(&mut self, i: usize) -> Option<usize> {
+    /// The parenthesized condition at `i`, and the index past it; `None`
+    /// where the parentheses do not hold one expression.
+    pub(crate) fn condition_at(&mut self, i: usize) -> Option<(usize, crate::ast::AstExpr)> {
         let past = self.parens_end(i)?;
-        self.expr_of_tokens(i + 1, past - 1)?;
-        Some(past)
+        let condition = self.expr_of_tokens(i + 1, past - 1)?;
+        Some((past, condition))
     }
 
     /// The index past an `EXCLUDE` element at `i`: `expression [COLLATE
     /// collation] [opclass [(parameters)]] [ASC | DESC] [NULLS {FIRST |
     /// LAST}] WITH operator`.
-    fn exclusion_element_end(&mut self, i: usize) -> Option<usize> {
+    fn exclusion_element_at(
+        &mut self,
+        i: usize,
+    ) -> Option<(usize, crate::ast::AstExclusionElement)> {
         let k = self.expr_end(i)?;
+        let expr = self.expr_of_tokens(i, k)?;
         let k = self
             .words_end(k, &["COLLATE"])
             .and_then(|at| self.object_name_end(at))
@@ -2205,14 +2261,18 @@ impl<'a> Parser<'a> {
             .any_words_end(k, &[&["NULLS", "FIRST"], &["NULLS", "LAST"]])
             .unwrap_or(k);
         let k = self.words_end(k, &["WITH"])?;
-        if let Some(at) = self.words_end(k, &["OPERATOR"]) {
-            return self.parens_end(at);
-        }
-        let operators = self.tokens[k.min(self.tokens.len())..]
-            .iter()
-            .take_while(|t| matches!(t.kind, TokenKind::Operator(_)))
-            .count();
-        (operators > 0).then_some(k + operators)
+        let past = match self.words_end(k, &["OPERATOR"]) {
+            Some(at) => self.parens_end(at)?,
+            None => {
+                let operators = self.tokens[k.min(self.tokens.len())..]
+                    .iter()
+                    .take_while(|t| matches!(t.kind, TokenKind::Operator(_)))
+                    .count();
+                (operators > 0).then_some(k + operators)?
+            }
+        };
+        let operator = self.tokens_span(k, past)?;
+        Some((past, crate::ast::AstExclusionElement { expr, operator }))
     }
 
     /// The index past the operation on part of a column at `i`; past its
@@ -2367,63 +2427,109 @@ impl<'a> Parser<'a> {
             .and_then(|k| self.parens_end(k))
     }
 
-    /// The index past the options of a constraint from `i` on. T-SQL's
-    /// `ENABLE TRIGGER` and `DISABLE TRIGGER` there are statements.
+    /// The index past the options of a constraint from `i` on
+    /// ([`Self::read_constraint_state`]).
     pub(crate) fn constraint_options_end(&self, i: usize) -> usize {
-        const OPTIONS: &[&[&str]] = &[
-            &["NOT", "DEFERRABLE"],
-            &["DEFERRABLE"],
-            &["INITIALLY", "DEFERRED"],
-            &["INITIALLY", "IMMEDIATE"],
-            &["NOT", "ENFORCED"],
-            &["ENFORCED"],
-            &["NOT", "VALID"],
-            &["NO", "INHERIT"],
-            &["ENABLE"],
-            &["DISABLE"],
-            &["VALIDATE"],
-            &["NOVALIDATE"],
-            &["RELY"],
-            &["NORELY"],
+        self.read_constraint_state(i, &mut crate::ast::AstConstraintState::default())
+    }
+
+    /// Reads the options of a constraint from `i` on into `state`: the index
+    /// past them. T-SQL's `ENABLE TRIGGER` and `DISABLE TRIGGER` there are
+    /// statements.
+    pub(crate) fn read_constraint_state(
+        &self,
+        i: usize,
+        state: &mut crate::ast::AstConstraintState,
+    ) -> usize {
+        use StateWord as W;
+        const OPTIONS: &[(&[&str], StateWord)] = &[
+            (&["NOT", "DEFERRABLE"], W::Deferrable(false)),
+            (&["DEFERRABLE"], W::Deferrable(true)),
+            (&["INITIALLY", "DEFERRED"], W::InitiallyDeferred(true)),
+            (&["INITIALLY", "IMMEDIATE"], W::InitiallyDeferred(false)),
+            (&["NOT", "ENFORCED"], W::Enforced(false)),
+            (&["ENFORCED"], W::Enforced(true)),
+            (&["NOT", "VALID"], W::Validated(false)),
+            (&["NO", "INHERIT"], W::NoInherit),
+            (&["ENABLE"], W::Enabled(true)),
+            (&["DISABLE"], W::Enabled(false)),
+            (&["VALIDATE"], W::Validated(true)),
+            (&["NOVALIDATE"], W::Validated(false)),
+            (&["RELY"], W::Rely(true)),
+            (&["NORELY"], W::Rely(false)),
         ];
         let mut k = i;
         loop {
             let comment = self
                 .words_end(k, &["COMMENT"])
-                .and_then(|at| self.literal_end(at));
-            let option = self
-                .any_words_end(k, OPTIONS)
-                .filter(|&next| !self.word_at(next, "TRIGGER"));
-            match comment.or(option) {
-                Some(next) => k = next,
-                None => return k,
+                .and_then(|at| Some((self.literal_end(at)?, at)));
+            if let Some((next, at)) = comment {
+                state.comment = self.tokens_span(at, next);
+                k = next;
+                continue;
             }
+            let option = OPTIONS.iter().find_map(|(words, word)| {
+                self.words_end(k, words)
+                    .filter(|&next| !self.word_at(next, "TRIGGER"))
+                    .map(|next| (next, *word))
+            });
+            let Some((next, word)) = option else {
+                return k;
+            };
+            match word {
+                W::Deferrable(on) => state.deferrable = Some(on),
+                W::InitiallyDeferred(on) => state.initially_deferred = Some(on),
+                W::Enforced(on) => state.enforced = Some(on),
+                W::Validated(on) => state.validated = Some(on),
+                W::NoInherit => state.no_inherit = true,
+                W::Enabled(on) => state.enabled = Some(on),
+                W::Rely(on) => state.rely = Some(on),
+            }
+            k = next;
         }
     }
 
     /// The index past MySQL's options of an index from `i` on.
     fn index_options_end(&self, i: usize) -> usize {
+        self.read_index_options(
+            i,
+            &mut crate::ast::AstKeyIndex::default(),
+            &mut crate::ast::AstConstraintState::default(),
+        )
+    }
+
+    /// Reads MySQL's options of an index from `i` on: its `USING` method into
+    /// `index`, its `COMMENT` into `state`; the index past them.
+    fn read_index_options(
+        &self,
+        i: usize,
+        index: &mut crate::ast::AstKeyIndex,
+        state: &mut crate::ast::AstConstraintState,
+    ) -> usize {
         let mut k = i;
         loop {
-            let flag = self.any_words_end(
-                k,
-                &[
-                    &["VISIBLE"],
-                    &["INVISIBLE"],
-                    &["USING", "BTREE"],
-                    &["USING", "HASH"],
-                ],
-            );
+            if let Some(at) = self.words_end(k, &["USING"]) {
+                if let Some(next) = self.any_words_end(at, &[&["BTREE"], &["HASH"]]) {
+                    index.method = self.tokens_span(at, next);
+                    k = next;
+                    continue;
+                }
+            }
+            if let Some(at) = self.words_end(k, &["COMMENT"]) {
+                if let Some(next) = self.literal_end(at) {
+                    state.comment = self.tokens_span(at, next);
+                    k = next;
+                    continue;
+                }
+            }
+            let flag = self.any_words_end(k, &[&["VISIBLE"], &["INVISIBLE"]]);
             let size = self
                 .words_end(k, &["KEY_BLOCK_SIZE"])
                 .and_then(|at| self.eq_value_end(at).or_else(|| self.number_end(at)));
             let parser = self
                 .words_end(k, &["WITH", "PARSER"])
                 .and_then(|at| self.object_name_end(at));
-            let comment = self
-                .words_end(k, &["COMMENT"])
-                .and_then(|at| self.literal_end(at));
-            match flag.or(size).or(parser).or(comment) {
+            match flag.or(size).or(parser) {
                 Some(next) => k = next,
                 None => return k,
             }
@@ -2432,46 +2538,84 @@ impl<'a> Parser<'a> {
 
     /// The index past what follows `ADD {PRIMARY KEY | UNIQUE}` at `i`.
     fn key_constraint_end(&self, i: usize) -> Option<usize> {
-        self.key_constraint_at(i).map(|(end, _)| end)
+        self.read_key_constraint(i).map(|key| key.end)
     }
 
-    /// [`Self::key_constraint_end`], and the `(` of the key's index options
-    /// (`WITH (…)`) where they are written.
-    fn key_constraint_at(&self, i: usize) -> Option<(usize, Option<usize>)> {
+    /// What follows `{PRIMARY KEY | UNIQUE}` at `i` in a table constraint:
+    /// its index, its columns, the `(` of its index options (`WITH (…)`)
+    /// where they are written, its state, and the index past it all.
+    pub(crate) fn read_key_constraint(&self, i: usize) -> Option<KeyRead> {
+        let mut key = KeyRead::default();
         // PostgreSQL `USING INDEX name`.
         if let Some(k) = self.words_end(i, &["USING", "INDEX"]) {
-            return self
-                .object_name_end(k)
-                .map(|k| (self.constraint_options_end(k), None));
+            let k = self.object_name_end(k)?;
+            key.end = self.read_constraint_state(k, &mut key.state);
+            return Some(key);
         }
-        let k = self
-            .any_words_end(
-                i,
-                &[
-                    &["NULLS", "NOT", "DISTINCT"],
-                    &["NULLS", "DISTINCT"],
-                    &["CLUSTERED"],
-                    &["NONCLUSTERED", "HASH"],
-                    &["NONCLUSTERED"],
-                    &["INDEX"],
-                    &["KEY"],
-                ],
-            )
-            .unwrap_or(i);
-        let using = |k: usize| self.any_words_end(k, &[&["USING", "BTREE"], &["USING", "HASH"]]);
-        let k = match using(k) {
+        let k = self.read_key_index_word(i, &mut key.index).unwrap_or(i);
+        let k = match self.key_using_at(k, &mut key.index) {
             Some(k) => k,
             None => {
-                let k = self.object_name_end(k).unwrap_or(k);
-                using(k).unwrap_or(k)
+                let named = self.object_name_end(k);
+                if let Some(past) = named {
+                    key.name = self.tokens_span(k, past);
+                }
+                let k = named.unwrap_or(k);
+                self.key_using_at(k, &mut key.index).unwrap_or(k)
             }
         };
-        let (k, options) = self.index_parameters_at(self.parens_end(k)?);
+        let past = self.parens_end(k)?;
+        let list = self.constraint_columns_at(k, past);
+        key.columns = list.columns;
+        key.index.timeseries = list.timeseries;
+        let (k, options) = self.index_parameters_at(past);
+        key.options = options;
         let k = self.filegroup_end(k).unwrap_or(k);
-        Some((
-            self.constraint_options_end(self.index_options_end(k)),
-            options,
-        ))
+        let k = self.read_index_options(k, &mut key.index, &mut key.state);
+        key.end = self.read_constraint_state(k, &mut key.state);
+        Some(key)
+    }
+
+    /// Reads the word that says which index holds a key, at `i`: `NULLS
+    /// [NOT] DISTINCT`, `[NON]CLUSTERED [HASH]`, `INDEX`, `KEY`; the index
+    /// past it.
+    pub(crate) fn read_key_index_word(
+        &self,
+        i: usize,
+        index: &mut crate::ast::AstKeyIndex,
+    ) -> Option<usize> {
+        if let Some(k) = self.words_end(i, &["NULLS", "NOT", "DISTINCT"]) {
+            index.nulls_distinct = Some(false);
+            return Some(k);
+        }
+        if let Some(k) = self.words_end(i, &["NULLS", "DISTINCT"]) {
+            index.nulls_distinct = Some(true);
+            return Some(k);
+        }
+        if let Some(k) = self.words_end(i, &["CLUSTERED"]) {
+            index.clustered = Some(true);
+            return Some(k);
+        }
+        if let Some(k) = self.words_end(i, &["NONCLUSTERED"]) {
+            index.clustered = Some(false);
+            return Some(match self.words_end(k, &["HASH"]) {
+                Some(past) => {
+                    index.method = self.tokens_span(k, past);
+                    past
+                }
+                None => k,
+            });
+        }
+        self.any_words_end(i, &[&["INDEX"], &["KEY"]])
+    }
+
+    /// Reads a key's `USING {BTREE | HASH}` at `i` into `index`: the index
+    /// past it.
+    fn key_using_at(&self, i: usize, index: &mut crate::ast::AstKeyIndex) -> Option<usize> {
+        let at = self.words_end(i, &["USING"])?;
+        let past = self.any_words_end(at, &[&["BTREE"], &["HASH"]])?;
+        index.method = self.tokens_span(at, past);
+        Some(past)
     }
 
     /// The entries of the index options (`WITH (…)`) of the table key
@@ -2484,7 +2628,7 @@ impl<'a> Parser<'a> {
             .flatten()
             .find_map(|at| {
                 let k = self.any_words_end(at, &[&["PRIMARY", "KEY"], &["UNIQUE"]])?;
-                self.key_constraint_at(k).map(|(_, options)| options)
+                self.read_key_constraint(k).map(|key| key.options)
             })
             .flatten();
         match open {
@@ -2525,10 +2669,31 @@ impl<'a> Parser<'a> {
     /// EXISTS] [name]]` and what it constrains, where its syntax ends.
     /// `None` where it is not written so.
     pub(crate) fn table_constraint_end(&mut self, i: usize) -> Option<usize> {
+        self.read_table_constraint(i).map(|(end, _)| end)
+    }
+
+    /// [`Self::table_constraint_end`], and the constraint.
+    pub(crate) fn read_table_constraint(
+        &mut self,
+        i: usize,
+    ) -> Option<(usize, crate::ast::AstConstraintDetails)> {
         let [named, unnamed] = self.constraint_body_starts(i);
-        named
-            .and_then(|body| self.constraint_body_end(body))
-            .or_else(|| unnamed.and_then(|body| self.constraint_body_end(body)))
+        let (at, body) = named
+            .and_then(|at| Some((at, self.read_constraint_body(at)?)))
+            .or_else(|| unnamed.and_then(|at| Some((at, self.read_constraint_body(at)?))))?;
+        // The name between `CONSTRAINT [IF NOT EXISTS]` and the body.
+        let written = self
+            .words_end(i, &["CONSTRAINT"])
+            .map(|k| self.words_end(k, &["IF", "NOT", "EXISTS"]).unwrap_or(k))
+            .and_then(|from| self.tokens_span(from, at));
+        let details = crate::ast::AstConstraintDetails {
+            node_id: self.id_gen.next(),
+            name: body.name.or(written),
+            kind: body.kind,
+            state: body.state,
+            span: self.tokens_span(i, body.end)?,
+        };
+        Some((body.end, details))
     }
 
     /// Where the body of the table constraint at `i` starts: past its
@@ -2542,48 +2707,106 @@ impl<'a> Parser<'a> {
         [self.object_name_end(k), Some(k)]
     }
 
-    /// [`Self::table_constraint_end`] past the constraint's name.
-    fn constraint_body_end(&mut self, i: usize) -> Option<usize> {
-        if let Some(k) = self.any_words_end(i, &[&["PRIMARY", "KEY"], &["UNIQUE"]]) {
-            return self.key_constraint_end(k);
+    /// The body of a table constraint at `i`, past its name.
+    fn read_constraint_body(&mut self, i: usize) -> Option<ConstraintBody> {
+        use crate::ast::AstConstraintKind as K;
+        let body = |end, kind, state| ConstraintBody {
+            end,
+            name: None,
+            kind,
+            state,
+        };
+        if let Some(k) = self.words_end(i, &["PRIMARY", "KEY"]) {
+            let key = self.read_key_constraint(k)?;
+            let kind = K::PrimaryKey {
+                columns: key.columns,
+                index: key.index,
+            };
+            return Some(body(key.end, kind, key.state));
+        }
+        if let Some(k) = self.words_end(i, &["UNIQUE"]) {
+            let key = self.read_key_constraint(k)?;
+            let kind = K::Unique {
+                columns: key.columns,
+                index: key.index,
+            };
+            return Some(ConstraintBody {
+                name: key.name,
+                ..body(key.end, kind, key.state)
+            });
         }
         if let Some(k) = self.words_end(i, &["FOREIGN", "KEY"]) {
             // MySQL's may name its index.
-            let columns = self
-                .parens_end(k)
-                .or_else(|| self.parens_end(self.object_name_end(k)?))?;
-            return self.foreign_key_end(columns);
+            let open = match self.parens_end(k) {
+                Some(_) => k,
+                None => self.object_name_end(k)?,
+            };
+            let past = self.parens_end(open)?;
+            let columns = self.constraint_columns_at(open, past).columns;
+            let tail = self.read_foreign_key_tail(past)?;
+            let (_, references_table) = self.object_ref_at(tail.table_at, self.id_gen.next())?;
+            let kind = K::ForeignKey {
+                columns,
+                references_table,
+                references_columns: tail.columns,
+                match_kind: tail.match_kind,
+                on_delete: tail.on_delete,
+                on_update: tail.on_update,
+            };
+            return Some(body(tail.end, kind, tail.state));
         }
         if let Some(k) = self.words_end(i, &["CHECK"]) {
-            let k = self
-                .words_end(k, &["NOT", "FOR", "REPLICATION"])
-                .unwrap_or(k);
-            return self
-                .condition_end(k)
-                .map(|k| self.constraint_options_end(k));
+            let mut state = crate::ast::AstConstraintState::default();
+            let k = match self.words_end(k, &["NOT", "FOR", "REPLICATION"]) {
+                Some(past) => {
+                    state.not_for_replication = true;
+                    past
+                }
+                None => k,
+            };
+            let (past, condition) = self.condition_at(k)?;
+            let end = self.read_constraint_state(past, &mut state);
+            let kind = K::Check {
+                condition: Some(Box::new(condition)),
+            };
+            return Some(body(end, kind, state));
         }
         if let Some(k) = self.words_end(i, &["DEFAULT"]) {
             let column = (k..self.tokens.len())
                 .take_while(|&at| !ends_statement(&self.tokens[at]))
                 .find(|&at| self.word_at(at, "FOR"))?;
-            self.expr_of_tokens(k, column)?;
-            let k = self.object_name_end(column + 1)?;
-            return Some(self.words_end(k, &["WITH", "VALUES"]).unwrap_or(k));
+            let value = self.expr_of_tokens(k, column)?;
+            let named = self.object_name_end(column + 1)?;
+            let end = self.words_end(named, &["WITH", "VALUES"]).unwrap_or(named);
+            let kind = K::Default {
+                value: Some(Box::new(value)),
+                column: self.tokens_span(column + 1, named),
+            };
+            return Some(body(end, kind, crate::ast::AstConstraintState::default()));
         }
         if let Some(k) = self.words_end(i, &["NOT", "NULL"]) {
-            return self
-                .object_name_end(k)
-                .map(|k| self.constraint_options_end(k));
+            let named = self.object_name_end(k)?;
+            let mut state = crate::ast::AstConstraintState::default();
+            let end = self.read_constraint_state(named, &mut state);
+            let kind = K::NotNull {
+                column: self.tokens_span(k, named),
+            };
+            return Some(body(end, kind, state));
         }
         if let Some(k) = self.words_end(i, &["EXCLUDE"]) {
-            let k = self
-                .words_end(k, &["USING"])
-                .and_then(|at| self.object_name_end(at))
-                .unwrap_or(k);
+            let (k, method) = match self.words_end(k, &["USING"]) {
+                Some(at) => {
+                    let past = self.object_name_end(at)?;
+                    (past, self.tokens_span(at, past))
+                }
+                None => (k, None),
+            };
             let close = self.parens_end(k)? - 1;
+            let mut elements = Vec::new();
             let mut from = k + 1;
             loop {
-                let past = self.exclusion_element_end(from)?;
+                let (past, element) = self.exclusion_element_at(from)?;
+                elements.push(element);
                 if past == close {
                     break;
                 }
@@ -2596,71 +2819,135 @@ impl<'a> Parser<'a> {
                 from = past + 1;
             }
             let k = self.index_parameters_end(close + 1);
-            let k = self
-                .words_end(k, &["WHERE"])
-                .and_then(|at| self.condition_end(at))
-                .unwrap_or(k);
-            return Some(self.constraint_options_end(k));
+            let (k, predicate) = match self.words_end(k, &["WHERE"]) {
+                Some(at) => match self.condition_at(at) {
+                    Some((past, predicate)) => (past, Some(Box::new(predicate))),
+                    None => (k, None),
+                },
+                None => (k, None),
+            };
+            let mut state = crate::ast::AstConstraintState::default();
+            let end = self.read_constraint_state(k, &mut state);
+            let kind = K::Exclude {
+                method,
+                elements,
+                predicate,
+            };
+            return Some(body(end, kind, state));
         }
         if let Some(k) = self.words_end(i, &["CONNECTION"]) {
-            let k = self.parens_end(k)?;
-            return Some(
-                self.words_end(k, &["ON", "DELETE"])
-                    .and_then(|at| self.referential_action_end(at))
-                    .unwrap_or(k),
-            );
+            let past = self.parens_end(k)?;
+            let edges = self.connection_edges(k + 1, past - 1)?;
+            let (end, on_delete) = match self
+                .words_end(past, &["ON", "DELETE"])
+                .and_then(|at| self.referential_action_at(at))
+            {
+                Some((end, action)) => (end, Some(action)),
+                None => (past, None),
+            };
+            let kind = K::Connection { edges, on_delete };
+            return Some(body(end, kind, crate::ast::AstConstraintState::default()));
         }
-        let k = self.condition_end(self.words_end(i, &["EXPECT"])?)?;
-        Some(
-            self.any_words_end(
-                k,
-                &[
-                    &["ON", "VIOLATION", "FAIL", "UPDATE"],
-                    &["ON", "VIOLATION", "DROP", "ROW"],
-                ],
-            )
-            .unwrap_or(k),
-        )
+        let (past, condition) = self.condition_at(self.words_end(i, &["EXPECT"])?)?;
+        let (end, on_violation) = match self.words_end(past, &["ON", "VIOLATION", "FAIL", "UPDATE"])
+        {
+            Some(end) => (end, crate::ast::AstExpectationAction::FailUpdate),
+            None => match self.words_end(past, &["ON", "VIOLATION", "DROP", "ROW"]) {
+                Some(end) => (end, crate::ast::AstExpectationAction::DropRow),
+                None => (past, crate::ast::AstExpectationAction::Warn),
+            },
+        };
+        let kind = K::Expect {
+            condition: Some(Box::new(condition)),
+            on_violation,
+        };
+        Some(body(end, kind, crate::ast::AstConstraintState::default()))
     }
 
-    /// The index past a foreign key's `REFERENCES …` at `i`, its options in
-    /// any order.
-    pub(crate) fn foreign_key_end(&self, i: usize) -> Option<usize> {
-        let mut k = self.references_clause_end(i)?;
+    /// The pairs of an edge constraint's `CONNECTION (…)`, the tokens
+    /// `first..close`: `node TO node`, separated by commas.
+    fn connection_edges(
+        &self,
+        first: usize,
+        close: usize,
+    ) -> Option<Vec<crate::ast::AstConnectionEdge>> {
+        let mut edges = Vec::new();
+        let mut at = first;
         loop {
-            k = self.constraint_options_end(k);
-            let matching = self.any_words_end(
-                k,
-                &[
-                    &["MATCH", "FULL"],
-                    &["MATCH", "PARTIAL"],
-                    &["MATCH", "SIMPLE"],
-                ],
-            );
-            let event = self
-                .any_words_end(k, &[&["ON", "DELETE"], &["ON", "UPDATE"]])
-                .and_then(|at| self.referential_action_end(at));
-            match matching.or(event) {
-                Some(next) => k = next,
-                None => return Some(k),
+            let (to_at, from) = self.object_ref_at(at, self.id_gen.next())?;
+            let to_at = self.words_end(to_at, &["TO"])?;
+            let (past, to) = self.object_ref_at(to_at, self.id_gen.next())?;
+            edges.push(crate::ast::AstConnectionEdge { from, to });
+            if past == close {
+                return Some(edges);
             }
+            if !matches!(
+                self.tokens.get(past)?.kind,
+                TokenKind::Punctuation(Punctuation::Comma)
+            ) {
+                return None;
+            }
+            at = past + 1;
         }
     }
 
-    /// The index past the action of a foreign key's `ON {DELETE | UPDATE}`
-    /// at `i`.
-    fn referential_action_end(&self, i: usize) -> Option<usize> {
-        let end = self.any_words_end(
-            i,
-            &[
-                &["NO", "ACTION"],
-                &["CASCADE"],
-                &["SET", "NULL"],
-                &["SET", "DEFAULT"],
-                &["RESTRICT"],
-            ],
-        )?;
-        Some(self.parens_end(end).unwrap_or(end))
+    /// A foreign key's `REFERENCES …` at `i`, its options in any order,
+    /// and what it says.
+    pub(crate) fn read_foreign_key_tail(&self, i: usize) -> Option<ForeignKeyTail> {
+        use crate::ast::AstForeignKeyMatch as M;
+        let mut tail = self.read_references_clause(i)?;
+        let mut k = tail.end;
+        loop {
+            k = self.read_constraint_state(k, &mut tail.state);
+            let matching = [
+                ("FULL", M::Full),
+                ("PARTIAL", M::Partial),
+                ("SIMPLE", M::Simple),
+            ]
+            .into_iter()
+            .find_map(|(word, kind)| Some((self.words_end(k, &["MATCH", word])?, kind)));
+            if let Some((next, kind)) = matching {
+                tail.match_kind = Some(kind);
+                k = next;
+                continue;
+            }
+            if let Some(at) = self.words_end(k, &["ON", "DELETE"]) {
+                if let Some((next, action)) = self.referential_action_at(at) {
+                    tail.on_delete = Some(action);
+                    k = next;
+                    continue;
+                }
+            }
+            if let Some(at) = self.words_end(k, &["ON", "UPDATE"]) {
+                if let Some((next, action)) = self.referential_action_at(at) {
+                    tail.on_update = Some(action);
+                    k = next;
+                    continue;
+                }
+            }
+            tail.end = k;
+            return Some(tail);
+        }
+    }
+
+    /// The action of a foreign key's `ON {DELETE | UPDATE}` at `i`, and the
+    /// index past it.
+    fn referential_action_at(&self, i: usize) -> Option<(usize, crate::ast::AstReferentialAction)> {
+        use crate::ast::AstReferentialActionKind as A;
+        let (end, kind) = [
+            (&["NO", "ACTION"][..], A::NoAction),
+            (&["CASCADE"][..], A::Cascade),
+            (&["SET", "NULL"][..], A::SetNull),
+            (&["SET", "DEFAULT"][..], A::SetDefault),
+            (&["RESTRICT"][..], A::Restrict),
+        ]
+        .into_iter()
+        .find_map(|(words, kind)| Some((self.words_end(i, words)?, kind)))?;
+        let (end, columns) = match self.parens_end(end) {
+            Some(past) => (past, self.constraint_columns_at(end, past).columns),
+            None => (end, Vec::new()),
+        };
+        Some((end, crate::ast::AstReferentialAction { kind, columns }))
     }
 
     /// The index past T-SQL's `ON {filegroup | scheme (column)}` at `i`.
@@ -5003,25 +5290,12 @@ impl<'a> Parser<'a> {
         // is the column's own.
         let defined = self.named_column_end(start_idx);
         let mut depth: i32 = 0;
-        let mut foreign_key = None;
         let mut masking_policy = None;
         let mut masking_policy_using = Vec::new();
         let mut tags = Vec::new();
         while let Some(tok) = self.peek().filter(|_| self.idx < limit) {
-            if depth == 0 {
-                if foreign_key.is_none() {
-                    if let Some(target) = self.words_end(self.idx, &["REFERENCES"]) {
-                        foreign_key = self.foreign_key_at(
-                            target,
-                            self.tokens.len().min(limit),
-                            name_span.into_iter().collect(),
-                            None,
-                        );
-                    }
-                }
-                if self.consume_references_clause().is_some() {
-                    continue;
-                }
+            if depth == 0 && self.consume_references_clause().is_some() {
+                continue;
             }
             // The names of the clauses read past below.
             if depth == 0 && masking_policy.is_none() {
@@ -5096,7 +5370,6 @@ impl<'a> Parser<'a> {
             generated_always_span,
             virtual_expr_span,
             storage_keyword_span,
-            foreign_key,
             masking_policy,
             masking_policy_using,
             tags,
@@ -5890,25 +6163,60 @@ impl<'a> Parser<'a> {
     /// CASCADE | SET NULL [(…)] | SET DEFAULT [(…)] | RESTRICT}`, each event
     /// at most once, then `NOT FOR REPLICATION`.
     fn references_clause_end(&self, i: usize) -> Option<usize> {
-        let k = self.words_end(i, &["REFERENCES"])?;
-        let k = self.object_name_end(k)?;
-        let mut k = self.parens_end(k).unwrap_or(k);
-        let mut events = vec!["DELETE", "UPDATE"];
-        while let Some((at, after)) = events
-            .iter()
-            .enumerate()
-            .find_map(|(at, event)| self.words_end(k, &["ON", event]).map(|e| (at, e)))
-        {
-            let Some(end) = self.referential_action_end(after) else {
+        self.read_references_clause(i).map(|tail| tail.end)
+    }
+
+    /// [`Self::references_clause_end`], and what the clause says.
+    fn read_references_clause(&self, i: usize) -> Option<ForeignKeyTail> {
+        let table_at = self.words_end(i, &["REFERENCES"])?;
+        let named = self.object_name_end(table_at)?;
+        let mut tail = ForeignKeyTail {
+            table_at,
+            ..ForeignKeyTail::default()
+        };
+        let mut k = match self.parens_end(named) {
+            Some(past) => {
+                tail.columns = self.constraint_columns_at(named, past).columns;
+                past
+            }
+            None => named,
+        };
+        let (mut delete, mut update) = (true, true);
+        loop {
+            let event = if delete {
+                self.words_end(k, &["ON", "DELETE"])
+                    .and_then(|at| self.referential_action_at(at))
+                    .map(|read| (true, read))
+            } else {
+                None
+            };
+            let event = event.or_else(|| {
+                update
+                    .then(|| self.words_end(k, &["ON", "UPDATE"]))
+                    .flatten()
+                    .and_then(|at| self.referential_action_at(at))
+                    .map(|read| (false, read))
+            });
+            let Some((deletes, (end, action))) = event else {
                 break;
             };
+            if deletes {
+                tail.on_delete = Some(action);
+                delete = false;
+            } else {
+                tail.on_update = Some(action);
+                update = false;
+            }
             k = end;
-            events.remove(at);
         }
-        Some(
-            self.words_end(k, &["NOT", "FOR", "REPLICATION"])
-                .unwrap_or(k),
-        )
+        tail.end = match self.words_end(k, &["NOT", "FOR", "REPLICATION"]) {
+            Some(end) => {
+                tail.state.not_for_replication = true;
+                end
+            }
+            None => k,
+        };
+        Some(tail)
     }
 
     /// Consumes a foreign key's `REFERENCES …` clause at the cursor

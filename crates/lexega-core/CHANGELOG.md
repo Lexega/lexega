@@ -1,5 +1,24 @@
 # Changelog
 
+## 3.4.0
+
+### Breaking
+
+Code that builds one of these structs as a literal sets its new fields.
+
+- `ViewFacts` has `columns`: each column a view's column list names, as a `TableColumnFacts`, from `CREATE [MATERIALIZED] VIEW` and `ALTER VIEW … AS`. `TableColumnFacts` now also describes a view column.
+- `TargetRowsFacts` has `order_by` and `current_of` (`CurrentOfFacts`), and covers `INSERT TOP` and `MERGE TOP`. `TableEvent` has `partition_values` (`PartitionValueFact`). Its `only` and `partitions` are now set on a table written too. `QueryFacts` has `overriding` (`OverridingValueFacts`).
+- `MergeBranchFacts` has `columns` (`MergeBranchColumns`), `except` and `overriding`, and is no longer `Copy`. `WrittenColumnEvent` has `fields`, `slice`, `method`, `default` and `value`.
+- `UnknownTable::RemoteQuery`: a table written through `OPENQUERY(srv, …)`. `LiteralValue::Default`: `DEFAULT` written as a value.
+- `TableFacts` and `ViewFacts` have `constraints` (`TableConstraintFacts`, with `ConstraintKind`, `ForeignKeyFacts`, `ForeignKeyMatch`, `ExclusionFacts`, `EdgeConstraintFacts` and `EdgeConnectionFacts`).
+- `TableFacts` and `ViewFacts` have `row_access_policy`, `aggregation_policy`, `join_policy` (`PolicyUseFacts`), `tags` (`TagValueFacts`) and `contacts` (`ContactFacts`). `TableFacts` also has `labels` and `connection` (`RemoteConnectionFacts`). `ViewFacts` also has `data_metric_functions` (`MetricFunctionFacts`), `encrypted`, `schema_binding` (`SchemaBinding`) and `privacy_policy` (`PrivacyPolicyFacts`). `TableColumnFacts` has `mask_using` (`MaskArgumentFacts`), `projection_policy`, `tags`, `data_policies`, `masked_with`, `encryption` (`ColumnEncryptionFacts`, `ColumnEncryptionKind`) and `hidden`. `DdlOptions` has `copy_tags` and `copy_comments`.
+- The plan: `RelPlan::Insert`, `Update` and `Delete` have `target_call` and `partitions`. `Insert` has `partition_values`, `Update` and `Delete` have `current_of`, `Delete` has `only` and `Merge` has `top`. `DmlTop` has `order_by`. `MergeAction::Insert` has `from` (`MergeInsertFrom`) and `overriding`, and `InsertStar` and `UpdateSetStar` have `except`. `Assignment` has `parts` (`WrittenPart`) and `variables`. `Lit::Default` and `UnknownName::RemoteQuery` are new.
+
+### Changed
+
+- `QueryFacts::written_columns` holds every written column whether or not a catalog is attached. The catalog adds the tags. For an `INSERT` that lists no columns, it holds the columns the catalog gives the table. Without a catalog, it holds the columns the statement names, such as an upsert's `EXCLUDED.c`.
+- `QueryFacts::references_column` lists each column an assignment or an `INSERT` writes as a column of the table it writes, with or without a catalog. Where no catalog knows the table, its `in_catalog` is `None`.
+
 ## 3.3.0
 
 ### Breaking

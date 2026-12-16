@@ -1060,6 +1060,9 @@ impl FieldPath {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Lit {
     Null,
+    /// `DEFAULT` written where a value goes (`VALUES (1, DEFAULT)`, `SET c
+    /// = DEFAULT`): the default the written column declares.
+    Default,
     Bool(bool),
     Integer(String),
     Float(String),

@@ -27,6 +27,7 @@ expr_functions.rs::pass_call_argument_rest	expression grammar: a lookahead over 
 expr_functions.rs::take_outer_join_marked_column	column name before `(+)`: its parts, kept as the column reference's
 expr_operators.rs::operator_schema_end	expression grammar: an operator's schema lookahead
 expr_operators.rs::parse_mul_expr_in_mode	expression grammar: member access
+insert.rs::parse_insert_partition	partition name, or partition column name: one part
 insert.rs::parse_insert_target_and_columns	the `.` after a rowset function's call; the name after it is read by the shared reader (object_name_end)
 insert.rs::replace_on_condition_end	a lookahead over a REPLACE ON condition: whether the token before a `(` ends an operand, a keyword after a `.` being a name's last part; reads no name
 jinja_expr.rs::parse_jinja_postfix_expr	template expression grammar: attribute access

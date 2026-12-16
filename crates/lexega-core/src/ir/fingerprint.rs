@@ -109,6 +109,7 @@ impl Fingerprint for Lit {
         // variant with no payload still terminates cleanly.
         match self {
             Lit::Null => out.push_str("0:"),
+            Lit::Default => out.push_str("8:"),
             Lit::Bool(b) => {
                 out.push_str("1:");
                 out.push(if *b { '1' } else { '0' });

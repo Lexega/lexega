@@ -2939,6 +2939,12 @@ pub(crate) fn try_parse_merge_stmt_with_parser(
         }
     }
 
+    // T-SQL: `TOP (n) [PERCENT]` before `[INTO] target`.
+    let merge_top = p.try_parse_top_clause()?;
+    if let Some(top) = &merge_top {
+        span.end = top.span.end;
+    }
+
     // Parse target table: MERGE [INTO] table_ref [AS alias]
     // INTO is optional (BigQuery omits it: MERGE `table` AS T USING ...)
     let mut into_span: Option<Span> = None;
@@ -3882,6 +3888,7 @@ pub(crate) fn try_parse_merge_stmt_with_parser(
     stmt.using_keyword_span = using_keyword_span;
     stmt.using_alias_columns = using_alias_columns;
     stmt.target_hints = merge_target_hints;
+    stmt.top = merge_top;
     stmt.into_span = into_span;
     stmt.only_span = merge_only_span;
     stmt.output = output;
@@ -4017,6 +4024,8 @@ pub fn build_insert(
         ignore_span: None,
         values_row_constructor: false,
         partition_span: None,
+        partition: None,
+        target_call: None,
         row_alias_span: None,
         row_alias: None,
         set_clause_span: None,
@@ -4157,6 +4166,7 @@ pub fn build_merge(
         keyword_span,
         with_clause: None,
         with_schema_evolution_span,
+        top: None,
         into_span: None,
         only_span: None,
         target_table,

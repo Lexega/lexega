@@ -710,6 +710,7 @@ fn quantified_cmp_fact(
 fn lit_to_expression_fact(value: &Lit) -> ExpressionFact {
     let (text, kind) = match value {
         Lit::Null => ("NULL".to_string(), "null"),
+        Lit::Default => ("DEFAULT".to_string(), "default"),
         Lit::Bool(true) => ("TRUE".to_string(), "boolean"),
         Lit::Bool(false) => ("FALSE".to_string(), "boolean"),
         Lit::Integer(s) | Lit::Float(s) => (s.clone(), "number"),

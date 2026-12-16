@@ -26,6 +26,9 @@ use super::identity::IdentName;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LiteralValue {
     Null,
+    /// `DEFAULT` written where a value goes: the default the written column
+    /// declares.
+    Default,
     Bool {
         value: bool,
     },
@@ -136,7 +139,7 @@ impl LiteralValue {
                             .collect(),
                     })
             }
-            LiteralValue::Null | LiteralValue::Bool { .. } => None,
+            LiteralValue::Null | LiteralValue::Default | LiteralValue::Bool { .. } => None,
         }
     }
 
@@ -157,6 +160,7 @@ impl LiteralValue {
                 }
             }
             LiteralValue::Null
+            | LiteralValue::Default
             | LiteralValue::Bool { .. }
             | LiteralValue::Integer { .. }
             | LiteralValue::Decimal { .. }

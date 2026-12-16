@@ -129,7 +129,7 @@ fn parse_predicate_binop(op: crate::ir::scalar::BinOpKind) -> Option<PredicateOp
 
 fn lit_to_predicate_value(lit: &Lit) -> Option<String> {
     match lit {
-        Lit::Null => None,
+        Lit::Null | Lit::Default => None,
         Lit::Bool(b) => Some(b.to_string()),
         Lit::Integer(s) | Lit::Float(s) | Lit::Str(s) => Some(s.clone()),
         Lit::Bytes { value, .. } | Lit::Typed { value, .. } => Some(value.clone()),
@@ -1325,6 +1325,7 @@ fn operand_variable(source: &str, expr: &ScalarExpr) -> Option<(IdentKey, Column
             )
         }
         Lit::Null
+        | Lit::Default
         | Lit::Bool(_)
         | Lit::Integer(_)
         | Lit::Float(_)

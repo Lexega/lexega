@@ -3,6 +3,33 @@
 The rule corpus is versioned in lockstep with the Lexega engine. Entries
 describe rules added, removed or renamed, and changes in what a rule matches.
 
+## 3.4.0
+
+### Changed facts
+
+- `query.written_columns` lists the columns a write sets whether or not a catalog is attached. 3.3.0 said it lists the columns an `INSERT` lists. It listed them only when a catalog knew the table. Without a catalog, a rule such as `query.written_columns: { exists: { column.normalized: { in: [SALARY] } } }` now fires on `UPDATE staff SET salary = 0`. The tags on each entry still come from the catalog.
+- `query.references_column` lists each column that an `UPDATE … SET`, a `MERGE` branch or an `INSERT` writes, as a column of the table written, whether or not a catalog is attached. `UPDATE orders AS o SET o.status = 'void'` gives `status` of `orders`.
+
+### New facts
+
+- `ddl.view.columns` lists each column a view's column list gives, in order, with `name`, `data_type`, `not_null`, `comment` and `mask`, as `ddl.table.columns` does for a table. `CREATE VIEW v (id, pay) AS SELECT id, salary FROM staff` gives `id` and `pay`.
+- `query.target_rows` covers `INSERT TOP (n)` and `MERGE TOP (n)` as well. `query.target_rows.order_by` gives the keys of MySQL's `UPDATE … ORDER BY placed_at LIMIT 100`. `query.target_rows.current_of` gives the cursor of `WHERE CURRENT OF order_cursor`, with `global` for T-SQL's `GLOBAL`.
+- `query.writes_table[].only` is true for PostgreSQL's `UPDATE ONLY t`, `DELETE FROM ONLY t` and `MERGE INTO ONLY t`. `query.writes_table[].partitions` lists the partitions of MySQL's `INSERT INTO t PARTITION (p2026)`, `UPDATE t PARTITION (…)` and `DELETE FROM t PARTITION (…)`. `query.writes_table[].partition_values` lists Databricks' `PARTITION (region = 'emea')`, each `column` with its `value`.
+- A table written through `OPENQUERY(srv, …)` or `OPENROWSET(…)` has `unknown.cause: remote_query` and the `server`.
+- `query.merge.branches[]` has `columns` (`listed`, `all_by_name`, `all_by_position` or `all_defaults`), `except` and `overriding`. `query.overriding` gives PostgreSQL's `INSERT … OVERRIDING SYSTEM VALUE`.
+- `query.written_columns[]` has `fields` (`SET shipping.city = …`), `slice` (T-SQL's `.WRITE`), `method`, `default` and `value`, the expression written.
+- `query.assigns_variables` lists the variables of T-SQL's `UPDATE … SET @v = …`. `script_context.routine_calls` lists the procedure of `INSERT … EXEC p`.
+- `ddl.table.constraints` lists each primary key, unique key, foreign key, `CHECK`, PostgreSQL `EXCLUDE`, named `NOT NULL` or `DEFAULT`, and T-SQL edge constraint that a `CREATE TABLE` declares or an `ALTER TABLE … ADD CONSTRAINT` adds, in the order written. Each constraint has `kind`, `name` and `columns`. Its state as written is in `enforced`, `deferrable`, `initially_deferred`, `rely`, `enabled`, `validated`, `no_inherit`, `not_for_replication` and `comment`. A key also has `clustered`, `nulls_distinct`, `index_method` and Databricks' `timeseries`. A foreign key has `references`, with `table`, `columns`, `match_kind`, `on_delete` and `on_update`. `ddl.table.constraints: { exists: { references.on_delete: cascade } }` fires on `customer_id INT REFERENCES customers (id) ON DELETE CASCADE`. A `CHECK` has its `condition`, and an `EXCLUDE` its `exclusions`. `ddl.view.constraints` lists the constraints of a materialized view's column list.
+- `ddl.table` and `ddl.view` have `row_access_policy`, `aggregation_policy` and `join_policy`, each with `policy` and `columns`. The columns are those of `ON (…)`, `ENTITY KEY (…)` and `ALLOWED JOIN KEYS (…)`. A Databricks row filter is a `row_access_policy`. Both also have `tags`, each with `name`, `tag` and `value`, from Snowflake's `WITH TAG` or BigQuery's `OPTIONS(tags = …)`, and `contacts`, each with `purpose` and `contact`.
+- `ddl.table.labels` lists BigQuery labels. `ddl.table.connection` gives the remote server, database, table and user of a MySQL `FEDERATED` table.
+- `ddl.view` has `data_metric_functions`, `encrypted` (T-SQL's `WITH ENCRYPTION`), `schema_binding` (`bound` or `unbound`) and BigQuery's `privacy_policy`. `ddl.options` has `copy_tags` and `copy_comments`.
+- A column in `ddl.table.columns` or `ddl.view.columns` has `mask_using`: what its masking policy or mask is given besides the column, each a `column` or a `constant`. It also has `projection_policy`, `tags`, BigQuery's `data_policies`, `masked_with` (SQL Server's mask function), `encryption` (Always Encrypted's `key`, `kind` and `algorithm`) and `hidden`. `ddl.table.columns: { exists: { all_of: [ { hidden: true }, { name.normalized: { in: [SSN] } } ] } }` fires on a hidden `ssn` column.
+
+### Changed rules
+
+- `Q-FLOW-TAINT-WRITE` fires when the catalog tags the source column and doesn't list the column written: `INSERT INTO new_table (email) SELECT email FROM customers`, where the catalog doesn't list `new_table`. Its message says "the catalog does not show that tag on the column".
+- `DIFF-SUBQ-PRED-CHG` no longer fires when a change only swaps the order of a subquery's conditions, such as `WHERE o.a = 1 AND o.b = 2` to `WHERE o.b = 2 AND o.a = 1`. It fired when the same change also edited another part of the statement, such as its select list.
+
 ## 3.3.0
 
 **Added.** Seven new rules. Lexega now has 1,038 built-in rules: 103 critical, 100 high, 322 medium, 204 low and 309 info.

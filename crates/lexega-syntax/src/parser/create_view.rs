@@ -49,6 +49,9 @@ struct CreateViewOptions {
     tag_span: Option<Span>,
     tags: Vec<AstTagRef>,
     with_contact_span: Option<Span>,
+    contacts: Vec<crate::ast::AstContact>,
+    copies: Vec<crate::ast::AstCopiedMetadata>,
+    data_metric_functions: Vec<crate::ast::AstMetricFunction>,
     change_tracking_span: Option<Span>,
     copy_grants_span: Option<Span>,
     comment_span: Option<Span>,
@@ -91,6 +94,21 @@ impl CreateViewOptions {
             tag_span: self.tag_span.or(other.tag_span),
             tags: first_listed(self.tags, other.tags),
             with_contact_span: self.with_contact_span.or(other.with_contact_span),
+            contacts: if self.contacts.is_empty() {
+                other.contacts
+            } else {
+                self.contacts
+            },
+            copies: if self.copies.is_empty() {
+                other.copies
+            } else {
+                self.copies
+            },
+            data_metric_functions: if self.data_metric_functions.is_empty() {
+                other.data_metric_functions
+            } else {
+                self.data_metric_functions
+            },
             change_tracking_span: self.change_tracking_span.or(other.change_tracking_span),
             copy_grants_span: self.copy_grants_span.or(other.copy_grants_span),
             comment_span: self.comment_span.or(other.comment_span),
@@ -659,17 +677,30 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
     // The entries of `TBLPROPERTIES (…)`, before or after the clauses of a
     // materialized view.
     let mut tblproperties = Vec::new();
+    // T-SQL's view attributes, in order.
+    let mut attributes: Vec<crate::ast::AstViewAttribute> = Vec::new();
     while let Some(tok) = parser.peek() {
         // T-SQL's `WITH {ENCRYPTION | SCHEMABINDING | VIEW_METADATA} [, …]`.
-        let attributes = parser.words_end(parser.idx, &["WITH"]).and_then(|k| {
-            parser.comma_list_end(k, |j| {
+        let listed = parser.words_end(parser.idx, &["WITH"]).and_then(|k| {
+            let end = parser.comma_list_end(k, |j| {
                 parser.any_words_end(
                     j,
                     &[&["ENCRYPTION"], &["SCHEMABINDING"], &["VIEW_METADATA"]],
                 )
-            })
+            })?;
+            Some((k, end))
         });
-        if let Some(end) = attributes {
+        if let Some((first, end)) = listed {
+            use crate::ast::AstViewAttribute as A;
+            attributes.extend((first..end).filter_map(|at| {
+                [
+                    ("ENCRYPTION", A::Encryption),
+                    ("SCHEMABINDING", A::SchemaBinding),
+                    ("VIEW_METADATA", A::ViewMetadata),
+                ]
+                .into_iter()
+                .find_map(|(word, attribute)| parser.word_at(at, word).then_some(attribute))
+            }));
             parser.idx = end;
             continue;
         }
@@ -910,11 +941,15 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
     let join_policy_span = options.join_policy_span;
     let (row_access_policy, row_access_policy_columns) =
         PolicyClause::parts(options.row_access_policy);
-    let (aggregation_policy, _) = PolicyClause::parts(options.aggregation_policy);
-    let (join_policy, _) = PolicyClause::parts(options.join_policy);
+    let (aggregation_policy, aggregation_entity_key) =
+        PolicyClause::parts(options.aggregation_policy);
+    let (join_policy, join_allowed_keys) = PolicyClause::parts(options.join_policy);
     let tag_span = options.tag_span;
     let tags = options.tags;
     let with_contact_span = options.with_contact_span;
+    let contacts = options.contacts;
+    let copies = options.copies;
+    let data_metric_functions = options.data_metric_functions;
     let change_tracking_span = options.change_tracking_span;
     let copy_grants_span = options.copy_grants_span;
     let comment_span = options.comment_span;
@@ -1228,6 +1263,12 @@ pub(crate) fn try_parse_create_view_stmt_with_parser(
         tag_span,
         tags,
         with_contact_span,
+        aggregation_entity_key,
+        join_allowed_keys,
+        contacts,
+        copies,
+        data_metric_functions,
+        attributes,
         change_tracking_span,
         copy_grants_span,
         comment_span,
@@ -1326,9 +1367,9 @@ pub(crate) fn try_parse_view_column_list(
             .tokens_span(item, end)
             .filter(|_| parser.table_constraint_at(item, end));
         if let Some(full_span) = constraint_span {
-            let details = parser.parse_constraint_details(item, end);
+            let (read, mut read_item) = parser.table_item_at(item, end);
+            let details = read_item.constraints.pop();
             let expressions = parser.constraint_expressions(item, end);
-            let read = parser.table_item_end(item, end);
             let key_options = parser.table_key_options(item);
             constraints.push(crate::ast::AstCreateTableConstraint {
                 node_id: parser.id_gen.next(),
@@ -1419,6 +1460,7 @@ fn try_parse_single_view_column(
 
     // A data source view's column may declare its type: `a INT [NOT NULL]`.
     let mut data_type: Option<Span> = None;
+    let mut data_type_read: Option<crate::ast::AstDataType> = None;
     let mut not_null: Option<Span> = None;
     let typed = parser.peek().is_some_and(|tok| {
         !matches!(
@@ -1434,11 +1476,12 @@ fn try_parse_single_view_column(
         let type_from = parser.idx;
         let type_start = parser.current_span().start;
         match (parser.parse_data_type(), parser.consumed_end()) {
-            (Some(Ok(_)), Some(end)) => {
+            (Some(Ok(read)), Some(end)) => {
                 data_type = Some(Span {
                     start: type_start,
                     end,
                 });
+                data_type_read = Some(read);
                 column_end = end;
                 if matches!(
                     parser.peek().map(|t| &t.kind),
@@ -1462,6 +1505,7 @@ fn try_parse_single_view_column(
 
     // Parse optional attributes
     let mut comment_span: Option<Span> = None;
+    let mut comment: Option<Span> = None;
     let mut comment_id: Option<crate::syntax::SyntaxViewColumnCommentId> = None;
     let mut masking_policy_span: Option<Span> = None;
     let mut masking_policy_id: Option<crate::syntax::SyntaxViewColumnMaskingPolicyId> = None;
@@ -1507,6 +1551,7 @@ fn try_parse_single_view_column(
                         end: string_literal.span.end,
                     };
                     comment_span = Some(span);
+                    comment = Some(string_literal.span);
                     let comment_node = SyntaxViewColumnComment {
                         comment_keyword: comment_keyword_id,
                         string_literal: string_literal_id,
@@ -2073,8 +2118,10 @@ fn try_parse_single_view_column(
         node_id: parser.id_gen.next(),
         name_span,
         data_type,
+        data_type_read,
         not_null,
         comment_span,
+        comment,
         masking_policy_span,
         masking_policy,
         masking_policy_using,
@@ -2158,6 +2205,9 @@ fn parse_create_view_options(
     let mut tag_span = None;
     let mut tags = Vec::new();
     let mut with_contact_span = None;
+    let mut contacts = Vec::new();
+    let mut copies = Vec::new();
+    let mut data_metric_functions = Vec::new();
     let mut change_tracking_span = None;
     let mut copy_grants_span = None;
     let mut comment_span = None;
@@ -2172,6 +2222,25 @@ fn parse_create_view_options(
     let mut idx = start_idx;
     while idx < end_idx {
         let tok = &parser.tokens[idx];
+        // Snowflake's `[WITH] DATA METRIC FUNCTION (function ON (col, …), …)`.
+        let metric_open = parser
+            .any_words_end(
+                idx,
+                &[
+                    &["WITH", "DATA", "METRIC", "FUNCTION"],
+                    &["DATA", "METRIC", "FUNCTION"],
+                ],
+            )
+            .filter(|&open| open < end_idx);
+        if let Some(open) = metric_open {
+            if let Some(past) = parser.parens_end(open).filter(|&past| past <= end_idx) {
+                if let Some(read) = parser.metric_functions_in_parens(open) {
+                    data_metric_functions = read;
+                    idx = past;
+                    continue;
+                }
+            }
+        }
         // Databricks' metric view: `WITH METRICS LANGUAGE <name>`.
         if let Some(past) = parser
             .words_end(idx, &["WITH", "METRICS"])
@@ -2307,12 +2376,21 @@ fn parse_create_view_options(
         {
             let start = tok.span.start;
             aggregation_policy = parser.aggregation_policy_at(idx);
-            while idx < end_idx {
-                let t = &parser.tokens[idx];
-                if is_view_options_boundary_agg(t.lexeme(parser.source)) {
-                    break;
+            match aggregation_policy
+                .as_ref()
+                .filter(|clause| clause.next <= end_idx)
+            {
+                // The clause ends where its reader stops.
+                Some(clause) => idx = clause.next,
+                None => {
+                    while idx < end_idx {
+                        let t = &parser.tokens[idx];
+                        if is_view_options_boundary_agg(t.lexeme(parser.source)) {
+                            break;
+                        }
+                        idx += 1;
+                    }
                 }
-                idx += 1;
             }
             let end = parser.tokens[idx.saturating_sub(1)].span.end;
             aggregation_policy_span = Some(Span { start, end });
@@ -2327,12 +2405,18 @@ fn parse_create_view_options(
                 let next = &parser.tokens[temp_idx];
                 if next.lexeme(parser.source).eq_ignore_ascii_case("POLICY") {
                     join_policy = parser.join_policy_at(idx);
-                    while idx < end_idx {
-                        let t = &parser.tokens[idx];
-                        if is_view_options_boundary_join(t.lexeme(parser.source)) {
-                            break;
+                    match join_policy.as_ref().filter(|clause| clause.next <= end_idx) {
+                        // The clause ends where its reader stops.
+                        Some(clause) => idx = clause.next,
+                        None => {
+                            while idx < end_idx {
+                                let t = &parser.tokens[idx];
+                                if is_view_options_boundary_join(t.lexeme(parser.source)) {
+                                    break;
+                                }
+                                idx += 1;
+                            }
                         }
-                        idx += 1;
                     }
                     let end = parser.tokens[idx.saturating_sub(1)].span.end;
                     join_policy_span = Some(Span { start, end });
@@ -2386,6 +2470,7 @@ fn parse_create_view_options(
                     TokenKind::Punctuation(crate::lexer::Punctuation::LParen)
                 )
             {
+                contacts = parser.contacts_in_parens(idx).unwrap_or_default();
                 let close_idx = find_matching_paren(parser.tokens, idx + 1, end_idx);
                 idx = close_idx + 1;
             }
@@ -2417,6 +2502,17 @@ fn parse_create_view_options(
         }
 
         if tok.lexeme(parser.source).eq_ignore_ascii_case("COPY") {
+            if let Some((past, read)) = parser
+                .copied_metadata_at(idx)
+                .filter(|(past, _)| *past <= end_idx)
+            {
+                if read.contains(&crate::ast::AstCopiedMetadata::Grants) {
+                    copy_grants_span = parser.tokens_span(idx, past);
+                }
+                copies = read;
+                idx = past;
+                continue;
+            }
             let start = tok.span.start;
             idx += 1;
             if idx < end_idx {
@@ -2472,6 +2568,9 @@ fn parse_create_view_options(
         tag_span,
         tags,
         with_contact_span,
+        contacts,
+        copies,
+        data_metric_functions,
         change_tracking_span,
         copy_grants_span,
         comment_span,
